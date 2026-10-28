@@ -135,6 +135,24 @@ fn test_save_creates_nested_directories_and_atomic_write() {
 }
 
 #[test]
+fn test_minimal_ui_json_payload_deserialization() {
+    let json = r#"{
+        "id": "prof-12345",
+        "name": "corp-mesh",
+        "network_id": "net-555",
+        "route_mode": "ExitNode"
+    }"#;
+    let profile: Profile =
+        serde_json::from_str(json).expect("failed to deserialize minimal profile");
+    assert_eq!(profile.id, "prof-12345");
+    assert_eq!(profile.name, "corp-mesh");
+    assert_eq!(profile.route_mode, RouteMode::FullExitNode);
+    assert!(profile.daita_enabled);
+    assert!(!profile.auto_connect);
+    assert_eq!(profile.created_at, "2026-10-27T20:00:00Z");
+}
+
+#[test]
 fn test_save_relative_path_without_parent() {
     let filename = format!("test_profiles_{}.json", std::process::id());
     let path = std::path::PathBuf::from(&filename);

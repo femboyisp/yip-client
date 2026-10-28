@@ -5,20 +5,27 @@ mod tray;
 
 use commands::AppState;
 use std::path::PathBuf;
+use std::sync::Arc;
 use yip_core::ipc::IpcClient;
 use yip_core::profile::ProfileStore;
+use yip_core::storage::KeyringStore;
 use yip_core::telemetry::TelemetryEngine;
 
 fn main() {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
     let socket_path = PathBuf::from(format!("{home}/.yip/yipd.sock"));
     let profile_path = PathBuf::from(format!("{home}/.config/yip/profiles.json"));
+
+    let keyring = Arc::new(KeyringStore::new("yip-mesh"));
 
     let state = AppState::new(
         IpcClient::new(socket_path),
         ProfileStore::load(profile_path)
             .unwrap_or_else(|_| ProfileStore::new(PathBuf::from("profiles.json"))),
         TelemetryEngine::new(30),
+        keyring,
     );
 
     tauri::Builder::default()

@@ -1,0 +1,74 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..d3175b2
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,68 @@
++name: CI
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++jobs:
++  rust-checks:
++    name: Rust (Clippy, Format, Tests & 90% Coverage)
++    runs-on: ubuntu-latest
++    steps:
++      - name: Checkout repository
++        uses: actions/checkout@v4
++
++      - name: Install Linux system dependencies
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
++
++      - name: Setup Rust toolchain
++        uses: dtolnay/rust-toolchain@stable
++        with:
++          components: clippy, rustfmt, llvm-tools-preview
++
++      - name: Install cargo-llvm-cov
++        uses: taiki-e/install-action@cargo-llvm-cov
++
++      - name: Check Formatting
++        run: cargo fmt --all --check
++
++      - name: Clippy Linter
++        run: cargo clippy --workspace --all-targets -- -D warnings
++
++      - name: Run Workspace Tests
++        run: cargo test --workspace
++
++      - name: Run Coverage Gate (>= 90%)
++        run: cargo llvm-cov -p yip-core --fail-under-lines 90
++
++  frontend-and-e2e:
++    name: Frontend (Check, Build & Playwright E2E)
++    runs-on: ubuntu-latest
++    steps:
++      - name: Checkout repository
++        uses: actions/checkout@v4
++
++      - name: Setup Node.js
++        uses: actions/setup-node@v4
++        with:
++          node-version: 20
++          cache: npm
++          cache-dependency-path: ui/package-lock.json
++
++      - name: Install UI Dependencies
++        run: cd ui && npm ci
++
++      - name: Svelte Type Check
++        run: cd ui && npm run check
++
++      - name: Build Frontend
++        run: cd ui && npm run build
++
++      - name: Install Playwright Browsers
++        run: cd ui && npx playwright install --with-deps chromium
++
++      - name: Run E2E Tests
++        run: cd ui && npm run test:e2e

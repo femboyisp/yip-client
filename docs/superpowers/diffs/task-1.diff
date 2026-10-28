@@ -1,0 +1,256 @@
+diff --git a/Cargo.toml b/Cargo.toml
+new file mode 100644
+index 0000000..6a97f45
+--- /dev/null
++++ b/Cargo.toml
+@@ -0,0 +1,12 @@
++[workspace]
++members = [
++    "crates/yip-core",
++    # "src-tauri",
++]
++resolver = "2"
++
++[workspace.package]
++version = "0.1.0"
++edition = "2021"
++license = "MIT OR Apache-2.0"
++rust-version = "1.89.0"
+diff --git a/crates/yip-core/Cargo.toml b/crates/yip-core/Cargo.toml
+new file mode 100644
+index 0000000..4a94614
+--- /dev/null
++++ b/crates/yip-core/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "yip-core"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++rust-version.workspace = true
++
++[dependencies]
++serde = { version = "1.0", features = ["derive"] }
++serde_json = "1.0"
++thiserror = "2.0"
++tokio = { version = "1.43", features = ["full"] }
++ed25519-dalek = { version = "3.0", features = ["rand_core"] }
++ml-kem = { version = "0.3", features = ["getrandom"] }
++getrandom = { version = "0.4", features = ["sys_rng"] }
++rand_core = "0.10"
++blake3 = "1.5"
++
++[dev-dependencies]
++tempfile = "3.17"
+diff --git a/crates/yip-core/src/crypto.rs b/crates/yip-core/src/crypto.rs
+new file mode 100644
+index 0000000..2730bf2
+--- /dev/null
++++ b/crates/yip-core/src/crypto.rs
+@@ -0,0 +1,56 @@
++use crate::errors::YipError;
++use ed25519_dalek::{SigningKey, VerifyingKey};
++use getrandom::SysRng;
++use ml_kem::kem::Kem;
++use ml_kem::ml_kem_512::{DecapsulationKey, EncapsulationKey};
++use ml_kem::KeyExport;
++use rand_core::UnwrapErr;
++use std::net::Ipv6Addr;
++
++pub struct HybridKeyPair {
++    #[allow(dead_code)]
++    signing_key: SigningKey,
++    verifying_key: VerifyingKey,
++    #[allow(dead_code)]
++    decap_key: DecapsulationKey,
++    encap_key: EncapsulationKey,
++}
++
++impl HybridKeyPair {
++    pub fn ed25519_public_bytes(&self) -> [u8; 32] {
++        *self.verifying_key.as_bytes()
++    }
++
++    pub fn ml_kem_public_bytes(&self) -> Vec<u8> {
++        self.encap_key.to_bytes().to_vec()
++    }
++
++    pub fn overlay_ipv6_address(&self) -> Ipv6Addr {
++        let mut hasher = blake3::Hasher::new();
++        hasher.update(b"yip-self-certifying-ipv6-v1");
++        hasher.update(self.verifying_key.as_bytes());
++        let hash = hasher.finalize();
++        let mut bytes = [0u8; 16];
++        bytes[0] = 0xfd;
++        bytes[1] = 0x00;
++        bytes[2] = 0x79;
++        bytes[3] = 0x69;
++        bytes[4] = 0x70;
++        bytes[5..16].copy_from_slice(&hash.as_bytes()[0..11]);
++        Ipv6Addr::from(bytes)
++    }
++}
++
++pub fn generate_hybrid_identity() -> Result<HybridKeyPair, YipError> {
++    let mut rng = UnwrapErr(SysRng);
++    let signing_key = SigningKey::generate(&mut rng);
++    let verifying_key = signing_key.verifying_key();
++    let (decap_key, encap_key) = ml_kem::MlKem512::generate_keypair_from_rng(&mut rng);
++
++    Ok(HybridKeyPair {
++        signing_key,
++        verifying_key,
++        decap_key,
++        encap_key,
++    })
++}
+diff --git a/crates/yip-core/src/errors.rs b/crates/yip-core/src/errors.rs
+new file mode 100644
+index 0000000..921c8f1
+--- /dev/null
++++ b/crates/yip-core/src/errors.rs
+@@ -0,0 +1,59 @@
++use thiserror::Error;
++
++#[derive(Debug, Error, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
++pub enum YipError {
++    #[error("I/O error: {0}")]
++    Io(String),
++    #[error("Cryptographic error: {0}")]
++    Crypto(String),
++    #[error("Profile error: {0}")]
++    Profile(String),
++    #[error("Keyring error: {0}")]
++    Keyring(String),
++    #[error("IPC error: {0}")]
++    Ipc(String),
++    #[error("CA enrollment error: {0}")]
++    Enrollment(String),
++}
++
++impl From<std::io::Error> for YipError {
++    fn from(err: std::io::Error) -> Self {
++        YipError::Io(err.to_string())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_yip_error_io_conversion_and_formatting() {
++        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
++        let yip_err: YipError = io_err.into();
++        assert_eq!(yip_err, YipError::Io("file not found".to_string()));
++        assert_eq!(format!("{yip_err}"), "I/O error: file not found");
++
++        let crypto_err = YipError::Crypto("key error".to_string());
++        assert_eq!(format!("{crypto_err}"), "Cryptographic error: key error");
++
++        let profile_err = YipError::Profile("bad profile".to_string());
++        assert_eq!(format!("{profile_err}"), "Profile error: bad profile");
++
++        let keyring_err = YipError::Keyring("not found".to_string());
++        assert_eq!(format!("{keyring_err}"), "Keyring error: not found");
++
++        let ipc_err = YipError::Ipc("conn refused".to_string());
++        assert_eq!(format!("{ipc_err}"), "IPC error: conn refused");
++
++        let enroll_err = YipError::Enrollment("cert error".to_string());
++        assert_eq!(format!("{enroll_err}"), "CA enrollment error: cert error");
++    }
++
++    #[test]
++    fn test_yip_error_serde() {
++        let err = YipError::Crypto("bad key".into());
++        let json = serde_json::to_string(&err).unwrap();
++        let deserialized: YipError = serde_json::from_str(&json).unwrap();
++        assert_eq!(err, deserialized);
++    }
++}
+diff --git a/crates/yip-core/src/lib.rs b/crates/yip-core/src/lib.rs
+new file mode 100644
+index 0000000..08b6464
+--- /dev/null
++++ b/crates/yip-core/src/lib.rs
+@@ -0,0 +1,2 @@
++pub mod crypto;
++pub mod errors;
+diff --git a/crates/yip-core/tests/crypto_tests.rs b/crates/yip-core/tests/crypto_tests.rs
+new file mode 100644
+index 0000000..e0a4a65
+--- /dev/null
++++ b/crates/yip-core/tests/crypto_tests.rs
+@@ -0,0 +1,28 @@
++use yip_core::crypto::generate_hybrid_identity;
++
++#[test]
++fn test_generate_hybrid_identity_produces_valid_keys() {
++    let identity = generate_hybrid_identity().expect("failed to generate identity");
++    assert_eq!(identity.ed25519_public_bytes().len(), 32);
++    assert_eq!(identity.ml_kem_public_bytes().len(), 800); // ML-KEM-512 public key is 800 bytes
++
++    let ipv6 = identity.overlay_ipv6_address();
++    assert!(!ipv6.is_unspecified());
++
++    let octets = ipv6.octets();
++    assert_eq!(octets[0], 0xfd);
++    assert_eq!(octets[1], 0x00);
++    assert_eq!(octets[2], 0x79); // 'y'
++    assert_eq!(octets[3], 0x69); // 'i'
++    assert_eq!(octets[4], 0x70); // 'p'
++}
++
++#[test]
++fn test_generated_identities_are_unique() {
++    let id1 = generate_hybrid_identity().expect("id1");
++    let id2 = generate_hybrid_identity().expect("id2");
++
++    assert_ne!(id1.ed25519_public_bytes(), id2.ed25519_public_bytes());
++    assert_ne!(id1.ml_kem_public_bytes(), id2.ml_kem_public_bytes());
++    assert_ne!(id1.overlay_ipv6_address(), id2.overlay_ipv6_address());
++}
+diff --git a/docs/superpowers/plans/2026-10-27-yip-desktop-app.md b/docs/superpowers/plans/2026-10-27-yip-desktop-app.md
+index 9e1f590..256c0b3 100644
+--- a/docs/superpowers/plans/2026-10-27-yip-desktop-app.md
++++ b/docs/superpowers/plans/2026-10-27-yip-desktop-app.md
+@@ -36,7 +36,7 @@
+   - `pub struct HybridKeyPair`: Post-quantum hybrid keypair containing Ed25519 signing key and ML-KEM-512 decapsulation key.
+   - `pub fn generate_hybrid_identity() -> Result<HybridKeyPair, YipError>`
+ 
+-- [ ] **Step 1: Write failing crypto test**
++- [x] **Step 1: Write failing crypto test**
+ 
+ ```rust
+ // crates/yip-core/tests/crypto_tests.rs
+@@ -51,12 +51,12 @@ fn test_generate_hybrid_identity_produces_valid_keys() {
+ }
+ ```
+ 
+-- [ ] **Step 2: Run test to verify it fails**
++- [x] **Step 2: Run test to verify it fails**
+ 
+ Run: `cargo test -p yip-core --test crypto_tests`  
+ Expected: FAIL (package `yip-core` not found)
+ 
+-- [ ] **Step 3: Create Workspace Cargo.toml and `crates/yip-core`**
++- [x] **Step 3: Create Workspace Cargo.toml and `crates/yip-core`**
+ 
+ ```toml
+ # /home/zoa/projects/femboy/yip-client/Cargo.toml
+@@ -186,12 +186,12 @@ pub mod crypto;
+ pub mod errors;
+ ```
+ 
+-- [ ] **Step 4: Run test to verify it passes**
++- [x] **Step 4: Run test to verify it passes**
+ 
+ Run: `cargo test -p yip-core --test crypto_tests`  
+ Expected: PASS (`test test_generate_hybrid_identity_produces_valid_keys ... ok`)
+ 
+-- [ ] **Step 5: Commit**
++- [x] **Step 5: Commit**
+ 
+ ```bash
+ git add Cargo.toml crates/yip-core

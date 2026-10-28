@@ -1,21 +1,29 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::State;
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
 use yip_core::profile::{Profile, ProfileStore};
+use yip_core::storage::SecretStore;
 use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
 
 pub struct AppState {
     pub client: IpcClient,
     pub profiles: Mutex<ProfileStore>,
     pub telemetry: Mutex<TelemetryEngine>,
+    pub keyring: Arc<dyn SecretStore>,
 }
 
 impl AppState {
-    pub fn new(client: IpcClient, profiles: ProfileStore, telemetry: TelemetryEngine) -> Self {
+    pub fn new(
+        client: IpcClient,
+        profiles: ProfileStore,
+        telemetry: TelemetryEngine,
+        keyring: Arc<dyn SecretStore>,
+    ) -> Self {
         Self {
             client,
             profiles: Mutex::new(profiles),
             telemetry: Mutex::new(telemetry),
+            keyring,
         }
     }
 
@@ -47,6 +55,7 @@ impl AppState {
     }
 
     pub fn delete_profile_inner(&self, profile_id: &str) -> Result<bool, String> {
+        let _ = self.keyring.delete_secret(profile_id);
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
         let removed = store.remove(profile_id).map_err(|e| e.to_string())?;
         store.save().map_err(|e| e.to_string())?;
@@ -123,7 +132,8 @@ mod tests {
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
 
-        let state = AppState::new(client, profiles, telemetry);
+        let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
+        let state = AppState::new(client, profiles, telemetry, keyring);
 
         // 1. Initial status
         let status = state.get_status_inner().await.unwrap();

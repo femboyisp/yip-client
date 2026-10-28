@@ -8,10 +8,8 @@ use rand_core::UnwrapErr;
 use std::net::Ipv6Addr;
 
 pub struct HybridKeyPair {
-    #[allow(dead_code)]
     signing_key: SigningKey,
     verifying_key: VerifyingKey,
-    #[allow(dead_code)]
     decap_key: DecapsulationKey,
     encap_key: EncapsulationKey,
 }
@@ -21,8 +19,16 @@ impl HybridKeyPair {
         *self.verifying_key.as_bytes()
     }
 
+    pub fn ed25519_secret_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
     pub fn ml_kem_public_bytes(&self) -> Vec<u8> {
         self.encap_key.to_bytes().to_vec()
+    }
+
+    pub fn ml_kem_secret_bytes(&self) -> Vec<u8> {
+        self.decap_key.to_bytes().to_vec()
     }
 
     pub fn overlay_ipv6_address(&self) -> Ipv6Addr {

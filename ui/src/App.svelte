@@ -49,7 +49,13 @@
       peers = newPeers;
       telemetry = newTelemetry;
     } catch (e) {
-      console.warn('Failed to poll telemetry or status', e);
+      console.warn('Failed to poll telemetry or status (daemon offline):', e);
+      status = {
+        connected: false,
+        overlay_ip: null,
+        network_id: null,
+      };
+      peers = [];
     }
   }
 

@@ -1,0 +1,308 @@
+diff --git a/crates/yip-core/Cargo.toml b/crates/yip-core/Cargo.toml
+index 4a94614..54a0a1b 100644
+--- a/crates/yip-core/Cargo.toml
++++ b/crates/yip-core/Cargo.toml
+@@ -15,6 +15,7 @@ ml-kem = { version = "0.3", features = ["getrandom"] }
+ getrandom = { version = "0.4", features = ["sys_rng"] }
+ rand_core = "0.10"
+ blake3 = "1.5"
++keyring = "3.6"
+ 
+ [dev-dependencies]
+ tempfile = "3.17"
+diff --git a/crates/yip-core/src/lib.rs b/crates/yip-core/src/lib.rs
+index e235b6b..42faf46 100644
+--- a/crates/yip-core/src/lib.rs
++++ b/crates/yip-core/src/lib.rs
+@@ -3,3 +3,4 @@
+ pub mod crypto;
+ pub mod errors;
+ pub mod profile;
++pub mod storage;
+diff --git a/crates/yip-core/src/storage.rs b/crates/yip-core/src/storage.rs
+new file mode 100644
+index 0000000..4c59d5d
+--- /dev/null
++++ b/crates/yip-core/src/storage.rs
+@@ -0,0 +1,125 @@
++use crate::errors::YipError;
++use std::collections::HashMap;
++use std::sync::RwLock;
++
++pub trait SecretStore: Send + Sync {
++    fn set_secret(&self, key: &str, secret: &str) -> Result<(), YipError>;
++    fn get_secret(&self, key: &str) -> Result<String, YipError>;
++    fn delete_secret(&self, key: &str) -> Result<(), YipError>;
++}
++
++#[derive(Debug, Clone)]
++pub struct KeyringStore {
++    service: String,
++}
++
++impl KeyringStore {
++    pub fn new(service: impl Into<String>) -> Self {
++        Self {
++            service: service.into(),
++        }
++    }
++
++    pub fn service(&self) -> &str {
++        &self.service
++    }
++}
++
++impl SecretStore for KeyringStore {
++    fn set_secret(&self, key: &str, secret: &str) -> Result<(), YipError> {
++        let entry = keyring::Entry::new(&self.service, key)
++            .map_err(|e| YipError::Keyring(e.to_string()))?;
++        entry
++            .set_password(secret)
++            .map_err(|e| YipError::Keyring(e.to_string()))?;
++        Ok(())
++    }
++
++    fn get_secret(&self, key: &str) -> Result<String, YipError> {
++        let entry = keyring::Entry::new(&self.service, key)
++            .map_err(|e| YipError::Keyring(e.to_string()))?;
++        entry
++            .get_password()
++            .map_err(|e| YipError::Keyring(e.to_string()))
++    }
++
++    fn delete_secret(&self, key: &str) -> Result<(), YipError> {
++        let entry = keyring::Entry::new(&self.service, key)
++            .map_err(|e| YipError::Keyring(e.to_string()))?;
++        entry
++            .delete_credential()
++            .map_err(|e| YipError::Keyring(e.to_string()))?;
++        Ok(())
++    }
++}
++
++#[derive(Debug)]
++pub struct InMemoryStore {
++    map: RwLock<HashMap<String, String>>,
++}
++
++impl InMemoryStore {
++    pub fn new() -> Self {
++        Self {
++            map: RwLock::new(HashMap::new()),
++        }
++    }
++}
++
++impl Default for InMemoryStore {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl SecretStore for InMemoryStore {
++    fn set_secret(&self, key: &str, secret: &str) -> Result<(), YipError> {
++        let mut map = self
++            .map
++            .write()
++            .map_err(|e| YipError::Keyring(format!("Lock poisoned: {e}")))?;
++        map.insert(key.to_string(), secret.to_string());
++        Ok(())
++    }
++
++    fn get_secret(&self, key: &str) -> Result<String, YipError> {
++        let map = self
++            .map
++            .read()
++            .map_err(|e| YipError::Keyring(format!("Lock poisoned: {e}")))?;
++        map.get(key)
++            .cloned()
++            .ok_or_else(|| YipError::Keyring(format!("Key '{key}' not found")))
++    }
++
++    fn delete_secret(&self, key: &str) -> Result<(), YipError> {
++        let mut map = self
++            .map
++            .write()
++            .map_err(|e| YipError::Keyring(format!("Lock poisoned: {e}")))?;
++        map.remove(key);
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Arc;
++
++    #[test]
++    fn test_in_memory_store_poisoned_lock() {
++        let store = Arc::new(InMemoryStore::new());
++        let store_clone = store.clone();
++
++        let _ = std::thread::spawn(move || {
++            let _guard = store_clone.map.write().unwrap();
++            panic!("intentional panic to poison lock");
++        })
++        .join();
++
++        assert!(store.set_secret("k", "v").is_err());
++        assert!(store.get_secret("k").is_err());
++        assert!(store.delete_secret("k").is_err());
++    }
++}
+diff --git a/crates/yip-core/tests/storage_tests.rs b/crates/yip-core/tests/storage_tests.rs
+new file mode 100644
+index 0000000..1386c28
+--- /dev/null
++++ b/crates/yip-core/tests/storage_tests.rs
+@@ -0,0 +1,150 @@
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++use yip_core::storage::{InMemoryStore, KeyringStore, SecretStore};
++
++#[test]
++fn test_in_memory_secret_store() {
++    let store = InMemoryStore::new();
++    store
++        .set_secret("profile-1", "my-ed25519-private-hex")
++        .expect("failed to store");
++    let retrieved = store.get_secret("profile-1").expect("failed to retrieve");
++    assert_eq!(retrieved, "my-ed25519-private-hex");
++
++    store.delete_secret("profile-1").expect("failed to delete");
++    assert!(store.get_secret("profile-1").is_err());
++}
++
++#[test]
++fn test_in_memory_secret_store_default_and_overwrite() {
++    let store = InMemoryStore::default();
++    assert!(store.get_secret("missing-key").is_err());
++
++    store.set_secret("key1", "val1").unwrap();
++    assert_eq!(store.get_secret("key1").unwrap(), "val1");
++
++    store.set_secret("key1", "val2").unwrap();
++    assert_eq!(store.get_secret("key1").unwrap(), "val2");
++
++    // deleting a non-existent key should succeed gracefully
++    store.delete_secret("missing-key").unwrap();
++
++    let debug_str = format!("{store:?}");
++    assert!(debug_str.contains("InMemoryStore"));
++}
++
++#[derive(Default)]
++struct SharedMockStore {
++    data: Mutex<HashMap<(String, String), String>>,
++}
++
++struct SharedMockCredential {
++    store: Arc<SharedMockStore>,
++    service: String,
++    user: String,
++}
++
++impl keyring::credential::CredentialApi for SharedMockCredential {
++    fn set_password(&self, password: &str) -> keyring::Result<()> {
++        let mut map = self.store.data.lock().unwrap();
++        map.insert(
++            (self.service.clone(), self.user.clone()),
++            password.to_string(),
++        );
++        Ok(())
++    }
++
++    fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
++        let s = std::str::from_utf8(secret)
++            .map_err(|e| keyring::Error::Invalid(e.to_string(), "utf8 error".to_string()))?;
++        self.set_password(s)
++    }
++
++    fn get_password(&self) -> keyring::Result<String> {
++        let map = self.store.data.lock().unwrap();
++        map.get(&(self.service.clone(), self.user.clone()))
++            .cloned()
++            .ok_or(keyring::Error::NoEntry)
++    }
++
++    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
++        self.get_password().map(|s| s.into_bytes())
++    }
++
++    fn delete_credential(&self) -> keyring::Result<()> {
++        let mut map = self.store.data.lock().unwrap();
++        map.remove(&(self.service.clone(), self.user.clone()))
++            .map(|_| ())
++            .ok_or(keyring::Error::NoEntry)
++    }
++
++    fn as_any(&self) -> &dyn std::any::Any {
++        self
++    }
++}
++
++struct SharedMockBuilder {
++    store: Arc<SharedMockStore>,
++}
++
++impl keyring::credential::CredentialBuilderApi for SharedMockBuilder {
++    fn build(
++        &self,
++        _target: Option<&str>,
++        service: &str,
++        user: &str,
++    ) -> keyring::Result<Box<keyring::credential::Credential>> {
++        Ok(Box::new(SharedMockCredential {
++            store: self.store.clone(),
++            service: service.to_string(),
++            user: user.to_string(),
++        }))
++    }
++
++    fn as_any(&self) -> &dyn std::any::Any {
++        self
++    }
++}
++
++#[test]
++fn test_keyring_store_with_mock_builder() {
++    let mock_store = Arc::new(SharedMockStore::default());
++    let builder = Box::new(SharedMockBuilder {
++        store: mock_store.clone(),
++    });
++    keyring::set_default_credential_builder(builder);
++
++    let store = KeyringStore::new("yip-unit-test");
++    assert_eq!(store.service(), "yip-unit-test");
++
++    // KeyringStore implements SecretStore
++    let secret_store: &dyn SecretStore = &store;
++
++    // Get non-existent secret should fail with Keyring error
++    let err = secret_store.get_secret("non-existent").unwrap_err();
++    assert!(format!("{err}").contains("Keyring error"));
++
++    // Set secret
++    secret_store
++        .set_secret("identity-key", "deadbeefcafe0123")
++        .unwrap();
++    let val = secret_store.get_secret("identity-key").unwrap();
++    assert_eq!(val, "deadbeefcafe0123");
++
++    // Overwrite secret
++    secret_store
++        .set_secret("identity-key", "updated-secret")
++        .unwrap();
++    let val2 = secret_store.get_secret("identity-key").unwrap();
++    assert_eq!(val2, "updated-secret");
++
++    // Delete secret
++    secret_store.delete_secret("identity-key").unwrap();
++    assert!(secret_store.get_secret("identity-key").is_err());
++
++    // Delete non-existent secret should return Keyring error
++    assert!(secret_store.delete_secret("identity-key").is_err());
++
++    let debug_str = format!("{store:?}");
++    assert!(debug_str.contains("KeyringStore"));
++}

@@ -6,7 +6,21 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum RouteMode {
     MeshOnly,
+    #[serde(alias = "ExitNode")]
     FullExitNode,
+    SplitTunnel,
+}
+
+fn default_route_mode() -> RouteMode {
+    RouteMode::MeshOnly
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_created_at() -> String {
+    "2026-10-27T20:00:00Z".to_string()
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -14,11 +28,17 @@ pub struct Profile {
     pub id: String,
     pub name: String,
     pub network_id: String,
+    #[serde(default)]
     pub endpoint: Option<String>,
+    #[serde(default)]
     pub assigned_ip: Option<String>,
+    #[serde(default = "default_route_mode")]
     pub route_mode: RouteMode,
+    #[serde(default = "default_true")]
     pub daita_enabled: bool,
+    #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default = "default_created_at")]
     pub created_at: String,
 }
 

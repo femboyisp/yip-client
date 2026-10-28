@@ -109,11 +109,7 @@ function isTauriEnvironment(): boolean {
 
 export async function getStatus(): Promise<DaemonStatus> {
   if (isTauriEnvironment()) {
-    try {
-      return await invoke<DaemonStatus>('get_status');
-    } catch (e) {
-      console.warn('Tauri get_status error, using mock fallback', e);
-    }
+    return await invoke<DaemonStatus>('get_status');
   }
   return {
     connected: mockConnected,
@@ -124,12 +120,8 @@ export async function getStatus(): Promise<DaemonStatus> {
 
 export async function connectProfile(profileId: string): Promise<void> {
   if (isTauriEnvironment()) {
-    try {
-      await invoke('connect_profile', { profileId });
-      return;
-    } catch (e) {
-      console.warn('Tauri connect_profile error, using mock fallback', e);
-    }
+    await invoke('connect_profile', { profileId });
+    return;
   }
   mockConnected = true;
   mockActiveProfileId = profileId;
@@ -137,35 +129,23 @@ export async function connectProfile(profileId: string): Promise<void> {
 
 export async function disconnect(): Promise<void> {
   if (isTauriEnvironment()) {
-    try {
-      await invoke('disconnect');
-      return;
-    } catch (e) {
-      console.warn('Tauri disconnect error, using mock fallback', e);
-    }
+    await invoke('disconnect');
+    return;
   }
   mockConnected = false;
 }
 
 export async function listProfiles(): Promise<Profile[]> {
   if (isTauriEnvironment()) {
-    try {
-      return await invoke<Profile[]>('list_profiles');
-    } catch (e) {
-      console.warn('Tauri list_profiles error, using mock fallback', e);
-    }
+    return await invoke<Profile[]>('list_profiles');
   }
   return [...mockProfiles];
 }
 
 export async function saveProfile(profile: Profile): Promise<void> {
   if (isTauriEnvironment()) {
-    try {
-      await invoke('save_profile', { profile });
-      return;
-    } catch (e) {
-      console.warn('Tauri save_profile error, using mock fallback', e);
-    }
+    await invoke('save_profile', { profile });
+    return;
   }
   const idx = mockProfiles.findIndex(p => p.id === profile.id);
   if (idx >= 0) {
@@ -181,11 +161,7 @@ export async function saveProfile(profile: Profile): Promise<void> {
 
 export async function deleteProfile(profileId: string): Promise<boolean> {
   if (isTauriEnvironment()) {
-    try {
-      return await invoke<boolean>('delete_profile', { profileId });
-    } catch (e) {
-      console.warn('Tauri delete_profile error, using mock fallback', e);
-    }
+    return await invoke<boolean>('delete_profile', { profileId });
   }
   const prevLen = mockProfiles.length;
   mockProfiles = mockProfiles.filter(p => p.id !== profileId);
@@ -194,22 +170,14 @@ export async function deleteProfile(profileId: string): Promise<boolean> {
 
 export async function listPeers(): Promise<PeerInfo[]> {
   if (isTauriEnvironment()) {
-    try {
-      return await invoke<PeerInfo[]>('list_peers');
-    } catch (e) {
-      console.warn('Tauri list_peers error, using mock fallback', e);
-    }
+    return await invoke<PeerInfo[]>('list_peers');
   }
   return mockConnected ? [...mockPeers] : [];
 }
 
 export async function getTelemetry(): Promise<TelemetrySnapshot> {
   if (isTauriEnvironment()) {
-    try {
-      return await invoke<TelemetrySnapshot>('get_telemetry');
-    } catch (e) {
-      console.warn('Tauri get_telemetry error, using mock fallback', e);
-    }
+    return await invoke<TelemetrySnapshot>('get_telemetry');
   }
 
   if (!mockConnected) {

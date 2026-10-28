@@ -4,7 +4,9 @@ use yip_core::crypto::generate_hybrid_identity;
 fn test_generate_hybrid_identity_produces_valid_keys() {
     let identity = generate_hybrid_identity().expect("failed to generate identity");
     assert_eq!(identity.ed25519_public_bytes().len(), 32);
+    assert_eq!(identity.ed25519_secret_bytes().len(), 32);
     assert_eq!(identity.ml_kem_public_bytes().len(), 800); // ML-KEM-512 public key is 800 bytes
+    assert_eq!(identity.ml_kem_secret_bytes().len(), 64);
 
     let ipv6 = identity.overlay_ipv6_address();
     assert!(!ipv6.is_unspecified());
