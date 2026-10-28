@@ -36,7 +36,7 @@
   - `pub struct HybridKeyPair`: Post-quantum hybrid keypair containing Ed25519 signing key and ML-KEM-512 decapsulation key.
   - `pub fn generate_hybrid_identity() -> Result<HybridKeyPair, YipError>`
 
-- [ ] **Step 1: Write failing crypto test**
+- [x] **Step 1: Write failing crypto test**
 
 ```rust
 // crates/yip-core/tests/crypto_tests.rs
@@ -51,12 +51,12 @@ fn test_generate_hybrid_identity_produces_valid_keys() {
 }
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p yip-core --test crypto_tests`  
 Expected: FAIL (package `yip-core` not found)
 
-- [ ] **Step 3: Create Workspace Cargo.toml and `crates/yip-core`**
+- [x] **Step 3: Create Workspace Cargo.toml and `crates/yip-core`**
 
 ```toml
 # /home/zoa/projects/femboy/yip-client/Cargo.toml
@@ -186,12 +186,12 @@ pub mod crypto;
 pub mod errors;
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `cargo test -p yip-core --test crypto_tests`  
 Expected: PASS (`test test_generate_hybrid_identity_produces_valid_keys ... ok`)
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml crates/yip-core
