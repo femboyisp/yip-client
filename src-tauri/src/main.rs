@@ -49,6 +49,9 @@ fn main() {
             commands::list_peers,
             commands::get_telemetry,
             commands::export_diagnostics,
+            commands::check_certificate,
+            commands::renew_certificate,
+            commands::revoke_certificate,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

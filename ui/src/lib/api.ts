@@ -15,6 +15,35 @@ export interface PeerInfo {
   direct: boolean;
 }
 
+export interface MeshCertificate {
+  version: number;
+  member_pubkey: string;
+  member_sign_pubkey: string;
+  network_id: string;
+  not_before: number;
+  not_after: number;
+  tags: [number, string][];
+  ca_sig: string;
+  is_revoked?: boolean;
+  revocation_reason?: string;
+}
+
+export type CertificateStatus =
+  | 'Valid'
+  | 'DueForRenewal'
+  | 'Expired'
+  | { Revoked: { reason: string } }
+  | 'InvalidSignature';
+
+export interface CertificateInfo {
+  certificate: MeshCertificate | null;
+  status: CertificateStatus;
+  renewal_progress: number;
+  ttl_remaining_secs: number;
+  is_due_for_renewal: boolean;
+  root_pubkey: string;
+}
+
 export interface Profile {
   id: string;
   name: string;
@@ -24,6 +53,9 @@ export interface Profile {
   assigned_ip?: string;
   daita_enabled?: boolean;
   auto_connect?: boolean;
+  certificate?: MeshCertificate;
+  ca_server?: string;
+  ca_root_pubkey?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -331,4 +363,101 @@ export async function exportDiagnostics(): Promise<string> {
   };
 
   return JSON.stringify(bundle, null, 2);
+}
+
+export async function checkCertificate(profileId: string): Promise<CertificateInfo> {
+  if (isTauriEnvironment()) {
+    return await invoke<CertificateInfo>('check_certificate', { profileId });
+  }
+
+  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
+  const now = Math.floor(Date.now() / 1000);
+
+  const cert = prof?.certificate ?? {
+    version: 1,
+    member_pubkey: '1111111111111111111111111111111111111111111111111111111111111111',
+    member_sign_pubkey: '2222222222222222222222222222222222222222222222222222222222222222',
+    network_id: 'e4f892a0b1c2d3e40000000000000000',
+    not_before: now - 3600,
+    not_after: now + 82800,
+    tags: [],
+    ca_sig: 'f1a2b3c4d5e6f7081928374655647382910abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab',
+    is_revoked: false,
+  };
+
+  const total_ttl = cert.not_after - cert.not_before;
+  const elapsed = now - cert.not_before;
+  const is_due = total_ttl > 0 && elapsed * 10 >= total_ttl * 7;
+  const renewal_progress = total_ttl > 0 ? Math.min(100, Math.max(0, (elapsed / total_ttl) * 100)) : 100;
+  const ttl_remaining_secs = Math.max(0, cert.not_after - now);
+
+  let status: CertificateStatus = 'Valid';
+  if (cert.is_revoked) {
+    status = { Revoked: { reason: cert.revocation_reason ?? 'Revoked by CA authority' } };
+  } else if (now > cert.not_after) {
+    status = 'Expired';
+  } else if (is_due) {
+    status = 'DueForRenewal';
+  }
+
+  return {
+    certificate: cert,
+    status,
+    renewal_progress,
+    ttl_remaining_secs,
+    is_due_for_renewal: is_due,
+    root_pubkey: 'ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00',
+  };
+}
+
+export async function renewCertificate(profileId: string): Promise<MeshCertificate> {
+  if (isTauriEnvironment()) {
+    return await invoke<MeshCertificate>('renew_certificate', { profileId });
+  }
+
+  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
+  const now = Math.floor(Date.now() / 1000);
+  const newCert: MeshCertificate = {
+    version: 1,
+    member_pubkey: '1111111111111111111111111111111111111111111111111111111111111111',
+    member_sign_pubkey: '2222222222222222222222222222222222222222222222222222222222222222',
+    network_id: 'e4f892a0b1c2d3e40000000000000000',
+    not_before: now,
+    not_after: now + 86400,
+    tags: [],
+    ca_sig: 'a1b2c3d4e5f607182938475610293847561029384756102938475610293847561029384756102938475610293847561029384756102938475610293847561029',
+    is_revoked: false,
+  };
+
+  if (prof) {
+    prof.certificate = newCert;
+  }
+  return newCert;
+}
+
+export async function revokeCertificate(profileId: string, reason: string): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    return await invoke<boolean>('revoke_certificate', { profileId, reason });
+  }
+
+  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
+  if (prof) {
+    if (!prof.certificate) {
+      prof.certificate = {
+        version: 1,
+        member_pubkey: '1111111111111111111111111111111111111111111111111111111111111111',
+        member_sign_pubkey: '2222222222222222222222222222222222222222222222222222222222222222',
+        network_id: 'e4f892a0b1c2d3e40000000000000000',
+        not_before: Math.floor(Date.now() / 1000) - 3600,
+        not_after: Math.floor(Date.now() / 1000) + 82800,
+        tags: [],
+        ca_sig: 'f1a2b3c4d5e6f7081928374655647382910abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab',
+        is_revoked: false,
+      };
+    }
+    prof.certificate.is_revoked = true;
+    prof.certificate.revocation_reason = reason;
+    return true;
+  }
+  return false;
 }

@@ -1,15 +1,30 @@
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::State;
+use yip_core::certificate::{
+    hex_encode, CertificateStatus, MeshCertificate, ThresholdCaCoordinator,
+};
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
 use yip_core::profile::{Profile, ProfileStore};
 use yip_core::storage::SecretStore;
 use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CertificateInfo {
+    pub certificate: Option<MeshCertificate>,
+    pub status: CertificateStatus,
+    pub renewal_progress: f64,
+    pub ttl_remaining_secs: u64,
+    pub is_due_for_renewal: bool,
+    pub root_pubkey: String,
+}
 
 pub struct AppState {
     pub client: IpcClient,
     pub profiles: Mutex<ProfileStore>,
     pub telemetry: Mutex<TelemetryEngine>,
     pub keyring: Arc<dyn SecretStore>,
+    pub coordinator: Arc<ThresholdCaCoordinator>,
 }
 
 impl AppState {
@@ -19,11 +34,18 @@ impl AppState {
         telemetry: TelemetryEngine,
         keyring: Arc<dyn SecretStore>,
     ) -> Self {
+        let coordinator = Arc::new(ThresholdCaCoordinator::new(
+            &[0xca; 32],
+            "https://coordinator.yip.mesh:4443",
+            2,
+            3,
+        ));
         Self {
             client,
             profiles: Mutex::new(profiles),
             telemetry: Mutex::new(telemetry),
             keyring,
+            coordinator,
         }
     }
 
@@ -93,6 +115,108 @@ impl AppState {
         });
         serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())
     }
+
+    pub fn check_certificate_inner(&self, profile_id: &str) -> Result<CertificateInfo, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile not found: {profile_id}"))?
+            .clone();
+
+        let cert = match profile.certificate {
+            Some(mut c) => {
+                // If 70% threshold reached and not revoked, auto-renew
+                if !c.is_revoked && c.is_due_for_renewal(now) {
+                    if let Ok(renewed) = self.coordinator.renew(&c, now, 86_400) {
+                        c = renewed;
+                        store
+                            .attach_certificate(profile_id, c.clone())
+                            .map_err(|e| e.to_string())?;
+                        let _ = store.save();
+                    }
+                }
+                c
+            }
+            None => {
+                // Initial zero-touch enrollment ceremony
+                let member_pk = hex_encode(
+                    &blake3::hash(format!("{profile_id}:member").as_bytes()).as_bytes()[..],
+                );
+                let sign_pk = hex_encode(
+                    &blake3::hash(format!("{profile_id}:sign").as_bytes()).as_bytes()[..],
+                );
+                let net_id =
+                    hex_encode(&blake3::hash(profile.network_id.as_bytes()).as_bytes()[..16]);
+                let new_cert = self
+                    .coordinator
+                    .enroll(&member_pk, &sign_pk, &net_id, now, 86_400)
+                    .map_err(|e| e.to_string())?;
+                store
+                    .attach_certificate(profile_id, new_cert.clone())
+                    .map_err(|e| e.to_string())?;
+                let _ = store.save();
+                new_cert
+            }
+        };
+
+        let root_pub = self.coordinator.root_pubkey().to_string();
+        let status = cert.status(&root_pub, now, 30);
+        let renewal_progress = cert.renewal_progress(now);
+        let ttl_remaining_secs = cert.ttl_remaining_secs(now);
+        let is_due_for_renewal = cert.is_due_for_renewal(now);
+
+        Ok(CertificateInfo {
+            certificate: Some(cert),
+            status,
+            renewal_progress,
+            ttl_remaining_secs,
+            is_due_for_renewal,
+            root_pubkey: root_pub,
+        })
+    }
+
+    pub fn renew_certificate_inner(&self, profile_id: &str) -> Result<MeshCertificate, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile not found: {profile_id}"))?
+            .clone();
+
+        let existing = profile
+            .certificate
+            .ok_or_else(|| "No existing certificate to renew".to_string())?;
+
+        let renewed = self
+            .coordinator
+            .renew(&existing, now, 86_400)
+            .map_err(|e| e.to_string())?;
+
+        store
+            .attach_certificate(profile_id, renewed.clone())
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+
+        Ok(renewed)
+    }
+
+    pub fn revoke_certificate_inner(&self, profile_id: &str, reason: &str) -> Result<bool, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let revoked = store
+            .revoke_profile_certificate(profile_id, reason.to_string())
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+        Ok(revoked)
+    }
 }
 
 #[tauri::command]
@@ -138,6 +262,31 @@ pub async fn get_telemetry(state: State<'_, AppState>) -> Result<TelemetrySnapsh
 #[tauri::command]
 pub async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
     state.export_diagnostics_inner().await
+}
+
+#[tauri::command]
+pub fn check_certificate(
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<CertificateInfo, String> {
+    state.check_certificate_inner(&profile_id)
+}
+
+#[tauri::command]
+pub fn renew_certificate(
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<MeshCertificate, String> {
+    state.renew_certificate_inner(&profile_id)
+}
+
+#[tauri::command]
+pub fn revoke_certificate(
+    profile_id: String,
+    reason: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    state.revoke_certificate_inner(&profile_id, &reason)
 }
 
 #[cfg(test)]
@@ -209,5 +358,36 @@ mod tests {
         let diag_bundle = state.export_diagnostics_inner().await.unwrap();
         assert!(diag_bundle.contains("yip"));
         assert!(diag_bundle.contains("telemetry"));
+
+        // 7. Threshold CA Certificate Lifecycle
+        let prof2 = Profile::new(
+            "CertTest".to_string(),
+            "net-cert-456".to_string(),
+            RouteMode::MeshOnly,
+        );
+        let prof2_id = prof2.id.clone();
+        state.save_profile_inner(prof2).unwrap();
+
+        // Check/Enroll
+        let cert_info = state.check_certificate_inner(&prof2_id).unwrap();
+        assert_eq!(cert_info.status, CertificateStatus::Valid);
+        assert!(cert_info.certificate.is_some());
+        assert!(!cert_info.is_due_for_renewal);
+
+        // Renew
+        let renewed = state.renew_certificate_inner(&prof2_id).unwrap();
+        assert_eq!(renewed.version, 1);
+
+        // Revoke
+        let revoked = state
+            .revoke_certificate_inner(&prof2_id, "Key compromised")
+            .unwrap();
+        assert!(revoked);
+
+        let cert_info_revoked = state.check_certificate_inner(&prof2_id).unwrap();
+        assert!(matches!(
+            cert_info_revoked.status,
+            CertificateStatus::Revoked { .. }
+        ));
     }
 }

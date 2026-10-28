@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod certificate;
 pub mod crypto;
 pub mod errors;
 pub mod ipc;

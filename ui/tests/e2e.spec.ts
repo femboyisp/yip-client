@@ -114,7 +114,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('[4]')).toBeVisible();
 
     // Verify new profile is active in UI
-    await expect(page.getByText('tokyo-edge-net')).toBeVisible();
+    await expect(page.getByText('tokyo-edge-net').first()).toBeVisible();
     await expect(page.getByText('NET: net-tokyo-edge-99')).toBeVisible();
   });
 
@@ -219,7 +219,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Verify modal closed and new network is enrolled and active
     await expect(page.getByText('ENROLL MESH NETWORK')).not.toBeVisible();
     await expect(page.getByText('[4]')).toBeVisible();
-    await expect(page.getByText('quantum-tokyo-link')).toBeVisible();
+    await expect(page.getByText('quantum-tokyo-link').first()).toBeVisible();
     await expect(page.getByText('NET: tokyo-9988-pqc')).toBeVisible();
   });
 
@@ -354,5 +354,66 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // Check visual copied confirmation
     await expect(page.getByText('COPIED TO CLIPBOARD!')).toBeVisible();
+  });
+
+  test('13. Decentralized Threshold CA: renders FROST quorum verification and 70% TTL auto-renewal gate', async ({ page }) => {
+    await page.goto('/');
+
+    // Check CA Header
+    await expect(page.getByText('DECENTRALIZED THRESHOLD CA (YIP-CA)')).toBeVisible();
+    await expect(page.getByText('RFC 9591 FROST(Ed25519) + ROAST 2-OF-3 QUORUM')).toBeVisible();
+
+    // Check Quorum Verified Badge
+    await expect(page.getByText('2-OF-3 FROST VERIFIED')).toBeVisible();
+
+    // Check 70% Gate & Lifetime
+    await expect(page.getByText('CERTIFICATE LIFETIME (70% AUTO-RENEWAL GATE)')).toBeVisible();
+    await expect(page.getByText('70% AUTO-RENEWAL GATE').first()).toBeVisible();
+    await expect(page.getByText('0% (ISSUED)')).toBeVisible();
+    await expect(page.getByText('100% (EXPIRED)')).toBeVisible();
+
+    // Check Fingerprints & Active Profile
+    await expect(page.getByText('CA ROOT GROUP PUBKEY')).toBeVisible();
+    await expect(page.getByText('NODE MEMBER PUBKEY')).toBeVisible();
+    await expect(page.getByText('2-of-3 Threshold Master')).toBeVisible();
+    await expect(page.getByText(/BACKGROUND DAEMON RENEWAL AT (?:>=|≥) 70% TTL/)).toBeVisible();
+  });
+
+  test('14. Threshold CA Renewal: manual quorum renewal resets 70% TTL gate', async ({ page }) => {
+    await page.goto('/');
+
+    const renewBtn = page.getByRole('button', { name: /Renew Certificate/i });
+    await expect(renewBtn).toBeVisible();
+    await renewBtn.click();
+
+    // Verify visual confirmation
+    await expect(page.getByText('RENEWED & 70% RESET!')).toBeVisible();
+  });
+
+  test('15. Certificate Revocation Notification: displays critical security alert banner upon quorum revocation', async ({ page }) => {
+    await page.goto('/');
+
+    // Initially valid
+    await expect(page.getByText('2-OF-3 FROST VERIFIED')).toBeVisible();
+    await expect(page.getByText('SECURITY ALERT: CERTIFICATE REVOKED BY MESH CA QUORUM')).not.toBeVisible();
+
+    // Click Simulate Revocation
+    const revokeBtn = page.getByRole('button', { name: 'Simulate Revocation' });
+    await expect(revokeBtn).toBeVisible();
+    await revokeBtn.click();
+
+    // Verify status changes to REVOKED BY QUORUM
+    await expect(page.getByText('REVOKED BY QUORUM')).toBeVisible();
+
+    // Verify alert banner appears with description
+    await expect(page.getByText('SECURITY ALERT: CERTIFICATE REVOKED BY MESH CA QUORUM')).toBeVisible();
+    await expect(page.getByText('Key compromise simulated by security test')).toBeVisible();
+    await expect(page.getByText('All active WireGuard/YIP sessions were dropped by remote peers.')).toBeVisible();
+
+    // Strict Zero-Emoji Rule Verification across the entire page body including revocation alerts
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
 });

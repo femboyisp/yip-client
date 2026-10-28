@@ -180,6 +180,9 @@ fn test_profile_and_route_mode_serde() {
         route_mode: RouteMode::FullExitNode,
         daita_enabled: false,
         auto_connect: true,
+        certificate: None,
+        ca_server: None,
+        ca_root_pubkey: None,
         created_at: "2026-10-27T20:00:00Z".into(),
     };
 

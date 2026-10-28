@@ -8,12 +8,17 @@
     listPeers,
     getTelemetry,
     saveProfile,
+    checkCertificate,
+    renewCertificate,
+    revokeCertificate,
     type DaemonStatus,
     type Profile,
     type PeerInfo,
     type TelemetrySnapshot,
+    type CertificateInfo,
   } from '$lib/api';
   import HeroCard from '$lib/components/HeroCard.svelte';
+  import CertificateStatusCard from '$lib/components/CertificateStatusCard.svelte';
   import EqualizerSparkline from '$lib/components/EqualizerSparkline.svelte';
   import DiagnosticPanel from '$lib/components/DiagnosticPanel.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
@@ -27,7 +32,14 @@
 
   let profiles = $state<Profile[]>([]);
   let activeProfileId = $state<string | null>(null);
+  let certInfo = $state<CertificateInfo | null>(null);
   let peers = $state<PeerInfo[]>([]);
+
+  const activeProfile = $derived(
+    profiles.find((p) => p.id === activeProfileId) ?? profiles[0]
+  );
+  const activeProfileName = $derived(activeProfile?.name ?? 'femboy-mesh');
+
   let telemetry = $state<TelemetrySnapshot>({
     down_mbps: 24.8,
     up_mbps: 6.2,
@@ -41,14 +53,17 @@
 
   async function refreshData() {
     try {
-      const [newStatus, newPeers, newTelemetry] = await Promise.all([
+      const currentProfileId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+      const [newStatus, newPeers, newTelemetry, newCert] = await Promise.all([
         getStatus(),
         listPeers(),
         getTelemetry(),
+        checkCertificate(currentProfileId),
       ]);
       status = newStatus;
       peers = newPeers;
       telemetry = newTelemetry;
+      certInfo = newCert;
     } catch (e) {
       console.warn('Failed to poll telemetry or status (daemon offline):', e);
       status = {
@@ -58,6 +73,18 @@
       };
       peers = [];
     }
+  }
+
+  async function handleRenewCertificate() {
+    const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+    await renewCertificate(targetId);
+    await refreshData();
+  }
+
+  async function handleRevokeCertificate(reason: string) {
+    const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+    await revokeCertificate(targetId, reason);
+    await refreshData();
   }
 
   async function toggleConnection() {
@@ -157,19 +184,27 @@
         ontoggle={toggleConnection}
       />
 
-      <!-- 2. Equalizer Sparkline & Telemetry -->
+      <!-- 2. Decentralized Threshold CA (yip-ca) Status & 70% TTL Auto-Renewal Card -->
+      <CertificateStatusCard
+        {certInfo}
+        {activeProfileName}
+        onrenew={handleRenewCertificate}
+        onrevoke={handleRevokeCertificate}
+      />
+
+      <!-- 3. Equalizer Sparkline & Telemetry -->
       <EqualizerSparkline
         {telemetry}
         connected={status.connected}
       />
 
-      <!-- 3. Mesh Diagnostics & Telemetry Jitter Engine -->
+      <!-- 4. Mesh Diagnostics & Telemetry Jitter Engine -->
       <DiagnosticPanel
         {telemetry}
         connected={status.connected}
       />
 
-      <!-- 4. Active Mesh Peers Matrix -->
+      <!-- 5. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

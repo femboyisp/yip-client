@@ -38,6 +38,12 @@ pub struct Profile {
     pub daita_enabled: bool,
     #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default)]
+    pub certificate: Option<crate::certificate::MeshCertificate>,
+    #[serde(default)]
+    pub ca_server: Option<String>,
+    #[serde(default)]
+    pub ca_root_pubkey: Option<String>,
     #[serde(default = "default_created_at")]
     pub created_at: String,
 }
@@ -55,6 +61,9 @@ impl Profile {
             route_mode,
             daita_enabled: true,
             auto_connect: false,
+            certificate: None,
+            ca_server: None,
+            ca_root_pubkey: None,
             created_at: "2026-10-27T20:00:00Z".to_string(),
         }
     }
@@ -156,5 +165,55 @@ impl ProfileStore {
     pub fn get_active(&self) -> Option<&Profile> {
         let active_id = self.data.active_profile_id.as_ref()?;
         self.get(active_id)
+    }
+
+    /// Evaluates all profiles' certificates and performs background renewal on any
+    /// certificate meeting or exceeding the 70% elapsed TTL threshold.
+    pub fn check_and_renew_certificates(
+        &mut self,
+        now_secs: u64,
+        coordinator: &crate::certificate::ThresholdCaCoordinator,
+        ttl_secs: u64,
+    ) -> Vec<String> {
+        let mut renewed_ids = Vec::new();
+        for profile in &mut self.data.profiles {
+            if let Some(ref cert) = profile.certificate {
+                if !cert.is_revoked && cert.is_due_for_renewal(now_secs) {
+                    if let Ok(new_cert) = coordinator.renew(cert, now_secs, ttl_secs) {
+                        profile.certificate = Some(new_cert);
+                        renewed_ids.push(profile.id.clone());
+                    }
+                }
+            }
+        }
+        renewed_ids
+    }
+
+    /// Mark a profile's certificate as revoked with a descriptive reason.
+    pub fn revoke_profile_certificate(
+        &mut self,
+        profile_id: &str,
+        reason: String,
+    ) -> Result<bool, YipError> {
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            if let Some(ref mut cert) = profile.certificate {
+                cert.revoke(reason);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Attach a newly enrolled certificate to a specific profile.
+    pub fn attach_certificate(
+        &mut self,
+        profile_id: &str,
+        cert: crate::certificate::MeshCertificate,
+    ) -> Result<bool, YipError> {
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.certificate = Some(cert);
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
