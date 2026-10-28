@@ -1,0 +1,20 @@
+[package]
+name = "yip-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["full"] }
+yip-core = { path = "../crates/yip-core" }
+
+[dev-dependencies]
+tempfile = "3.17"
+

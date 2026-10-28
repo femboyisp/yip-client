@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/yip-core",
-    # "src-tauri",
+    "src-tauri",
 ]
 resolver = "2"
 
