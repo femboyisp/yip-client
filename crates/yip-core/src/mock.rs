@@ -1,0 +1,112 @@
+use crate::errors::YipError;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::task::JoinHandle;
+
+/// Type alias matching interface specification
+pub type MockYipdHandle = MockYipd;
+
+/// In-process UNIX socket server simulating the yipd daemon control protocol.
+pub struct MockYipd {
+    socket_path: PathBuf,
+    is_connected: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl MockYipd {
+    /// Bind the mock daemon to the specified UNIX domain socket path.
+    pub async fn bind(path: &Path) -> Result<Self, YipError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path)?;
+        let is_connected = Arc::new(AtomicBool::new(false));
+        let conn_flag = Arc::clone(&is_connected);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let conn = Arc::clone(&conn_flag);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let parsed: serde_json::Value = match serde_json::from_str(&line) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        let cmd = parsed["cmd"].as_str().unwrap_or("");
+                        let response = match cmd {
+                            "status" => serde_json::json!({
+                                "status": "ok",
+                                "connected": conn.load(Ordering::SeqCst),
+                                "overlay_ip": if conn.load(Ordering::SeqCst) { Some("fd00:yip:4f9a::2a") } else { None },
+                                "network_id": "e4f892a0b1c2d3e4"
+                            }),
+                            "connect" => {
+                                conn.store(true, Ordering::SeqCst);
+                                serde_json::json!({ "status": "ok", "message": "Connected" })
+                            }
+                            "disconnect" => {
+                                conn.store(false, Ordering::SeqCst);
+                                serde_json::json!({ "status": "ok", "message": "Disconnected" })
+                            }
+                            "peers" => serde_json::json!({
+                                "status": "ok",
+                                "peers": [
+                                    { "name": "core-relay-us-east", "ip": "fd00:yip:4f9a::1", "rtt_ms": 6.2, "rx_bytes": 18400000, "tx_bytes": 4200000, "direct": true },
+                                    { "name": "home-nas", "ip": "fd00:yip:4f9a::12", "rtt_ms": 3.1, "rx_bytes": 5800000, "tx_bytes": 1200000, "direct": true }
+                                ]
+                            }),
+                            _ => {
+                                serde_json::json!({ "status": "error", "message": "unknown command" })
+                            }
+                        };
+                        let out = format!("{}\n", response);
+                        if writer.write_all(out.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            socket_path: path.to_path_buf(),
+            is_connected,
+            handle,
+        })
+    }
+
+    /// Path to the bound UNIX socket.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Whether the daemon is currently in a connected state.
+    pub fn is_connected(&self) -> bool {
+        self.is_connected.load(Ordering::SeqCst)
+    }
+
+    /// Manually mutate the mock's connection status.
+    pub fn set_connected(&self, connected: bool) {
+        self.is_connected.store(connected, Ordering::SeqCst);
+    }
+}
+
+/// Helper function to start a `MockYipd` instance at `socket_path`.
+pub async fn start_mock_yipd(socket_path: PathBuf) -> Result<MockYipdHandle, YipError> {
+    MockYipd::bind(&socket_path).await
+}
+
+impl Drop for MockYipd {
+    fn drop(&mut self) {
+        self.handle.abort();
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
