@@ -7,6 +7,9 @@
     "build": "npm --prefix ui run build",
     "preview": "npm --prefix ui run preview",
     "tauri": "npm --prefix ui run tauri --",
+    "package:deb": "npx --prefix ui tauri build --bundles deb",
+    "package:appimage": "npx --prefix ui tauri build --bundles appimage",
+    "package:all": "npx --prefix ui tauri build",
     "test:e2e": "npm --prefix ui run test:e2e",
     "mock-daemon": "cargo run -p yip-core --example mock_yipd"
   }

@@ -104,3 +104,26 @@ Run headless browser E2E tests validating the full interface:
 ```bash
 npm --prefix ui run test:e2e
 ```
+
+---
+
+## Desktop Packaging & Bundling
+
+Build official Linux desktop packages directly from the repository:
+
+### Debian / Ubuntu (`.deb`)
+```bash
+npm run package:deb
+```
+Outputs installable `.deb` bundle at:
+`target/release/bundle/deb/yip_0.1.0_amd64.deb` with automatic desktop launcher entry (`/usr/share/applications/yip.desktop`) and hicolor icon sets.
+
+### Portable AppImage (`.AppImage`)
+```bash
+npm run package:appimage
+```
+Outputs standalone single-file binary at:
+`target/release/bundle/appimage/yip_0.1.0_amd64.AppImage`.
+
+### Automated GitHub Releases
+Cutting a version tag (e.g., `git tag v0.1.0 && git push origin v0.1.0`) automatically triggers `.github/workflows/release.yml`, executing full test and coverage gates before building and publishing `.deb`, `.AppImage`, and `.tar.gz` release artifacts with automated SHA-256 checksums to GitHub Releases.

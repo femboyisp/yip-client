@@ -54,14 +54,20 @@ cargo run -p yip-core --example mock_yipd
 npm run tauri dev
 ```
 
-#### Production Standalone Binary
-To compile the self-contained native desktop executable with embedded webview assets:
+#### Production Standalone Binary & Packages
+To compile the self-contained native desktop executable or Linux bundles:
 
 ```bash
+# Standalone binary with embedded webview assets:
 npm --prefix ui run build
 cargo build --release --package yip-app
-
 ./target/release/yip-app
+
+# Build Debian (.deb) package:
+npm run package:deb
+
+# Build AppImage package:
+npm run package:appimage
 ```
 
 ---
