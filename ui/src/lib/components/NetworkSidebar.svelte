@@ -40,9 +40,9 @@
     <!-- Brand Title Header -->
     <div class="flex items-center justify-between pb-3 border-b border-cardBorder">
       <div class="flex items-center gap-2.5">
-        <div class="w-2.5 h-2.5 bg-neonOrange rounded-xs glow-orange"></div>
+        <div class="w-2.5 h-2.5 bg-neonOrange rounded-sm glow-orange"></div>
         <span class="font-mono font-bold tracking-widest text-sm text-neutral-100 uppercase">
-          YIP CLIENT
+          YIP
         </span>
       </div>
       <span class="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded border border-cardBorder bg-black text-neutral-500">
@@ -114,9 +114,13 @@
         </h3>
         <button
           onclick={() => (showModal = false)}
-          class="text-neutral-500 hover:text-neutral-200 font-mono text-sm leading-none"
+          aria-label="Close"
+          class="text-neutral-500 hover:text-neutral-200 transition-colors p-1"
         >
-          ✕
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
         </button>
       </div>
 

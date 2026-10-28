@@ -12,7 +12,7 @@
 <div class="bg-card border border-cardBorder rounded-lg p-5">
   <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
     <div class="flex items-center gap-2">
-      <span class="w-1.5 h-3 bg-neonOrange rounded-xs"></span>
+      <span class="w-1.5 h-3 bg-neonOrange rounded-sm"></span>
       <h2 class="text-xs font-mono font-bold tracking-widest text-neutral-300 uppercase">
         THROUGHPUT & TELEMETRY
       </h2>
