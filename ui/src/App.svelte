@@ -1,0 +1,180 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    getStatus,
+    listProfiles,
+    connectProfile,
+    disconnect,
+    listPeers,
+    getTelemetry,
+    saveProfile,
+    type DaemonStatus,
+    type Profile,
+    type PeerInfo,
+    type TelemetrySnapshot,
+  } from '$lib/api';
+  import HeroCard from '$lib/components/HeroCard.svelte';
+  import EqualizerSparkline from '$lib/components/EqualizerSparkline.svelte';
+  import PeerMatrix from '$lib/components/PeerMatrix.svelte';
+  import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
+
+  let status = $state<DaemonStatus>({
+    connected: true,
+    overlay_ip: 'fd00:yip:4f9a::2a',
+    network_id: 'femboy-mesh-primary',
+  });
+
+  let profiles = $state<Profile[]>([]);
+  let activeProfileId = $state<string | null>(null);
+  let peers = $state<PeerInfo[]>([]);
+  let telemetry = $state<TelemetrySnapshot>({
+    down_mbps: 24.8,
+    up_mbps: 6.2,
+    fec_recovery_rate: 100.0,
+    avg_rtt_ms: 6.2,
+    sparkline_samples: [
+      18, 24, 32, 28, 45, 52, 60, 58, 64, 72, 85, 78, 65, 70, 80,
+      88, 92, 85, 76, 79, 84, 91, 95, 88, 82, 86, 90, 94, 92, 89,
+    ],
+  });
+
+  async function refreshData() {
+    try {
+      const [newStatus, newPeers, newTelemetry] = await Promise.all([
+        getStatus(),
+        listPeers(),
+        getTelemetry(),
+      ]);
+      status = newStatus;
+      peers = newPeers;
+      telemetry = newTelemetry;
+    } catch (e) {
+      console.warn('Failed to poll telemetry or status', e);
+    }
+  }
+
+  async function toggleConnection() {
+    if (status.connected) {
+      await disconnect();
+    } else {
+      const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+      await connectProfile(targetId);
+    }
+    await refreshData();
+  }
+
+  async function handleSelectProfile(id: string) {
+    activeProfileId = id;
+    if (status.connected) {
+      await connectProfile(id);
+    }
+    await refreshData();
+  }
+
+  async function handleAddProfile(profile: Profile) {
+    await saveProfile(profile);
+    profiles = await listProfiles();
+    activeProfileId = profile.id;
+    if (status.connected) {
+      await connectProfile(profile.id);
+    }
+    await refreshData();
+  }
+
+  onMount(() => {
+    let timer: number;
+
+    async function init() {
+      try {
+        const loadedProfiles = await listProfiles();
+        profiles = loadedProfiles;
+        if (loadedProfiles.length > 0) {
+          activeProfileId = loadedProfiles[0].id;
+        }
+        await refreshData();
+      } catch (e) {
+        console.warn('Init error', e);
+      }
+    }
+
+    init();
+    timer = window.setInterval(refreshData, 1000);
+
+    return () => {
+      clearInterval(timer);
+    };
+  });
+</script>
+
+<div class="min-h-screen bg-oled text-neutral-200 flex flex-col md:flex-row font-sans selection:bg-neonOrange selection:text-black">
+  <!-- Left Column: Foxy Sleek Network Sidebar -->
+  <NetworkSidebar
+    {profiles}
+    {activeProfileId}
+    connected={status.connected}
+    onselect={handleSelectProfile}
+    onadd={handleAddProfile}
+  />
+
+  <!-- Main View Area -->
+  <main class="flex-1 flex flex-col min-w-0 bg-oled overflow-y-auto">
+    <!-- Top System Header Bar -->
+    <header class="border-b border-cardBorder bg-neutral-950/40 px-6 py-3 flex items-center justify-between text-xs font-mono">
+      <div class="flex items-center gap-3">
+        <span class="text-neutral-500">// CONTROL NODE</span>
+        <span class="text-neutral-600">•</span>
+        <span class="text-neutral-300">USERSPACE ENGINE</span>
+      </div>
+
+      <div class="flex items-center gap-4 text-[11px]">
+        <div class="flex items-center gap-1.5">
+          <span class="w-2 h-2 rounded-full {status.connected ? 'bg-optimalGreen glow-green' : 'bg-neutral-600'}"></span>
+          <span class="{status.connected ? 'text-optimalGreen' : 'text-neutral-500'}">
+            {status.connected ? 'MESH SYNCHRONIZED' : 'OFFLINE'}
+          </span>
+        </div>
+        <span class="text-neutral-700">|</span>
+        <div class="text-neutral-400 font-mono">
+          FROST / PQC-KEM
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Content Grid -->
+    <div class="p-6 space-y-6 max-w-6xl w-full mx-auto">
+      <!-- 1. Hero Card -->
+      <HeroCard
+        connected={status.connected}
+        overlayIp={status.overlay_ip}
+        networkId={status.network_id}
+        ontoggle={toggleConnection}
+      />
+
+      <!-- 2. Equalizer Sparkline & Telemetry -->
+      <EqualizerSparkline
+        {telemetry}
+        connected={status.connected}
+      />
+
+      <!-- 3. Active Mesh Peers Matrix -->
+      <PeerMatrix
+        {peers}
+        connected={status.connected}
+      />
+    </div>
+
+    <!-- Minimalist Bottom Status Footer -->
+    <footer class="mt-auto border-t border-cardBorder bg-neutral-950/60 px-6 py-2.5 flex flex-col sm:flex-row items-center justify-between text-[11px] font-mono text-neutral-500 gap-2">
+      <div class="flex items-center gap-2">
+        <span class="text-neonOrange">yip</span>
+        <span>—</span>
+        <span>ZERO-FRICTION PQC MESH OVERLAY</span>
+      </div>
+      <div class="flex items-center gap-3">
+        <span>SECURITY: ML-KEM-512 + ED25519</span>
+        <span class="text-neutral-700">•</span>
+        <span>HARDWARE VAULT: OS KEYRING</span>
+      </div>
+    </footer>
+  </main>
+</div>

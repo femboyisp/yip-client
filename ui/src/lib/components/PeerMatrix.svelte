@@ -1,0 +1,102 @@
+<script lang="ts">
+  import type { PeerInfo } from '$lib/api';
+
+  interface Props {
+    peers: PeerInfo[];
+    connected: boolean;
+  }
+
+  let { peers, connected }: Props = $props();
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+</script>
+
+<div class="bg-card border border-cardBorder rounded-lg p-5">
+  <div class="flex items-center justify-between mb-4">
+    <div class="flex items-center gap-2">
+      <span class="w-1.5 h-3 bg-neonOrange rounded-xs"></span>
+      <h2 class="text-xs font-mono font-bold tracking-widest text-neutral-300 uppercase">
+        ACTIVE MESH PEERS
+      </h2>
+      <span class="text-[11px] font-mono px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-400">
+        {connected ? peers.length : 0} ONLINE
+      </span>
+    </div>
+
+    <div class="text-[11px] font-mono text-neutral-500">
+      AUTOMATIC TOPOLOGY MESH
+    </div>
+  </div>
+
+  <!-- Monospace Dense Peers Table -->
+  <div class="border border-cardBorder rounded overflow-x-auto bg-black">
+    <table class="w-full text-left text-xs font-mono">
+      <thead>
+        <tr class="border-b border-cardBorder text-neutral-500 text-[10px] tracking-wider uppercase bg-neutral-950/80">
+          <th class="py-2.5 px-3 font-medium">PEER ALIAS</th>
+          <th class="py-2.5 px-3 font-medium">TRANSPORT</th>
+          <th class="py-2.5 px-3 font-medium">OVERLAY IP</th>
+          <th class="py-2.5 px-3 font-medium text-right">LATENCY</th>
+          <th class="py-2.5 px-3 font-medium text-right">RX / TX</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-cardBorder/60">
+        {#if !connected || peers.length === 0}
+          <tr>
+            <td colspan="5" class="py-8 text-center text-neutral-600 font-mono text-xs">
+              {connected ? '// NO DIRECT PEERS DISCOVERED' : '// MESH OFFLINE — NO PEERS'}
+            </td>
+          </tr>
+        {:else}
+          {#each peers as peer (peer.ip)}
+            <tr class="hover:bg-neutral-950/60 transition-colors">
+              <!-- Alias -->
+              <td class="py-2.5 px-3 text-neutral-200 font-medium whitespace-nowrap">
+                <div class="flex items-center gap-2">
+                  <span class="w-1.5 h-1.5 rounded-full {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
+                  <span>{peer.name}</span>
+                </div>
+              </td>
+
+              <!-- Transport Mode Badge -->
+              <td class="py-2.5 px-3 whitespace-nowrap">
+                {#if peer.direct}
+                  <span class="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded border border-optimalGreen/30 bg-optimalGreen/10 text-optimalGreen">
+                    P2P DIRECT
+                  </span>
+                {:else}
+                  <span class="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded border border-neonOrange/30 bg-neonOrange/10 text-neonOrange">
+                    RELAY HOPS
+                  </span>
+                {/if}
+              </td>
+
+              <!-- IP -->
+              <td class="py-2.5 px-3 text-neutral-400 whitespace-nowrap">
+                {peer.ip}
+              </td>
+
+              <!-- Latency -->
+              <td class="py-2.5 px-3 text-right whitespace-nowrap">
+                <span class="{peer.rtt_ms < 30 ? 'text-optimalGreen' : peer.rtt_ms < 80 ? 'text-neutral-300' : 'text-amber-400'} font-semibold">
+                  {peer.rtt_ms.toFixed(1)} ms
+                </span>
+              </td>
+
+              <!-- Transfer -->
+              <td class="py-2.5 px-3 text-right text-neutral-400 whitespace-nowrap">
+                <span class="text-neutral-300">{formatBytes(peer.rx_bytes)}</span>
+                <span class="text-neutral-600 mx-1">/</span>
+                <span class="text-neutral-300">{formatBytes(peer.tx_bytes)}</span>
+              </td>
+            </tr>
+          {/each}
+        {/if}
+      </tbody>
+    </table>
+  </div>
+</div>
