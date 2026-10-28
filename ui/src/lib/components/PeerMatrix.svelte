@@ -39,6 +39,7 @@
         <tr class="border-b border-cardBorder text-neutral-500 text-[10px] tracking-wider uppercase bg-neutral-950/80">
           <th class="py-2.5 px-3 font-medium">PEER ALIAS</th>
           <th class="py-2.5 px-3 font-medium">TRANSPORT</th>
+          <th class="py-2.5 px-3 font-medium">PQC KEM</th>
           <th class="py-2.5 px-3 font-medium">OVERLAY IP</th>
           <th class="py-2.5 px-3 font-medium text-right">LATENCY</th>
           <th class="py-2.5 px-3 font-medium text-right">RX / TX</th>
@@ -47,7 +48,7 @@
       <tbody class="divide-y divide-cardBorder/60">
         {#if !connected || peers.length === 0}
           <tr>
-            <td colspan="5" class="py-8 text-center text-neutral-600 font-mono text-xs">
+            <td colspan="6" class="py-8 text-center text-neutral-600 font-mono text-xs">
               {connected ? '// NO DIRECT PEERS DISCOVERED' : '// MESH OFFLINE — NO PEERS'}
             </td>
           </tr>
@@ -73,6 +74,14 @@
                     RELAY HOPS
                   </span>
                 {/if}
+              </td>
+
+              <!-- PQC KEM Badge -->
+              <td class="py-2.5 px-3 whitespace-nowrap">
+                <span class="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-300 flex items-center gap-1 w-fit">
+                  <span class="w-1 h-1 rounded-full bg-indigo-400"></span>
+                  {peer.kem_algo ?? 'ML-KEM-768'}
+                </span>
               </td>
 
               <!-- IP -->

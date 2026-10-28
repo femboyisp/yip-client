@@ -52,6 +52,7 @@ fn main() {
             commands::check_certificate,
             commands::renew_certificate,
             commands::revoke_certificate,
+            commands::negotiate_hybrid_handshake,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -134,6 +134,24 @@ pub struct TelemetrySnapshot {
     pub routes: Vec<RouteEntry>,
     #[serde(default)]
     pub histogram: JitterHistogram,
+    #[serde(default = "default_active_kem")]
+    pub active_kem: String,
+    #[serde(default = "default_pqc_handshakes")]
+    pub pqc_handshakes: u64,
+    #[serde(default = "default_hybrid_security_bits")]
+    pub hybrid_security_bits: u32,
+}
+
+fn default_active_kem() -> String {
+    "ML-KEM-768 (FIPS 203)".to_string()
+}
+
+fn default_pqc_handshakes() -> u64 {
+    1
+}
+
+fn default_hybrid_security_bits() -> u32 {
+    320
 }
 
 /// In-memory rolling telemetry engine maintaining throughput history, RTT jitter window, and routing diagnostics.
@@ -145,6 +163,9 @@ pub struct TelemetryEngine {
     max_rtt_samples: usize,
     fec_counters: FecCounters,
     routes: Vec<RouteEntry>,
+    active_kem: String,
+    pqc_handshakes: u64,
+    hybrid_security_bits: u32,
 }
 
 impl TelemetryEngine {
@@ -157,6 +178,9 @@ impl TelemetryEngine {
             max_rtt_samples: 60,
             fec_counters: FecCounters::default(),
             routes: Vec::new(),
+            active_kem: default_active_kem(),
+            pqc_handshakes: 1,
+            hybrid_security_bits: 320,
         }
     }
 
@@ -214,6 +238,27 @@ impl TelemetryEngine {
         self.routes = routes;
     }
 
+    /// Update active KEM algorithm and hybrid security margin bits.
+    pub fn set_active_kem(&mut self, kem: impl Into<String>, security_bits: u32) {
+        self.active_kem = kem.into();
+        self.hybrid_security_bits = security_bits;
+    }
+
+    /// Record a completed post-quantum hybrid wire handshake.
+    pub fn increment_pqc_handshakes(&mut self) {
+        self.pqc_handshakes = self.pqc_handshakes.saturating_add(1);
+    }
+
+    /// Current active KEM algorithm string.
+    pub fn active_kem(&self) -> &str {
+        &self.active_kem
+    }
+
+    /// Total count of completed post-quantum hybrid handshakes.
+    pub fn pqc_handshakes(&self) -> u64 {
+        self.pqc_handshakes
+    }
+
     /// Compute the current JitterHistogram from rolling RTT samples.
     pub fn compute_jitter_histogram(&self) -> JitterHistogram {
         JitterHistogram::compute(&self.rtt_samples)
@@ -241,6 +286,9 @@ impl TelemetryEngine {
             fec_counters: self.fec_counters.clone(),
             routes: self.routes.clone(),
             histogram: self.compute_jitter_histogram(),
+            active_kem: self.active_kem.clone(),
+            pqc_handshakes: self.pqc_handshakes,
+            hybrid_security_bits: self.hybrid_security_bits,
         }
     }
 

@@ -4,9 +4,10 @@
     overlayIp: string | null;
     networkId: string | null;
     ontoggle: () => void;
+    activeKem?: string;
   }
 
-  let { connected, overlayIp, networkId, ontoggle }: Props = $props();
+  let { connected, overlayIp, networkId, ontoggle, activeKem }: Props = $props();
 
   let copied = $state(false);
 
@@ -37,7 +38,7 @@
 
         <span class="text-[10px] tracking-wider uppercase font-mono px-2 py-0.5 rounded border border-neutral-800 bg-black/60 text-neutral-400 flex items-center gap-1.5">
           <span class="w-1.5 h-1.5 rounded-full {connected ? 'bg-optimalGreen glow-green' : 'bg-neutral-600'}"></span>
-          ML-KEM-512 (FIPS 203)
+          <span>{activeKem ?? 'ML-KEM-768 (FIPS 203)'}</span>
         </span>
       </div>
 
@@ -72,7 +73,7 @@
         <div class="flex items-center gap-1.5">
           <span class="text-neutral-600">//</span>
           <span>HYBRID:</span>
-          <span class="text-neutral-300">X25519 + ML-KEM-512</span>
+          <span class="text-neutral-300">X25519 + {activeKem ? activeKem.split(' ')[0] : 'ML-KEM-768'}</span>
         </div>
         <div class="flex items-center gap-1.5">
           <span class="text-neutral-600">//</span>

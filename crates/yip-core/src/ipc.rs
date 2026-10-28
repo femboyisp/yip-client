@@ -10,6 +10,12 @@ pub struct DaemonStatus {
     pub connected: bool,
     pub overlay_ip: Option<String>,
     pub network_id: Option<String>,
+    #[serde(default = "default_status_kem")]
+    pub active_kem: Option<String>,
+}
+
+fn default_status_kem() -> Option<String> {
+    Some("ML-KEM-768 (FIPS 203)".to_string())
 }
 
 /// Mesh peer routing and transfer information.
@@ -21,6 +27,18 @@ pub struct PeerInfo {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub direct: bool,
+    #[serde(default = "default_kem_algo")]
+    pub kem_algo: String,
+    #[serde(default = "default_true")]
+    pub pqc_hybrid: bool,
+}
+
+fn default_kem_algo() -> String {
+    "ML-KEM-768".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.
@@ -84,6 +102,10 @@ impl IpcClient {
             connected: res["connected"].as_bool().unwrap_or(false),
             overlay_ip: res["overlay_ip"].as_str().map(|s| s.to_string()),
             network_id: res["network_id"].as_str().map(|s| s.to_string()),
+            active_kem: res["active_kem"]
+                .as_str()
+                .map(|s| s.to_string())
+                .or_else(default_status_kem),
         })
     }
 

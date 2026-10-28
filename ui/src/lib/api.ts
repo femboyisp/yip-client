@@ -4,6 +4,7 @@ export interface DaemonStatus {
   connected: boolean;
   overlay_ip: string | null;
   network_id: string | null;
+  active_kem?: string | null;
 }
 
 export interface PeerInfo {
@@ -13,6 +14,15 @@ export interface PeerInfo {
   rx_bytes: number;
   tx_bytes: number;
   direct: boolean;
+  kem_algo?: string;
+  pqc_hybrid?: boolean;
+}
+
+export interface HybridHandshakeResult {
+  negotiated_kem: 'ML-KEM-768' | 'ML-KEM-512';
+  session_key: number[];
+  session_fingerprint: string;
+  security_bits: number;
 }
 
 export interface MeshCertificate {
@@ -93,6 +103,9 @@ export interface TelemetrySnapshot {
   fec_counters?: FecCounters;
   routes?: RouteEntry[];
   histogram?: JitterHistogram;
+  active_kem?: string;
+  pqc_handshakes?: number;
+  hybrid_security_bits?: number;
 }
 
 // In-browser mock fallback state for testing and browser preview
@@ -134,6 +147,8 @@ let mockPeers: PeerInfo[] = [
     rx_bytes: 14205800,
     tx_bytes: 8430200,
     direct: false,
+    kem_algo: 'ML-KEM-768',
+    pqc_hybrid: true,
   },
   {
     name: 'node-tokyo-edge',
@@ -142,6 +157,8 @@ let mockPeers: PeerInfo[] = [
     rx_bytes: 924000,
     tx_bytes: 412000,
     direct: true,
+    kem_algo: 'ML-KEM-768',
+    pqc_hybrid: true,
   },
   {
     name: 'arch-workstation',
@@ -150,6 +167,8 @@ let mockPeers: PeerInfo[] = [
     rx_bytes: 48920000,
     tx_bytes: 12040000,
     direct: true,
+    kem_algo: 'ML-KEM-768',
+    pqc_hybrid: true,
   },
   {
     name: 'hetzner-backup-gw',
@@ -158,6 +177,8 @@ let mockPeers: PeerInfo[] = [
     rx_bytes: 3105000,
     tx_bytes: 1540000,
     direct: false,
+    kem_algo: 'ML-KEM-512',
+    pqc_hybrid: true,
   },
 ];
 
@@ -340,6 +361,9 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
       p99_ms: 18.2,
       jitter_ms: 1.4,
     },
+    active_kem: 'ML-KEM-768 (FIPS 203)',
+    pqc_handshakes: 14,
+    hybrid_security_bits: 320,
   };
 }
 
@@ -460,4 +484,23 @@ export async function revokeCertificate(profileId: string, reason: string): Prom
     return true;
   }
   return false;
+}
+
+export async function negotiateHybridHandshake(
+  preferredKem?: 'ML-KEM-768' | 'ML-KEM-512' | string
+): Promise<HybridHandshakeResult> {
+  if (isTauriEnvironment()) {
+    return await invoke<HybridHandshakeResult>('negotiate_hybrid_handshake', {
+      preferredKem,
+    });
+  }
+
+  const algo = preferredKem === 'ML-KEM-512' ? 'ML-KEM-512' : 'ML-KEM-768';
+  return {
+    negotiated_kem: algo,
+    session_key: Array.from({ length: 32 }, (_, i) => (i * 7 + 13) % 256),
+    session_fingerprint:
+      algo === 'ML-KEM-768' ? '7a8f9c0e...3d2b' : '4b1e8a9c...f0e1',
+    security_bits: algo === 'ML-KEM-768' ? 320 : 256,
+  };
 }

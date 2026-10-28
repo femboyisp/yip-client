@@ -16,13 +16,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('USERSPACE ENGINE')).toBeVisible();
     await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
     await expect(page.getByText('FROST / PQC-KEM')).toBeVisible();
-    await expect(page.getByText('ML-KEM-512 (FIPS 203)')).toBeVisible();
+    await expect(page.getByText(/(?:ML-KEM-768|ML-KEM-512) \(FIPS 203\)/).first()).toBeVisible();
 
     // Verify footer branding
     const footer = page.locator('footer');
     await expect(footer).toContainText('yip');
     await expect(footer).toContainText('ZERO-FRICTION PQC MESH OVERLAY');
-    await expect(footer).toContainText('SECURITY: ML-KEM-512 + ED25519');
+    await expect(footer).toContainText(/SECURITY: ML-KEM-(?:768|512) \+ ED25519/);
 
     // Strict Zero-Emoji Rule Verification: ensure UI does not contain emoji characters
     const bodyContent = await page.textContent('body');
@@ -411,6 +411,39 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('All active WireGuard/YIP sessions were dropped by remote peers.')).toBeVisible();
 
     // Strict Zero-Emoji Rule Verification across the entire page body including revocation alerts
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
+
+  test('20. Post-Quantum KEM & Hybrid Handshake: renders ML-KEM-768 status, peer KEM badges, and executes hybrid rekey', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Verify ML-KEM-768 badge in Hero Card
+    await expect(page.getByText('ML-KEM-768 (FIPS 203)').first()).toBeVisible();
+
+    // 2. Verify Peer Matrix has PQC KEM column and peer KEM badges
+    await expect(page.getByText('PQC KEM')).toBeVisible();
+    await expect(page.locator('table').getByText('ML-KEM-768').first()).toBeVisible();
+
+    // 3. Verify Diagnostics Panel Post-Quantum Hybrid Key Exchange card
+    await expect(page.getByText('POST-QUANTUM HYBRID KEY EXCHANGE (ML-KEM-768 / X25519)')).toBeVisible();
+    await expect(page.getByText('FIPS 203 LEVEL 3')).toBeVisible();
+    await expect(page.getByText('320 BITS (HYBRID)')).toBeVisible();
+    await expect(page.getByText('1,184B EK / 1,088B CT')).toBeVisible();
+
+    // 4. Test manual hybrid rekey button
+    const rekeyBtn = page.getByRole('button', { name: 'TEST HYBRID REKEY' });
+    await expect(rekeyBtn).toBeVisible();
+    await rekeyBtn.click();
+
+    // 5. Confirm rekey completed and fingerprint is displayed
+    await expect(page.getByText('REKEY COMPLETE!')).toBeVisible();
+    await expect(page.getByText('ACTIVE SESSION FINGERPRINT:')).toBeVisible();
+    await expect(page.getByText('● QUANTUM RESISTANT')).toBeVisible();
+
+    // 6. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();

@@ -46,7 +46,8 @@ impl MockYipd {
                                 "status": "ok",
                                 "connected": conn.load(Ordering::SeqCst),
                                 "overlay_ip": if conn.load(Ordering::SeqCst) { Some("fd00:yip:4f9a::2a") } else { None },
-                                "network_id": "e4f892a0b1c2d3e4"
+                                "network_id": "e4f892a0b1c2d3e4",
+                                "active_kem": "ML-KEM-768 (FIPS 203)"
                             }),
                             "connect" => {
                                 conn.store(true, Ordering::SeqCst);
@@ -59,9 +60,16 @@ impl MockYipd {
                             "peers" => serde_json::json!({
                                 "status": "ok",
                                 "peers": [
-                                    { "name": "core-relay-us-east", "ip": "fd00:yip:4f9a::1", "rtt_ms": 6.2, "rx_bytes": 18400000, "tx_bytes": 4200000, "direct": true },
-                                    { "name": "home-nas", "ip": "fd00:yip:4f9a::12", "rtt_ms": 3.1, "rx_bytes": 5800000, "tx_bytes": 1200000, "direct": true }
+                                    { "name": "core-relay-us-east", "ip": "fd00:yip:4f9a::1", "rtt_ms": 6.2, "rx_bytes": 18400000, "tx_bytes": 4200000, "direct": true, "kem_algo": "ML-KEM-768", "pqc_hybrid": true },
+                                    { "name": "home-nas", "ip": "fd00:yip:4f9a::12", "rtt_ms": 3.1, "rx_bytes": 5800000, "tx_bytes": 1200000, "direct": true, "kem_algo": "ML-KEM-768", "pqc_hybrid": true }
                                 ]
+                            }),
+                            "handshake" => serde_json::json!({
+                                "status": "ok",
+                                "negotiated_kem": "ML-KEM-768",
+                                "session_fingerprint": "8b9a1c2d...4e5f",
+                                "security_bits": 320,
+                                "message": "Hybrid post-quantum handshake completed"
                             }),
                             _ => {
                                 serde_json::json!({ "status": "error", "message": "unknown command" })

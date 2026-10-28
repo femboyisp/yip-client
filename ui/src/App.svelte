@@ -182,6 +182,7 @@
         overlayIp={status.overlay_ip}
         networkId={status.network_id}
         ontoggle={toggleConnection}
+        activeKem={telemetry.active_kem}
       />
 
       <!-- 2. Decentralized Threshold CA (yip-ca) Status & 70% TTL Auto-Renewal Card -->
@@ -219,7 +220,7 @@
         <span>ZERO-FRICTION PQC MESH OVERLAY</span>
       </div>
       <div class="flex items-center gap-3">
-        <span>SECURITY: ML-KEM-512 + ED25519</span>
+        <span>SECURITY: {telemetry.active_kem ? telemetry.active_kem.split(' ')[0] : 'ML-KEM-768'} + ED25519</span>
         <span class="text-neutral-700">•</span>
         <span>HARDWARE VAULT: OS KEYRING</span>
       </div>

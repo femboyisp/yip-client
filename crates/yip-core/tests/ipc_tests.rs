@@ -178,6 +178,7 @@ fn test_ipc_types_serde_and_debug() {
         connected: true,
         overlay_ip: Some("fd00::1".to_string()),
         network_id: Some("net-123".to_string()),
+        active_kem: Some("ML-KEM-768 (FIPS 203)".to_string()),
     };
     let json = serde_json::to_string(&status).unwrap();
     let deserialized: DaemonStatus = serde_json::from_str(&json).unwrap();
@@ -191,6 +192,8 @@ fn test_ipc_types_serde_and_debug() {
         rx_bytes: 1000,
         tx_bytes: 2000,
         direct: true,
+        kem_algo: "ML-KEM-768".to_string(),
+        pqc_hybrid: true,
     };
     let json_peer = serde_json::to_string(&peer).unwrap();
     let deserialized_peer: PeerInfo = serde_json::from_str(&json_peer).unwrap();
@@ -269,6 +272,14 @@ fn test_telemetry_engine_edge_cases() {
 #[test]
 fn test_telemetry_snapshot_and_serde() {
     let mut engine = TelemetryEngine::new(10);
+    assert_eq!(engine.active_kem(), "ML-KEM-768 (FIPS 203)");
+    assert_eq!(engine.pqc_handshakes(), 1);
+
+    engine.set_active_kem("ML-KEM-512", 256);
+    assert_eq!(engine.active_kem(), "ML-KEM-512");
+    engine.increment_pqc_handshakes();
+    assert_eq!(engine.pqc_handshakes(), 2);
+
     engine.record_sample(40.0, 100.0);
     engine.record_sample(80.0, 100.0);
 
@@ -278,6 +289,9 @@ fn test_telemetry_snapshot_and_serde() {
     assert_eq!(snap.fec_recovery_rate, 100.0);
     assert_eq!(snap.avg_rtt_ms, 5.8);
     assert_eq!(snap.sparkline_samples, vec![40, 80]);
+    assert_eq!(snap.active_kem, "ML-KEM-512");
+    assert_eq!(snap.pqc_handshakes, 2);
+    assert_eq!(snap.hybrid_security_bits, 256);
 
     let custom_fec_snap = engine.snapshot_with_fec(10.0, 5.0, 98.7, 4.2);
     assert_eq!(custom_fec_snap.fec_recovery_rate, 98.7);

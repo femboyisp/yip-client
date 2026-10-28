@@ -4,6 +4,7 @@ use tauri::State;
 use yip_core::certificate::{
     hex_encode, CertificateStatus, MeshCertificate, ThresholdCaCoordinator,
 };
+use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
 use yip_core::profile::{Profile, ProfileStore};
 use yip_core::storage::SecretStore;
@@ -100,6 +101,7 @@ impl AppState {
             connected: false,
             overlay_ip: None,
             network_id: None,
+            active_kem: None,
         });
         let peers = self.list_peers_inner().await.unwrap_or_default();
         let telem = self.get_telemetry_inner()?;
@@ -217,6 +219,33 @@ impl AppState {
         store.save().map_err(|e| e.to_string())?;
         Ok(revoked)
     }
+
+    pub fn negotiate_hybrid_handshake_inner(
+        &self,
+        preferred_kem: Option<&str>,
+    ) -> Result<HybridHandshakeResult, String> {
+        let kem = match preferred_kem {
+            Some("ML-KEM-512") => KemAlgorithm::MlKem512,
+            _ => KemAlgorithm::MlKem768,
+        };
+
+        let (init, pending) =
+            HybridHandshakeNegotiator::initiate(kem).map_err(|e| e.to_string())?;
+        let (resp, _peer_key) =
+            HybridHandshakeNegotiator::respond(&init).map_err(|e| e.to_string())?;
+        let result =
+            HybridHandshakeNegotiator::complete(pending, &resp).map_err(|e| e.to_string())?;
+
+        if let Ok(mut telem) = self.telemetry.lock() {
+            telem.set_active_kem(
+                format!("{} (FIPS 203)", result.negotiated_kem.as_str()),
+                result.security_bits,
+            );
+            telem.increment_pqc_handshakes();
+        }
+
+        Ok(result)
+    }
 }
 
 #[tauri::command]
@@ -287,6 +316,14 @@ pub fn revoke_certificate(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     state.revoke_certificate_inner(&profile_id, &reason)
+}
+
+#[tauri::command]
+pub async fn negotiate_hybrid_handshake(
+    preferred_kem: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<HybridHandshakeResult, String> {
+    state.negotiate_hybrid_handshake_inner(preferred_kem.as_deref())
 }
 
 #[cfg(test)]
@@ -389,5 +426,24 @@ mod tests {
             cert_info_revoked.status,
             CertificateStatus::Revoked { .. }
         ));
+
+        // 8. Hybrid Post-Quantum Handshake Negotiation
+        let hs_768 = state
+            .negotiate_hybrid_handshake_inner(Some("ML-KEM-768"))
+            .unwrap();
+        assert_eq!(hs_768.negotiated_kem, KemAlgorithm::MlKem768);
+        assert_eq!(hs_768.security_bits, 320);
+        assert!(!hs_768.session_fingerprint.is_empty());
+
+        let hs_512 = state
+            .negotiate_hybrid_handshake_inner(Some("ML-KEM-512"))
+            .unwrap();
+        assert_eq!(hs_512.negotiated_kem, KemAlgorithm::MlKem512);
+        assert_eq!(hs_512.security_bits, 256);
+
+        // Check updated telemetry reflects post-quantum handshakes
+        let telem_pqc = state.get_telemetry_inner().unwrap();
+        assert!(telem_pqc.active_kem.contains("ML-KEM"));
+        assert!(telem_pqc.pqc_handshakes >= 2);
     }
 }
