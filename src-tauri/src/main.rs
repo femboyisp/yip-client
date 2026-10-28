@@ -15,8 +15,13 @@ fn main() {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
-    let socket_path = PathBuf::from(format!("{home}/.yip/yipd.sock"));
-    let profile_path = PathBuf::from(format!("{home}/.config/yip/profiles.json"));
+    let socket_path = std::env::var("YIP_SOCKET")
+        .or_else(|_| std::env::var("YIPD_SOCKET"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(format!("{home}/.yip/yipd.sock")));
+    let profile_path = std::env::var("YIP_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(format!("{home}/.config/yip/profiles.json")));
 
     let keyring = Arc::new(KeyringStore::new("yip-mesh"));
 

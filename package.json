@@ -1,0 +1,13 @@
+{
+  "name": "yip",
+  "private": true,
+  "description": "Foxy sleek post-quantum mesh VPN desktop & mobile client",
+  "scripts": {
+    "dev": "npm --prefix ui run dev",
+    "build": "npm --prefix ui run build",
+    "preview": "npm --prefix ui run preview",
+    "tauri": "npm --prefix ui run tauri --",
+    "test:e2e": "npm --prefix ui run test:e2e",
+    "mock-daemon": "cargo run -p yip-core --example mock_yipd"
+  }
+}
