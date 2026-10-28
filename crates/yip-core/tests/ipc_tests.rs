@@ -388,4 +388,33 @@ fn test_jitter_histogram_and_diagnostics() {
     engine.clear();
     assert!(engine.samples().is_empty());
     assert!(engine.rtt_samples().is_empty());
+
+    // 5. Split-tunnel bypass telemetry counters
+    use yip_core::telemetry::BypassStats;
+    let mut bypass_engine = TelemetryEngine::new(10);
+    assert_eq!(*bypass_engine.bypass_stats(), BypassStats::default());
+
+    bypass_engine.record_bypass(1420);
+    bypass_engine.record_bypass(800);
+    assert_eq!(bypass_engine.bypass_stats().bypassed_packets, 2);
+    assert_eq!(bypass_engine.bypass_stats().bypassed_bytes, 2220);
+
+    bypass_engine.record_overlay_traffic(1500);
+    assert_eq!(bypass_engine.bypass_stats().overlay_routed_packets, 1);
+    assert_eq!(bypass_engine.bypass_stats().overlay_routed_bytes, 1500);
+
+    let custom_stats = BypassStats {
+        bypassed_packets: 42,
+        bypassed_bytes: 65536,
+        overlay_routed_packets: 100,
+        overlay_routed_bytes: 131072,
+        active_excluded_apps: 3,
+        active_excluded_cidrs: 5,
+        active_excluded_domains: 2,
+    };
+    bypass_engine.set_bypass_stats(custom_stats.clone());
+    assert_eq!(*bypass_engine.bypass_stats(), custom_stats);
+
+    let snap2 = bypass_engine.snapshot(100.0, 50.0, 5.0);
+    assert_eq!(snap2.bypass_stats, custom_stats);
 }

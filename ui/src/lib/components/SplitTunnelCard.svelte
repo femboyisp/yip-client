@@ -1,0 +1,479 @@
+<script lang="ts">
+  import {
+    evaluateSplitRoute,
+    type Profile,
+    type SplitMode,
+    type SplitTunnelConfig,
+    type BypassStats,
+  } from '$lib/api';
+
+  interface Props {
+    activeProfile: Profile | undefined;
+    bypassStats?: BypassStats;
+    onupdate: (config: SplitTunnelConfig) => Promise<void>;
+  }
+
+  let { activeProfile, bypassStats, onupdate }: Props = $props();
+
+  let config = $state<SplitTunnelConfig>({
+    enabled: false,
+    mode: 'Exclude',
+    cidrs: [],
+    domains: [],
+    apps: [],
+  });
+
+  let newCidr = $state('');
+  let newDomain = $state('');
+  let newApp = $state('');
+  let validationError = $state<string | null>(null);
+  let saveSuccess = $state(false);
+  let saving = $state(false);
+
+  // Probe state
+  let probeIp = $state('192.168.1.100');
+  let probeDomain = $state('video.netflix.com');
+  let probeApp = $state('steam');
+  let probeResult = $state<'OVERLAY' | 'BYPASS' | null>(null);
+  let probing = $state(false);
+
+  $effect(() => {
+    if (activeProfile?.split_tunnel) {
+      config = {
+        enabled: activeProfile.split_tunnel.enabled ?? false,
+        mode: activeProfile.split_tunnel.mode ?? 'Exclude',
+        cidrs: [...(activeProfile.split_tunnel.cidrs ?? [])],
+        domains: [...(activeProfile.split_tunnel.domains ?? [])],
+        apps: [...(activeProfile.split_tunnel.apps ?? [])],
+      };
+    } else {
+      config = {
+        enabled: false,
+        mode: 'Exclude',
+        cidrs: [],
+        domains: [],
+        apps: [],
+      };
+    }
+  });
+
+  function formatBytes(bytes: number): string {
+    if (bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(1024));
+    return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
+  }
+
+  async function persistConfig(updated: SplitTunnelConfig) {
+    saving = true;
+    validationError = null;
+    try {
+      await onupdate(updated);
+      saveSuccess = true;
+      setTimeout(() => (saveSuccess = false), 2000);
+    } catch (e: any) {
+      validationError = e?.message || String(e);
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function toggleEnabled() {
+    config.enabled = !config.enabled;
+    await persistConfig(config);
+  }
+
+  async function setMode(mode: SplitMode) {
+    config.mode = mode;
+    await persistConfig(config);
+  }
+
+  async function handleAddCidr() {
+    const val = newCidr.trim();
+    if (!val) return;
+    if (config.cidrs.includes(val)) {
+      validationError = `CIDR rule '${val}' already exists`;
+      return;
+    }
+    config.cidrs.push(val);
+    newCidr = '';
+    await persistConfig(config);
+  }
+
+  async function handleRemoveCidr(index: number) {
+    config.cidrs.splice(index, 1);
+    await persistConfig(config);
+  }
+
+  async function handleAddDomain() {
+    const val = newDomain.trim();
+    if (!val) return;
+    if (config.domains.includes(val)) {
+      validationError = `Domain rule '${val}' already exists`;
+      return;
+    }
+    config.domains.push(val);
+    newDomain = '';
+    await persistConfig(config);
+  }
+
+  async function handleRemoveDomain(index: number) {
+    config.domains.splice(index, 1);
+    await persistConfig(config);
+  }
+
+  async function handleAddApp() {
+    const val = newApp.trim();
+    if (!val) return;
+    if (config.apps.includes(val)) {
+      validationError = `Application rule '${val}' already exists`;
+      return;
+    }
+    config.apps.push(val);
+    newApp = '';
+    await persistConfig(config);
+  }
+
+  async function handleRemoveApp(index: number) {
+    config.apps.splice(index, 1);
+    await persistConfig(config);
+  }
+
+  async function handleRunProbe() {
+    if (!activeProfile?.id) return;
+    probing = true;
+    try {
+      const res = await evaluateSplitRoute(
+        activeProfile.id,
+        probeIp.trim() || undefined,
+        probeDomain.trim() || undefined,
+        probeApp.trim() || undefined
+      );
+      probeResult = res ? 'OVERLAY' : 'BYPASS';
+    } catch (e: any) {
+      console.warn('Probe evaluation error:', e);
+      probeResult = null;
+    } finally {
+      probing = false;
+    }
+  }
+
+  const totalBypassPkts = $derived(bypassStats?.bypassed_packets ?? 0);
+  const totalBypassBytes = $derived(bypassStats?.bypassed_bytes ?? 0);
+  const totalOverlayPkts = $derived(bypassStats?.overlay_routed_packets ?? 0);
+  const totalOverlayBytes = $derived(bypassStats?.overlay_routed_bytes ?? 0);
+  const totalPkts = $derived(totalBypassPkts + totalOverlayPkts);
+  const bypassPct = $derived(totalPkts > 0 ? (totalBypassPkts / totalPkts) * 100 : 0);
+</script>
+
+<div class="bg-card border border-cardBorder rounded-lg p-5 space-y-5 font-mono">
+  <!-- Top Header Bar -->
+  <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-cardBorder pb-3">
+    <div class="flex items-center gap-2">
+      <span class="w-1.5 h-3 {config.enabled ? 'bg-optimalGreen glow-green' : 'bg-neutral-600'} rounded-xs"></span>
+      <div>
+        <h2 class="text-xs font-bold tracking-widest text-neutral-200 uppercase">
+          SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE
+        </h2>
+        <div class="text-[10px] text-neutral-500">
+          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{config.mode === 'Exclude' ? 'EXCLUDE / DIRECT EGRESS' : 'INCLUDE / MESH OVERLAY'}</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-2">
+      {#if saveSuccess}
+        <span class="text-[10px] text-optimalGreen px-2 py-0.5 border border-optimalGreen/30 bg-optimalGreen/10 rounded">
+          SAVED
+        </span>
+      {/if}
+      <button
+        onclick={toggleEnabled}
+        disabled={saving}
+        class="text-xs font-bold px-3 py-1.5 rounded border transition-colors cursor-pointer {config.enabled
+          ? 'border-optimalGreen bg-optimalGreen/10 text-optimalGreen hover:bg-optimalGreen/20 glow-green'
+          : 'border-cardBorder bg-neutral-900 text-neutral-400 hover:text-neutral-200 hover:border-neutral-600'}"
+      >
+        {config.enabled ? 'SPLIT TUNNEL ACTIVE' : 'ENABLE SPLIT TUNNEL'}
+      </button>
+    </div>
+  </div>
+
+  {#if validationError}
+    <div class="p-2.5 rounded bg-red-950/40 border border-red-500/40 text-red-400 text-xs flex items-center justify-between">
+      <span>ERROR: {validationError}</span>
+      <button onclick={() => (validationError = null)} class="text-neutral-400 hover:text-neutral-200 text-xs cursor-pointer">[X]</button>
+    </div>
+  {/if}
+
+  <!-- Split Mode Controls & Summary -->
+  <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+    <!-- Policy Mode Selector -->
+    <div class="bg-neutral-950/60 border border-cardBorder p-3 rounded space-y-2">
+      <div class="text-[10px] text-neutral-500 uppercase tracking-wider">
+        // ROUTING FILTER MODE
+      </div>
+      <div class="flex gap-2 text-xs">
+        <button
+          onclick={() => setMode('Exclude')}
+          class="flex-1 py-1.5 px-2 rounded border text-center transition-colors cursor-pointer {config.mode === 'Exclude'
+            ? 'border-neonOrange bg-neonOrange/15 text-neonOrange font-bold glow-orange'
+            : 'border-cardBorder bg-neutral-900/50 text-neutral-400 hover:text-neutral-200'}"
+        >
+          EXCLUDE
+        </button>
+        <button
+          onclick={() => setMode('Include')}
+          class="flex-1 py-1.5 px-2 rounded border text-center transition-colors cursor-pointer {config.mode === 'Include'
+            ? 'border-optimalGreen bg-optimalGreen/15 text-optimalGreen font-bold glow-green'
+            : 'border-cardBorder bg-neutral-900/50 text-neutral-400 hover:text-neutral-200'}"
+        >
+          INCLUDE
+        </button>
+      </div>
+      <p class="text-[10px] text-neutral-500 leading-tight">
+        {config.mode === 'Exclude'
+          ? 'Matched rules BYPASS the mesh and use local gateway directly. Unmatched traffic routes through mesh.'
+          : 'ONLY matched rules route into the overlay mesh. All other flows bypass to default local gateway.'}
+      </p>
+    </div>
+
+    <!-- Active Filter Counter Matrix -->
+    <div class="bg-neutral-950/60 border border-cardBorder p-3 rounded space-y-2">
+      <div class="text-[10px] text-neutral-500 uppercase tracking-wider">
+        // ACTIVE EXCLUSION FILTERS
+      </div>
+      <div class="grid grid-cols-3 gap-2 text-center">
+        <div class="bg-card p-1.5 rounded border border-cardBorder">
+          <div class="text-xs font-bold text-neutral-200">{config.cidrs.length}</div>
+          <div class="text-[9px] text-neutral-500">CIDRS</div>
+        </div>
+        <div class="bg-card p-1.5 rounded border border-cardBorder">
+          <div class="text-xs font-bold text-neutral-200">{config.domains.length}</div>
+          <div class="text-[9px] text-neutral-500">DOMAINS</div>
+        </div>
+        <div class="bg-card p-1.5 rounded border border-cardBorder">
+          <div class="text-xs font-bold text-neutral-200">{config.apps.length}</div>
+          <div class="text-[9px] text-neutral-500">APPS</div>
+        </div>
+      </div>
+      <div class="text-[10px] text-neutral-400 flex items-center justify-between">
+        <span>TOTAL RULES:</span>
+        <span class="text-neonOrange font-bold">{config.cidrs.length + config.domains.length + config.apps.length}</span>
+      </div>
+    </div>
+
+    <!-- Live Bypass Telemetry -->
+    <div class="bg-neutral-950/60 border border-cardBorder p-3 rounded space-y-2">
+      <div class="text-[10px] text-neutral-500 uppercase tracking-wider">
+        // REAL-TIME BYPASS TELEMETRY
+      </div>
+      <div class="space-y-1.5 text-[11px]">
+        <div class="flex items-center justify-between">
+          <span class="text-neutral-400">BYPASSED FLOWS:</span>
+          <span class="text-neonOrange font-bold">{formatBytes(totalBypassBytes)} ({totalBypassPkts} pkts)</span>
+        </div>
+        <div class="flex items-center justify-between">
+          <span class="text-neutral-400">OVERLAY FLOWS:</span>
+          <span class="text-optimalGreen font-bold">{formatBytes(totalOverlayBytes)} ({totalOverlayPkts} pkts)</span>
+        </div>
+        <div class="w-full bg-neutral-900 rounded h-1.5 overflow-hidden flex border border-cardBorder">
+          <div class="bg-neonOrange h-full transition-all duration-300" style="width: {bypassPct}%"></div>
+          <div class="bg-optimalGreen h-full transition-all duration-300" style="width: {100 - bypassPct}%"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive Filter Lists (CIDRs, Domains, Applications) -->
+  <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+    <!-- 1. Destination CIDRs -->
+    <div class="bg-neutral-950/40 border border-cardBorder p-3.5 rounded space-y-3">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-bold text-neutral-300">// IP CIDRS</span>
+        <span class="text-[10px] text-neutral-500">{config.cidrs.length} ACTIVE</span>
+      </div>
+
+      <div class="flex gap-1.5">
+        <input
+          type="text"
+          placeholder="e.g. 192.168.1.0/24"
+          bind:value={newCidr}
+          onkeydown={(e) => e.key === 'Enter' && handleAddCidr()}
+          class="flex-1 bg-black border border-cardBorder text-neutral-200 text-xs px-2.5 py-1.5 rounded focus:outline-none focus:border-neonOrange transition-colors placeholder:text-neutral-600"
+        />
+        <button
+          onclick={handleAddCidr}
+          class="px-2.5 py-1.5 bg-neutral-900 hover:bg-neutral-800 text-neutral-200 text-xs font-bold rounded border border-cardBorder cursor-pointer transition-colors"
+        >
+          [+]
+        </button>
+      </div>
+
+      <div class="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+        {#if config.cidrs.length === 0}
+          <div class="text-[11px] text-neutral-600 italic py-2 text-center">No CIDR rules configured</div>
+        {:else}
+          {#each config.cidrs as cidr, i}
+            <div class="flex items-center justify-between bg-card border border-cardBorder px-2.5 py-1 rounded text-xs">
+              <span class="text-neutral-300 font-mono text-[11px] truncate">{cidr}</span>
+              <button
+                onclick={() => handleRemoveCidr(i)}
+                class="text-neutral-500 hover:text-red-400 text-xs px-1 cursor-pointer transition-colors"
+                title="Remove CIDR rule"
+              >
+                [x]
+              </button>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+
+    <!-- 2. Destination Domains -->
+    <div class="bg-neutral-950/40 border border-cardBorder p-3.5 rounded space-y-3">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-bold text-neutral-300">// DOMAINS & WILDCARDS</span>
+        <span class="text-[10px] text-neutral-500">{config.domains.length} ACTIVE</span>
+      </div>
+
+      <div class="flex gap-1.5">
+        <input
+          type="text"
+          placeholder="e.g. *.netflix.com"
+          bind:value={newDomain}
+          onkeydown={(e) => e.key === 'Enter' && handleAddDomain()}
+          class="flex-1 bg-black border border-cardBorder text-neutral-200 text-xs px-2.5 py-1.5 rounded focus:outline-none focus:border-neonOrange transition-colors placeholder:text-neutral-600"
+        />
+        <button
+          onclick={handleAddDomain}
+          class="px-2.5 py-1.5 bg-neutral-900 hover:bg-neutral-800 text-neutral-200 text-xs font-bold rounded border border-cardBorder cursor-pointer transition-colors"
+        >
+          [+]
+        </button>
+      </div>
+
+      <div class="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+        {#if config.domains.length === 0}
+          <div class="text-[11px] text-neutral-600 italic py-2 text-center">No domain rules configured</div>
+        {:else}
+          {#each config.domains as domain, i}
+            <div class="flex items-center justify-between bg-card border border-cardBorder px-2.5 py-1 rounded text-xs">
+              <span class="text-neutral-300 font-mono text-[11px] truncate">{domain}</span>
+              <button
+                onclick={() => handleRemoveDomain(i)}
+                class="text-neutral-500 hover:text-red-400 text-xs px-1 cursor-pointer transition-colors"
+                title="Remove domain rule"
+              >
+                [x]
+              </button>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+
+    <!-- 3. Applications / Binaries -->
+    <div class="bg-neutral-950/40 border border-cardBorder p-3.5 rounded space-y-3">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-bold text-neutral-300">// APPLICATIONS & BINARIES</span>
+        <span class="text-[10px] text-neutral-500">{config.apps.length} ACTIVE</span>
+      </div>
+
+      <div class="flex gap-1.5">
+        <input
+          type="text"
+          placeholder="e.g. steam, discord"
+          bind:value={newApp}
+          onkeydown={(e) => e.key === 'Enter' && handleAddApp()}
+          class="flex-1 bg-black border border-cardBorder text-neutral-200 text-xs px-2.5 py-1.5 rounded focus:outline-none focus:border-neonOrange transition-colors placeholder:text-neutral-600"
+        />
+        <button
+          onclick={handleAddApp}
+          class="px-2.5 py-1.5 bg-neutral-900 hover:bg-neutral-800 text-neutral-200 text-xs font-bold rounded border border-cardBorder cursor-pointer transition-colors"
+        >
+          [+]
+        </button>
+      </div>
+
+      <div class="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+        {#if config.apps.length === 0}
+          <div class="text-[11px] text-neutral-600 italic py-2 text-center">No app rules configured</div>
+        {:else}
+          {#each config.apps as app, i}
+            <div class="flex items-center justify-between bg-card border border-cardBorder px-2.5 py-1 rounded text-xs">
+              <span class="text-neutral-300 font-mono text-[11px] truncate">{app}</span>
+              <button
+                onclick={() => handleRemoveApp(i)}
+                class="text-neutral-500 hover:text-red-400 text-xs px-1 cursor-pointer transition-colors"
+                title="Remove app rule"
+              >
+                [x]
+              </button>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive Live Route Evaluation Probe -->
+  <div class="bg-neutral-950/60 border border-cardBorder p-4 rounded space-y-3">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-cardBorder/60 pb-2">
+      <div class="flex items-center gap-2">
+        <span class="text-xs font-bold text-neutral-200">// LIVE ROUTE DECISION PROBE</span>
+        <span class="text-[10px] text-neutral-500">• TEST PACKET POLICY</span>
+      </div>
+      {#if probeResult}
+        <div class="text-xs font-bold px-2 py-0.5 rounded border {probeResult === 'OVERLAY'
+          ? 'border-optimalGreen bg-optimalGreen/15 text-optimalGreen glow-green'
+          : 'border-neonOrange bg-neonOrange/15 text-neonOrange glow-orange'}">
+          {probeResult === 'OVERLAY' ? '● OVERLAY (ROUTED INTO MESH)' : '○ BYPASS (DIRECT EGRESS)'}
+        </div>
+      {/if}
+    </div>
+
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+      <div>
+        <label for="probe-ip-input" class="block text-[10px] text-neutral-500 mb-1">PROBE IP ADDR</label>
+        <input
+          id="probe-ip-input"
+          type="text"
+          placeholder="192.168.1.100"
+          bind:value={probeIp}
+          class="w-full bg-black border border-cardBorder text-neutral-200 text-xs px-2.5 py-1.5 rounded focus:outline-none focus:border-neonOrange transition-colors font-mono"
+        />
+      </div>
+      <div>
+        <label for="probe-domain-input" class="block text-[10px] text-neutral-500 mb-1">PROBE DOMAIN</label>
+        <input
+          id="probe-domain-input"
+          type="text"
+          placeholder="video.netflix.com"
+          bind:value={probeDomain}
+          class="w-full bg-black border border-cardBorder text-neutral-200 text-xs px-2.5 py-1.5 rounded focus:outline-none focus:border-neonOrange transition-colors font-mono"
+        />
+      </div>
+      <div>
+        <label for="probe-app-input" class="block text-[10px] text-neutral-500 mb-1">PROBE APP PROCESS</label>
+        <input
+          id="probe-app-input"
+          type="text"
+          placeholder="steam"
+          bind:value={probeApp}
+          class="w-full bg-black border border-cardBorder text-neutral-200 text-xs px-2.5 py-1.5 rounded focus:outline-none focus:border-neonOrange transition-colors font-mono"
+        />
+      </div>
+    </div>
+
+    <div class="flex justify-end pt-1">
+      <button
+        onclick={handleRunProbe}
+        disabled={probing}
+        class="px-4 py-1.5 bg-neutral-900 hover:bg-neutral-800 text-neonOrange hover:text-white border border-neonOrange/40 hover:border-neonOrange text-xs font-bold rounded transition-colors cursor-pointer glow-orange"
+      >
+        {probing ? 'EVALUATING...' : 'TEST ROUTE DECISION'}
+      </button>
+    </div>
+  </div>
+</div>

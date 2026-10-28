@@ -6,7 +6,7 @@ use yip_core::certificate::{
 };
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
-use yip_core::profile::{Profile, ProfileStore};
+use yip_core::profile::{Profile, ProfileStore, SplitTunnelConfig};
 use yip_core::storage::SecretStore;
 use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
 
@@ -279,6 +279,67 @@ impl AppState {
 
         Ok(result)
     }
+
+    pub fn get_split_tunnel_config_inner(
+        &self,
+        profile_id: &str,
+    ) -> Result<SplitTunnelConfig, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile {profile_id} not found"))?;
+        Ok(profile.split_tunnel.clone().unwrap_or_default())
+    }
+
+    pub fn update_split_tunnel_config_inner(
+        &self,
+        profile_id: &str,
+        config: SplitTunnelConfig,
+    ) -> Result<Profile, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let updated = store
+            .update_split_tunnel(profile_id, config)
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+
+        // Synchronize active excluded telemetry counts
+        if let Some(active) = store.get_active() {
+            if active.id == profile_id {
+                if let Ok(mut telem) = self.telemetry.lock() {
+                    let mut stats = telem.bypass_stats().clone();
+                    if let Some(ref st) = active.split_tunnel {
+                        if st.enabled {
+                            stats.active_excluded_cidrs = st.cidrs.len() as u32;
+                            stats.active_excluded_domains = st.domains.len() as u32;
+                            stats.active_excluded_apps = st.apps.len() as u32;
+                        } else {
+                            stats.active_excluded_cidrs = 0;
+                            stats.active_excluded_domains = 0;
+                            stats.active_excluded_apps = 0;
+                        }
+                    }
+                    telem.set_bypass_stats(stats);
+                }
+            }
+        }
+
+        Ok(updated)
+    }
+
+    pub fn evaluate_split_route_inner(
+        &self,
+        profile_id: &str,
+        ip: Option<&str>,
+        domain: Option<&str>,
+        app: Option<&str>,
+    ) -> Result<bool, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile {profile_id} not found"))?;
+        let config = profile.split_tunnel.as_ref().cloned().unwrap_or_default();
+        Ok(config.should_route_overlay(ip, domain, app))
+    }
 }
 
 #[tauri::command]
@@ -376,6 +437,39 @@ pub fn set_tray_preferences(
 pub async fn update_tray_menu(app: tauri::AppHandle) -> Result<(), String> {
     crate::tray::update_tray_async(app).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_split_tunnel_config(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<SplitTunnelConfig, String> {
+    state.get_split_tunnel_config_inner(&profile_id)
+}
+
+#[tauri::command]
+pub async fn update_split_tunnel_config(
+    state: State<'_, AppState>,
+    profile_id: String,
+    config: SplitTunnelConfig,
+) -> Result<Profile, String> {
+    state.update_split_tunnel_config_inner(&profile_id, config)
+}
+
+#[tauri::command]
+pub async fn evaluate_split_route(
+    state: State<'_, AppState>,
+    profile_id: String,
+    ip: Option<String>,
+    domain: Option<String>,
+    app: Option<String>,
+) -> Result<bool, String> {
+    state.evaluate_split_route_inner(
+        &profile_id,
+        ip.as_deref(),
+        domain.as_deref(),
+        app.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -521,5 +615,66 @@ mod tests {
         let tooltip_offline =
             crate::tray::format_tray_tooltip(false, None, Some("femboy-mesh"), 0.0, true);
         assert!(tooltip_offline.contains("Disconnected"));
+
+        // 10. Split-Tunneling Configuration & Route Evaluation
+        use yip_core::profile::SplitMode;
+        // Make prof2 active
+        state
+            .profiles
+            .lock()
+            .unwrap()
+            .set_active(Some(prof2_id.clone()))
+            .unwrap();
+
+        let default_split = state.get_split_tunnel_config_inner(&prof2_id).unwrap();
+        assert!(!default_split.enabled);
+        assert_eq!(default_split.mode, SplitMode::Exclude);
+
+        let active_split_cfg = SplitTunnelConfig {
+            enabled: true,
+            mode: SplitMode::Exclude,
+            cidrs: vec!["10.0.0.0/8".into()],
+            domains: vec!["*.streaming.corp".into()],
+            apps: vec!["discord".into()],
+        };
+        let updated_p2 = state
+            .update_split_tunnel_config_inner(&prof2_id, active_split_cfg)
+            .unwrap();
+        assert!(updated_p2.split_tunnel.is_some());
+
+        // Since prof2 is active, telemetry bypass counts should be updated
+        let telem_snap = state.get_telemetry_inner().unwrap();
+        assert_eq!(telem_snap.bypass_stats.active_excluded_cidrs, 1);
+        assert_eq!(telem_snap.bypass_stats.active_excluded_domains, 1);
+        assert_eq!(telem_snap.bypass_stats.active_excluded_apps, 1);
+
+        // Route evaluation: matching IP -> false (bypass), non-matching IP -> true (overlay)
+        let route_match_ip = state
+            .evaluate_split_route_inner(&prof2_id, Some("10.1.2.3"), None, None)
+            .unwrap();
+        assert!(!route_match_ip);
+
+        let route_nonmatch_ip = state
+            .evaluate_split_route_inner(&prof2_id, Some("1.1.1.1"), None, None)
+            .unwrap();
+        assert!(route_nonmatch_ip);
+
+        // Matching domain -> false
+        let route_match_dom = state
+            .evaluate_split_route_inner(&prof2_id, None, Some("live.streaming.corp"), None)
+            .unwrap();
+        assert!(!route_match_dom);
+
+        // Matching app -> false
+        let route_match_app = state
+            .evaluate_split_route_inner(&prof2_id, None, None, Some("/usr/bin/discord"))
+            .unwrap();
+        assert!(!route_match_app);
+
+        // Non-matching app -> true
+        let route_other_app = state
+            .evaluate_split_route_inner(&prof2_id, None, None, Some("steam"))
+            .unwrap();
+        assert!(route_other_app);
     }
 }

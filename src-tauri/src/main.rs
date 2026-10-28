@@ -79,6 +79,9 @@ fn main() {
             commands::get_tray_preferences,
             commands::set_tray_preferences,
             commands::update_tray_menu,
+            commands::get_split_tunnel_config,
+            commands::update_split_tunnel_config,
+            commands::evaluate_split_route,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

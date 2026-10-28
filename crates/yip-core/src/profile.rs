@@ -1,6 +1,7 @@
 use crate::errors::YipError;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,193 @@ fn default_created_at() -> String {
     "2026-10-27T20:00:00Z".to_string()
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SplitMode {
+    #[default]
+    Exclude,
+    Include,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct SplitTunnelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: SplitMode,
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
+
+fn parse_cidr(cidr_str: &str) -> Result<(IpAddr, u8), String> {
+    let parts: Vec<&str> = cidr_str.trim().split('/').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err(format!("Invalid CIDR syntax: '{cidr_str}'"));
+    }
+    let ip: IpAddr = parts[0]
+        .parse()
+        .map_err(|e| format!("Invalid IP address '{}': {e}", parts[0]))?;
+    let prefix = if parts.len() == 2 {
+        let p: u8 = parts[1]
+            .parse()
+            .map_err(|e| format!("Invalid prefix '{}': {e}", parts[1]))?;
+        match ip {
+            IpAddr::V4(_) if p > 32 => {
+                return Err(format!("IPv4 prefix /{p} must be <= 32"));
+            }
+            IpAddr::V6(_) if p > 128 => {
+                return Err(format!("IPv6 prefix /{p} must be <= 128"));
+            }
+            _ => p,
+        }
+    } else {
+        match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        }
+    };
+    Ok((ip, prefix))
+}
+
+fn ip_in_cidr(target: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (target, net) {
+        (IpAddr::V4(t), IpAddr::V4(n)) => {
+            if prefix == 0 {
+                return true;
+            }
+            if prefix > 32 {
+                return false;
+            }
+            let mask = !0u32 << (32 - prefix);
+            (u32::from(t) & mask) == (u32::from(n) & mask)
+        }
+        (IpAddr::V6(t), IpAddr::V6(n)) => {
+            if prefix == 0 {
+                return true;
+            }
+            if prefix > 128 {
+                return false;
+            }
+            let mask = !0u128 << (128 - prefix);
+            (u128::from(t) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn domain_matches(target: &str, pattern: &str) -> bool {
+    let target = target.trim().to_lowercase();
+    let mut pattern = pattern.trim().to_lowercase();
+    if pattern.starts_with("*.") {
+        pattern = pattern[2..].to_string();
+    } else if pattern.starts_with('.') {
+        pattern = pattern[1..].to_string();
+    }
+    if target == pattern {
+        return true;
+    }
+    target.ends_with(&format!(".{pattern}"))
+}
+
+fn app_matches(target: &str, pattern: &str) -> bool {
+    let target = target.trim().to_lowercase();
+    let pattern = pattern.trim().to_lowercase();
+    if target == pattern {
+        return true;
+    }
+    if target.ends_with(&format!("/{pattern}")) || target.ends_with(&format!("\\{pattern}")) {
+        return true;
+    }
+    if pattern.ends_with(&format!("/{target}")) || pattern.ends_with(&format!("\\{target}")) {
+        return true;
+    }
+    false
+}
+
+impl SplitTunnelConfig {
+    pub fn validate(&self) -> Result<(), YipError> {
+        for cidr in &self.cidrs {
+            parse_cidr(cidr)
+                .map_err(|e| YipError::Profile(format!("Invalid CIDR '{cidr}': {e}")))?;
+        }
+        for domain in &self.domains {
+            let trimmed = domain.trim();
+            if trimmed.is_empty() || trimmed.contains(' ') {
+                return Err(YipError::Profile(format!(
+                    "Invalid domain pattern '{domain}': cannot be empty or contain whitespace"
+                )));
+            }
+        }
+        for app in &self.apps {
+            let trimmed = app.trim();
+            if trimmed.is_empty() {
+                return Err(YipError::Profile(
+                    "Application rule cannot be empty or whitespace".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates routing policy for a flow.
+    /// Returns `true` if traffic should route over the overlay mesh, or `false` to bypass.
+    pub fn should_route_overlay(
+        &self,
+        ip: Option<&str>,
+        domain: Option<&str>,
+        app: Option<&str>,
+    ) -> bool {
+        if !self.enabled {
+            return true;
+        }
+
+        let mut matched = false;
+
+        if let Some(ip_str) = ip {
+            if let Ok(parsed_ip) = ip_str.trim().parse::<IpAddr>() {
+                for cidr in &self.cidrs {
+                    if let Ok((net, prefix)) = parse_cidr(cidr) {
+                        if ip_in_cidr(parsed_ip, net, prefix) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !matched {
+            if let Some(dom) = domain {
+                for pattern in &self.domains {
+                    if domain_matches(dom, pattern) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !matched {
+            if let Some(target_app) = app {
+                for pattern in &self.apps {
+                    if app_matches(target_app, pattern) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        match self.mode {
+            SplitMode::Exclude => !matched,
+            SplitMode::Include => matched,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub id: String,
@@ -34,6 +222,8 @@ pub struct Profile {
     pub assigned_ip: Option<String>,
     #[serde(default = "default_route_mode")]
     pub route_mode: RouteMode,
+    #[serde(default)]
+    pub split_tunnel: Option<SplitTunnelConfig>,
     #[serde(default = "default_true")]
     pub daita_enabled: bool,
     #[serde(default)]
@@ -59,6 +249,7 @@ impl Profile {
             endpoint: None,
             assigned_ip: None,
             route_mode,
+            split_tunnel: None,
             daita_enabled: true,
             auto_connect: false,
             certificate: None,
@@ -215,5 +406,20 @@ impl ProfileStore {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Update or configure split-tunneling settings for a specific profile.
+    pub fn update_split_tunnel(
+        &mut self,
+        profile_id: &str,
+        config: SplitTunnelConfig,
+    ) -> Result<Profile, YipError> {
+        config.validate()?;
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.split_tunnel = Some(config);
+            Ok(profile.clone())
+        } else {
+            Err(YipError::Profile(format!("Profile {profile_id} not found")))
+        }
     }
 }

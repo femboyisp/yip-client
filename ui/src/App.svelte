@@ -11,16 +11,19 @@
     checkCertificate,
     renewCertificate,
     revokeCertificate,
+    updateSplitTunnelConfig,
     type DaemonStatus,
     type Profile,
     type PeerInfo,
     type TelemetrySnapshot,
     type CertificateInfo,
+    type SplitTunnelConfig,
   } from '$lib/api';
   import HeroCard from '$lib/components/HeroCard.svelte';
   import CertificateStatusCard from '$lib/components/CertificateStatusCard.svelte';
   import EqualizerSparkline from '$lib/components/EqualizerSparkline.svelte';
   import DiagnosticPanel from '$lib/components/DiagnosticPanel.svelte';
+  import SplitTunnelCard from '$lib/components/SplitTunnelCard.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
   import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
 
@@ -84,6 +87,13 @@
   async function handleRevokeCertificate(reason: string) {
     const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
     await revokeCertificate(targetId, reason);
+    await refreshData();
+  }
+
+  async function handleUpdateSplitTunnel(config: SplitTunnelConfig) {
+    const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+    const updated = await updateSplitTunnelConfig(targetId, config);
+    profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
     await refreshData();
   }
 
@@ -207,7 +217,14 @@
         connected={status.connected}
       />
 
-      <!-- 5. Active Mesh Peers Matrix -->
+      <!-- 5. Split-Tunnel Application & Route Exclusion Engine -->
+      <SplitTunnelCard
+        {activeProfile}
+        bypassStats={telemetry.bypass_stats}
+        onupdate={handleUpdateSplitTunnel}
+      />
+
+      <!-- 6. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

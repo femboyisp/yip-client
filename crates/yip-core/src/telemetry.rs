@@ -120,6 +120,18 @@ impl JitterHistogram {
     }
 }
 
+/// Telemetry statistics for split-tunnel bypass filtering.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct BypassStats {
+    pub bypassed_packets: u64,
+    pub bypassed_bytes: u64,
+    pub overlay_routed_packets: u64,
+    pub overlay_routed_bytes: u64,
+    pub active_excluded_apps: u32,
+    pub active_excluded_cidrs: u32,
+    pub active_excluded_domains: u32,
+}
+
 /// Normalized telemetry snapshot with rolling sparkline history, FEC counters, route table, and jitter histogram.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct TelemetrySnapshot {
@@ -140,6 +152,8 @@ pub struct TelemetrySnapshot {
     pub pqc_handshakes: u64,
     #[serde(default = "default_hybrid_security_bits")]
     pub hybrid_security_bits: u32,
+    #[serde(default)]
+    pub bypass_stats: BypassStats,
 }
 
 fn default_active_kem() -> String {
@@ -166,6 +180,7 @@ pub struct TelemetryEngine {
     active_kem: String,
     pqc_handshakes: u64,
     hybrid_security_bits: u32,
+    bypass_stats: BypassStats,
 }
 
 impl TelemetryEngine {
@@ -181,6 +196,7 @@ impl TelemetryEngine {
             active_kem: default_active_kem(),
             pqc_handshakes: 1,
             hybrid_security_bits: 320,
+            bypass_stats: BypassStats::default(),
         }
     }
 
@@ -289,6 +305,7 @@ impl TelemetryEngine {
             active_kem: self.active_kem.clone(),
             pqc_handshakes: self.pqc_handshakes,
             hybrid_security_bits: self.hybrid_security_bits,
+            bypass_stats: self.bypass_stats.clone(),
         }
     }
 
@@ -296,5 +313,29 @@ impl TelemetryEngine {
     pub fn clear(&mut self) {
         self.samples.clear();
         self.rtt_samples.clear();
+    }
+
+    /// Record bypassed traffic (packets and bytes).
+    pub fn record_bypass(&mut self, bytes: u64) {
+        self.bypass_stats.bypassed_packets = self.bypass_stats.bypassed_packets.saturating_add(1);
+        self.bypass_stats.bypassed_bytes = self.bypass_stats.bypassed_bytes.saturating_add(bytes);
+    }
+
+    /// Record overlay routed traffic (packets and bytes).
+    pub fn record_overlay_traffic(&mut self, bytes: u64) {
+        self.bypass_stats.overlay_routed_packets =
+            self.bypass_stats.overlay_routed_packets.saturating_add(1);
+        self.bypass_stats.overlay_routed_bytes =
+            self.bypass_stats.overlay_routed_bytes.saturating_add(bytes);
+    }
+
+    /// Set full bypass statistics snapshot.
+    pub fn set_bypass_stats(&mut self, stats: BypassStats) {
+        self.bypass_stats = stats;
+    }
+
+    /// Read-only reference to current bypass statistics.
+    pub fn bypass_stats(&self) -> &BypassStats {
+        &self.bypass_stats
     }
 }

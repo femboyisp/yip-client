@@ -486,4 +486,65 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(bodyContent).not.toBeNull();
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
+
+  test('22. Split-Tunneling Engine & Route Decision Probing: verifies split tunnel toggle, adding/removing rules for CIDRs, domains, and apps, and executing live route probe', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Verify Split-Tunnel Card renders
+    await expect(page.getByText('SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE')).toBeVisible();
+    await expect(page.getByText('// REAL-TIME BYPASS TELEMETRY')).toBeVisible();
+
+    // 2. Toggle Split Tunnel enable
+    const splitToggle = page.getByRole('button', { name: /ENABLE SPLIT TUNNEL|SPLIT TUNNEL ACTIVE/i });
+    await expect(splitToggle).toBeVisible();
+    await splitToggle.click();
+    await expect(page.getByRole('button', { name: 'SPLIT TUNNEL ACTIVE' })).toBeVisible();
+
+    // 3. Switch between Exclude and Include modes
+    const includeBtn = page.getByRole('button', { name: 'INCLUDE' });
+    const excludeBtn = page.getByRole('button', { name: 'EXCLUDE' });
+    await includeBtn.click();
+    await expect(page.getByText('POLICY: INCLUDE / MESH OVERLAY')).toBeVisible();
+
+    await excludeBtn.click();
+    await expect(page.getByText('POLICY: EXCLUDE / DIRECT EGRESS')).toBeVisible();
+
+    // 4. Add a new CIDR rule
+    const cidrInput = page.getByPlaceholder('e.g. 192.168.1.0/24');
+    await cidrInput.fill('172.16.0.0/16');
+    await cidrInput.press('Enter');
+    await expect(page.getByText('172.16.0.0/16')).toBeVisible();
+
+    // 5. Add a new domain rule
+    const domainInput = page.getByPlaceholder('e.g. *.netflix.com');
+    await domainInput.fill('*.torrent.io');
+    await domainInput.press('Enter');
+    await expect(page.getByText('*.torrent.io')).toBeVisible();
+
+    // 6. Add a new application rule
+    const appInput = page.getByPlaceholder('e.g. steam, discord');
+    await appInput.fill('wireguard-go');
+    await appInput.press('Enter');
+    await expect(page.getByText('wireguard-go')).toBeVisible();
+
+    // 7. Remove the newly added CIDR rule
+    const cidrRow = page.locator('div', { hasText: /^172\.16\.0\.0\/16/ }).first();
+    const removeBtn = cidrRow.getByRole('button', { name: '[x]' });
+    await removeBtn.click();
+    await expect(page.getByText('172.16.0.0/16')).not.toBeVisible();
+
+    // 8. Run Live Route Decision Probe
+    const testProbeBtn = page.getByRole('button', { name: 'TEST ROUTE DECISION' });
+    await expect(testProbeBtn).toBeVisible();
+    await testProbeBtn.click();
+
+    // Result badge should appear (matching *.netflix.com or steam under Exclude mode => BYPASS)
+    await expect(page.getByText(/● OVERLAY \(ROUTED INTO MESH\)|○ BYPASS \(DIRECT EGRESS\)/)).toBeVisible();
+
+    // 9. Strict Zero-Emoji Rule check
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
 });

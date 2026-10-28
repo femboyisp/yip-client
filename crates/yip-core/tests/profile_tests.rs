@@ -178,6 +178,7 @@ fn test_profile_and_route_mode_serde() {
         endpoint: Some("10.0.0.1:51820".into()),
         assigned_ip: Some("fd00:yip::1".into()),
         route_mode: RouteMode::FullExitNode,
+        split_tunnel: None,
         daita_enabled: false,
         auto_connect: true,
         certificate: None,
@@ -189,4 +190,152 @@ fn test_profile_and_route_mode_serde() {
     let serialized = serde_json::to_string(&profile).unwrap();
     let deserialized: Profile = serde_json::from_str(&serialized).unwrap();
     assert_eq!(profile, deserialized);
+}
+
+#[test]
+fn test_split_tunnel_config_validation_and_routing() {
+    use yip_core::profile::{SplitMode, SplitTunnelConfig};
+
+    // 1. Default config: Exclude mode, disabled
+    let default_cfg = SplitTunnelConfig::default();
+    assert!(!default_cfg.enabled);
+    assert_eq!(default_cfg.mode, SplitMode::Exclude);
+    assert!(default_cfg.validate().is_ok());
+    // When disabled, all traffic should route through overlay
+    assert!(default_cfg.should_route_overlay(Some("1.1.1.1"), Some("example.com"), Some("curl")));
+
+    // 2. Valid Exclude Mode config
+    let exclude_cfg = SplitTunnelConfig {
+        enabled: true,
+        mode: SplitMode::Exclude,
+        cidrs: vec![
+            "192.168.1.0/24".into(),
+            "10.0.0.1".into(),
+            "fd00:cafe::/64".into(),
+        ],
+        domains: vec!["*.netflix.com".into(), "internal.lan".into()],
+        apps: vec!["steam".into(), "/usr/bin/obs".into()],
+    };
+    assert!(exclude_cfg.validate().is_ok());
+
+    // Matches CIDR -> bypass (false)
+    assert!(!exclude_cfg.should_route_overlay(Some("192.168.1.50"), None, None));
+    assert!(!exclude_cfg.should_route_overlay(Some("10.0.0.1"), None, None));
+    assert!(!exclude_cfg.should_route_overlay(Some("fd00:cafe::42"), None, None));
+    // Non-matching IP -> route overlay (true)
+    assert!(exclude_cfg.should_route_overlay(Some("8.8.8.8"), None, None));
+
+    // Matches Domain -> bypass (false)
+    assert!(!exclude_cfg.should_route_overlay(None, Some("video.netflix.com"), None));
+    assert!(!exclude_cfg.should_route_overlay(None, Some("netflix.com"), None));
+    assert!(!exclude_cfg.should_route_overlay(None, Some("internal.lan"), None));
+    // Non-matching Domain -> route overlay (true)
+    assert!(exclude_cfg.should_route_overlay(None, Some("rust-lang.org"), None));
+
+    // Matches App -> bypass (false)
+    assert!(!exclude_cfg.should_route_overlay(None, None, Some("steam")));
+    assert!(!exclude_cfg.should_route_overlay(None, None, Some("/usr/bin/steam")));
+    assert!(!exclude_cfg.should_route_overlay(None, None, Some("obs")));
+    assert!(!exclude_cfg.should_route_overlay(None, None, Some("/usr/bin/obs")));
+    // Non-matching App -> route overlay (true)
+    assert!(exclude_cfg.should_route_overlay(None, None, Some("firefox")));
+
+    // 3. Include Mode config
+    let include_cfg = SplitTunnelConfig {
+        enabled: true,
+        mode: SplitMode::Include,
+        cidrs: vec!["10.0.0.0/8".into()],
+        domains: vec!["corp.yip.mesh".into()],
+        apps: vec!["internal-tool".into()],
+    };
+    assert!(include_cfg.validate().is_ok());
+
+    // Matches rule -> route overlay (true)
+    assert!(include_cfg.should_route_overlay(Some("10.5.2.1"), None, None));
+    assert!(include_cfg.should_route_overlay(None, Some("corp.yip.mesh"), None));
+    assert!(include_cfg.should_route_overlay(None, None, Some("internal-tool")));
+
+    // Non-matching rule -> bypass overlay (false)
+    assert!(!include_cfg.should_route_overlay(Some("1.1.1.1"), None, None));
+    assert!(!include_cfg.should_route_overlay(None, Some("google.com"), None));
+    assert!(!include_cfg.should_route_overlay(None, None, Some("curl")));
+
+    // 4. Validation errors
+    let bad_cidr = SplitTunnelConfig {
+        enabled: true,
+        mode: SplitMode::Exclude,
+        cidrs: vec!["not_an_ip/24".into()],
+        domains: vec![],
+        apps: vec![],
+    };
+    assert!(bad_cidr.validate().is_err());
+
+    let bad_prefix_v4 = SplitTunnelConfig {
+        enabled: true,
+        mode: SplitMode::Exclude,
+        cidrs: vec!["192.168.1.1/33".into()],
+        domains: vec![],
+        apps: vec![],
+    };
+    assert!(bad_prefix_v4.validate().is_err());
+
+    let bad_prefix_v6 = SplitTunnelConfig {
+        enabled: true,
+        mode: SplitMode::Exclude,
+        cidrs: vec!["fd00::1/129".into()],
+        domains: vec![],
+        apps: vec![],
+    };
+    assert!(bad_prefix_v6.validate().is_err());
+
+    let bad_domain = SplitTunnelConfig {
+        enabled: true,
+        mode: SplitMode::Exclude,
+        cidrs: vec![],
+        domains: vec!["has whitespace.com".into()],
+        apps: vec![],
+    };
+    assert!(bad_domain.validate().is_err());
+
+    let bad_app = SplitTunnelConfig {
+        enabled: true,
+        mode: SplitMode::Exclude,
+        cidrs: vec![],
+        domains: vec![],
+        apps: vec!["   ".into()],
+    };
+    assert!(bad_app.validate().is_err());
+}
+
+#[test]
+fn test_profile_store_update_split_tunnel() {
+    use yip_core::profile::{SplitMode, SplitTunnelConfig};
+
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("profiles.json");
+    let mut store = ProfileStore::new(config_path);
+
+    let profile = Profile::new(
+        "split-test".into(),
+        "net-split".into(),
+        RouteMode::SplitTunnel,
+    );
+    let id = profile.id.clone();
+    store.add(profile).unwrap();
+
+    let cfg = SplitTunnelConfig {
+        enabled: true,
+        mode: SplitMode::Exclude,
+        cidrs: vec!["192.168.0.0/16".into()],
+        domains: vec!["local.corp".into()],
+        apps: vec!["zoom".into()],
+    };
+
+    let updated = store.update_split_tunnel(&id, cfg.clone()).unwrap();
+    assert_eq!(updated.split_tunnel, Some(cfg.clone()));
+    assert_eq!(store.get(&id).unwrap().split_tunnel, Some(cfg));
+
+    // Update non-existent profile returns error
+    let res = store.update_split_tunnel("unknown-id", SplitTunnelConfig::default());
+    assert!(matches!(res, Err(YipError::Profile(_))));
 }

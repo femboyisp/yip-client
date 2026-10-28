@@ -60,11 +60,32 @@ export interface CertificateInfo {
   root_pubkey: string;
 }
 
+export type SplitMode = 'Exclude' | 'Include';
+
+export interface SplitTunnelConfig {
+  enabled: boolean;
+  mode: SplitMode;
+  cidrs: string[];
+  domains: string[];
+  apps: string[];
+}
+
+export interface BypassStats {
+  bypassed_packets: number;
+  bypassed_bytes: number;
+  overlay_routed_packets: number;
+  overlay_routed_bytes: number;
+  active_excluded_apps: number;
+  active_excluded_cidrs: number;
+  active_excluded_domains: number;
+}
+
 export interface Profile {
   id: string;
   name: string;
   network_id: string;
   route_mode: 'MeshOnly' | 'ExitNode' | 'SplitTunnel';
+  split_tunnel?: SplitTunnelConfig;
   endpoint?: string;
   assigned_ip?: string;
   daita_enabled?: boolean;
@@ -112,6 +133,7 @@ export interface TelemetrySnapshot {
   active_kem?: string;
   pqc_handshakes?: number;
   hybrid_security_bits?: number;
+  bypass_stats?: BypassStats;
 }
 
 // In-browser mock fallback state for testing and browser preview
@@ -124,6 +146,13 @@ let mockProfiles: Profile[] = [
     name: 'femboy-mesh',
     network_id: 'femboy-mesh-primary',
     route_mode: 'MeshOnly',
+    split_tunnel: {
+      enabled: false,
+      mode: 'Exclude',
+      cidrs: ['192.168.1.0/24', '10.0.0.0/8'],
+      domains: ['*.netflix.com', 'internal.lan'],
+      apps: ['steam', 'discord'],
+    },
     created_at: '2026-10-27T18:00:00Z',
     updated_at: '2026-10-27T18:00:00Z',
   },
@@ -132,6 +161,13 @@ let mockProfiles: Profile[] = [
     name: 'lab-quantum-net',
     network_id: 'lab-pqc-net',
     route_mode: 'SplitTunnel',
+    split_tunnel: {
+      enabled: true,
+      mode: 'Exclude',
+      cidrs: ['172.16.0.0/12'],
+      domains: ['*.corp.internal'],
+      apps: ['slack'],
+    },
     created_at: '2026-10-27T18:30:00Z',
     updated_at: '2026-10-27T18:30:00Z',
   },
@@ -370,6 +406,15 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
     active_kem: 'ML-KEM-768 (FIPS 203)',
     pqc_handshakes: 14,
     hybrid_security_bits: 320,
+    bypass_stats: {
+      bypassed_packets: 4128,
+      bypassed_bytes: 5892400,
+      overlay_routed_packets: 18492,
+      overlay_routed_bytes: 24820100,
+      active_excluded_apps: 2,
+      active_excluded_cidrs: 2,
+      active_excluded_domains: 2,
+    },
   };
 }
 
@@ -540,4 +585,106 @@ export async function updateTrayMenu(): Promise<void> {
   if (isTauriEnvironment()) {
     await invoke('update_tray_menu');
   }
+}
+
+export async function getSplitTunnelConfig(
+  profileId: string
+): Promise<SplitTunnelConfig> {
+  if (isTauriEnvironment()) {
+    return await invoke<SplitTunnelConfig>('get_split_tunnel_config', {
+      profileId,
+    });
+  }
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  return (
+    prof?.split_tunnel ?? {
+      enabled: false,
+      mode: 'Exclude',
+      cidrs: [],
+      domains: [],
+      apps: [],
+    }
+  );
+}
+
+export async function updateSplitTunnelConfig(
+  profileId: string,
+  config: SplitTunnelConfig
+): Promise<Profile> {
+  if (isTauriEnvironment()) {
+    return await invoke<Profile>('update_split_tunnel_config', {
+      profileId,
+      config,
+    });
+  }
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  if (!prof) {
+    throw new Error(`Profile ${profileId} not found`);
+  }
+  prof.split_tunnel = { ...config };
+  return { ...prof };
+}
+
+export async function evaluateSplitRoute(
+  profileId: string,
+  ip?: string,
+  domain?: string,
+  app?: string
+): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    return await invoke<boolean>('evaluate_split_route', {
+      profileId,
+      ip: ip || null,
+      domain: domain || null,
+      app: app || null,
+    });
+  }
+
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  const cfg = prof?.split_tunnel;
+  if (!cfg || !cfg.enabled) {
+    return true;
+  }
+
+  let matched = false;
+
+  if (ip) {
+    const trimmedIp = ip.trim();
+    for (const cidr of cfg.cidrs) {
+      const base = cidr.split('/')[0].trim();
+      if (trimmedIp === base || trimmedIp.startsWith(base.slice(0, base.lastIndexOf('.')))) {
+        matched = true;
+        break;
+      }
+    }
+  }
+
+  if (!matched && domain) {
+    const trimmedDom = domain.trim().toLowerCase();
+    for (let pattern of cfg.domains) {
+      pattern = pattern.trim().toLowerCase();
+      if (pattern.startsWith('*.')) {
+        pattern = pattern.slice(2);
+      } else if (pattern.startsWith('.')) {
+        pattern = pattern.slice(1);
+      }
+      if (trimmedDom === pattern || trimmedDom.endsWith('.' + pattern)) {
+        matched = true;
+        break;
+      }
+    }
+  }
+
+  if (!matched && app) {
+    const targetApp = app.trim().toLowerCase();
+    for (const pattern of cfg.apps) {
+      const p = pattern.trim().toLowerCase();
+      if (targetApp === p || targetApp.endsWith('/' + p) || targetApp.endsWith('\\' + p) || p.endsWith('/' + targetApp)) {
+        matched = true;
+        break;
+      }
+    }
+  }
+
+  return cfg.mode === 'Exclude' ? !matched : matched;
 }
