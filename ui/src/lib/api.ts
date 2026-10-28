@@ -25,6 +25,12 @@ export interface HybridHandshakeResult {
   security_bits: number;
 }
 
+export interface TrayPreferences {
+  close_to_tray: boolean;
+  start_minimized: boolean;
+  show_latency: boolean;
+}
+
 export interface MeshCertificate {
   version: number;
   member_pubkey: string;
@@ -503,4 +509,35 @@ export async function negotiateHybridHandshake(
       algo === 'ML-KEM-768' ? '7a8f9c0e...3d2b' : '4b1e8a9c...f0e1',
     security_bits: algo === 'ML-KEM-768' ? 320 : 256,
   };
+}
+
+let mockTrayPreferences: TrayPreferences = {
+  close_to_tray: true,
+  start_minimized: false,
+  show_latency: true,
+};
+
+export async function getTrayPreferences(): Promise<TrayPreferences> {
+  if (isTauriEnvironment()) {
+    return await invoke<TrayPreferences>('get_tray_preferences');
+  }
+  return { ...mockTrayPreferences };
+}
+
+export async function setTrayPreferences(
+  preferences: TrayPreferences
+): Promise<TrayPreferences> {
+  if (isTauriEnvironment()) {
+    return await invoke<TrayPreferences>('set_tray_preferences', {
+      preferences,
+    });
+  }
+  mockTrayPreferences = { ...preferences };
+  return { ...mockTrayPreferences };
+}
+
+export async function updateTrayMenu(): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke('update_tray_menu');
+  }
 }

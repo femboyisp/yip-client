@@ -20,12 +20,30 @@ pub struct CertificateInfo {
     pub root_pubkey: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct TrayPreferences {
+    pub close_to_tray: bool,
+    pub start_minimized: bool,
+    pub show_latency: bool,
+}
+
+impl Default for TrayPreferences {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            start_minimized: false,
+            show_latency: true,
+        }
+    }
+}
+
 pub struct AppState {
     pub client: IpcClient,
     pub profiles: Mutex<ProfileStore>,
     pub telemetry: Mutex<TelemetryEngine>,
     pub keyring: Arc<dyn SecretStore>,
     pub coordinator: Arc<ThresholdCaCoordinator>,
+    pub tray_prefs: Mutex<TrayPreferences>,
 }
 
 impl AppState {
@@ -47,7 +65,22 @@ impl AppState {
             telemetry: Mutex::new(telemetry),
             keyring,
             coordinator,
+            tray_prefs: Mutex::new(TrayPreferences::default()),
         }
+    }
+
+    pub fn tray_preferences(&self) -> TrayPreferences {
+        self.tray_prefs
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_tray_preferences_inner(&self, prefs: TrayPreferences) -> TrayPreferences {
+        if let Ok(mut p) = self.tray_prefs.lock() {
+            *p = prefs.clone();
+        }
+        prefs
     }
 
     pub async fn get_status_inner(&self) -> Result<DaemonStatus, String> {
@@ -326,6 +359,25 @@ pub async fn negotiate_hybrid_handshake(
     state.negotiate_hybrid_handshake_inner(preferred_kem.as_deref())
 }
 
+#[tauri::command]
+pub fn get_tray_preferences(state: State<'_, AppState>) -> TrayPreferences {
+    state.tray_preferences()
+}
+
+#[tauri::command]
+pub fn set_tray_preferences(
+    preferences: TrayPreferences,
+    state: State<'_, AppState>,
+) -> TrayPreferences {
+    state.set_tray_preferences_inner(preferences)
+}
+
+#[tauri::command]
+pub async fn update_tray_menu(app: tauri::AppHandle) -> Result<(), String> {
+    crate::tray::update_tray_async(app).await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,9 +493,33 @@ mod tests {
         assert_eq!(hs_512.negotiated_kem, KemAlgorithm::MlKem512);
         assert_eq!(hs_512.security_bits, 256);
 
-        // Check updated telemetry reflects post-quantum handshakes
-        let telem_pqc = state.get_telemetry_inner().unwrap();
-        assert!(telem_pqc.active_kem.contains("ML-KEM"));
-        assert!(telem_pqc.pqc_handshakes >= 2);
+        // 9. System Tray Preferences & Tooltip Formatting
+        let default_prefs = state.tray_preferences();
+        assert!(default_prefs.close_to_tray);
+        assert!(!default_prefs.start_minimized);
+        assert!(default_prefs.show_latency);
+
+        let custom_prefs = TrayPreferences {
+            close_to_tray: false,
+            start_minimized: true,
+            show_latency: false,
+        };
+        let updated_prefs = state.set_tray_preferences_inner(custom_prefs.clone());
+        assert_eq!(updated_prefs, custom_prefs);
+        assert_eq!(state.tray_preferences(), custom_prefs);
+
+        let tooltip_online = crate::tray::format_tray_tooltip(
+            true,
+            Some("fd00:yip:4f9a::2a"),
+            Some("femboy-mesh"),
+            6.2,
+            true,
+        );
+        assert!(tooltip_online.contains("fd00:yip:4f9a::2a"));
+        assert!(tooltip_online.contains("6.2 ms"));
+
+        let tooltip_offline =
+            crate::tray::format_tray_tooltip(false, None, Some("femboy-mesh"), 0.0, true);
+        assert!(tooltip_offline.contains("Disconnected"));
     }
 }

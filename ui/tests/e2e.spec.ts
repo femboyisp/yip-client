@@ -449,4 +449,41 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(bodyContent).not.toBeNull();
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
+
+  test('21. System Tray Preferences & Dynamic Tooltip: toggles close-to-tray, start-minimized, and verifies live tooltip preview', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Expand System Tray Settings
+    const trayToggle = page.getByRole('button', { name: /SYSTEM TRAY SETTINGS/i });
+    await expect(trayToggle).toBeVisible();
+    await trayToggle.click();
+
+    // 2. Verify preferences checkboxes are rendered
+    const closeToTray = page.getByLabel('Close Window to Tray');
+    const startMinimized = page.getByLabel('Start Minimized to Tray');
+    const showLatency = page.getByLabel('Show RTT in Tooltip');
+
+    await expect(closeToTray).toBeVisible();
+    await expect(closeToTray).toBeChecked(); // default true
+    await expect(startMinimized).not.toBeChecked(); // default false
+    await expect(showLatency).toBeChecked(); // default true
+
+    // 3. Verify Live Tooltip Preview shows active profile, overlay IP, and RTT
+    await expect(page.getByText('// TRAY TOOLTIP PREVIEW')).toBeVisible();
+    await expect(page.getByText(/yip: femboy-mesh \(fd00:yip:4f9a::2a\) • \d+\.\d+ ms RTT/)).toBeVisible();
+
+    // 4. Toggle checkboxes and verify state
+    await startMinimized.check();
+    await expect(startMinimized).toBeChecked();
+
+    // 5. Uncheck show latency and verify tooltip updates to Connected without RTT
+    await showLatency.uncheck();
+    await expect(page.getByText('yip: femboy-mesh (fd00:yip:4f9a::2a) • Connected')).toBeVisible();
+
+    // 6. Strict Zero-Emoji Rule check
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
 });

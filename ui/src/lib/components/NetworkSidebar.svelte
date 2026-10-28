@@ -1,5 +1,11 @@
 <script lang="ts">
-  import type { Profile } from '$lib/api';
+  import { onMount } from 'svelte';
+  import {
+    getTrayPreferences,
+    setTrayPreferences,
+    type Profile,
+    type TrayPreferences,
+  } from '$lib/api';
   import { decodeTicket, scanQrCode, type NetworkTicket } from '$lib/ticket';
   import QrShareModal from './QrShareModal.svelte';
 
@@ -7,15 +13,63 @@
     profiles: Profile[];
     activeProfileId: string | null;
     connected: boolean;
+    overlayIp?: string | null;
+    avgRttMs?: number;
     onselect: (id: string) => void;
     onadd: (profile: Profile) => void;
   }
 
-  let { profiles, activeProfileId, connected, onselect, onadd }: Props = $props();
+  let {
+    profiles,
+    activeProfileId,
+    connected,
+    overlayIp = null,
+    avgRttMs = 0,
+    onselect,
+    onadd,
+  }: Props = $props();
 
   let showModal = $state(false);
   let sharingProfile = $state<Profile | null>(null);
   let enrollTab = $state<'manual' | 'import'>('manual');
+  let showTraySettings = $state(false);
+
+  let trayPrefs = $state<TrayPreferences>({
+    close_to_tray: true,
+    start_minimized: false,
+    show_latency: true,
+  });
+
+  onMount(async () => {
+    try {
+      trayPrefs = await getTrayPreferences();
+    } catch (e) {
+      console.warn('Failed to load tray preferences:', e);
+    }
+  });
+
+  async function updatePref(key: keyof TrayPreferences, val: boolean) {
+    trayPrefs[key] = val;
+    try {
+      await setTrayPreferences(trayPrefs);
+    } catch (e) {
+      console.warn('Failed to save tray preference:', e);
+    }
+  }
+
+  const activeProfile = $derived(profiles.find((p) => p.id === activeProfileId));
+  const tooltipPreview = $derived.by(() => {
+    if (connected) {
+      const ip = overlayIp ?? '::';
+      const name = activeProfile?.name ?? 'Mesh';
+      if (trayPrefs.show_latency && (avgRttMs ?? 0) > 0) {
+        return `yip: ${name} (${ip}) • ${(avgRttMs ?? 0).toFixed(1)} ms RTT`;
+      }
+      return `yip: ${name} (${ip}) • Connected`;
+    }
+    const nameStr = activeProfile ? ` [${activeProfile.name}]` : '';
+    return `yip: Disconnected${nameStr}`;
+  });
 
   // Manual Form State
   let newName = $state('');
@@ -286,6 +340,65 @@
           </div>
         {/each}
       </div>
+    </div>
+
+    <!-- Desktop & System Tray Preferences -->
+    <div class="mt-4 pt-3 border-t border-cardBorder font-mono">
+      <button
+        type="button"
+        onclick={() => (showTraySettings = !showTraySettings)}
+        class="w-full flex items-center justify-between text-left px-1 py-1 text-[10px] uppercase tracking-wider text-neutral-400 hover:text-neutral-200 cursor-pointer transition-colors"
+      >
+        <span class="flex items-center gap-1.5 font-semibold">
+          <span class="text-neonOrange text-[9px] transition-transform duration-200 {showTraySettings ? 'rotate-90' : ''}">▶</span>
+          <span>SYSTEM TRAY SETTINGS</span>
+        </span>
+        <span class="text-[9px] text-neutral-600">[{trayPrefs.close_to_tray ? 'TRAY ON' : 'TRAY OFF'}]</span>
+      </button>
+
+      {#if showTraySettings}
+        <div class="mt-2 space-y-2 p-2.5 rounded bg-black/60 border border-cardBorder text-[11px] text-neutral-300">
+          <label class="flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={trayPrefs.close_to_tray}
+              onchange={(e) => updatePref('close_to_tray', e.currentTarget.checked)}
+              class="accent-neonOrange rounded cursor-pointer"
+            />
+            <span>Close Window to Tray</span>
+          </label>
+
+          <label class="flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={trayPrefs.start_minimized}
+              onchange={(e) => updatePref('start_minimized', e.currentTarget.checked)}
+              class="accent-neonOrange rounded cursor-pointer"
+            />
+            <span>Start Minimized to Tray</span>
+          </label>
+
+          <label class="flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={trayPrefs.show_latency}
+              onchange={(e) => updatePref('show_latency', e.currentTarget.checked)}
+              class="accent-neonOrange rounded cursor-pointer"
+            />
+            <span>Show RTT in Tooltip</span>
+          </label>
+
+          <!-- Live Tooltip Preview -->
+          <div class="mt-2 pt-2 border-t border-cardBorder/60">
+            <div class="text-[9px] text-neutral-500 uppercase tracking-wider mb-1">
+              // TRAY TOOLTIP PREVIEW
+            </div>
+            <div class="text-[10px] text-neutral-200 bg-neutral-950 p-1.5 rounded border border-neutral-900 font-mono truncate" title={tooltipPreview}>
+              {tooltipPreview}
+            </div>
+          </div>
+        </div>
+      {/if}
     </div>
   </div>
 

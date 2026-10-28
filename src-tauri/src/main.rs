@@ -6,12 +6,14 @@ mod tray;
 use commands::AppState;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tauri::Manager;
 use yip_core::ipc::IpcClient;
 use yip_core::profile::ProfileStore;
 use yip_core::storage::KeyringStore;
 use yip_core::telemetry::TelemetryEngine;
 
 fn main() {
+    let start_minimized = std::env::args().any(|arg| arg == "--minimized" || arg == "-m");
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
@@ -34,8 +36,29 @@ fn main() {
     );
 
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let _ = tray::setup_tray(app.handle());
+
+            if let Some(window) = app.get_webview_window("main") {
+                let state = app.state::<AppState>();
+                let prefs = state.tray_preferences();
+                if start_minimized || prefs.start_minimized {
+                    let _ = window.hide();
+                }
+
+                let app_handle = app.handle().clone();
+                let win_clone = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        let state = app_handle.state::<AppState>();
+                        if state.tray_preferences().close_to_tray {
+                            api.prevent_close();
+                            let _ = win_clone.hide();
+                        }
+                    }
+                });
+            }
+
             Ok(())
         })
         .manage(state)
@@ -53,6 +76,9 @@ fn main() {
             commands::renew_certificate,
             commands::revoke_certificate,
             commands::negotiate_hybrid_handshake,
+            commands::get_tray_preferences,
+            commands::set_tray_preferences,
+            commands::update_tray_menu,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

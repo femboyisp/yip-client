@@ -146,6 +146,8 @@
     {profiles}
     {activeProfileId}
     connected={status.connected}
+    overlayIp={status.overlay_ip}
+    avgRttMs={telemetry.avg_rtt_ms}
     onselect={handleSelectProfile}
     onadd={handleAddProfile}
   />
