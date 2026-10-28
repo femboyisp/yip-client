@@ -149,4 +149,120 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('12.4 ms')).toBeVisible();
     await expect(page.getByText('4.2 ms')).toBeVisible();
   });
+
+  test('6. QR Invitation Generator & Modal: displays QR code with neon orange & OLED styling and allows copying ticket', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-write', 'clipboard-read']);
+    await page.goto('/');
+
+    // Locate the quick share button on the first profile
+    const shareBtn = page.getByRole('button', { name: 'Share via QR Code' }).first();
+    await expect(shareBtn).toBeAttached();
+    await shareBtn.click({ force: true });
+
+    // Verify modal is open and scoped
+    const modal = page.locator('div.fixed').filter({ hasText: 'NETWORK INVITATION QR' });
+    await expect(modal).toBeVisible();
+    await expect(modal.getByText('femboy-mesh', { exact: true })).toBeVisible();
+    await expect(modal.getByText('femboy-mesh-primary', { exact: true })).toBeVisible();
+
+    // Verify vector QR SVG is rendered
+    const qrSvg = modal.locator('svg').filter({ has: page.locator('path[fill="#ff6600"]') });
+    await expect(qrSvg.first()).toBeVisible();
+
+    // Click Copy Ticket button
+    const copyBtn = modal.getByRole('button', { name: /Copy Ticket/i });
+    await expect(copyBtn).toBeVisible();
+    await copyBtn.click();
+    await expect(modal.getByText('COPIED!')).toBeVisible();
+
+    // Close modal
+    await modal.getByRole('button', { name: 'Close' }).click();
+    await expect(page.getByText('NETWORK INVITATION QR')).not.toBeVisible();
+  });
+
+  test('7. Import / Scan QR Tab: parses ticket URI, validates schema, and enrolls network', async ({ page }) => {
+    await page.goto('/');
+
+    // Open Enroll modal
+    await page.getByRole('button', { name: /Join Network/i }).click();
+    await expect(page.getByText('ENROLL MESH NETWORK')).toBeVisible();
+
+    // Switch to Import / Scan QR tab
+    await page.getByRole('button', { name: 'Import / Scan QR' }).click();
+
+    // Input invalid string
+    const ticketInput = page.locator('#ticket-input');
+    await ticketInput.fill('invalid-data-payload');
+    await expect(page.getByText(/Invalid Base64 ticket string|Corrupted/)).toBeVisible();
+
+    // Input valid ticket URI
+    const validTicketJson = JSON.stringify({
+      v: 1,
+      name: 'quantum-tokyo-link',
+      network_id: 'tokyo-9988-pqc',
+      route_mode: 'SplitTunnel',
+      created_at: '2026-10-27T20:00:00Z',
+    });
+    const b64 = Buffer.from(validTicketJson).toString('base64');
+    const validTicketUri = `yip://join?ticket=${b64}`;
+
+    await ticketInput.fill(validTicketUri);
+
+    // Verify decoded preview
+    await expect(page.getByText('Valid Invitation Decoded')).toBeVisible();
+    await expect(page.getByText('quantum-tokyo-link')).toBeVisible();
+    await expect(page.getByText('tokyo-9988-pqc')).toBeVisible();
+
+    // Click Enroll Network button
+    await page.getByRole('button', { name: 'Enroll Network' }).click();
+
+    // Verify modal closed and new network is enrolled and active
+    await expect(page.getByText('ENROLL MESH NETWORK')).not.toBeVisible();
+    await expect(page.getByText('[4]')).toBeVisible();
+    await expect(page.getByText('quantum-tokyo-link')).toBeVisible();
+    await expect(page.getByText('NET: tokyo-9988-pqc')).toBeVisible();
+  });
+
+  test('8. Camera Viewfinder: toggles camera viewfinder and handles camera controls', async ({ page }) => {
+    // Mock getUserMedia on navigator.mediaDevices before navigating to page
+    await page.addInitScript(() => {
+      if (!navigator.mediaDevices) {
+        (navigator as any).mediaDevices = {};
+      }
+      navigator.mediaDevices.getUserMedia = async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 240;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#111';
+          ctx.fillRect(0, 0, 320, 240);
+        }
+        return (canvas as any).captureStream ? (canvas as any).captureStream(25) : new MediaStream();
+      };
+    });
+
+    await page.goto('/');
+
+    // Open modal and switch to tab
+    await page.getByRole('button', { name: /Join Network/i }).click();
+    await page.getByRole('button', { name: 'Import / Scan QR' }).click();
+
+    // Start camera
+    const startCamBtn = page.getByRole('button', { name: 'Scan with Camera / Viewfinder' });
+    await expect(startCamBtn).toBeVisible();
+    await startCamBtn.click();
+
+    // Viewfinder active
+    await expect(page.getByText('SCANNING VIEWFINDER...')).toBeVisible();
+
+    // Stop camera
+    const stopCamBtn = page.getByRole('button', { name: 'Stop Camera' });
+    await expect(stopCamBtn).toBeVisible();
+    await stopCamBtn.click();
+
+    // Viewfinder stopped
+    await expect(page.getByText('SCANNING VIEWFINDER...')).not.toBeVisible();
+    await expect(startCamBtn).toBeVisible();
+  });
 });

@@ -1,5 +1,7 @@
 <script lang="ts">
   import type { Profile } from '$lib/api';
+  import { decodeTicket, scanQrCode, type NetworkTicket } from '$lib/ticket';
+  import QrShareModal from './QrShareModal.svelte';
 
   interface Props {
     profiles: Profile[];
@@ -12,9 +14,106 @@
   let { profiles, activeProfileId, connected, onselect, onadd }: Props = $props();
 
   let showModal = $state(false);
+  let sharingProfile = $state<Profile | null>(null);
+  let enrollTab = $state<'manual' | 'import'>('manual');
+
+  // Manual Form State
   let newName = $state('');
   let newNetworkId = $state('');
   let newRouteMode = $state<'MeshOnly' | 'ExitNode' | 'SplitTunnel'>('MeshOnly');
+
+  // Import Ticket State
+  let rawTicketInput = $state('');
+  let decodedTicket = $state<NetworkTicket | null>(null);
+  let ticketError = $state<string | null>(null);
+
+  // Camera Scanner State
+  let cameraActive = $state(false);
+  let cameraError = $state<string | null>(null);
+  let videoEl = $state<HTMLVideoElement | null>(null);
+  let canvasEl = $state<HTMLCanvasElement | null>(null);
+  let cameraStream: MediaStream | null = null;
+  let scanIntervalId: number | null = null;
+
+  function closeModal() {
+    stopCamera();
+    showModal = false;
+  }
+
+  function switchTab(tab: 'manual' | 'import') {
+    if (tab !== enrollTab && cameraActive) {
+      stopCamera();
+    }
+    enrollTab = tab;
+  }
+
+  async function startCamera() {
+    cameraError = null;
+    ticketError = null;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      cameraError = 'Camera API is not supported in this environment';
+      return;
+    }
+
+    try {
+      cameraActive = true;
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      cameraStream = stream;
+      if (videoEl) {
+        videoEl.srcObject = stream;
+        videoEl.play().catch(() => {});
+      }
+
+      scanIntervalId = window.setInterval(() => {
+        if (!videoEl || !canvasEl || !cameraActive) return;
+        if (videoEl.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          const w = videoEl.videoWidth || 320;
+          const h = videoEl.videoHeight || 240;
+          canvasEl.width = w;
+          canvasEl.height = h;
+          const ctx = canvasEl.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(videoEl, 0, 0, w, h);
+            const imgData = ctx.getImageData(0, 0, w, h);
+            const res = scanQrCode(imgData);
+            if (res && res.ticket) {
+              decodedTicket = res.ticket;
+              rawTicketInput = res.data;
+              ticketError = null;
+              stopCamera();
+            }
+          }
+        }
+      }, 200);
+    } catch (err: unknown) {
+      stopCamera();
+      cameraError = err instanceof Error ? err.message : 'Camera access denied or unavailable';
+    }
+  }
+
+  function stopCamera() {
+    if (scanIntervalId !== null) {
+      clearInterval(scanIntervalId);
+      scanIntervalId = null;
+    }
+    if (cameraStream) {
+      cameraStream.getTracks().forEach((track) => track.stop());
+      cameraStream = null;
+    }
+    if (videoEl) {
+      videoEl.srcObject = null;
+    }
+    cameraActive = false;
+  }
+
+  $effect(() => {
+    return () => {
+      stopCamera();
+    };
+  });
 
   function handleCreate(e: Event) {
     e.preventDefault();
@@ -32,6 +131,82 @@
     newNetworkId = '';
     newRouteMode = 'MeshOnly';
     showModal = false;
+  }
+
+  function handleTicketInput(val: string) {
+    rawTicketInput = val;
+    ticketError = null;
+    decodedTicket = null;
+    if (!val.trim()) return;
+
+    try {
+      decodedTicket = decodeTicket(val);
+    } catch (err: unknown) {
+      ticketError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function handleEnrollImported() {
+    if (!decodedTicket) return;
+
+    const newProfile: Profile = {
+      id: `prof-${Date.now()}`,
+      name: decodedTicket.name,
+      network_id: decodedTicket.network_id,
+      route_mode: decodedTicket.route_mode,
+      endpoint: decodedTicket.endpoint,
+    };
+
+    onadd(newProfile);
+    rawTicketInput = '';
+    decodedTicket = null;
+    ticketError = null;
+    showModal = false;
+  }
+
+  async function handleFileUpload(e: Event) {
+    const input = e.target as HTMLInputElement;
+    if (!input.files || input.files.length === 0) return;
+    const file = input.files[0];
+
+    // If it is a text / .yipnet / json file:
+    if (file.name.endsWith('.yipnet') || file.type === 'application/json' || file.type === 'text/plain') {
+      const text = await file.text();
+      handleTicketInput(text);
+      return;
+    }
+
+    // If it is an image (QR screenshot / photo):
+    if (file.type.startsWith('image/')) {
+      const img = new Image();
+      img.src = URL.createObjectURL(file);
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          ticketError = 'Canvas context not available';
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        const imageData = ctx.getImageData(0, 0, img.width, img.height);
+        const res = scanQrCode(imageData);
+        if (res && res.ticket) {
+          decodedTicket = res.ticket;
+          rawTicketInput = res.data;
+          ticketError = null;
+        } else if (res && res.error) {
+          ticketError = `QR Decoded with error: ${res.error}`;
+        } else {
+          ticketError = 'No valid QR code detected in image';
+        }
+        URL.revokeObjectURL(img.src);
+      };
+      img.onerror = () => {
+        ticketError = 'Failed to load image file';
+      };
+    }
   }
 </script>
 
@@ -64,28 +239,51 @@
       <div class="space-y-1">
         {#each profiles as profile (profile.id)}
           {@const isActive = profile.id === activeProfileId}
-          <button
-            onclick={() => onselect(profile.id)}
-            class="w-full text-left p-2.5 rounded transition-all text-xs font-mono border cursor-pointer {isActive
-              ? 'bg-neutral-900 border-neonOrange/50 text-white shadow-[0_0_12px_rgba(255,102,0,0.15)]'
-              : 'bg-black/40 border-cardBorder text-neutral-400 hover:text-neutral-200 hover:border-neutral-700'}"
-          >
-            <div class="flex items-center justify-between gap-1 mb-1">
-              <span class="font-semibold truncate {isActive ? 'text-neonOrange' : 'text-neutral-300'}">
-                {profile.name}
-              </span>
-              {#if isActive && connected}
-                <span class="w-1.5 h-1.5 rounded-full bg-optimalGreen glow-green"></span>
-              {/if}
-            </div>
+          <div class="relative group">
+            <button
+              onclick={() => onselect(profile.id)}
+              class="w-full text-left p-2.5 rounded transition-all text-xs font-mono border cursor-pointer {isActive
+                ? 'bg-neutral-900 border-neonOrange/50 text-white shadow-[0_0_12px_rgba(255,102,0,0.15)]'
+                : 'bg-black/40 border-cardBorder text-neutral-400 hover:text-neutral-200 hover:border-neutral-700'}"
+            >
+              <div class="flex items-center justify-between gap-1 mb-1">
+                <span class="font-semibold truncate {isActive ? 'text-neonOrange' : 'text-neutral-300'}">
+                  {profile.name}
+                </span>
+                <div class="flex items-center gap-1.5">
+                  {#if isActive && connected}
+                    <span class="w-1.5 h-1.5 rounded-full bg-optimalGreen glow-green"></span>
+                  {/if}
+                </div>
+              </div>
 
-            <div class="flex items-center justify-between text-[10px] text-neutral-500">
-              <span class="truncate max-w-[100px]">{profile.network_id}</span>
-              <span class="uppercase tracking-wider px-1 rounded bg-black border border-cardBorder text-[9px] text-neutral-400">
-                {profile.route_mode === 'MeshOnly' ? 'MESH' : profile.route_mode === 'ExitNode' ? 'EXIT' : 'SPLIT'}
-              </span>
-            </div>
-          </button>
+              <div class="flex items-center justify-between text-[10px] text-neutral-500">
+                <span class="truncate max-w-[85px]">{profile.network_id}</span>
+                <span class="uppercase tracking-wider px-1 rounded bg-black border border-cardBorder text-[9px] text-neutral-400">
+                  {profile.route_mode === 'MeshOnly' ? 'MESH' : profile.route_mode === 'ExitNode' ? 'EXIT' : 'SPLIT'}
+                </span>
+              </div>
+            </button>
+
+            <!-- Quick Share QR button -->
+            <button
+              type="button"
+              title="Share via QR Code"
+              aria-label="Share via QR Code"
+              onclick={(e) => {
+                e.stopPropagation();
+                sharingProfile = profile;
+              }}
+              class="absolute top-2 right-2 p-1 rounded bg-black/80 border border-cardBorder hover:border-neonOrange text-neutral-400 hover:text-neonOrange opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer z-10"
+            >
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="7" height="7"></rect>
+                <rect x="14" y="3" width="7" height="7"></rect>
+                <rect x="14" y="14" width="7" height="7"></rect>
+                <rect x="3" y="14" width="7" height="7"></rect>
+              </svg>
+            </button>
+          </div>
         {/each}
       </div>
     </div>
@@ -103,19 +301,19 @@
   </div>
 </aside>
 
-<!-- Join / Add Network Modal Dialog -->
+<!-- Join / Enroll Network Modal Dialog -->
 {#if showModal}
   <div class="fixed inset-0 bg-black/80 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="bg-card border border-cardBorder rounded-lg max-w-sm w-full p-5 space-y-4 shadow-[0_0_32px_rgba(0,0,0,0.8)]">
+    <div class="bg-card border border-cardBorder rounded-lg max-w-sm w-full p-5 space-y-4 shadow-[0_0_32px_rgba(0,0,0,0.8)] font-mono">
       <div class="flex items-center justify-between border-b border-cardBorder pb-2.5">
-        <h3 class="text-xs font-mono font-bold tracking-widest text-neutral-200 uppercase flex items-center gap-2">
+        <h3 class="text-xs font-bold tracking-widest text-neutral-200 uppercase flex items-center gap-2">
           <span class="w-1.5 h-1.5 bg-neonOrange rounded-full"></span>
           ENROLL MESH NETWORK
         </h3>
         <button
-          onclick={() => (showModal = false)}
+          onclick={closeModal}
           aria-label="Close"
-          class="text-neutral-500 hover:text-neutral-200 transition-colors p-1"
+          class="text-neutral-500 hover:text-neutral-200 transition-colors p-1 cursor-pointer"
         >
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -124,58 +322,215 @@
         </button>
       </div>
 
-      <form onsubmit={handleCreate} class="space-y-3 font-mono text-xs">
-        <div>
-          <label for="net-name" class="block text-[10px] uppercase text-neutral-500 mb-1">Network Name</label>
-          <input
-            id="net-name"
-            bind:value={newName}
-            placeholder="e.g. corp-tailnet"
-            required
-            class="w-full bg-black border border-cardBorder rounded px-2.5 py-1.5 text-neutral-200 focus:outline-none focus:border-neonOrange text-xs"
-          />
-        </div>
+      <!-- Tab Switcher -->
+      <div class="flex border-b border-cardBorder text-[10px] uppercase tracking-wider">
+        <button
+          type="button"
+          onclick={() => switchTab('manual')}
+          class="flex-1 py-1.5 text-center font-semibold transition-colors cursor-pointer {enrollTab === 'manual'
+            ? 'text-neonOrange border-b-2 border-neonOrange bg-neonOrange/5'
+            : 'text-neutral-500 hover:text-neutral-300'}"
+        >
+          Manual Setup
+        </button>
+        <button
+          type="button"
+          onclick={() => switchTab('import')}
+          class="flex-1 py-1.5 text-center font-semibold transition-colors cursor-pointer {enrollTab === 'import'
+            ? 'text-neonOrange border-b-2 border-neonOrange bg-neonOrange/5'
+            : 'text-neutral-500 hover:text-neutral-300'}"
+        >
+          Import / Scan QR
+        </button>
+      </div>
 
-        <div>
-          <label for="net-id" class="block text-[10px] uppercase text-neutral-500 mb-1">Network ID / Hash</label>
-          <input
-            id="net-id"
-            bind:value={newNetworkId}
-            placeholder="e.g. net-4f9a-pqc"
-            required
-            class="w-full bg-black border border-cardBorder rounded px-2.5 py-1.5 text-neutral-200 focus:outline-none focus:border-neonOrange text-xs"
-          />
-        </div>
+      {#if enrollTab === 'manual'}
+        <form onsubmit={handleCreate} class="space-y-3 text-xs">
+          <div>
+            <label for="net-name" class="block text-[10px] uppercase text-neutral-500 mb-1">Network Name</label>
+            <input
+              id="net-name"
+              bind:value={newName}
+              placeholder="e.g. corp-tailnet"
+              required
+              class="w-full bg-black border border-cardBorder rounded px-2.5 py-1.5 text-neutral-200 focus:outline-none focus:border-neonOrange text-xs"
+            />
+          </div>
 
-        <div>
-          <label for="route-mode" class="block text-[10px] uppercase text-neutral-500 mb-1">Routing Mode</label>
-          <select
-            id="route-mode"
-            bind:value={newRouteMode}
-            class="w-full bg-black border border-cardBorder rounded px-2.5 py-1.5 text-neutral-200 focus:outline-none focus:border-neonOrange text-xs"
-          >
-            <option value="MeshOnly">Mesh Only (P2P Overlay)</option>
-            <option value="SplitTunnel">Split Tunnel</option>
-            <option value="ExitNode">Exit Node Gateway</option>
-          </select>
-        </div>
+          <div>
+            <label for="net-id" class="block text-[10px] uppercase text-neutral-500 mb-1">Network ID / Hash</label>
+            <input
+              id="net-id"
+              bind:value={newNetworkId}
+              placeholder="e.g. net-4f9a-pqc"
+              required
+              class="w-full bg-black border border-cardBorder rounded px-2.5 py-1.5 text-neutral-200 focus:outline-none focus:border-neonOrange text-xs"
+            />
+          </div>
 
-        <div class="flex items-center justify-end gap-2 pt-2">
-          <button
-            type="button"
-            onclick={() => (showModal = false)}
-            class="px-3 py-1.5 rounded border border-cardBorder text-neutral-400 hover:text-neutral-200 text-xs uppercase"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            class="px-4 py-1.5 rounded bg-neonOrange text-black font-bold hover:bg-neonOrangeGlow text-xs uppercase glow-orange cursor-pointer"
-          >
-            Save Network
-          </button>
+          <div>
+            <label for="route-mode" class="block text-[10px] uppercase text-neutral-500 mb-1">Routing Mode</label>
+            <select
+              id="route-mode"
+              bind:value={newRouteMode}
+              class="w-full bg-black border border-cardBorder rounded px-2.5 py-1.5 text-neutral-200 focus:outline-none focus:border-neonOrange text-xs"
+            >
+              <option value="MeshOnly">Mesh Only (P2P Overlay)</option>
+              <option value="SplitTunnel">Split Tunnel</option>
+              <option value="ExitNode">Exit Node Gateway</option>
+            </select>
+          </div>
+
+          <div class="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onclick={closeModal}
+              class="px-3 py-1.5 rounded border border-cardBorder text-neutral-400 hover:text-neutral-200 text-xs uppercase cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              class="px-4 py-1.5 rounded bg-neonOrange text-black font-bold hover:bg-neonOrangeGlow text-xs uppercase glow-orange cursor-pointer"
+            >
+              Save Network
+            </button>
+          </div>
+        </form>
+      {:else}
+        <!-- Import / Scan QR Tab -->
+        <div class="space-y-3 text-xs">
+          <!-- Camera Viewfinder Section -->
+          {#if cameraActive}
+            <div class="relative bg-black border border-neonOrange/60 rounded overflow-hidden">
+              <video
+                bind:this={videoEl}
+                playsinline
+                autoplay
+                muted
+                class="w-full h-44 object-cover bg-black"
+              ></video>
+              <!-- Scanner overlay reticle -->
+              <div class="absolute inset-0 pointer-events-none flex items-center justify-center">
+                <div class="w-32 h-32 border border-neonOrange/70 rounded relative shadow-[0_0_15px_rgba(255,102,0,0.3)]">
+                  <div class="absolute -top-1 -left-1 w-3 h-3 border-t-2 border-l-2 border-neonOrange"></div>
+                  <div class="absolute -top-1 -right-1 w-3 h-3 border-t-2 border-r-2 border-neonOrange"></div>
+                  <div class="absolute -bottom-1 -left-1 w-3 h-3 border-b-2 border-l-2 border-neonOrange"></div>
+                  <div class="absolute -bottom-1 -right-1 w-3 h-3 border-b-2 border-r-2 border-neonOrange"></div>
+                </div>
+              </div>
+              <div class="absolute bottom-2 inset-x-2 flex items-center justify-between bg-black/85 backdrop-blur-xs px-2.5 py-1.5 rounded border border-cardBorder">
+                <span class="text-[10px] text-neonOrange tracking-widest uppercase flex items-center gap-1.5">
+                  <span class="w-1.5 h-1.5 rounded-full bg-neonOrange animate-ping"></span>
+                  SCANNING VIEWFINDER...
+                </span>
+                <button
+                  type="button"
+                  onclick={stopCamera}
+                  class="px-2 py-0.5 rounded border border-red-500/50 text-red-400 hover:bg-red-950/40 text-[10px] uppercase cursor-pointer"
+                >
+                  Stop Camera
+                </button>
+              </div>
+            </div>
+            <canvas bind:this={canvasEl} class="hidden"></canvas>
+          {:else}
+            <button
+              type="button"
+              onclick={startCamera}
+              class="w-full py-2 px-3 rounded border border-cardBorder text-neutral-300 hover:border-neonOrange hover:text-neonOrange bg-black/50 text-[11px] uppercase tracking-wider font-semibold transition-all cursor-pointer flex items-center justify-center gap-2"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+                <circle cx="12" cy="13" r="4"></circle>
+              </svg>
+              <span>Scan with Camera / Viewfinder</span>
+            </button>
+          {/if}
+
+          {#if cameraError}
+            <div class="p-2 bg-red-950/40 border border-red-500/40 rounded text-[10px] text-red-400">
+              {cameraError}
+            </div>
+          {/if}
+
+          <div>
+            <label for="ticket-input" class="block text-[10px] uppercase text-neutral-500 mb-1">
+              Paste Ticket Link or Base64 Payload
+            </label>
+            <textarea
+              id="ticket-input"
+              value={rawTicketInput}
+              oninput={(e) => handleTicketInput((e.target as HTMLTextAreaElement).value)}
+              placeholder="yip://join?ticket=... or Base64/JSON string"
+              class="w-full bg-black border border-cardBorder rounded p-2 text-neutral-200 focus:outline-none focus:border-neonOrange text-[11px] h-16 font-mono resize-none"
+            ></textarea>
+          </div>
+
+          <div>
+            <span class="block text-[10px] uppercase text-neutral-500 mb-1">
+              Or Upload Ticket File / QR Image
+            </span>
+            <label class="border border-dashed border-cardBorder hover:border-neonOrange rounded p-3 text-center cursor-pointer block bg-black/40 transition-colors">
+              <input
+                type="file"
+                accept=".yipnet,application/json,image/*"
+                onchange={handleFileUpload}
+                class="hidden"
+              />
+              <span class="text-[10px] text-neutral-400 flex items-center justify-center gap-1.5">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+                <span>Select .yipnet file or QR image</span>
+              </span>
+            </label>
+          </div>
+
+          {#if decodedTicket}
+            <div class="p-2.5 bg-optimalGreen/10 border border-optimalGreen/40 rounded space-y-1 text-[10px]">
+              <div class="text-optimalGreen font-bold uppercase tracking-wider flex items-center gap-1.5">
+                <span class="w-1.5 h-1.5 rounded-full bg-optimalGreen"></span>
+                <span>Valid Invitation Decoded</span>
+              </div>
+              <div class="text-neutral-300">Name: <span class="font-bold text-white">{decodedTicket.name}</span></div>
+              <div class="text-neutral-300 truncate">Network: <span class="text-neonOrange">{decodedTicket.network_id}</span></div>
+              <div class="text-neutral-300">Mode: <span class="uppercase font-semibold">{decodedTicket.route_mode}</span></div>
+            </div>
+          {/if}
+
+          {#if ticketError}
+            <div class="p-2 bg-red-950/40 border border-red-500/40 rounded text-[10px] text-red-400">
+              {ticketError}
+            </div>
+          {/if}
+
+          <div class="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onclick={closeModal}
+              class="px-3 py-1.5 rounded border border-cardBorder text-neutral-400 hover:text-neutral-200 text-xs uppercase cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!decodedTicket}
+              onclick={handleEnrollImported}
+              class="px-4 py-1.5 rounded bg-neonOrange disabled:bg-neutral-800 disabled:text-neutral-600 text-black font-bold text-xs uppercase glow-orange cursor-pointer disabled:cursor-not-allowed"
+            >
+              Enroll Network
+            </button>
+          </div>
         </div>
-      </form>
+      {/if}
     </div>
   </div>
+{/if}
+
+<!-- QR Share Modal Dialog -->
+{#if sharingProfile}
+  <QrShareModal profile={sharingProfile} onclose={() => (sharingProfile = null)} />
 {/if}

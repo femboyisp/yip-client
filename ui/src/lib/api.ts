@@ -20,6 +20,10 @@ export interface Profile {
   name: string;
   network_id: string;
   route_mode: 'MeshOnly' | 'ExitNode' | 'SplitTunnel';
+  endpoint?: string;
+  assigned_ip?: string;
+  daita_enabled?: boolean;
+  auto_connect?: boolean;
   created_at?: string;
   updated_at?: string;
 }
