@@ -1,6 +1,126 @@
 use serde::{Deserialize, Serialize};
 
-/// Normalized telemetry snapshot with rolling sparkline history.
+/// Detailed counters for Reed-Solomon / packet FEC recovery.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct FecCounters {
+    pub transmitted_symbols: u64,
+    pub recovered_packets: u64,
+    pub unrecoverable_burst_drops: u64,
+}
+
+/// An entry in the active overlay routing table.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct RouteEntry {
+    pub prefix: String,
+    pub next_hop: String,
+    pub peer_name: String,
+    pub direct: bool,
+    pub mtu: u16,
+    pub margin: u16,
+    pub metric: u32,
+}
+
+/// Bucketed latency distribution with percentile rankings and jitter over a rolling window.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct JitterHistogram {
+    pub buckets: Vec<(String, u32)>,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p99_ms: f64,
+    pub jitter_ms: f64,
+}
+
+impl JitterHistogram {
+    /// Compute percentile metrics and bucket distribution from raw RTT observations.
+    pub fn compute(samples: &[f64]) -> Self {
+        let valid_samples: Vec<f64> = samples
+            .iter()
+            .copied()
+            .filter(|s| !s.is_nan() && *s >= 0.0)
+            .collect();
+
+        if valid_samples.is_empty() {
+            return Self {
+                buckets: vec![
+                    ("< 5ms".to_string(), 0),
+                    ("5-10ms".to_string(), 0),
+                    ("10-25ms".to_string(), 0),
+                    ("25-50ms".to_string(), 0),
+                    ("50-100ms".to_string(), 0),
+                    ("> 100ms".to_string(), 0),
+                ],
+                p50_ms: 0.0,
+                p90_ms: 0.0,
+                p99_ms: 0.0,
+                jitter_ms: 0.0,
+            };
+        }
+
+        let mut sorted = valid_samples.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = sorted.len();
+        let p50_idx = ((n - 1) as f64 * 0.50).round() as usize;
+        let p90_idx = ((n - 1) as f64 * 0.90).round() as usize;
+        let p99_idx = ((n - 1) as f64 * 0.99).round() as usize;
+
+        let p50_ms = sorted[p50_idx];
+        let p90_ms = sorted[p90_idx];
+        let p99_ms = sorted[p99_idx];
+
+        // RFC 3550 style interarrival jitter
+        let jitter_ms = if valid_samples.len() > 1 {
+            let mut diff_sum = 0.0;
+            for w in valid_samples.windows(2) {
+                diff_sum += (w[1] - w[0]).abs();
+            }
+            diff_sum / (valid_samples.len() - 1) as f64
+        } else {
+            0.0
+        };
+
+        let mut b_under_5 = 0;
+        let mut b_5_to_10 = 0;
+        let mut b_10_to_25 = 0;
+        let mut b_25_to_50 = 0;
+        let mut b_50_to_100 = 0;
+        let mut b_over_100 = 0;
+
+        for &val in &valid_samples {
+            if val < 5.0 {
+                b_under_5 += 1;
+            } else if val < 10.0 {
+                b_5_to_10 += 1;
+            } else if val < 25.0 {
+                b_10_to_25 += 1;
+            } else if val < 50.0 {
+                b_25_to_50 += 1;
+            } else if val < 100.0 {
+                b_50_to_100 += 1;
+            } else {
+                b_over_100 += 1;
+            }
+        }
+
+        let buckets = vec![
+            ("< 5ms".to_string(), b_under_5),
+            ("5-10ms".to_string(), b_5_to_10),
+            ("10-25ms".to_string(), b_10_to_25),
+            ("25-50ms".to_string(), b_25_to_50),
+            ("50-100ms".to_string(), b_50_to_100),
+            ("> 100ms".to_string(), b_over_100),
+        ];
+
+        Self {
+            buckets,
+            p50_ms,
+            p90_ms,
+            p99_ms,
+            jitter_ms,
+        }
+    }
+}
+
+/// Normalized telemetry snapshot with rolling sparkline history, FEC counters, route table, and jitter histogram.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct TelemetrySnapshot {
     pub down_mbps: f64,
@@ -8,13 +128,23 @@ pub struct TelemetrySnapshot {
     pub fec_recovery_rate: f64,
     pub avg_rtt_ms: f64,
     pub sparkline_samples: Vec<u8>, // Scaled 0..100
+    #[serde(default)]
+    pub fec_counters: FecCounters,
+    #[serde(default)]
+    pub routes: Vec<RouteEntry>,
+    #[serde(default)]
+    pub histogram: JitterHistogram,
 }
 
-/// In-memory rolling telemetry engine maintaining throughput history for sparkline UI rendering.
+/// In-memory rolling telemetry engine maintaining throughput history, RTT jitter window, and routing diagnostics.
 #[derive(Debug, Clone)]
 pub struct TelemetryEngine {
     samples: Vec<u8>,
     max_samples: usize,
+    rtt_samples: Vec<f64>,
+    max_rtt_samples: usize,
+    fec_counters: FecCounters,
+    routes: Vec<RouteEntry>,
 }
 
 impl TelemetryEngine {
@@ -23,6 +153,10 @@ impl TelemetryEngine {
         Self {
             samples: Vec::with_capacity(max_samples),
             max_samples,
+            rtt_samples: Vec::with_capacity(60),
+            max_rtt_samples: 60,
+            fec_counters: FecCounters::default(),
+            routes: Vec::new(),
         }
     }
 
@@ -34,6 +168,11 @@ impl TelemetryEngine {
     /// Read-only slice of collected sparkline samples.
     pub fn samples(&self) -> &[u8] {
         &self.samples
+    }
+
+    /// Read-only slice of collected RTT latency samples.
+    pub fn rtt_samples(&self) -> &[f64] {
+        &self.rtt_samples
     }
 
     /// Record a throughput observation scaled against `max_expected_mbps` into 0..100 range.
@@ -54,12 +193,38 @@ impl TelemetryEngine {
         self.samples.push(normalized);
     }
 
+    /// Record an RTT latency observation in milliseconds into the rolling window.
+    pub fn record_rtt_sample(&mut self, rtt_ms: f64) {
+        if self.max_rtt_samples == 0 || rtt_ms.is_nan() || rtt_ms < 0.0 {
+            return;
+        }
+        if self.rtt_samples.len() >= self.max_rtt_samples {
+            self.rtt_samples.remove(0);
+        }
+        self.rtt_samples.push(rtt_ms);
+    }
+
+    /// Update FEC symbol transmission, recovery, and burst drop counters.
+    pub fn set_fec_counters(&mut self, counters: FecCounters) {
+        self.fec_counters = counters;
+    }
+
+    /// Update active overlay routes.
+    pub fn set_routes(&mut self, routes: Vec<RouteEntry>) {
+        self.routes = routes;
+    }
+
+    /// Compute the current JitterHistogram from rolling RTT samples.
+    pub fn compute_jitter_histogram(&self) -> JitterHistogram {
+        JitterHistogram::compute(&self.rtt_samples)
+    }
+
     /// Produce an immutable snapshot of current telemetry state with 100% FEC recovery rate default.
     pub fn snapshot(&self, down_mbps: f64, up_mbps: f64, avg_rtt_ms: f64) -> TelemetrySnapshot {
         self.snapshot_with_fec(down_mbps, up_mbps, 100.0, avg_rtt_ms)
     }
 
-    /// Produce an immutable snapshot of current telemetry state with custom FEC recovery rate.
+    /// Produce an immutable snapshot of current telemetry state with custom FEC recovery rate and diagnostics.
     pub fn snapshot_with_fec(
         &self,
         down_mbps: f64,
@@ -73,11 +238,15 @@ impl TelemetryEngine {
             fec_recovery_rate,
             avg_rtt_ms,
             sparkline_samples: self.samples.clone(),
+            fec_counters: self.fec_counters.clone(),
+            routes: self.routes.clone(),
+            histogram: self.compute_jitter_histogram(),
         }
     }
 
-    /// Clear all recorded sparkline samples.
+    /// Clear all recorded sparkline and RTT samples.
     pub fn clear(&mut self) {
         self.samples.clear();
+        self.rtt_samples.clear();
     }
 }

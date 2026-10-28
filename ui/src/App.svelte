@@ -15,6 +15,7 @@
   } from '$lib/api';
   import HeroCard from '$lib/components/HeroCard.svelte';
   import EqualizerSparkline from '$lib/components/EqualizerSparkline.svelte';
+  import DiagnosticPanel from '$lib/components/DiagnosticPanel.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
   import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
 
@@ -162,7 +163,13 @@
         connected={status.connected}
       />
 
-      <!-- 3. Active Mesh Peers Matrix -->
+      <!-- 3. Mesh Diagnostics & Telemetry Jitter Engine -->
+      <DiagnosticPanel
+        {telemetry}
+        connected={status.connected}
+      />
+
+      <!-- 4. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

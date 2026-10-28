@@ -69,7 +69,29 @@ impl AppState {
     pub fn get_telemetry_inner(&self) -> Result<TelemetrySnapshot, String> {
         let mut telem = self.telemetry.lock().map_err(|e| e.to_string())?;
         telem.record_sample(24.8, 100.0);
+        telem.record_rtt_sample(6.2);
         Ok(telem.snapshot(24.8, 6.2, 6.2))
+    }
+
+    pub async fn export_diagnostics_inner(&self) -> Result<String, String> {
+        let status = self.get_status_inner().await.unwrap_or(DaemonStatus {
+            connected: false,
+            overlay_ip: None,
+            network_id: None,
+        });
+        let peers = self.list_peers_inner().await.unwrap_or_default();
+        let telem = self.get_telemetry_inner()?;
+        let bundle = serde_json::json!({
+            "client_version": "0.1.0",
+            "app": "yip",
+            "timestamp": "2026-10-28T18:00:00Z",
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "status": status,
+            "telemetry": telem,
+            "peers": peers,
+        });
+        serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())
     }
 }
 
@@ -111,6 +133,11 @@ pub async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, Str
 #[tauri::command]
 pub async fn get_telemetry(state: State<'_, AppState>) -> Result<TelemetrySnapshot, String> {
     state.get_telemetry_inner()
+}
+
+#[tauri::command]
+pub async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
+    state.export_diagnostics_inner().await
 }
 
 #[cfg(test)]
@@ -173,9 +200,14 @@ mod tests {
         let list_after = state.list_profiles_inner().unwrap();
         assert!(list_after.is_empty());
 
-        // 6. Telemetry
+        // 6. Telemetry & Diagnostics
         let telem = state.get_telemetry_inner().unwrap();
         assert_eq!(telem.sparkline_samples.len(), 1);
         assert_eq!(telem.fec_recovery_rate, 100.0);
+        assert_eq!(telem.histogram.buckets.len(), 6);
+
+        let diag_bundle = state.export_diagnostics_inner().await.unwrap();
+        assert!(diag_bundle.contains("yip"));
+        assert!(diag_bundle.contains("telemetry"));
     }
 }

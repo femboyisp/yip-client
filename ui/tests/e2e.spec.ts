@@ -48,7 +48,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(disconnectedBtn).toBeVisible();
     await expect(page.getByText('::/128 (OFFLINE)')).toBeVisible();
     await expect(page.getByText('○ DISCONNECTED')).toBeVisible();
-    await expect(page.getByText('OFFLINE', { exact: true })).toBeVisible();
+    await expect(page.locator('header').getByText('OFFLINE')).toBeVisible();
     await expect(page.getByText('// MESH OFFLINE — NO PEERS')).toBeVisible();
 
     // Click to reconnect
@@ -134,10 +134,10 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('4 ONLINE')).toBeVisible();
 
     // Check peers
-    await expect(page.getByText('core-relay-us-east')).toBeVisible();
-    await expect(page.getByText('node-tokyo-edge')).toBeVisible();
+    await expect(page.getByText('core-relay-us-east').first()).toBeVisible();
+    await expect(page.getByText('node-tokyo-edge').first()).toBeVisible();
     await expect(page.getByText('arch-workstation')).toBeVisible();
-    await expect(page.getByText('hetzner-backup-gw')).toBeVisible();
+    await expect(page.getByText('hetzner-backup-gw').first()).toBeVisible();
 
     // Check transports
     const p2pBadges = page.getByText('P2P DIRECT');
@@ -264,5 +264,95 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Viewfinder stopped
     await expect(page.getByText('SCANNING VIEWFINDER...')).not.toBeVisible();
     await expect(startCamBtn).toBeVisible();
+  });
+
+  test('9. Diagnostics Panel: RTT jitter histogram, percentiles (p50, p90, p99, jitter), and bucket rendering', async ({ page }) => {
+    await page.goto('/');
+
+    // Check Diagnostics Engine Header
+    await expect(page.getByText('MESH DIAGNOSTICS & JITTER ENGINE')).toBeVisible();
+    await expect(page.getByText('ROLLING 60s')).toBeVisible();
+    await expect(page.getByText('RTT JITTER HISTOGRAM')).toBeVisible();
+    await expect(page.getByText('6-BUCKET DISTRIBUTION')).toBeVisible();
+
+    // Check Percentiles & Jitter
+    await expect(page.getByText('p50 MEDIAN')).toBeVisible();
+    await expect(page.getByText('p90 TAIL')).toBeVisible();
+    await expect(page.getByText('p99 PEAK')).toBeVisible();
+    await expect(page.getByText('JITTER', { exact: true })).toBeVisible();
+
+    await expect(page.getByText('5.8 ms')).toBeVisible();
+    await expect(page.getByText('11.4 ms')).toBeVisible();
+    await expect(page.getByText('18.2 ms')).toBeVisible();
+    await expect(page.getByText('±1.4 ms')).toBeVisible();
+
+    // Check Bucket Labels
+    await expect(page.getByText('< 5ms')).toBeVisible();
+    await expect(page.getByText('5-10ms')).toBeVisible();
+    await expect(page.getByText('10-25ms')).toBeVisible();
+    await expect(page.getByText('25-50ms')).toBeVisible();
+    await expect(page.getByText('50-100ms')).toBeVisible();
+    await expect(page.getByText('> 100ms')).toBeVisible();
+  });
+
+  test('10. Diagnostics Panel: FEC loss recovery counters and burst drop indicators', async ({ page }) => {
+    await page.goto('/');
+
+    // Check FEC Counters Section
+    await expect(page.getByText('FEC LOSS RECOVERY COUNTERS')).toBeVisible();
+    await expect(page.getByText('REED-SOLOMON RS(10, 4)')).toBeVisible();
+
+    // Check Individual Counters
+    await expect(page.getByText('TRANSMITTED SYMBOLS')).toBeVisible();
+    await expect(page.getByText('RECOVERED PACKETS')).toBeVisible();
+    await expect(page.getByText('BURST DROP EVENTS')).toBeVisible();
+
+    await expect(page.getByText('1,482,920')).toBeVisible();
+    await expect(page.getByText('3,412')).toBeVisible();
+
+    // Check Efficiency Status
+    await expect(page.getByText('RECOVERY EFFICIENCY:')).toBeVisible();
+    await expect(page.getByText('100.0%')).toBeVisible();
+  });
+
+  test('11. Active Overlay Routing Table: collapsible route view, next hops, DERP/P2P badges, and MTU margins', async ({ page }) => {
+    await page.goto('/');
+
+    // Check Route Table Section
+    const routeHeader = page.getByRole('button', { name: /ACTIVE OVERLAY ROUTING TABLE/i });
+    await expect(routeHeader).toBeVisible();
+    await expect(page.getByText('[3 ROUTES]')).toBeVisible();
+
+    // Check Route Prefixes & Next Hops
+    await expect(page.getByText('fd00:yip:4f9a::/64')).toBeVisible();
+    await expect(page.getByText('fd00:yip:4f9a::fe/128')).toBeVisible();
+    await expect(page.getByText('default (0.0.0.0/0)')).toBeVisible();
+
+    // Check Badges & MTU Margins
+    await expect(page.getByText('DERP RELAY').first()).toBeVisible();
+    await expect(page.getByText('1420 B')).toBeVisible();
+    await expect(page.getByText('(+140 B)')).toBeVisible();
+
+    // Collapse Table
+    await routeHeader.click();
+    await expect(page.getByText('Expand Table')).toBeVisible();
+    await expect(page.getByText('fd00:yip:4f9a::/64')).not.toBeVisible();
+
+    // Expand Table
+    await routeHeader.click();
+    await expect(page.getByText('Collapse Table')).toBeVisible();
+    await expect(page.getByText('fd00:yip:4f9a::/64')).toBeVisible();
+  });
+
+  test('12. Export Diagnostics: bundles telemetry, OS, peers, and copies to clipboard', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-write', 'clipboard-read']);
+    await page.goto('/');
+
+    const exportBtn = page.getByRole('button', { name: 'Export Diagnostics' });
+    await expect(exportBtn).toBeVisible();
+    await exportBtn.click();
+
+    // Check visual copied confirmation
+    await expect(page.getByText('COPIED TO CLIPBOARD!')).toBeVisible();
   });
 });

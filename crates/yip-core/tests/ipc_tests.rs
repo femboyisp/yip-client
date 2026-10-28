@@ -294,3 +294,84 @@ fn test_telemetry_snapshot_and_serde() {
     assert_eq!(snap, deserialized);
     assert_eq!(format!("{snap:?}"), format!("{deserialized:?}"));
 }
+
+#[test]
+fn test_jitter_histogram_and_diagnostics() {
+    use yip_core::telemetry::{FecCounters, JitterHistogram, RouteEntry};
+
+    // 1. Empty sample computation
+    let empty_hist = JitterHistogram::compute(&[]);
+    assert_eq!(empty_hist.p50_ms, 0.0);
+    assert_eq!(empty_hist.p90_ms, 0.0);
+    assert_eq!(empty_hist.p99_ms, 0.0);
+    assert_eq!(empty_hist.jitter_ms, 0.0);
+    assert_eq!(empty_hist.buckets.len(), 6);
+    assert_eq!(empty_hist.buckets[0].1, 0);
+
+    // 2. Multi-sample computation with varied RTTs
+    let samples = vec![3.2, 4.5, 6.1, 8.4, 12.5, 18.0, 32.0, 65.0, 120.0];
+    let hist = JitterHistogram::compute(&samples);
+
+    // Check percentiles
+    assert!(hist.p50_ms > 5.0 && hist.p50_ms < 15.0);
+    assert!(hist.p90_ms >= 65.0);
+    assert_eq!(hist.p99_ms, 120.0);
+    assert!(hist.jitter_ms > 0.0);
+
+    // Buckets:
+    // < 5ms: 3.2, 4.5 -> 2
+    // 5-10ms: 6.1, 8.4 -> 2
+    // 10-25ms: 12.5, 18.0 -> 2
+    // 25-50ms: 32.0 -> 1
+    // 50-100ms: 65.0 -> 1
+    // > 100ms: 120.0 -> 1
+    assert_eq!(hist.buckets[0].1, 2);
+    assert_eq!(hist.buckets[1].1, 2);
+    assert_eq!(hist.buckets[2].1, 2);
+    assert_eq!(hist.buckets[3].1, 1);
+    assert_eq!(hist.buckets[4].1, 1);
+    assert_eq!(hist.buckets[5].1, 1);
+
+    // 3. TelemetryEngine RTT recording and eviction
+    let mut engine = TelemetryEngine::new(10);
+    for i in 0..70 {
+        engine.record_rtt_sample(i as f64);
+    }
+    assert_eq!(engine.rtt_samples().len(), 60);
+    assert_eq!(engine.rtt_samples()[0], 10.0);
+    assert_eq!(engine.rtt_samples()[59], 69.0);
+
+    // Ignore NaN and negative
+    engine.record_rtt_sample(f64::NAN);
+    engine.record_rtt_sample(-10.0);
+    assert_eq!(engine.rtt_samples().len(), 60);
+
+    // 4. Set FEC counters and routes
+    let fec = FecCounters {
+        transmitted_symbols: 1000,
+        recovered_packets: 25,
+        unrecoverable_burst_drops: 0,
+    };
+    engine.set_fec_counters(fec.clone());
+
+    let routes = vec![RouteEntry {
+        prefix: "fd00:yip:4f9a::/64".to_string(),
+        next_hop: "fd00:yip:4f9a::1".to_string(),
+        peer_name: "core-relay".to_string(),
+        direct: true,
+        mtu: 1420,
+        margin: 140,
+        metric: 10,
+    }];
+    engine.set_routes(routes.clone());
+
+    let snap = engine.snapshot(50.0, 10.0, 20.0);
+    assert_eq!(snap.fec_counters, fec);
+    assert_eq!(snap.routes, routes);
+    assert_eq!(snap.histogram.buckets.len(), 6);
+
+    // Clear clears both
+    engine.clear();
+    assert!(engine.samples().is_empty());
+    assert!(engine.rtt_samples().is_empty());
+}

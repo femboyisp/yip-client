@@ -28,12 +28,39 @@ export interface Profile {
   updated_at?: string;
 }
 
+export interface FecCounters {
+  transmitted_symbols: number;
+  recovered_packets: number;
+  unrecoverable_burst_drops: number;
+}
+
+export interface RouteEntry {
+  prefix: string;
+  next_hop: string;
+  peer_name: string;
+  direct: boolean;
+  mtu: number;
+  margin: number;
+  metric: number;
+}
+
+export interface JitterHistogram {
+  buckets: [string, number][];
+  p50_ms: number;
+  p90_ms: number;
+  p99_ms: number;
+  jitter_ms: number;
+}
+
 export interface TelemetrySnapshot {
   down_mbps: number;
   up_mbps: number;
   fec_recovery_rate: number;
   avg_rtt_ms: number;
   sparkline_samples: number[];
+  fec_counters?: FecCounters;
+  routes?: RouteEntry[];
+  histogram?: JitterHistogram;
 }
 
 // In-browser mock fallback state for testing and browser preview
@@ -179,6 +206,36 @@ export async function listPeers(): Promise<PeerInfo[]> {
   return mockConnected ? [...mockPeers] : [];
 }
 
+const mockRoutes: RouteEntry[] = [
+  {
+    prefix: 'fd00:yip:4f9a::/64',
+    next_hop: 'fd00:yip:4f9a::1',
+    peer_name: 'core-relay-us-east',
+    direct: false,
+    mtu: 1420,
+    margin: 140,
+    metric: 10,
+  },
+  {
+    prefix: 'fd00:yip:4f9a::fe/128',
+    next_hop: 'fd00:yip:4f9a::fe',
+    peer_name: 'node-tokyo-edge',
+    direct: true,
+    mtu: 1380,
+    margin: 100,
+    metric: 25,
+  },
+  {
+    prefix: 'default (0.0.0.0/0)',
+    next_hop: 'fd00:yip:4f9a::89',
+    peer_name: 'hetzner-backup-gw',
+    direct: false,
+    mtu: 1280,
+    margin: 0,
+    metric: 50,
+  },
+];
+
 export async function getTelemetry(): Promise<TelemetrySnapshot> {
   if (isTauriEnvironment()) {
     return await invoke<TelemetrySnapshot>('get_telemetry');
@@ -191,6 +248,26 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
       fec_recovery_rate: 100.0,
       avg_rtt_ms: 0.0,
       sparkline_samples: Array(30).fill(0),
+      fec_counters: {
+        transmitted_symbols: 0,
+        recovered_packets: 0,
+        unrecoverable_burst_drops: 0,
+      },
+      routes: [],
+      histogram: {
+        buckets: [
+          ['< 5ms', 0],
+          ['5-10ms', 0],
+          ['10-25ms', 0],
+          ['25-50ms', 0],
+          ['50-100ms', 0],
+          ['> 100ms', 0],
+        ],
+        p50_ms: 0.0,
+        p90_ms: 0.0,
+        p99_ms: 0.0,
+        jitter_ms: 0.0,
+      },
     };
   }
 
@@ -211,5 +288,47 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
     fec_recovery_rate: 100.0,
     avg_rtt_ms: rtt,
     sparkline_samples: [...mockSparklines],
+    fec_counters: {
+      transmitted_symbols: 1482920,
+      recovered_packets: 3412,
+      unrecoverable_burst_drops: 0,
+    },
+    routes: [...mockRoutes],
+    histogram: {
+      buckets: [
+        ['< 5ms', 28],
+        ['5-10ms', 45],
+        ['10-25ms', 14],
+        ['25-50ms', 5],
+        ['50-100ms', 2],
+        ['> 100ms', 0],
+      ],
+      p50_ms: 5.8,
+      p90_ms: 11.4,
+      p99_ms: 18.2,
+      jitter_ms: 1.4,
+    },
   };
+}
+
+export async function exportDiagnostics(): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('export_diagnostics');
+  }
+
+  const status = await getStatus();
+  const peers = await listPeers();
+  const telemetry = await getTelemetry();
+
+  const bundle = {
+    client_version: '0.1.0',
+    app: 'yip',
+    timestamp: new Date().toISOString(),
+    os: typeof navigator !== 'undefined' ? navigator.platform : 'linux',
+    status,
+    telemetry,
+    peers,
+  };
+
+  return JSON.stringify(bundle, null, 2);
 }

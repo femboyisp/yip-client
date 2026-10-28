@@ -48,6 +48,7 @@ fn main() {
             commands::delete_profile,
             commands::list_peers,
             commands::get_telemetry,
+            commands::export_diagnostics,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
