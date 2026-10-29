@@ -30,6 +30,7 @@
   import FecDefenseCard from '$lib/components/FecDefenseCard.svelte';
   import PeerTopologyVisualizer from '$lib/components/PeerTopologyVisualizer.svelte';
   import NatTraversalCard from '$lib/components/NatTraversalCard.svelte';
+  import MagicDnsCard from '$lib/components/MagicDnsCard.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
   import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
 
@@ -111,6 +112,10 @@
   }
 
   function handleUpdateFec(updated: Profile) {
+    profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
+  }
+
+  function handleUpdateDns(updated: Profile) {
     profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
   }
 
@@ -265,7 +270,13 @@
         connected={status.connected}
       />
 
-      <!-- 10. Active Mesh Peers Matrix -->
+      <!-- 10. MagicDNS Overlay Splitter & Encrypted DoH/DoT Resolver -->
+      <MagicDnsCard
+        {activeProfile}
+        onupdate={handleUpdateDns}
+      />
+
+      <!-- 11. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

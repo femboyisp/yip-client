@@ -214,6 +214,42 @@ export interface FecSimulationResult {
   packet_slots: PacketSlotStatus[];
 }
 
+export type DnsProtocol = 'DoH' | 'DoT' | 'PlainUdp';
+
+export type DohProvider = 'Cloudflare' | 'Quad9' | 'Mullvad' | { Custom: string };
+
+export interface UpstreamDns {
+  server: string;
+  protocol: DnsProtocol;
+  port: number;
+}
+
+export interface DnsRecord {
+  name: string;
+  record_type: string;
+  value: string;
+  ttl_secs: number;
+}
+
+export interface MagicDnsConfig {
+  enabled: boolean;
+  magic_domain: string;
+  search_domains: string[];
+  upstreams: UpstreamDns[];
+  doh_provider: DohProvider;
+  route_all_dns: boolean;
+  records: DnsRecord[];
+}
+
+export interface DnsResolutionResult {
+  query: string;
+  resolved_ips: string[];
+  resolver_type: string;
+  latency_ms: number;
+  dnssec_authenticated: boolean;
+  authority: string;
+}
+
 export interface Profile {
   id: string;
   name: string;
@@ -222,6 +258,7 @@ export interface Profile {
   split_tunnel?: SplitTunnelConfig;
   daita_config?: DaitaConfig;
   fec_config?: FecConfig;
+  magic_dns?: MagicDnsConfig;
   endpoint?: string;
   assigned_ip?: string;
   daita_enabled?: boolean;
@@ -1233,4 +1270,100 @@ export async function runStunProbe(stunServer?: string): Promise<NatTraversalRep
   };
 
   return { ...mockNatReport };
+}
+
+let mockDnsConfig: MagicDnsConfig = {
+  enabled: true,
+  magic_domain: 'yip',
+  search_domains: ['yip', 'femboy.mesh'],
+  upstreams: [
+    { server: '1.1.1.1', protocol: 'DoH', port: 443 },
+    { server: '9.9.9.9', protocol: 'DoH', port: 443 },
+  ],
+  doh_provider: 'Cloudflare',
+  route_all_dns: true,
+  records: [
+    { name: 'gateway.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::1', ttl_secs: 300 },
+    { name: 'derp.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::ff', ttl_secs: 300 },
+  ],
+};
+
+export async function getDnsConfig(profileId?: string): Promise<MagicDnsConfig> {
+  if (isTauriEnvironment()) {
+    return await invoke<MagicDnsConfig>('get_dns_config', { profileId });
+  }
+  return { ...mockDnsConfig };
+}
+
+export async function updateDnsConfig(
+  profileId: string,
+  config: MagicDnsConfig
+): Promise<Profile> {
+  if (isTauriEnvironment()) {
+    return await invoke<Profile>('update_dns_config', { profileId, config });
+  }
+  mockDnsConfig = { ...config };
+  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
+  prof.magic_dns = { ...config };
+  return { ...prof };
+}
+
+export async function resolveDnsQuery(
+  query: string,
+  profileId?: string
+): Promise<DnsResolutionResult> {
+  if (isTauriEnvironment()) {
+    return await invoke<DnsResolutionResult>('resolve_dns_query', { query, profileId });
+  }
+
+  const clean = query.trim().replace(/\.$/, '').toLowerCase();
+
+  if (mockDnsConfig.enabled) {
+    for (const rec of mockDnsConfig.records) {
+      if (clean === rec.name.replace(/\.$/, '').toLowerCase()) {
+        return {
+          query,
+          resolved_ips: [rec.value],
+          resolver_type: 'MagicDNS Static Record',
+          latency_ms: 0.2,
+          dnssec_authenticated: true,
+          authority: `local-authority:${mockDnsConfig.magic_domain}`,
+        };
+      }
+    }
+
+    if (clean === 'core-relay-us-east.yip' || clean === 'core-relay-us-east') {
+      return {
+        query,
+        resolved_ips: ['fd00:yip:4f9a::2'],
+        resolver_type: 'MagicDNS Peer Direct',
+        latency_ms: 6.2,
+        dnssec_authenticated: true,
+        authority: 'mesh-node:core-relay-us-east',
+      };
+    }
+  }
+
+  const providerName =
+    typeof mockDnsConfig.doh_provider === 'string'
+      ? mockDnsConfig.doh_provider
+      : 'Custom';
+
+  const providerMap: Record<string, { label: string; ip: string; rtt: number }> = {
+    Cloudflare: { label: 'Cloudflare 1.1.1.1 (DoH)', ip: '104.21.48.91', rtt: 12.4 },
+    Quad9: { label: 'Quad9 9.9.9.9 (DoH / DNSSEC)', ip: '216.21.3.9', rtt: 15.1 },
+    Mullvad: { label: 'Mullvad AdBlock (DoH)', ip: '194.242.2.3', rtt: 18.2 },
+    Custom: { label: 'Custom DoH Resolver', ip: '198.51.100.1', rtt: 14.0 },
+  };
+
+  const choice = providerMap[providerName] ?? providerMap.Cloudflare;
+
+  return {
+    query,
+    resolved_ips: [choice.ip],
+    resolver_type: choice.label,
+    latency_ms: choice.rtt,
+    dnssec_authenticated: true,
+    authority: `encrypted-upstream:${providerName.toLowerCase()}-doh`,
+  };
 }

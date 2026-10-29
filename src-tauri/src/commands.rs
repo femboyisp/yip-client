@@ -5,6 +5,7 @@ use yip_core::certificate::{
     hex_encode, CertificateStatus, MeshCertificate, ThresholdCaCoordinator,
 };
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
+use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
 use yip_core::nat::NatTraversalReport;
 use yip_core::profile::{DaitaConfig, FecConfig, Profile, ProfileStore, SplitTunnelConfig};
@@ -506,6 +507,45 @@ impl AppState {
         report.sort_candidates_by_priority();
         Ok(report)
     }
+
+    pub fn get_dns_config_inner(&self, profile_id: Option<&str>) -> Result<MagicDnsConfig, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        if let Some(id) = profile_id {
+            let profile = store
+                .get(id)
+                .ok_or_else(|| format!("Profile {id} not found"))?;
+            Ok(profile.magic_dns.clone().unwrap_or_default())
+        } else if let Some(active) = store.get_active() {
+            Ok(active.magic_dns.clone().unwrap_or_default())
+        } else if let Some(first) = store.list().first() {
+            Ok(first.magic_dns.clone().unwrap_or_default())
+        } else {
+            Ok(MagicDnsConfig::default())
+        }
+    }
+
+    pub fn update_dns_config_inner(
+        &self,
+        profile_id: &str,
+        config: MagicDnsConfig,
+    ) -> Result<Profile, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let updated = store
+            .update_magic_dns_config(profile_id, config)
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub async fn resolve_dns_query_inner(
+        &self,
+        query: &str,
+        profile_id: Option<&str>,
+    ) -> Result<DnsResolutionResult, String> {
+        let config = self.get_dns_config_inner(profile_id)?;
+        let peers = self.list_peers_inner().await.unwrap_or_default();
+        Ok(config.resolve_query(query, &peers))
+    }
 }
 
 #[tauri::command]
@@ -707,6 +747,34 @@ pub async fn run_stun_probe(
     stun_server: Option<String>,
 ) -> Result<NatTraversalReport, String> {
     state.run_stun_probe_inner(stun_server.as_deref())
+}
+
+#[tauri::command]
+pub async fn get_dns_config(
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+) -> Result<MagicDnsConfig, String> {
+    state.get_dns_config_inner(profile_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn update_dns_config(
+    state: State<'_, AppState>,
+    profile_id: String,
+    config: MagicDnsConfig,
+) -> Result<Profile, String> {
+    state.update_dns_config_inner(&profile_id, config)
+}
+
+#[tauri::command]
+pub async fn resolve_dns_query(
+    state: State<'_, AppState>,
+    query: String,
+    profile_id: Option<String>,
+) -> Result<DnsResolutionResult, String> {
+    state
+        .resolve_dns_query_inner(&query, profile_id.as_deref())
+        .await
 }
 
 #[cfg(test)]
@@ -1001,5 +1069,44 @@ mod tests {
             .unwrap();
         assert_eq!(probed_report.nat_type, NatType::FullCone);
         assert!(probed_report.candidates[0].priority >= probed_report.candidates[1].priority);
+
+        // 15. MagicDNS & Encrypted DoH/DoT Resolver
+        use yip_core::dns::DohProvider;
+        let dns_cfg = state.get_dns_config_inner(Some(&prof2_id)).unwrap();
+        assert!(dns_cfg.enabled);
+        assert_eq!(dns_cfg.magic_domain, "yip");
+
+        // Resolve static record
+        let res_static = state
+            .resolve_dns_query_inner("gateway.yip", Some(&prof2_id))
+            .await
+            .unwrap();
+        assert_eq!(res_static.resolved_ips, vec!["fd00:yip:4f9a::1"]);
+        assert_eq!(res_static.resolver_type, "MagicDNS Static Record");
+
+        // Resolve mesh peer by endpoint
+        let res_peer = state
+            .resolve_dns_query_inner("core-relay-us-east", Some(&prof2_id))
+            .await
+            .unwrap();
+        assert_eq!(res_peer.resolver_type, "MagicDNS Peer Direct");
+
+        // Update to Quad9 DoH and resolve external query
+        let mut updated_dns = dns_cfg.clone();
+        updated_dns.doh_provider = DohProvider::Quad9;
+        let updated_dns_prof = state
+            .update_dns_config_inner(&prof2_id, updated_dns)
+            .unwrap();
+        assert_eq!(
+            updated_dns_prof.magic_dns.unwrap().doh_provider,
+            DohProvider::Quad9
+        );
+
+        let res_ext = state
+            .resolve_dns_query_inner("quad9.net", Some(&prof2_id))
+            .await
+            .unwrap();
+        assert_eq!(res_ext.resolver_type, "Quad9 9.9.9.9 (DoH / DNSSEC)");
+        assert_eq!(res_ext.resolved_ips, vec!["216.21.3.9"]);
     }
 }

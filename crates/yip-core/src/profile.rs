@@ -552,6 +552,8 @@ pub struct Profile {
     pub ca_root_pubkey: Option<String>,
     #[serde(default)]
     pub fec_config: Option<FecConfig>,
+    #[serde(default)]
+    pub magic_dns: Option<crate::dns::MagicDnsConfig>,
     #[serde(default = "default_created_at")]
     pub created_at: String,
 }
@@ -571,6 +573,7 @@ impl Profile {
             daita_enabled: true,
             daita_config: Some(DaitaConfig::for_mode(DaitaMode::Balanced)),
             fec_config: Some(FecConfig::for_mode(FecMode::Adaptive)),
+            magic_dns: Some(crate::dns::MagicDnsConfig::default()),
             auto_connect: false,
             certificate: None,
             ca_server: None,
@@ -768,6 +771,21 @@ impl ProfileStore {
         config.validate()?;
         if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
             profile.fec_config = Some(config);
+            Ok(profile.clone())
+        } else {
+            Err(YipError::Profile(format!("Profile {profile_id} not found")))
+        }
+    }
+
+    /// Update or configure MagicDNS overlay splitting & DoH/DoT upstream settings for a specific profile.
+    pub fn update_magic_dns_config(
+        &mut self,
+        profile_id: &str,
+        config: crate::dns::MagicDnsConfig,
+    ) -> Result<Profile, YipError> {
+        config.validate()?;
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.magic_dns = Some(config);
             Ok(profile.clone())
         } else {
             Err(YipError::Profile(format!("Profile {profile_id} not found")))

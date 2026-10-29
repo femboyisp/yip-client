@@ -91,6 +91,9 @@ fn main() {
             commands::simulate_fec_loss,
             commands::get_nat_status,
             commands::run_stun_probe,
+            commands::get_dns_config,
+            commands::update_dns_config,
+            commands::resolve_dns_query,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

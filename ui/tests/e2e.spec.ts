@@ -766,4 +766,50 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(bodyContent).not.toBeNull();
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
+
+  test('27. MagicDNS Overlay Splitter & DoH Resolver: verifies MagicDNS toggle, leak shield killswitch, DoH provider switching, interactive domain lookup, and zero emojis', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Verify Card Header & Badges
+    await expect(page.getByText('MAGICDNS OVERLAY SPLITTER & ENCRYPTED RESOLVER')).toBeVisible();
+    await expect(page.getByText('YIP MESH NAME RESOLUTION (.YIP), DOH/DOT UPSTREAM FALLBACK, AND LEAK KILLSWITCH')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'MAGICDNS ACTIVE' })).toBeVisible();
+    await expect(page.getByText('LEAK SHIELD ACTIVE')).toBeVisible();
+
+    // 2. Toggle Leak Shield Killswitch
+    const leakBtn = page.getByRole('button', { name: /LEAK SHIELD ACTIVE/i });
+    await expect(leakBtn).toBeVisible();
+    await leakBtn.click();
+    await expect(page.getByRole('button', { name: /ROUTE ALL DNS/i })).toBeVisible();
+    await page.getByRole('button', { name: /ROUTE ALL DNS/i }).click();
+    await expect(page.getByRole('button', { name: /LEAK SHIELD ACTIVE/i })).toBeVisible();
+
+    // 3. Switch DoH Provider to QUAD9
+    const quad9Btn = page.getByRole('button', { name: /QUAD9 9\.9\.9\.9/i });
+    await expect(quad9Btn).toBeVisible();
+    await quad9Btn.click();
+
+    // 4. Test Interactive Query for gateway.yip (MagicDNS Static Record)
+    const resolveBtn = page.getByRole('button', { name: /RESOLVE DOMAIN/i });
+    await expect(resolveBtn).toBeVisible();
+    await resolveBtn.click();
+
+    await expect(page.getByText('MAGICDNS STATIC RECORD')).toBeVisible();
+    await expect(page.locator('div').filter({ hasText: /^fd00:yip:4f9a::1$/ })).toBeVisible();
+    await expect(page.getByText('DNSSEC AUTHENTICATED & CRYPTOGRAPHICALLY PINNED')).toBeVisible();
+
+    // 5. Test Interactive Query for quad9.net (Upstream DoH Fallback)
+    const quad9Chip = page.getByRole('button', { name: 'quad9.net' });
+    await expect(quad9Chip).toBeVisible();
+    await quad9Chip.click();
+
+    await expect(page.getByText('QUAD9 9.9.9.9 (DOH / DNSSEC)')).toBeVisible();
+    await expect(page.getByText('216.21.3.9')).toBeVisible();
+
+    // 6. Strict Zero-Emoji Rule check
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
 });

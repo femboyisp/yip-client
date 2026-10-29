@@ -2,6 +2,7 @@
 
 pub mod certificate;
 pub mod crypto;
+pub mod dns;
 pub mod errors;
 pub mod ipc;
 pub mod mock;
