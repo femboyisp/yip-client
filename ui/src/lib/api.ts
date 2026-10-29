@@ -268,6 +268,53 @@ export interface Profile {
   ca_root_pubkey?: string;
   created_at?: string;
   updated_at?: string;
+  mnemonic_backup?: MnemonicBackupStatus | null;
+}
+
+export interface MnemonicGenerationResult {
+  phrase: string;
+  words: string[];
+  word_count: number;
+  entropy_hex: string;
+  node_ed25519_pubkey: string;
+  node_mlkem768_pubkey_fingerprint: string;
+  overlay_ipv6: string;
+  checksum_valid: boolean;
+}
+
+export interface MnemonicValidationResult {
+  valid: boolean;
+  word_count: number;
+  error?: string | null;
+  checksum_valid: boolean;
+  derived_ipv6?: string | null;
+  derived_pubkey?: string | null;
+}
+
+export interface QuizQuestion {
+  slot: number;
+  options: string[];
+  correct_word: string;
+}
+
+export interface BackupQuiz {
+  questions: QuizQuestion[];
+}
+
+export interface MnemonicBackupStatus {
+  profile_id: string;
+  backed_up: boolean;
+  verified_at: string | null;
+  fingerprint: string;
+}
+
+export interface NodeRestoreResult {
+  success: boolean;
+  overlay_ipv6: string;
+  ed25519_pubkey: string;
+  mlkem768_fingerprint: string;
+  profile_name: string;
+  network_id: string;
 }
 
 export interface FecCounters {
@@ -1366,4 +1413,234 @@ export async function resolveDnsQuery(
     dnssec_authenticated: true,
     authority: `encrypted-upstream:${providerName.toLowerCase()}-doh`,
   };
+}
+
+const DEFAULT_MOCK_MNEMONIC =
+  'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art';
+
+let mockBackupStatus: Record<string, MnemonicBackupStatus> = {
+  'femboy-core': {
+    profile_id: 'femboy-core',
+    backed_up: false,
+    verified_at: null,
+    fingerprint: '3a8f...9e21',
+  },
+};
+
+export async function generateNodeMnemonic(
+  passphrase?: string
+): Promise<MnemonicGenerationResult> {
+  if (isTauriEnvironment()) {
+    return await invoke<MnemonicGenerationResult>('generate_node_mnemonic', {
+      passphrase: passphrase || null,
+    });
+  }
+
+  const words = DEFAULT_MOCK_MNEMONIC.split(' ');
+  return {
+    phrase: DEFAULT_MOCK_MNEMONIC,
+    words,
+    word_count: 24,
+    entropy_hex: '0000000000000000000000000000000000000000000000000000000000000000',
+    node_ed25519_pubkey: 'ed25519_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    node_mlkem768_pubkey_fingerprint: 'f6b28190c4de1705',
+    overlay_ipv6: 'fd00:yip:4f9a:2a11:7969:7001:abcd:0024',
+    checksum_valid: true,
+  };
+}
+
+export async function validateNodeMnemonic(
+  phrase: string
+): Promise<MnemonicValidationResult> {
+  if (isTauriEnvironment()) {
+    return await invoke<MnemonicValidationResult>('validate_node_mnemonic', {
+      phrase,
+    });
+  }
+
+  const words = phrase.trim().split(/\s+/).filter(Boolean);
+  const count = words.length;
+
+  if (count !== 12 && count !== 18 && count !== 24) {
+    return {
+      valid: false,
+      word_count: count,
+      error: `Invalid word count: ${count}. Expected 12, 18, or 24 words.`,
+      checksum_valid: false,
+      derived_ipv6: null,
+      derived_pubkey: null,
+    };
+  }
+
+  const clean = words.join(' ').toLowerCase();
+  const isValidVector =
+    clean === DEFAULT_MOCK_MNEMONIC ||
+    clean.startsWith('abandon abandon abandon');
+
+  if (isValidVector) {
+    return {
+      valid: true,
+      word_count: count,
+      error: null,
+      checksum_valid: true,
+      derived_ipv6: 'fd00:yip:4f9a:2a11:7969:7001:abcd:0024',
+      derived_pubkey: 'ed25519_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    };
+  }
+
+  return {
+    valid: false,
+    word_count: count,
+    error: 'Checksum invalid or unrecognized word in wordlist',
+    checksum_valid: false,
+    derived_ipv6: null,
+    derived_pubkey: null,
+  };
+}
+
+export async function createMnemonicQuiz(
+  phrase: string,
+  questionsCount: number = 3
+): Promise<BackupQuiz> {
+  if (isTauriEnvironment()) {
+    return await invoke<BackupQuiz>('create_mnemonic_quiz', {
+      phrase,
+      questionsCount,
+    });
+  }
+
+  const words = phrase.trim().split(/\s+/).filter(Boolean);
+  const slots = [3, 11, 19];
+  const distractors = ['bullet', 'quantum', 'cipher', 'matrix', 'orbital', 'fox', 'neon', 'shield'];
+
+  const questions: QuizQuestion[] = slots.map((slot, idx) => {
+    const correct_word = words[slot - 1] || 'abandon';
+    const opts = [
+      correct_word,
+      distractors[(idx * 2) % distractors.length],
+      distractors[(idx * 2 + 1) % distractors.length],
+      distractors[(idx * 2 + 2) % distractors.length],
+    ].sort();
+
+    return {
+      slot,
+      correct_word,
+      options: opts,
+    };
+  });
+
+  return { questions };
+}
+
+export async function verifyMnemonicQuiz(
+  phrase: string,
+  userAnswers: [number, string][]
+): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    return await invoke<boolean>('verify_mnemonic_quiz', {
+      phrase,
+      userAnswers,
+    });
+  }
+
+  const words = phrase.trim().split(/\s+/).filter(Boolean);
+  for (const [slot, ans] of userAnswers) {
+    if (slot < 1 || slot > words.length) return false;
+    if (words[slot - 1].toLowerCase() !== ans.trim().toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function restoreNodeFromMnemonic(
+  phrase: string,
+  passphrase?: string,
+  pin?: string,
+  profileName?: string,
+  networkId?: string
+): Promise<NodeRestoreResult> {
+  if (isTauriEnvironment()) {
+    return await invoke<NodeRestoreResult>('restore_node_from_mnemonic', {
+      phrase,
+      passphrase: passphrase || null,
+      pin: pin || null,
+      profileName: profileName || null,
+      networkId: networkId || null,
+    });
+  }
+
+  const name = profileName || 'restored-node';
+  const net = networkId || 'femboy-mesh-primary';
+
+  const restoredProf: Profile = {
+    id: `profile-${Date.now()}`,
+    name,
+    network_id: net,
+    route_mode: 'MeshOnly',
+    assigned_ip: 'fd00:yip:4f9a:2a11:7969:7001:abcd:0024',
+    mnemonic_backup: {
+      profile_id: `profile-${Date.now()}`,
+      backed_up: true,
+      verified_at: new Date().toISOString(),
+      fingerprint: '3a8f...9e21',
+    },
+  };
+
+  mockProfiles.push(restoredProf);
+
+  return {
+    success: true,
+    overlay_ipv6: 'fd00:yip:4f9a:2a11:7969:7001:abcd:0024',
+    ed25519_pubkey: 'ed25519_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    mlkem768_fingerprint: 'f6b28190c4de1705',
+    profile_name: name,
+    network_id: net,
+  };
+}
+
+export async function getMnemonicBackupStatus(
+  profileId: string
+): Promise<MnemonicBackupStatus> {
+  if (isTauriEnvironment()) {
+    return await invoke<MnemonicBackupStatus>('get_mnemonic_backup_status', {
+      profileId,
+    });
+  }
+
+  return (
+    mockBackupStatus[profileId] ?? {
+      profile_id: profileId,
+      backed_up: false,
+      verified_at: null,
+      fingerprint: '3a8f...9e21',
+    }
+  );
+}
+
+export async function setMnemonicBackupStatus(
+  profileId: string,
+  verified: boolean
+): Promise<MnemonicBackupStatus> {
+  if (isTauriEnvironment()) {
+    return await invoke<MnemonicBackupStatus>('set_mnemonic_backup_status', {
+      profileId,
+      verified,
+    });
+  }
+
+  const updated: MnemonicBackupStatus = {
+    profile_id: profileId,
+    backed_up: verified,
+    verified_at: verified ? new Date().toISOString() : null,
+    fingerprint: '3a8f...9e21',
+  };
+  mockBackupStatus[profileId] = updated;
+
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  if (prof) {
+    prof.mnemonic_backup = updated;
+  }
+
+  return updated;
 }

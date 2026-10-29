@@ -17,6 +17,7 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 rand_core = "0.10"
 blake3 = "1.5"
 keyring = "3.6"
+bip39 = { version = "3.0.0", features = ["serde"] }
 
 [dev-dependencies]
 tempfile = "3.17"

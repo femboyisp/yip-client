@@ -33,6 +33,7 @@
   import MagicDnsCard from '$lib/components/MagicDnsCard.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
   import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
+  import MnemonicWizardCard from '$lib/components/MnemonicWizardCard.svelte';
 
   let status = $state<DaemonStatus>({
     connected: true,
@@ -117,6 +118,14 @@
 
   function handleUpdateDns(updated: Profile) {
     profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
+  }
+
+  async function handleProfileRestored() {
+    profiles = await listProfiles();
+    if (profiles.length > 0) {
+      activeProfileId = profiles[profiles.length - 1].id;
+    }
+    await refreshData();
   }
 
   async function toggleConnection() {
@@ -276,7 +285,13 @@
         onupdate={handleUpdateDns}
       />
 
-      <!-- 11. Active Mesh Peers Matrix -->
+      <!-- 11. BIP-39 Seed Phrase Backup & Hardware Key Recovery Wizard -->
+      <MnemonicWizardCard
+        {activeProfile}
+        onrestored={handleProfileRestored}
+      />
+
+      <!-- 12. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

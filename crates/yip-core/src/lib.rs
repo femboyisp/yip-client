@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod dns;
 pub mod errors;
 pub mod ipc;
+pub mod mnemonic;
 pub mod mock;
 pub mod nat;
 pub mod profile;

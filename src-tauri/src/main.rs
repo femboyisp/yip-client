@@ -94,6 +94,13 @@ fn main() {
             commands::get_dns_config,
             commands::update_dns_config,
             commands::resolve_dns_query,
+            commands::generate_node_mnemonic,
+            commands::validate_node_mnemonic,
+            commands::create_mnemonic_quiz,
+            commands::verify_mnemonic_quiz,
+            commands::restore_node_from_mnemonic,
+            commands::get_mnemonic_backup_status,
+            commands::set_mnemonic_backup_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

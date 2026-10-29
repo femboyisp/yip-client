@@ -187,6 +187,7 @@ fn test_profile_and_route_mode_serde() {
         ca_root_pubkey: None,
         fec_config: None,
         magic_dns: None,
+        mnemonic_backup: None,
         created_at: "2026-10-27T20:00:00Z".into(),
     };
 

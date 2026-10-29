@@ -7,6 +7,11 @@ use yip_core::certificate::{
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
+use yip_core::mnemonic::{
+    create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
+    BackupQuiz, MnemonicBackupStatus, MnemonicGenerationResult, MnemonicValidationResult,
+    NodeRestoreResult,
+};
 use yip_core::nat::NatTraversalReport;
 use yip_core::profile::{DaitaConfig, FecConfig, Profile, ProfileStore, SplitTunnelConfig};
 use yip_core::storage::SecretStore;
@@ -546,6 +551,138 @@ impl AppState {
         let peers = self.list_peers_inner().await.unwrap_or_default();
         Ok(config.resolve_query(query, &peers))
     }
+
+    pub fn generate_node_mnemonic_inner(
+        &self,
+        passphrase: Option<&str>,
+    ) -> Result<MnemonicGenerationResult, String> {
+        generate_node_mnemonic_full(passphrase).map_err(|e| e.to_string())
+    }
+
+    pub fn validate_node_mnemonic_inner(&self, phrase: &str) -> MnemonicValidationResult {
+        validate_mnemonic_phrase(phrase)
+    }
+
+    pub fn create_mnemonic_quiz_inner(
+        &self,
+        phrase: &str,
+        questions_count: Option<usize>,
+    ) -> Result<BackupQuiz, String> {
+        create_backup_quiz(phrase, questions_count.unwrap_or(3)).map_err(|e| e.to_string())
+    }
+
+    pub fn verify_mnemonic_quiz_inner(
+        &self,
+        phrase: &str,
+        user_answers: &[(usize, String)],
+    ) -> bool {
+        let answers_ref: Vec<(usize, &str)> =
+            user_answers.iter().map(|(s, a)| (*s, a.as_str())).collect();
+        verify_quiz_answers(phrase, &answers_ref)
+    }
+
+    pub fn restore_node_from_mnemonic_inner(
+        &self,
+        phrase: &str,
+        passphrase: Option<&str>,
+        pin: Option<&str>,
+        profile_name: Option<&str>,
+        network_id: Option<&str>,
+    ) -> Result<NodeRestoreResult, String> {
+        let validation = validate_mnemonic_phrase(phrase);
+        if !validation.valid {
+            return Err(validation
+                .error
+                .unwrap_or_else(|| "Invalid mnemonic phrase".into()));
+        }
+
+        let (ipv6, ed25519_pub, mlkem_seed) =
+            yip_core::mnemonic::restore_node_identity(phrase, passphrase)
+                .map_err(|e| e.to_string())?;
+
+        let name = profile_name.unwrap_or("Restored Node").to_string();
+        let net_id = network_id.unwrap_or("yip-mesh-global").to_string();
+
+        let mut profile = Profile::new(
+            name.clone(),
+            net_id.clone(),
+            yip_core::profile::RouteMode::MeshOnly,
+        );
+        profile.assigned_ip = Some(ipv6.to_string());
+        profile.mnemonic_backup = Some(MnemonicBackupStatus {
+            profile_id: profile.id.clone(),
+            backed_up: true,
+            verified_at: Some("2026-10-28T22:00:00Z".to_string()),
+            fingerprint: hex_encode(&ed25519_pub[0..8]),
+        });
+
+        if let Some(pin_code) = pin {
+            if !pin_code.trim().is_empty() {
+                let _ = self
+                    .keyring
+                    .set_secret(&format!("yip:node:pin:{}", profile.id), pin_code.trim());
+            }
+        }
+
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        store.add(profile).map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+
+        Ok(NodeRestoreResult {
+            success: true,
+            overlay_ipv6: ipv6.to_string(),
+            ed25519_pubkey: hex_encode(&ed25519_pub),
+            mlkem768_fingerprint: hex_encode(&mlkem_seed[0..8]),
+            profile_name: name,
+            network_id: net_id,
+        })
+    }
+
+    pub fn get_mnemonic_backup_status_inner(
+        &self,
+        profile_id: &str,
+    ) -> Result<MnemonicBackupStatus, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile {profile_id} not found"))?;
+
+        if let Some(ref status) = profile.mnemonic_backup {
+            Ok(status.clone())
+        } else {
+            Ok(MnemonicBackupStatus {
+                profile_id: profile_id.to_string(),
+                backed_up: false,
+                verified_at: None,
+                fingerprint: "unverified".into(),
+            })
+        }
+    }
+
+    pub fn set_mnemonic_backup_status_inner(
+        &self,
+        profile_id: &str,
+        verified: bool,
+    ) -> Result<MnemonicBackupStatus, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let status = MnemonicBackupStatus {
+            profile_id: profile_id.to_string(),
+            backed_up: verified,
+            verified_at: if verified {
+                Some("2026-10-28T22:00:00Z".to_string())
+            } else {
+                None
+            },
+            fingerprint: "verified-bip39".to_string(),
+        };
+
+        store
+            .update_mnemonic_backup_status(profile_id, status.clone())
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+
+        Ok(status)
+    }
 }
 
 #[tauri::command]
@@ -775,6 +912,75 @@ pub async fn resolve_dns_query(
     state
         .resolve_dns_query_inner(&query, profile_id.as_deref())
         .await
+}
+
+#[tauri::command]
+pub async fn generate_node_mnemonic(
+    state: State<'_, AppState>,
+    passphrase: Option<String>,
+) -> Result<MnemonicGenerationResult, String> {
+    state.generate_node_mnemonic_inner(passphrase.as_deref())
+}
+
+#[tauri::command]
+pub fn validate_node_mnemonic(
+    state: State<'_, AppState>,
+    phrase: String,
+) -> Result<MnemonicValidationResult, String> {
+    Ok(state.validate_node_mnemonic_inner(&phrase))
+}
+
+#[tauri::command]
+pub fn create_mnemonic_quiz(
+    state: State<'_, AppState>,
+    phrase: String,
+    questions_count: Option<usize>,
+) -> Result<BackupQuiz, String> {
+    state.create_mnemonic_quiz_inner(&phrase, questions_count)
+}
+
+#[tauri::command]
+pub fn verify_mnemonic_quiz(
+    state: State<'_, AppState>,
+    phrase: String,
+    user_answers: Vec<(usize, String)>,
+) -> Result<bool, String> {
+    Ok(state.verify_mnemonic_quiz_inner(&phrase, &user_answers))
+}
+
+#[tauri::command]
+pub async fn restore_node_from_mnemonic(
+    state: State<'_, AppState>,
+    phrase: String,
+    passphrase: Option<String>,
+    pin: Option<String>,
+    profile_name: Option<String>,
+    network_id: Option<String>,
+) -> Result<NodeRestoreResult, String> {
+    state.restore_node_from_mnemonic_inner(
+        &phrase,
+        passphrase.as_deref(),
+        pin.as_deref(),
+        profile_name.as_deref(),
+        network_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn get_mnemonic_backup_status(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<MnemonicBackupStatus, String> {
+    state.get_mnemonic_backup_status_inner(&profile_id)
+}
+
+#[tauri::command]
+pub fn set_mnemonic_backup_status(
+    state: State<'_, AppState>,
+    profile_id: String,
+    verified: bool,
+) -> Result<MnemonicBackupStatus, String> {
+    state.set_mnemonic_backup_status_inner(&profile_id, verified)
 }
 
 #[cfg(test)]
@@ -1108,5 +1314,63 @@ mod tests {
             .unwrap();
         assert_eq!(res_ext.resolver_type, "Quad9 9.9.9.9 (DoH / DNSSEC)");
         assert_eq!(res_ext.resolved_ips, vec!["216.21.3.9"]);
+
+        // 16. BIP-39 Mnemonic Generation, Quiz Verification & Node Recovery
+        let gen_res = state.generate_node_mnemonic_inner(None).unwrap();
+        assert_eq!(gen_res.word_count, 24);
+        assert!(gen_res.checksum_valid);
+
+        let val_res = state.validate_node_mnemonic_inner(&gen_res.phrase);
+        assert!(val_res.valid);
+        assert!(val_res.checksum_valid);
+
+        // Quiz generation & verification
+        let quiz = state
+            .create_mnemonic_quiz_inner(&gen_res.phrase, Some(3))
+            .unwrap();
+        assert_eq!(quiz.questions.len(), 3);
+        let user_answers: Vec<(usize, String)> = quiz
+            .questions
+            .iter()
+            .map(|q| (q.slot, q.correct_word.clone()))
+            .collect();
+        assert!(state.verify_mnemonic_quiz_inner(&gen_res.phrase, &user_answers));
+
+        // Restore node from mnemonic with PIN
+        let restore_res = state
+            .restore_node_from_mnemonic_inner(
+                &gen_res.phrase,
+                None,
+                Some("123456"),
+                Some("Recovered Node"),
+                Some("yip-mesh-global"),
+            )
+            .unwrap();
+        assert!(restore_res.success);
+        assert_eq!(restore_res.overlay_ipv6, gen_res.overlay_ipv6);
+        assert_eq!(restore_res.ed25519_pubkey, gen_res.node_ed25519_pubkey);
+
+        // Verify PIN was saved in keyring
+        let profiles_list = state.list_profiles_inner().unwrap();
+        let restored_prof = profiles_list
+            .iter()
+            .find(|p| p.name == "Recovered Node")
+            .unwrap();
+        let saved_pin = state
+            .keyring
+            .get_secret(&format!("yip:node:pin:{}", restored_prof.id))
+            .unwrap();
+        assert_eq!(saved_pin, "123456");
+
+        // Verify mnemonic backup status
+        let status = state
+            .get_mnemonic_backup_status_inner(&restored_prof.id)
+            .unwrap();
+        assert!(status.backed_up);
+
+        let updated_status = state
+            .set_mnemonic_backup_status_inner(&restored_prof.id, true)
+            .unwrap();
+        assert!(updated_status.backed_up);
     }
 }

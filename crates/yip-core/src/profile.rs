@@ -554,6 +554,8 @@ pub struct Profile {
     pub fec_config: Option<FecConfig>,
     #[serde(default)]
     pub magic_dns: Option<crate::dns::MagicDnsConfig>,
+    #[serde(default)]
+    pub mnemonic_backup: Option<crate::mnemonic::MnemonicBackupStatus>,
     #[serde(default = "default_created_at")]
     pub created_at: String,
 }
@@ -578,6 +580,7 @@ impl Profile {
             certificate: None,
             ca_server: None,
             ca_root_pubkey: None,
+            mnemonic_backup: None,
             created_at: "2026-10-27T20:00:00Z".to_string(),
         }
     }
@@ -786,6 +789,20 @@ impl ProfileStore {
         config.validate()?;
         if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
             profile.magic_dns = Some(config);
+            Ok(profile.clone())
+        } else {
+            Err(YipError::Profile(format!("Profile {profile_id} not found")))
+        }
+    }
+
+    /// Update or record BIP-39 mnemonic backup verification status for a specific profile.
+    pub fn update_mnemonic_backup_status(
+        &mut self,
+        profile_id: &str,
+        status: crate::mnemonic::MnemonicBackupStatus,
+    ) -> Result<Profile, YipError> {
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.mnemonic_backup = Some(status);
             Ok(profile.clone())
         } else {
             Err(YipError::Profile(format!("Profile {profile_id} not found")))

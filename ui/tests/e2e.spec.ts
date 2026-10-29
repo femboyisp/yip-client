@@ -812,4 +812,94 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(bodyContent).not.toBeNull();
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
+
+  test('28. BIP-39 Mnemonic Seed Phrase Backup & Hardware Key Recovery Wizard: verifies 24-word reveal, screen blur toggle, interactive paper quiz, real-time checksum validation, identity recovery, and zero emojis', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Verify Card Header & Badges
+    await expect(page.getByText('BIP-39 HARDWARE KEY & MNEMONIC VAULT')).toBeVisible();
+    await expect(page.getByText('ED25519 IDENTITY + ML-KEM-768 SEED PHRASE PAPER BACKUP & ZERO-LOSS DISASTER RECOVERY')).toBeVisible();
+    await expect(page.getByText('256-BIT ENTROPY')).toBeVisible();
+    await expect(page.getByText('BACKUP STATUS:')).toBeVisible();
+
+    // 2. Verify 24-Word Seed Grid and Slot Numbers
+    await expect(page.getByText('01', { exact: true })).toBeVisible();
+    await expect(page.getByText('24', { exact: true })).toBeVisible();
+    await expect(page.getByText('DERIVED OVERLAY IPV6')).toBeVisible();
+    await expect(page.getByText('ED25519 IDENTITY PUBKEY')).toBeVisible();
+    await expect(page.getByText('VALID (256-BIT SHA-256 CSUM)')).toBeVisible();
+
+    // 3. Test Blur Words Toggle
+    const blurBtn = page.getByRole('button', { name: /BLUR WORDS/i });
+    await expect(blurBtn).toBeVisible();
+    await blurBtn.click();
+    await expect(page.getByRole('button', { name: /REVEAL WORDS/i })).toBeVisible();
+    await page.getByRole('button', { name: /REVEAL WORDS/i }).click();
+
+    // 4. Test Copy 24 Words
+    const copyBtn = page.getByRole('button', { name: /COPY 24 WORDS/i });
+    await expect(copyBtn).toBeVisible();
+    await copyBtn.click();
+    await expect(page.getByRole('button', { name: /COPIED TO CLIPBOARD/i })).toBeVisible();
+
+    // 5. Start Verification Quiz
+    const startQuizBtn = page.getByRole('button', { name: /START VERIFICATION QUIZ/i });
+    await expect(startQuizBtn).toBeVisible();
+    await startQuizBtn.click();
+
+    await expect(page.getByText('VERIFY YOUR PAPER BACKUP: SELECT THE CORRECT WORD FOR EACH SPECIFIED SLOT.')).toBeVisible();
+    await expect(page.getByText(/QUESTION 1 OF \d+/i)).toBeVisible();
+
+    // Select options for quiz questions
+    const questionOptions = page.locator('button').filter({ hasText: /^abandon$/ });
+    const count = await questionOptions.count();
+    expect(count).toBeGreaterThanOrEqual(1);
+    for (let i = 0; i < count; i++) {
+      await questionOptions.nth(i).click();
+    }
+
+    // Submit Quiz
+    const confirmBackupBtn = page.getByRole('button', { name: /CONFIRM & LOCK BACKUP/i });
+    await expect(confirmBackupBtn).toBeVisible();
+    await confirmBackupBtn.click();
+
+    // 6. Verify Backup Confirmed Status
+    await expect(page.getByText('BACKUP VERIFIED & CRYPTOGRAPHICALLY SECURED')).toBeVisible();
+    await expect(page.getByText('SEED FINGERPRINT')).toBeVisible();
+
+    // 7. Test Recovery Importer Tab
+    const recoverTabBtn = page.getByRole('button', { name: 'RECOVERY IMPORTER' });
+    await expect(recoverTabBtn).toBeVisible();
+    await recoverTabBtn.click();
+
+    await expect(page.getByText('INPUT YOUR 12, 18, OR 24-WORD BIP-39 SEED PHRASE TO RESTORE YOUR NODE IDENTITY')).toBeVisible();
+
+    // Test Incomplete Phrase Validation
+    const textarea = page.locator('#recovery-phrase');
+    await expect(textarea).toBeVisible();
+    await textarea.fill('abandon abandon abandon');
+    await expect(page.getByText('WORDS: 3')).toBeVisible();
+    await expect(page.getByText(/Invalid word count: 3/i)).toBeVisible();
+
+    // Test Valid 24-Word Phrase
+    const valid24Words = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art';
+    await textarea.fill(valid24Words);
+    await expect(page.getByText('WORDS: 24')).toBeVisible();
+    await expect(page.getByText('CHECKSUM VALID (BIP-39)')).toBeVisible();
+
+    // Execute Restore
+    const restoreBtn = page.getByRole('button', { name: /RESTORE IDENTITY FROM SEED/i });
+    await expect(restoreBtn).toBeVisible();
+    await restoreBtn.click();
+
+    // Verify Restoration Success Banner
+    await expect(page.getByText('IDENTITY RESTORED SUCCESSFULLY')).toBeVisible();
+    await expect(page.getByText('restored-node').first()).toBeVisible();
+
+    // 8. Strict Zero-Emoji Rule check
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
 });
