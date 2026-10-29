@@ -404,3 +404,140 @@ impl TelemetryEngine {
         &self.daita_stats
     }
 }
+
+/// Node in the peer topology graph.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TopologyNode {
+    pub id: String,
+    pub label: String,
+    pub ip: String,
+    pub is_self: bool,
+    pub is_relay: bool,
+    pub rtt_ms: f64,
+    pub kem_algo: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+/// Link/edge between nodes in the topology graph.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TopologyLink {
+    pub source: String,
+    pub target: String,
+    pub direct: bool,
+    pub rtt_ms: f64,
+    pub metric: u32,
+    pub latency_category: LatencyCategory,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LatencyCategory {
+    #[default]
+    Optimal, // < 15ms
+    Normal,   // 15 - 50ms
+    Elevated, // > 50ms
+}
+
+impl LatencyCategory {
+    pub fn from_rtt(rtt_ms: f64) -> Self {
+        if rtt_ms < 15.0 {
+            Self::Optimal
+        } else if rtt_ms <= 50.0 {
+            Self::Normal
+        } else {
+            Self::Elevated
+        }
+    }
+}
+
+/// Complete network mesh topology projection.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct MeshTopologyGraph {
+    pub nodes: Vec<TopologyNode>,
+    pub links: Vec<TopologyLink>,
+    pub total_peers: usize,
+    pub direct_peers: usize,
+    pub relay_peers: usize,
+    pub avg_rtt_ms: f64,
+}
+
+/// Project peer connections and active routes into an interactive topology graph.
+pub fn build_mesh_topology(
+    self_ip: Option<&str>,
+    self_name: Option<&str>,
+    peers: &[crate::ipc::PeerInfo],
+    routes: &[RouteEntry],
+) -> MeshTopologyGraph {
+    let self_id = "node-self".to_string();
+    let self_node = TopologyNode {
+        id: self_id.clone(),
+        label: self_name.unwrap_or("Local Node").to_string(),
+        ip: self_ip.unwrap_or("::/128").to_string(),
+        is_self: true,
+        is_relay: false,
+        rtt_ms: 0.0,
+        kem_algo: "ML-KEM-768".to_string(),
+        rx_bytes: 0,
+        tx_bytes: 0,
+    };
+
+    let mut nodes = vec![self_node];
+    let mut links = Vec::new();
+    let mut direct_peers = 0;
+    let mut relay_peers = 0;
+    let mut total_rtt = 0.0;
+    let total_peers = peers.len();
+
+    for peer in peers {
+        let peer_id = format!("node-{}", peer.ip.replace([':', '.'], "-"));
+        let is_relay = !peer.direct;
+        if peer.direct {
+            direct_peers += 1;
+        } else {
+            relay_peers += 1;
+        }
+        total_rtt += peer.rtt_ms;
+
+        nodes.push(TopologyNode {
+            id: peer_id.clone(),
+            label: peer.name.clone(),
+            ip: peer.ip.clone(),
+            is_self: false,
+            is_relay,
+            rtt_ms: peer.rtt_ms,
+            kem_algo: peer.kem_algo.clone(),
+            rx_bytes: peer.rx_bytes,
+            tx_bytes: peer.tx_bytes,
+        });
+
+        let metric = routes
+            .iter()
+            .find(|r| r.peer_name == peer.name || r.next_hop == peer.ip)
+            .map(|r| r.metric)
+            .unwrap_or(if peer.direct { 10 } else { 30 });
+
+        links.push(TopologyLink {
+            source: self_id.clone(),
+            target: peer_id,
+            direct: peer.direct,
+            rtt_ms: peer.rtt_ms,
+            metric,
+            latency_category: LatencyCategory::from_rtt(peer.rtt_ms),
+        });
+    }
+
+    let avg_rtt_ms = if total_peers > 0 {
+        total_rtt / total_peers as f64
+    } else {
+        0.0
+    };
+
+    MeshTopologyGraph {
+        nodes,
+        links,
+        total_peers,
+        direct_peers,
+        relay_peers,
+        avg_rtt_ms,
+    }
+}

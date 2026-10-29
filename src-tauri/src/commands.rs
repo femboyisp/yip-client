@@ -8,7 +8,9 @@ use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgo
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
 use yip_core::profile::{DaitaConfig, Profile, ProfileStore, SplitTunnelConfig};
 use yip_core::storage::SecretStore;
-use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
+use yip_core::telemetry::{
+    build_mesh_topology, MeshTopologyGraph, TelemetryEngine, TelemetrySnapshot,
+};
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DaitaShapingResult {
@@ -409,6 +411,36 @@ impl AppState {
             overhead_pct,
         })
     }
+
+    pub async fn get_mesh_topology_inner(&self) -> Result<MeshTopologyGraph, String> {
+        let status = self.get_status_inner().await.ok();
+        let (self_ip, self_name) = {
+            let store = self.profiles.lock().map_err(|e| e.to_string())?;
+            if let Some(active) = store.get_active() {
+                let ip = status
+                    .as_ref()
+                    .and_then(|s| s.overlay_ip.clone())
+                    .or_else(|| active.assigned_ip.clone());
+                (ip, Some(active.name.clone()))
+            } else {
+                let ip = status.as_ref().and_then(|s| s.overlay_ip.clone());
+                (ip, None)
+            }
+        };
+
+        let peers = self.list_peers_inner().await.unwrap_or_default();
+        let routes = {
+            let telem = self.telemetry.lock().map_err(|e| e.to_string())?;
+            telem.snapshot(0.0, 0.0, 0.0).routes
+        };
+
+        Ok(build_mesh_topology(
+            self_ip.as_deref(),
+            self_name.as_deref(),
+            &peers,
+            &routes,
+        ))
+    }
 }
 
 #[tauri::command]
@@ -565,6 +597,11 @@ pub async fn simulate_daita_shaping(
     raw_packet_len: usize,
 ) -> Result<DaitaShapingResult, String> {
     state.simulate_daita_shaping_inner(&profile_id, raw_packet_len)
+}
+
+#[tauri::command]
+pub async fn get_mesh_topology(state: State<'_, AppState>) -> Result<MeshTopologyGraph, String> {
+    state.get_mesh_topology_inner().await
 }
 
 #[cfg(test)]
@@ -804,5 +841,21 @@ mod tests {
         let sim_max_100 = state.simulate_daita_shaping_inner(&prof2_id, 100).unwrap();
         assert_eq!(sim_max_100.padded_len, 512);
         assert_eq!(sim_max_100.padding_bytes, 412);
+
+        // 12. Mesh Topology Graph projection
+        let topology = state.get_mesh_topology_inner().await.unwrap();
+        // Disconnected state: self node has fallback IP
+        assert_eq!(topology.nodes.len(), 3);
+        assert_eq!(topology.nodes[0].id, "node-self");
+        assert_eq!(topology.nodes[0].label, "CertTest");
+        assert_eq!(topology.nodes[0].ip, "::/128");
+        assert_eq!(topology.links.len(), 2);
+        assert_eq!(topology.total_peers, 2);
+
+        // Reconnect and verify self node overlay IP is populated from status
+        state.connect_profile_inner(&prof2_id).await.unwrap();
+        let topology_conn = state.get_mesh_topology_inner().await.unwrap();
+        assert_eq!(topology_conn.nodes[0].ip, "fd00:yip:4f9a::2a");
+        assert!(topology_conn.avg_rtt_ms > 0.0);
     }
 }

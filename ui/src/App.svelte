@@ -27,6 +27,7 @@
   import DiagnosticPanel from '$lib/components/DiagnosticPanel.svelte';
   import SplitTunnelCard from '$lib/components/SplitTunnelCard.svelte';
   import DaitaDefenseCard from '$lib/components/DaitaDefenseCard.svelte';
+  import PeerTopologyVisualizer from '$lib/components/PeerTopologyVisualizer.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
   import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
 
@@ -241,7 +242,12 @@
         onupdate={handleUpdateDaita}
       />
 
-      <!-- 7. Active Mesh Peers Matrix -->
+      <!-- 7. Interactive Peer Topology Visualizer & RTT Heatmap Graph -->
+      <PeerTopologyVisualizer
+        connected={status.connected}
+      />
+
+      <!-- 8. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

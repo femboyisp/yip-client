@@ -93,6 +93,38 @@ export interface DaitaShapingResult {
   overhead_pct: number;
 }
 
+export type LatencyCategory = 'Optimal' | 'Normal' | 'Elevated';
+
+export interface TopologyNode {
+  id: string;
+  label: string;
+  ip: string;
+  is_self: boolean;
+  is_relay: boolean;
+  rtt_ms: number;
+  kem_algo: string;
+  rx_bytes: number;
+  tx_bytes: number;
+}
+
+export interface TopologyLink {
+  source: string;
+  target: string;
+  direct: boolean;
+  rtt_ms: number;
+  metric: number;
+  latency_category: LatencyCategory;
+}
+
+export interface MeshTopologyGraph {
+  nodes: TopologyNode[];
+  links: TopologyLink[];
+  total_peers: number;
+  direct_peers: number;
+  relay_peers: number;
+  avg_rtt_ms: number;
+}
+
 export interface SplitTunnelConfig {
   enabled: boolean;
   mode: SplitMode;
@@ -854,5 +886,87 @@ export async function simulateDaitaShaping(
     padding_bytes: padding,
     bucket: padded,
     overhead_pct: +overhead.toFixed(1),
+  };
+}
+
+export async function getMeshTopology(): Promise<MeshTopologyGraph> {
+  if (isTauriEnvironment()) {
+    return await invoke<MeshTopologyGraph>('get_mesh_topology');
+  }
+
+  const selfNode: TopologyNode = {
+    id: 'node-self',
+    label: mockProfiles.find((p) => p.id === mockActiveProfileId)?.name ?? 'femboy-mesh',
+    ip: mockConnected ? 'fd00:yip:4f9a::2a' : '::/128',
+    is_self: true,
+    is_relay: false,
+    rtt_ms: 0,
+    kem_algo: 'ML-KEM-768',
+    rx_bytes: 48920000,
+    tx_bytes: 12040000,
+  };
+
+  if (!mockConnected) {
+    return {
+      nodes: [selfNode],
+      links: [],
+      total_peers: 0,
+      direct_peers: 0,
+      relay_peers: 0,
+      avg_rtt_ms: 0,
+    };
+  }
+
+  const nodes: TopologyNode[] = [selfNode];
+  const links: TopologyLink[] = [];
+  let directPeers = 0;
+  let relayPeers = 0;
+  let totalRtt = 0;
+
+  for (const peer of mockPeers) {
+    const peerId = `node-${peer.ip.replace(/[:.]/g, '-')}`;
+    if (peer.direct) {
+      directPeers++;
+    } else {
+      relayPeers++;
+    }
+    totalRtt += peer.rtt_ms;
+
+    nodes.push({
+      id: peerId,
+      label: peer.name,
+      ip: peer.ip,
+      is_self: false,
+      is_relay: !peer.direct,
+      rtt_ms: peer.rtt_ms,
+      kem_algo: peer.kem_algo ?? 'ML-KEM-768',
+      rx_bytes: peer.rx_bytes,
+      tx_bytes: peer.tx_bytes,
+    });
+
+    const route = mockRoutes.find((r) => r.peer_name === peer.name || r.next_hop === peer.ip);
+    const metric = route ? route.metric : peer.direct ? 10 : 30;
+    const cat: LatencyCategory =
+      peer.rtt_ms < 15 ? 'Optimal' : peer.rtt_ms <= 50 ? 'Normal' : 'Elevated';
+
+    links.push({
+      source: 'node-self',
+      target: peerId,
+      direct: peer.direct,
+      rtt_ms: peer.rtt_ms,
+      metric,
+      latency_category: cat,
+    });
+  }
+
+  const avgRtt = mockPeers.length > 0 ? +(totalRtt / mockPeers.length).toFixed(1) : 0;
+
+  return {
+    nodes,
+    links,
+    total_peers: mockPeers.length,
+    direct_peers: directPeers,
+    relay_peers: relayPeers,
+    avg_rtt_ms: avgRtt,
   };
 }

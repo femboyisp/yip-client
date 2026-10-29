@@ -9,7 +9,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(brandTitle).toBeVisible();
 
     // Verify overlay IPv6 address
-    await expect(page.getByText('fd00:yip:4f9a::2a')).toBeVisible();
+    await expect(page.getByText('fd00:yip:4f9a::2a').first()).toBeVisible();
 
     // Verify system nodes & protocols
     await expect(page.getByText('// CONTROL NODE')).toBeVisible();
@@ -37,7 +37,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Initially connected
     const toggleBtn = page.getByRole('button', { name: 'CONNECTED' });
     await expect(toggleBtn).toBeVisible();
-    await expect(page.getByText('fd00:yip:4f9a::2a')).toBeVisible();
+    await expect(page.getByText('fd00:yip:4f9a::2a').first()).toBeVisible();
     await expect(page.getByText('● MESH ONLINE')).toBeVisible();
 
     // Click to disconnect
@@ -49,14 +49,14 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('::/128 (OFFLINE)')).toBeVisible();
     await expect(page.getByText('○ DISCONNECTED')).toBeVisible();
     await expect(page.locator('header').getByText('OFFLINE')).toBeVisible();
-    await expect(page.getByText('// MESH OFFLINE — NO PEERS')).toBeVisible();
+    await expect(page.getByText('// MESH OFFLINE — NO PEERS', { exact: true })).toBeVisible();
 
     // Click to reconnect
     await disconnectedBtn.click();
 
     // Verify reconnected state
     await expect(page.getByRole('button', { name: 'CONNECTED' })).toBeVisible();
-    await expect(page.getByText('fd00:yip:4f9a::2a')).toBeVisible();
+    await expect(page.getByText('fd00:yip:4f9a::2a').first()).toBeVisible();
     await expect(page.getByText('● MESH ONLINE')).toBeVisible();
     await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
   });
@@ -125,7 +125,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('THROUGHPUT & TELEMETRY')).toBeVisible();
     await expect(page.getByText('DOWN:')).toBeVisible();
     await expect(page.getByText('UP:')).toBeVisible();
-    await expect(page.getByText('RTT:')).toBeVisible();
+    await expect(page.getByText('RTT:', { exact: true })).toBeVisible();
     await expect(page.getByText('FEC:')).toBeVisible();
     await expect(page.getByText('DAITA DEFENSE: ACTIVE')).toBeVisible();
 
@@ -424,7 +424,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('ML-KEM-768 (FIPS 203)').first()).toBeVisible();
 
     // 2. Verify Peer Matrix has PQC KEM column and peer KEM badges
-    await expect(page.getByText('PQC KEM')).toBeVisible();
+    await expect(page.getByRole('columnheader', { name: 'PQC KEM' })).toBeVisible();
     await expect(page.locator('table').getByText('ML-KEM-768').first()).toBeVisible();
 
     // 3. Verify Diagnostics Panel Post-Quantum Hybrid Key Exchange card
@@ -597,6 +597,66 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('INPUT: 1340 B → WIRE: 1420 B (+80 B)')).toBeVisible();
 
     // 8. Strict Zero-Emoji Rule check
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
+
+  test('24. Peer Topology Visualizer: renders 2D SVG mesh topology graph, RTT heatmap indicators, link filter controls (All, Direct, Relays), interactive node inspector, and zero-emoji compliance', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Verify Topology Visualizer Card header and subtitle
+    await expect(page.getByText('PEER TOPOLOGY VISUALIZER')).toBeVisible();
+    await expect(page.getByText('REAL-TIME RTT HEATMAP & TOPOLOGY DISCOVERY ENGINE')).toBeVisible();
+
+    // 2. Verify Live Mesh Metrics Banner
+    await expect(page.getByText('TOTAL:', { exact: true })).toBeVisible();
+    await expect(page.getByText('DIRECT:', { exact: true })).toBeVisible();
+    await expect(page.getByText('RELAYS:', { exact: true })).toBeVisible();
+    await expect(page.getByText('AVG RTT:', { exact: true })).toBeVisible();
+
+    // 3. Verify RTT Heatmap Legend
+    await expect(page.getByText('<15ms OPTIMAL')).toBeVisible();
+    await expect(page.getByText('15-50ms NORMAL')).toBeVisible();
+    await expect(page.getByText('>50ms ELEVATED')).toBeVisible();
+
+    // 4. Verify Interactive SVG Canvas
+    const svgCanvas = page.locator('svg[aria-label="Peer Topology Interactive Graph"]');
+    await expect(svgCanvas).toBeVisible();
+
+    // 5. Test Link Filtering: DIRECT P2P ONLY
+    const directBtn = page.getByRole('button', { name: 'DIRECT P2P ONLY' });
+    await directBtn.click();
+    await expect(directBtn).toHaveClass(/border-optimalGreen/);
+
+    // 6. Test Link Filtering: DERP RELAYS ONLY
+    const relaysBtn = page.getByRole('button', { name: 'DERP RELAYS ONLY' });
+    await relaysBtn.click();
+    await expect(relaysBtn).toHaveClass(/border-amber-400/);
+
+    // 7. Test Link Filtering: ALL LINKS
+    const allLinksBtn = page.getByRole('button', { name: 'ALL LINKS' });
+    await allLinksBtn.click();
+    await expect(allLinksBtn).toHaveClass(/border-neonOrange/);
+
+    // 8. Test Interactive Node Inspector
+    await expect(page.getByText(/NODE INSPECTOR:/)).toBeVisible();
+    await expect(page.locator('div', { hasText: /^OVERLAY IP$/ }).first()).toBeVisible();
+    await expect(page.getByText('RTT LATENCY', { exact: true })).toBeVisible();
+    await expect(page.getByText('RTT CATEGORY', { exact: true })).toBeVisible();
+    await expect(page.getByText('PQC KEM ALGO', { exact: true })).toBeVisible();
+    await expect(page.getByText('HOP METRIC', { exact: true })).toBeVisible();
+
+    // Click a peer node to inspect remote peer details
+    const peerNode = page.locator('g[aria-label="core-relay-us-east node"]');
+    if (await peerNode.isVisible()) {
+      await peerNode.click();
+      await expect(page.getByText('NODE INSPECTOR: core-relay-us-east')).toBeVisible();
+      await expect(page.getByText('DERP RELAY').first()).toBeVisible();
+    }
+
+    // 9. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();

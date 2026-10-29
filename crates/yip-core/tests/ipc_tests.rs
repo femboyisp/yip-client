@@ -455,4 +455,79 @@ fn test_jitter_histogram_and_diagnostics() {
 
     let snap3 = daita_engine.snapshot(50.0, 10.0, 8.0);
     assert_eq!(snap3.daita_stats, custom_daita);
+
+    // 7. Mesh Topology Graph projection & RTT category calculations
+    use yip_core::telemetry::{build_mesh_topology, LatencyCategory};
+    assert_eq!(LatencyCategory::from_rtt(4.2), LatencyCategory::Optimal);
+    assert_eq!(LatencyCategory::from_rtt(14.9), LatencyCategory::Optimal);
+    assert_eq!(LatencyCategory::from_rtt(15.0), LatencyCategory::Normal);
+    assert_eq!(LatencyCategory::from_rtt(50.0), LatencyCategory::Normal);
+    assert_eq!(LatencyCategory::from_rtt(50.1), LatencyCategory::Elevated);
+    assert_eq!(LatencyCategory::from_rtt(120.0), LatencyCategory::Elevated);
+
+    let sample_peers = vec![
+        PeerInfo {
+            name: "peer-direct-fast".to_string(),
+            ip: "fd00:yip:4f9a::2".to_string(),
+            rtt_ms: 6.5,
+            rx_bytes: 1024,
+            tx_bytes: 2048,
+            direct: true,
+            kem_algo: "ML-KEM-768".to_string(),
+            pqc_hybrid: true,
+        },
+        PeerInfo {
+            name: "peer-relay-slow".to_string(),
+            ip: "fd00:yip:4f9a::99".to_string(),
+            rtt_ms: 82.4,
+            rx_bytes: 4096,
+            tx_bytes: 8192,
+            direct: false,
+            kem_algo: "ML-KEM-512".to_string(),
+            pqc_hybrid: true,
+        },
+    ];
+
+    let topology = build_mesh_topology(
+        Some("fd00:yip:4f9a::1"),
+        Some("femboy-mesh-core"),
+        &sample_peers,
+        &routes,
+    );
+
+    // 1 self node + 2 peer nodes = 3 nodes
+    assert_eq!(topology.nodes.len(), 3);
+    assert_eq!(topology.nodes[0].id, "node-self");
+    assert!(topology.nodes[0].is_self);
+    assert_eq!(topology.nodes[1].label, "peer-direct-fast");
+    assert!(!topology.nodes[1].is_relay);
+    assert_eq!(topology.nodes[2].label, "peer-relay-slow");
+    assert!(topology.nodes[2].is_relay);
+
+    // 2 links from self to peers
+    assert_eq!(topology.links.len(), 2);
+    assert_eq!(topology.links[0].source, "node-self");
+    assert_eq!(topology.links[0].target, "node-fd00-yip-4f9a--2");
+    assert_eq!(topology.links[0].latency_category, LatencyCategory::Optimal);
+    assert!(topology.links[0].direct);
+
+    assert_eq!(topology.links[1].source, "node-self");
+    assert_eq!(topology.links[1].target, "node-fd00-yip-4f9a--99");
+    assert_eq!(
+        topology.links[1].latency_category,
+        LatencyCategory::Elevated
+    );
+    assert!(!topology.links[1].direct);
+
+    assert_eq!(topology.total_peers, 2);
+    assert_eq!(topology.direct_peers, 1);
+    assert_eq!(topology.relay_peers, 1);
+    assert!((topology.avg_rtt_ms - 44.45).abs() < 0.01);
+
+    // Empty peers edge case
+    let empty_topology = build_mesh_topology(None, None, &[], &[]);
+    assert_eq!(empty_topology.nodes.len(), 1);
+    assert_eq!(empty_topology.links.len(), 0);
+    assert_eq!(empty_topology.total_peers, 0);
+    assert_eq!(empty_topology.avg_rtt_ms, 0.0);
 }
