@@ -86,6 +86,9 @@ fn main() {
             commands::update_daita_config,
             commands::simulate_daita_shaping,
             commands::get_mesh_topology,
+            commands::get_fec_config,
+            commands::update_fec_config,
+            commands::simulate_fec_loss,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

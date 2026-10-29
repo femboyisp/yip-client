@@ -185,6 +185,7 @@ fn test_profile_and_route_mode_serde() {
         certificate: None,
         ca_server: None,
         ca_root_pubkey: None,
+        fec_config: None,
         created_at: "2026-10-27T20:00:00Z".into(),
     };
 
@@ -471,5 +472,73 @@ fn test_profile_store_update_daita_config() {
 
     // Non-existent profile
     let res = store.update_daita_config("unknown-id", DaitaConfig::default());
+    assert!(matches!(res, Err(YipError::Profile(_))));
+}
+
+#[test]
+fn test_fec_presets_and_profile_store_update() {
+    use yip_core::profile::{FecConfig, FecMode};
+
+    // 1. Presets and defaults
+    let def = FecConfig::default();
+    assert_eq!(def.mode, FecMode::Adaptive);
+    assert_eq!(def.data_shards, 10);
+    assert_eq!(def.parity_shards, 2);
+    assert!(def.adaptive_scaling);
+    assert_eq!(def.max_burst_recovery, 2);
+    assert!((def.effective_overhead_pct() - 20.0).abs() < 0.01);
+    assert!(def.validate().is_ok());
+
+    let off = FecConfig::for_mode(FecMode::Off);
+    assert_eq!(off.mode, FecMode::Off);
+    assert_eq!(off.parity_shards, 0);
+    assert_eq!(off.effective_overhead_pct(), 0.0);
+
+    let low = FecConfig::for_mode(FecMode::Low);
+    assert_eq!(low.mode, FecMode::Low);
+    assert_eq!(low.data_shards, 20);
+    assert_eq!(low.parity_shards, 1);
+    assert!((low.effective_overhead_pct() - 5.0).abs() < 0.01);
+
+    let hostile = FecConfig::for_mode(FecMode::HostileWan);
+    assert_eq!(hostile.mode, FecMode::HostileWan);
+    assert_eq!(hostile.data_shards, 7);
+    assert_eq!(hostile.parity_shards, 3);
+    assert_eq!(hostile.max_burst_recovery, 3);
+
+    // Validation edge cases
+    let mut invalid_zero_k = def.clone();
+    invalid_zero_k.data_shards = 0;
+    assert!(invalid_zero_k.validate().is_err());
+    assert_eq!(invalid_zero_k.effective_overhead_pct(), 0.0);
+
+    let mut invalid_too_large = def.clone();
+    invalid_too_large.data_shards = 200;
+    invalid_too_large.parity_shards = 60; // 260 > 256
+    assert!(invalid_too_large.validate().is_err());
+
+    // 2. Profile store update
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("profiles.json");
+    let mut store = ProfileStore::new(config_path);
+
+    let profile = Profile::new("fec-test".into(), "net-fec".into(), RouteMode::MeshOnly);
+    let id = profile.id.clone();
+    assert_eq!(
+        profile.fec_config,
+        Some(FecConfig::for_mode(FecMode::Adaptive))
+    );
+    store.add(profile).unwrap();
+
+    let updated = store
+        .update_fec_config(&id, FecConfig::for_mode(FecMode::HostileWan))
+        .unwrap();
+    assert_eq!(
+        updated.fec_config,
+        Some(FecConfig::for_mode(FecMode::HostileWan))
+    );
+
+    // Non-existent profile
+    let res = store.update_fec_config("unknown-id", FecConfig::default());
     assert!(matches!(res, Err(YipError::Profile(_))));
 }

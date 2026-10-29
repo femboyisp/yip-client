@@ -257,6 +257,94 @@ impl DaitaCoverScheduler {
     }
 }
 
+/// Reed-Solomon Forward Error Correction (FEC) operational mode.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FecMode {
+    #[default]
+    Adaptive,
+    Off,
+    Low,
+    HostileWan,
+}
+
+/// Reed-Solomon Forward Error Correction configuration for wire-speed loss recovery.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct FecConfig {
+    pub mode: FecMode,
+    pub redundancy_pct: u32,
+    pub data_shards: usize,
+    pub parity_shards: usize,
+    pub adaptive_scaling: bool,
+    pub max_burst_recovery: usize,
+}
+
+impl Default for FecConfig {
+    fn default() -> Self {
+        Self::for_mode(FecMode::Adaptive)
+    }
+}
+
+impl FecConfig {
+    pub fn for_mode(mode: FecMode) -> Self {
+        match mode {
+            FecMode::Off => Self {
+                mode,
+                redundancy_pct: 0,
+                data_shards: 10,
+                parity_shards: 0,
+                adaptive_scaling: false,
+                max_burst_recovery: 0,
+            },
+            FecMode::Low => Self {
+                mode,
+                redundancy_pct: 5,
+                data_shards: 20,
+                parity_shards: 1,
+                adaptive_scaling: false,
+                max_burst_recovery: 1,
+            },
+            FecMode::Adaptive => Self {
+                mode,
+                redundancy_pct: 12,
+                data_shards: 10,
+                parity_shards: 2,
+                adaptive_scaling: true,
+                max_burst_recovery: 2,
+            },
+            FecMode::HostileWan => Self {
+                mode,
+                redundancy_pct: 30,
+                data_shards: 7,
+                parity_shards: 3,
+                adaptive_scaling: false,
+                max_burst_recovery: 3,
+            },
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), YipError> {
+        if self.data_shards == 0 {
+            return Err(YipError::Profile(
+                "Data shards (K) must be at least 1".to_string(),
+            ));
+        }
+        if self.data_shards + self.parity_shards > 256 {
+            return Err(YipError::Profile(
+                "Total block shards (K+M) must be <= 256 for GF(2^8) Reed-Solomon".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn effective_overhead_pct(&self) -> f64 {
+        if self.data_shards == 0 {
+            0.0
+        } else {
+            (self.parity_shards as f64 / self.data_shards as f64) * 100.0
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct SplitTunnelConfig {
     #[serde(default)]
@@ -462,6 +550,8 @@ pub struct Profile {
     pub ca_server: Option<String>,
     #[serde(default)]
     pub ca_root_pubkey: Option<String>,
+    #[serde(default)]
+    pub fec_config: Option<FecConfig>,
     #[serde(default = "default_created_at")]
     pub created_at: String,
 }
@@ -480,6 +570,7 @@ impl Profile {
             split_tunnel: None,
             daita_enabled: true,
             daita_config: Some(DaitaConfig::for_mode(DaitaMode::Balanced)),
+            fec_config: Some(FecConfig::for_mode(FecMode::Adaptive)),
             auto_connect: false,
             certificate: None,
             ca_server: None,
@@ -662,6 +753,21 @@ impl ProfileStore {
         if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
             profile.daita_enabled = config.mode != DaitaMode::Disabled;
             profile.daita_config = Some(config);
+            Ok(profile.clone())
+        } else {
+            Err(YipError::Profile(format!("Profile {profile_id} not found")))
+        }
+    }
+
+    /// Update or configure Reed-Solomon FEC redundancy settings for a specific profile.
+    pub fn update_fec_config(
+        &mut self,
+        profile_id: &str,
+        config: FecConfig,
+    ) -> Result<Profile, YipError> {
+        config.validate()?;
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.fec_config = Some(config);
             Ok(profile.clone())
         } else {
             Err(YipError::Profile(format!("Profile {profile_id} not found")))

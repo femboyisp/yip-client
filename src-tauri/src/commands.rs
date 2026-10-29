@@ -6,10 +6,11 @@ use yip_core::certificate::{
 };
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
-use yip_core::profile::{DaitaConfig, Profile, ProfileStore, SplitTunnelConfig};
+use yip_core::profile::{DaitaConfig, FecConfig, Profile, ProfileStore, SplitTunnelConfig};
 use yip_core::storage::SecretStore;
 use yip_core::telemetry::{
-    build_mesh_topology, MeshTopologyGraph, TelemetryEngine, TelemetrySnapshot,
+    build_mesh_topology, simulate_fec_recovery, FecSimulationResult, MeshTopologyGraph,
+    TelemetryEngine, TelemetrySnapshot,
 };
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -441,6 +442,51 @@ impl AppState {
             &routes,
         ))
     }
+
+    pub fn get_fec_config_inner(&self, profile_id: &str) -> Result<FecConfig, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile {profile_id} not found"))?;
+        Ok(profile.fec_config.clone().unwrap_or_default())
+    }
+
+    pub fn update_fec_config_inner(
+        &self,
+        profile_id: &str,
+        config: FecConfig,
+    ) -> Result<Profile, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let updated = store
+            .update_fec_config(profile_id, config.clone())
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+
+        if let Some(active) = store.get_active() {
+            if active.id == profile_id {
+                if let Ok(mut telem) = self.telemetry.lock() {
+                    let mut counters = telem.snapshot(0.0, 0.0, 0.0).fec_counters;
+                    counters.current_redundancy_pct = config.redundancy_pct;
+                    telem.set_fec_counters(counters);
+                }
+            }
+        }
+
+        Ok(updated)
+    }
+
+    pub fn simulate_fec_loss_inner(
+        &self,
+        data_shards: usize,
+        parity_shards: usize,
+        dropped_indices: &[usize],
+    ) -> Result<FecSimulationResult, String> {
+        Ok(simulate_fec_recovery(
+            data_shards,
+            parity_shards,
+            dropped_indices,
+        ))
+    }
 }
 
 #[tauri::command]
@@ -602,6 +648,33 @@ pub async fn simulate_daita_shaping(
 #[tauri::command]
 pub async fn get_mesh_topology(state: State<'_, AppState>) -> Result<MeshTopologyGraph, String> {
     state.get_mesh_topology_inner().await
+}
+
+#[tauri::command]
+pub async fn get_fec_config(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<FecConfig, String> {
+    state.get_fec_config_inner(&profile_id)
+}
+
+#[tauri::command]
+pub async fn update_fec_config(
+    state: State<'_, AppState>,
+    profile_id: String,
+    config: FecConfig,
+) -> Result<Profile, String> {
+    state.update_fec_config_inner(&profile_id, config)
+}
+
+#[tauri::command]
+pub async fn simulate_fec_loss(
+    state: State<'_, AppState>,
+    data_shards: usize,
+    parity_shards: usize,
+    dropped_indices: Vec<usize>,
+) -> Result<FecSimulationResult, String> {
+    state.simulate_fec_loss_inner(data_shards, parity_shards, &dropped_indices)
 }
 
 #[cfg(test)]
@@ -857,5 +930,32 @@ mod tests {
         let topology_conn = state.get_mesh_topology_inner().await.unwrap();
         assert_eq!(topology_conn.nodes[0].ip, "fd00:yip:4f9a::2a");
         assert!(topology_conn.avg_rtt_ms > 0.0);
+
+        // 13. Reed-Solomon FEC redundancy controls & loss recovery simulation
+        use yip_core::profile::FecMode;
+        let default_fec = state.get_fec_config_inner(&prof2_id).unwrap();
+        assert_eq!(default_fec.mode, FecMode::Adaptive);
+        assert_eq!(default_fec.data_shards, 10);
+        assert_eq!(default_fec.parity_shards, 2);
+
+        // Update to HostileWan (7 data + 3 parity)
+        let hostile_cfg = FecConfig::for_mode(FecMode::HostileWan);
+        let updated_fec_prof = state
+            .update_fec_config_inner(&prof2_id, hostile_cfg)
+            .unwrap();
+        assert_eq!(
+            updated_fec_prof.fec_config.unwrap().mode,
+            FecMode::HostileWan
+        );
+
+        // Telemetry redundancy percent should be synchronized (30%)
+        let snap_fec = state.get_telemetry_inner().unwrap();
+        assert_eq!(snap_fec.fec_counters.current_redundancy_pct, 30);
+
+        // Simulate 2 drops on 10+2 block -> 100% recovered
+        let sim_res = state.simulate_fec_loss_inner(10, 2, &[2, 5]).unwrap();
+        assert!(sim_res.recovery_successful);
+        assert_eq!(sim_res.recovered_count, 2);
+        assert_eq!(sim_res.unrecoverable_count, 0);
     }
 }

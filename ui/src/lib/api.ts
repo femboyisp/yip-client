@@ -143,6 +143,37 @@ export interface BypassStats {
   active_excluded_domains: number;
 }
 
+export type FecMode = 'Adaptive' | 'Off' | 'Low' | 'HostileWan';
+
+export interface FecConfig {
+  mode: FecMode;
+  redundancy_pct: number;
+  data_shards: number;
+  parity_shards: number;
+  adaptive_scaling: boolean;
+  max_burst_recovery: number;
+}
+
+export type PacketSlotStatus =
+  | 'DataIntact'
+  | 'DataRecovered'
+  | 'DataUnrecoverable'
+  | 'ParityIntact'
+  | 'ParityLost';
+
+export interface FecSimulationResult {
+  total_shards: number;
+  data_shards: number;
+  parity_shards: number;
+  dropped_count: number;
+  recovered_count: number;
+  unrecoverable_count: number;
+  recovery_successful: boolean;
+  loss_ratio_pct: number;
+  effective_goodput_pct: number;
+  packet_slots: PacketSlotStatus[];
+}
+
 export interface Profile {
   id: string;
   name: string;
@@ -150,6 +181,7 @@ export interface Profile {
   route_mode: 'MeshOnly' | 'ExitNode' | 'SplitTunnel';
   split_tunnel?: SplitTunnelConfig;
   daita_config?: DaitaConfig;
+  fec_config?: FecConfig;
   endpoint?: string;
   assigned_ip?: string;
   daita_enabled?: boolean;
@@ -165,6 +197,9 @@ export interface FecCounters {
   transmitted_symbols: number;
   recovered_packets: number;
   unrecoverable_burst_drops: number;
+  data_symbols?: number;
+  parity_symbols?: number;
+  current_redundancy_pct?: number;
 }
 
 export interface RouteEntry {
@@ -226,6 +261,14 @@ let mockProfiles: Profile[] = [
       cover_interval_ms: 500,
       max_burst_packets: 2,
       max_jitter_ms: 2,
+    },
+    fec_config: {
+      mode: 'Adaptive',
+      redundancy_pct: 12,
+      data_shards: 10,
+      parity_shards: 2,
+      adaptive_scaling: true,
+      max_burst_recovery: 2,
     },
     daita_enabled: true,
     created_at: '2026-10-27T18:00:00Z',
@@ -968,5 +1011,106 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
     direct_peers: directPeers,
     relay_peers: relayPeers,
     avg_rtt_ms: avgRtt,
+  };
+}
+
+export async function getFecConfig(profileId: string): Promise<FecConfig> {
+  if (isTauriEnvironment()) {
+    return await invoke<FecConfig>('get_fec_config', { profileId });
+  }
+
+  const profile = mockProfiles.find((p) => p.id === profileId);
+  return (
+    profile?.fec_config ?? {
+      mode: 'Adaptive',
+      redundancy_pct: 12,
+      data_shards: 10,
+      parity_shards: 2,
+      adaptive_scaling: true,
+      max_burst_recovery: 2,
+    }
+  );
+}
+
+export async function updateFecConfig(
+  profileId: string,
+  config: FecConfig
+): Promise<Profile> {
+  if (isTauriEnvironment()) {
+    return await invoke<Profile>('update_fec_config', { profileId, config });
+  }
+
+  const profile = mockProfiles.find((p) => p.id === profileId);
+  if (!profile) {
+    throw new Error(`Profile ${profileId} not found`);
+  }
+  profile.fec_config = { ...config };
+  return { ...profile };
+}
+
+export async function simulateFecLoss(
+  dataShards: number,
+  parityShards: number,
+  droppedIndices: number[]
+): Promise<FecSimulationResult> {
+  if (isTauriEnvironment()) {
+    return await invoke<FecSimulationResult>('simulate_fec_loss', {
+      dataShards,
+      parityShards,
+      droppedIndices,
+    });
+  }
+
+  const k = Math.max(1, dataShards);
+  const m = parityShards;
+  const n = k + m;
+  const droppedSet = new Set(droppedIndices.filter((idx) => idx < n));
+  const droppedCount = droppedSet.size;
+  const recoverySuccessful = droppedCount <= m;
+
+  let recoveredCount = 0;
+  let unrecoverableCount = 0;
+  const packetSlots: PacketSlotStatus[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const isData = i < k;
+    const isDropped = droppedSet.has(i);
+
+    let status: PacketSlotStatus;
+    if (isData) {
+      if (isDropped) {
+        if (recoverySuccessful) {
+          recoveredCount++;
+          status = 'DataRecovered';
+        } else {
+          unrecoverableCount++;
+          status = 'DataUnrecoverable';
+        }
+      } else {
+        status = 'DataIntact';
+      }
+    } else if (isDropped) {
+      status = 'ParityLost';
+    } else {
+      status = 'ParityIntact';
+    }
+    packetSlots.push(status);
+  }
+
+  const lossRatioPct = n > 0 ? +((droppedCount / n) * 100).toFixed(1) : 0;
+  const deliveredData = recoverySuccessful ? k : Math.max(0, k - unrecoverableCount);
+  const effectiveGoodputPct = n > 0 ? +((deliveredData / n) * 100).toFixed(1) : 0;
+
+  return {
+    total_shards: n,
+    data_shards: k,
+    parity_shards: m,
+    dropped_count: droppedCount,
+    recovered_count: recoveredCount,
+    unrecoverable_count: unrecoverableCount,
+    recovery_successful: recoverySuccessful,
+    loss_ratio_pct: lossRatioPct,
+    effective_goodput_pct: effectiveGoodputPct,
+    packet_slots: packetSlots,
   };
 }

@@ -303,12 +303,12 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('REED-SOLOMON RS(10, 4)')).toBeVisible();
 
     // Check Individual Counters
-    await expect(page.getByText('TRANSMITTED SYMBOLS')).toBeVisible();
-    await expect(page.getByText('RECOVERED PACKETS')).toBeVisible();
+    await expect(page.getByText('TRANSMITTED SYMBOLS').first()).toBeVisible();
+    await expect(page.getByText('RECOVERED PACKETS').first()).toBeVisible();
     await expect(page.getByText('BURST DROP EVENTS')).toBeVisible();
 
-    await expect(page.getByText('1,482,920')).toBeVisible();
-    await expect(page.getByText('3,412')).toBeVisible();
+    await expect(page.getByText('1,482,920').first()).toBeVisible();
+    await expect(page.getByText('3,412').first()).toBeVisible();
 
     // Check Efficiency Status
     await expect(page.getByText('RECOVERY EFFICIENCY:')).toBeVisible();
@@ -557,7 +557,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('// OVERHEAD TELEMETRY')).toBeVisible();
 
     // 2. Preset Switching: Low Overhead
-    const lowOverheadBtn = page.getByRole('button', { name: /LOW OVERHEAD/i });
+    const lowOverheadBtn = page.getByRole('button', { name: /LOW OVERHEAD 5-10%/i });
     await lowOverheadBtn.click();
     await expect(page.getByText('256, 1024, 1420 B')).toBeVisible();
 
@@ -657,6 +657,68 @@ test.describe('YIP Client E2E Lifecycle', () => {
     }
 
     // 9. Strict Zero-Emoji Rule check
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
+
+  test('25. Reed-Solomon FEC Defense: verifies presets (Disabled, Low, Adaptive, Hostile WAN), interactive packet loss recovery simulator, symbol diagnostics, and zero-emoji compliance', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Verify FEC Card header and subtitle
+    await expect(page.getByText('REED-SOLOMON FEC WIRE RESILIENCE')).toBeVisible();
+    await expect(page.getByText('KERNEL-BYPASS ERASURE CODING & ZERO-RETRANSMIT BURST LOSS REPAIR')).toBeVisible();
+
+    // 2. Preset Switching: Low Overhead (20K + 1M, +5%)
+    const lowBtn = page.getByRole('button', { name: /LOW OVERHEAD \+5%/i });
+    await lowBtn.click();
+    await expect(page.getByText('20K + 1M')).toBeVisible();
+    await expect(page.getByText('+5%').first()).toBeVisible();
+
+    // 3. Preset Switching: Hostile WAN (7K + 3M, +30%)
+    const hostileBtn = page.getByRole('button', { name: /HOSTILE WAN/i });
+    await hostileBtn.click();
+    await expect(page.getByText('7K + 3M')).toBeVisible();
+    await expect(page.getByText('+30%').first()).toBeVisible();
+
+    // 4. Preset Switching: Disabled (10K + 0M, +0%)
+    const disabledBtn = page.getByRole('button', { name: /DISABLED 0% OVR Zero parity/i });
+    await disabledBtn.click();
+    await expect(page.getByText('10K + 0M')).toBeVisible();
+    await expect(page.getByText('FEC DISABLED')).toBeVisible();
+
+    // 5. Preset Switching: Adaptive (10K + 2M, +12%)
+    const adaptiveBtn = page.getByRole('button', { name: /ADAPTIVE \(AUTO\)/i });
+    await adaptiveBtn.click();
+    await expect(page.getByText('10K + 2M')).toBeVisible();
+    await expect(page.getByText('+12%').first()).toBeVisible();
+
+    // 6. Test Interactive Loss Simulator: Dual Drops (reconstructed within budget M=2)
+    const dualLossBtn = page.getByRole('button', { name: '2 DROPS (DUAL)' });
+    await dualLossBtn.click();
+    await expect(page.getByText('100% RECOVERED — ZERO LATENCY RETRANSMISSION')).toBeVisible();
+    await expect(page.getByText('FIXED').first()).toBeVisible();
+
+    // 7. Test Interactive Loss Simulator: Burst Drops (exceeding budget M=2)
+    const burstLossBtn = page.getByRole('button', { name: '4 DROPS (BURST)' });
+    await burstLossBtn.click();
+    await expect(page.getByText('UNRECOVERABLE — ERASURE EXCEEDED PARITY QUORUM')).toBeVisible();
+    await expect(page.getByText('LOST').first()).toBeVisible();
+
+    // 8. Test Interactive Loss Simulator: 0% Loss
+    const zeroLossBtn = page.getByRole('button', { name: '0% LOSS' });
+    await zeroLossBtn.click();
+    await expect(page.getByText('DROPPED: 0 / 12')).toBeVisible();
+
+    // 9. Verify Live Symbol Telemetry Diagnostics
+    await expect(page.getByText('LIVE SYMBOL RECOVERY DIAGNOSTICS')).toBeVisible();
+    await expect(page.getByText('TRANSMITTED SYMBOLS').nth(1)).toBeVisible();
+    await expect(page.getByText('RECOVERED PACKETS').nth(1)).toBeVisible();
+    await expect(page.getByText('UNRECOVERABLE DROPS')).toBeVisible();
+    await expect(page.getByText('PARITY RATIO', { exact: true })).toBeVisible();
+
+    // 10. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();

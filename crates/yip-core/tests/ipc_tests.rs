@@ -365,6 +365,9 @@ fn test_jitter_histogram_and_diagnostics() {
         transmitted_symbols: 1000,
         recovered_packets: 25,
         unrecoverable_burst_drops: 0,
+        data_symbols: 880,
+        parity_symbols: 120,
+        current_redundancy_pct: 12,
     };
     engine.set_fec_counters(fec.clone());
 
@@ -530,4 +533,52 @@ fn test_jitter_histogram_and_diagnostics() {
     assert_eq!(empty_topology.links.len(), 0);
     assert_eq!(empty_topology.total_peers, 0);
     assert_eq!(empty_topology.avg_rtt_ms, 0.0);
+
+    // 8. Reed-Solomon Forward Error Correction (FEC) Erasure Simulation
+    use yip_core::telemetry::{simulate_fec_recovery, PacketSlotStatus};
+
+    // Scenario A: Zero loss, all data & parity intact
+    let sim_a = simulate_fec_recovery(10, 2, &[]);
+    assert_eq!(sim_a.total_shards, 12);
+    assert_eq!(sim_a.dropped_count, 0);
+    assert_eq!(sim_a.recovered_count, 0);
+    assert_eq!(sim_a.unrecoverable_count, 0);
+    assert!(sim_a.recovery_successful);
+    assert_eq!(sim_a.loss_ratio_pct, 0.0);
+    assert!((sim_a.effective_goodput_pct - 83.33).abs() < 0.01);
+    assert_eq!(sim_a.packet_slots[0], PacketSlotStatus::DataIntact);
+    assert_eq!(sim_a.packet_slots[10], PacketSlotStatus::ParityIntact);
+
+    // Scenario B: 2 data packets dropped (slot 1 and slot 4). Since 2 <= M (M=2), 100% recovered
+    let sim_b = simulate_fec_recovery(10, 2, &[1, 4]);
+    assert_eq!(sim_b.dropped_count, 2);
+    assert_eq!(sim_b.recovered_count, 2);
+    assert_eq!(sim_b.unrecoverable_count, 0);
+    assert!(sim_b.recovery_successful);
+    assert_eq!(sim_b.packet_slots[1], PacketSlotStatus::DataRecovered);
+    assert_eq!(sim_b.packet_slots[4], PacketSlotStatus::DataRecovered);
+    assert_eq!(sim_b.packet_slots[0], PacketSlotStatus::DataIntact);
+    assert_eq!(sim_b.packet_slots[10], PacketSlotStatus::ParityIntact);
+    assert!((sim_b.effective_goodput_pct - 83.33).abs() < 0.01);
+
+    // Scenario C: 3 drops (slots 0, 1, 2) exceeding M=2 -> Unrecoverable burst drop
+    let sim_c = simulate_fec_recovery(10, 2, &[0, 1, 2]);
+    assert_eq!(sim_c.dropped_count, 3);
+    assert_eq!(sim_c.recovered_count, 0);
+    assert_eq!(sim_c.unrecoverable_count, 3);
+    assert!(!sim_c.recovery_successful);
+    assert_eq!(sim_c.packet_slots[0], PacketSlotStatus::DataUnrecoverable);
+    assert_eq!(sim_c.packet_slots[1], PacketSlotStatus::DataUnrecoverable);
+    assert_eq!(sim_c.packet_slots[2], PacketSlotStatus::DataUnrecoverable);
+    // 7 surviving data packets out of 12 total = 58.33% goodput
+    assert!((sim_c.effective_goodput_pct - 58.33).abs() < 0.01);
+
+    // Scenario D: 1 data drop (slot 2) and 1 parity drop (slot 10). Total 2 drops <= M=2 -> Data recovered, parity lost
+    let sim_d = simulate_fec_recovery(10, 2, &[2, 10, 999]); // 999 out of bounds ignored
+    assert_eq!(sim_d.dropped_count, 2);
+    assert_eq!(sim_d.recovered_count, 1);
+    assert!(sim_d.recovery_successful);
+    assert_eq!(sim_d.packet_slots[2], PacketSlotStatus::DataRecovered);
+    assert_eq!(sim_d.packet_slots[10], PacketSlotStatus::ParityLost);
+    assert_eq!(sim_d.packet_slots[11], PacketSlotStatus::ParityIntact);
 }

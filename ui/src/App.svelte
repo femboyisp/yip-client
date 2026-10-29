@@ -27,6 +27,7 @@
   import DiagnosticPanel from '$lib/components/DiagnosticPanel.svelte';
   import SplitTunnelCard from '$lib/components/SplitTunnelCard.svelte';
   import DaitaDefenseCard from '$lib/components/DaitaDefenseCard.svelte';
+  import FecDefenseCard from '$lib/components/FecDefenseCard.svelte';
   import PeerTopologyVisualizer from '$lib/components/PeerTopologyVisualizer.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
   import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
@@ -106,6 +107,10 @@
     const updated = await updateDaitaConfig(targetId, config);
     profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
     await refreshData();
+  }
+
+  function handleUpdateFec(updated: Profile) {
+    profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
   }
 
   async function toggleConnection() {
@@ -242,12 +247,19 @@
         onupdate={handleUpdateDaita}
       />
 
-      <!-- 7. Interactive Peer Topology Visualizer & RTT Heatmap Graph -->
+      <!-- 7. Reed-Solomon Forward Error Correction (FEC) Redundancy & Loss Simulator -->
+      <FecDefenseCard
+        {activeProfile}
+        fecCounters={telemetry.fec_counters}
+        onupdate={handleUpdateFec}
+      />
+
+      <!-- 8. Interactive Peer Topology Visualizer & RTT Heatmap Graph -->
       <PeerTopologyVisualizer
         connected={status.connected}
       />
 
-      <!-- 8. Active Mesh Peers Matrix -->
+      <!-- 9. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

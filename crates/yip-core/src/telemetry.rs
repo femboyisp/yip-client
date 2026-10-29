@@ -7,6 +7,12 @@ pub struct FecCounters {
     pub transmitted_symbols: u64,
     pub recovered_packets: u64,
     pub unrecoverable_burst_drops: u64,
+    #[serde(default)]
+    pub data_symbols: u64,
+    #[serde(default)]
+    pub parity_symbols: u64,
+    #[serde(default)]
+    pub current_redundancy_pct: u32,
 }
 
 /// An entry in the active overlay routing table.
@@ -539,5 +545,116 @@ pub fn build_mesh_topology(
         direct_peers,
         relay_peers,
         avg_rtt_ms,
+    }
+}
+
+/// Detailed state of an individual packet or shard slot in a Reed-Solomon block.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum PacketSlotStatus {
+    DataIntact,
+    DataRecovered,
+    DataUnrecoverable,
+    ParityIntact,
+    ParityLost,
+}
+
+/// Result of a simulated packet loss and Reed-Solomon erasure reconstruction.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct FecSimulationResult {
+    pub total_shards: usize,
+    pub data_shards: usize,
+    pub parity_shards: usize,
+    pub dropped_count: usize,
+    pub recovered_count: usize,
+    pub unrecoverable_count: usize,
+    pub recovery_successful: bool,
+    pub loss_ratio_pct: f64,
+    pub effective_goodput_pct: f64,
+    pub packet_slots: Vec<PacketSlotStatus>,
+}
+
+/// Simulates wire packet erasure and Reed-Solomon algebraic reconstruction.
+///
+/// In an (N, K) = (K+M, K) Reed-Solomon erasure code:
+/// - K is data shards, M is parity shards.
+/// - Any dropped data shards can be 100% reconstructed without retransmission
+///   if and only if at least K shards survive (i.e., dropped_count <= M).
+pub fn simulate_fec_recovery(
+    data_shards: usize,
+    parity_shards: usize,
+    dropped_indices: &[usize],
+) -> FecSimulationResult {
+    let k = data_shards.max(1);
+    let m = parity_shards;
+    let n = k + m;
+
+    let mut dropped_set = std::collections::BTreeSet::new();
+    for &idx in dropped_indices {
+        if idx < n {
+            dropped_set.insert(idx);
+        }
+    }
+
+    let dropped_count = dropped_set.len();
+    let recovery_successful = dropped_count <= m;
+
+    let mut recovered_count = 0;
+    let mut unrecoverable_count = 0;
+    let mut packet_slots = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let is_data = i < k;
+        let is_dropped = dropped_set.contains(&i);
+
+        let status = if is_data {
+            if is_dropped {
+                if recovery_successful {
+                    recovered_count += 1;
+                    PacketSlotStatus::DataRecovered
+                } else {
+                    unrecoverable_count += 1;
+                    PacketSlotStatus::DataUnrecoverable
+                }
+            } else {
+                PacketSlotStatus::DataIntact
+            }
+        } else if is_dropped {
+            PacketSlotStatus::ParityLost
+        } else {
+            PacketSlotStatus::ParityIntact
+        };
+
+        packet_slots.push(status);
+    }
+
+    let loss_ratio_pct = if n > 0 {
+        (dropped_count as f64 / n as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let delivered_data = if recovery_successful {
+        k
+    } else {
+        k.saturating_sub(unrecoverable_count)
+    };
+
+    let effective_goodput_pct = if n > 0 {
+        (delivered_data as f64 / n as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    FecSimulationResult {
+        total_shards: n,
+        data_shards: k,
+        parity_shards: m,
+        dropped_count,
+        recovered_count,
+        unrecoverable_count,
+        recovery_successful,
+        loss_ratio_pct,
+        effective_goodput_pct,
+        packet_slots,
     }
 }
