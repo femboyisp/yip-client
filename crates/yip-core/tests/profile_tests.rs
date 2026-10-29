@@ -180,6 +180,7 @@ fn test_profile_and_route_mode_serde() {
         route_mode: RouteMode::FullExitNode,
         split_tunnel: None,
         daita_enabled: false,
+        daita_config: None,
         auto_connect: true,
         certificate: None,
         ca_server: None,
@@ -337,5 +338,138 @@ fn test_profile_store_update_split_tunnel() {
 
     // Update non-existent profile returns error
     let res = store.update_split_tunnel("unknown-id", SplitTunnelConfig::default());
+    assert!(matches!(res, Err(YipError::Profile(_))));
+}
+
+#[test]
+fn test_daita_presets_quantization_and_scheduler() {
+    use yip_core::profile::{DaitaConfig, DaitaCoverScheduler, DaitaMode};
+
+    // 1. Preset defaults
+    let disabled = DaitaMode::Disabled;
+    assert_eq!(disabled.default_buckets(), &[] as &[usize]);
+    assert_eq!(disabled.default_cover_interval_ms(), None);
+    assert_eq!(disabled.default_burst_max(), 0);
+    assert_eq!(disabled.default_jitter_max_ms(), 0);
+    assert_eq!(disabled.expected_overhead_range(), (0, 0));
+
+    let low = DaitaMode::LowOverhead;
+    assert_eq!(low.default_buckets(), &[256, 1024, 1420]);
+    assert_eq!(low.default_cover_interval_ms(), Some(800));
+    assert_eq!(low.default_burst_max(), 1);
+    assert_eq!(low.expected_overhead_range(), (5, 10));
+
+    let balanced = DaitaMode::Balanced;
+    assert_eq!(balanced.default_buckets(), &[256, 512, 1024, 1420]);
+    assert_eq!(balanced.default_cover_interval_ms(), Some(500));
+    assert_eq!(balanced.default_burst_max(), 2);
+    assert_eq!(balanced.expected_overhead_range(), (15, 25));
+
+    let max_res = DaitaMode::MaxResilience;
+    assert_eq!(max_res.default_buckets(), &[512, 1420]);
+    assert_eq!(max_res.default_cover_interval_ms(), Some(150));
+    assert_eq!(max_res.default_burst_max(), 4);
+    assert_eq!(max_res.expected_overhead_range(), (40, 80));
+
+    // 2. Quantization logic
+    let cfg_balanced = DaitaConfig::for_mode(DaitaMode::Balanced);
+    assert!(cfg_balanced.padding_enabled);
+    assert_eq!(cfg_balanced.quantize_packet_len(100, 1420), 256);
+    assert_eq!(cfg_balanced.calculate_padding_bytes(100, 1420), 156);
+    assert_eq!(cfg_balanced.quantize_packet_len(256, 1420), 256);
+    assert_eq!(cfg_balanced.calculate_padding_bytes(256, 1420), 0);
+    assert_eq!(cfg_balanced.quantize_packet_len(300, 1420), 512);
+    assert_eq!(cfg_balanced.quantize_packet_len(700, 1420), 1024);
+    assert_eq!(cfg_balanced.quantize_packet_len(1200, 1420), 1420);
+    assert_eq!(cfg_balanced.quantize_packet_len(1420, 1420), 1420);
+    assert_eq!(cfg_balanced.quantize_packet_len(1500, 1420), 1500);
+
+    // Disabled mode bypasses quantization
+    let cfg_disabled = DaitaConfig::for_mode(DaitaMode::Disabled);
+    assert_eq!(cfg_disabled.quantize_packet_len(100, 1420), 100);
+    assert_eq!(cfg_disabled.calculate_padding_bytes(100, 1420), 0);
+
+    // Padding disabled override
+    let mut cfg_no_pad = DaitaConfig::for_mode(DaitaMode::Balanced);
+    cfg_no_pad.padding_enabled = false;
+    assert_eq!(cfg_no_pad.quantize_packet_len(100, 1420), 100);
+
+    // Custom buckets
+    let mut cfg_custom = DaitaConfig::for_mode(DaitaMode::Balanced);
+    cfg_custom.custom_buckets = vec![400, 800, 1200];
+    assert_eq!(cfg_custom.active_buckets(), &[400, 800, 1200]);
+    assert_eq!(cfg_custom.quantize_packet_len(200, 1420), 400);
+
+    // Validation
+    assert!(cfg_balanced.validate().is_ok());
+    let mut invalid_bucket = cfg_balanced.clone();
+    invalid_bucket.custom_buckets = vec![0];
+    assert!(invalid_bucket.validate().is_err());
+
+    let mut invalid_burst = cfg_balanced.clone();
+    invalid_burst.max_burst_packets = 100;
+    assert!(invalid_burst.validate().is_err());
+
+    let mut invalid_jitter = cfg_balanced.clone();
+    invalid_jitter.max_jitter_ms = 2000;
+    assert!(invalid_jitter.validate().is_err());
+
+    // 3. Client Cover Traffic Scheduler
+    let mut scheduler = DaitaCoverScheduler::new(cfg_balanced.clone(), 1000);
+    assert_eq!(scheduler.config(), &cfg_balanced);
+
+    // Not due yet (1200ms < 1000 + 500ms)
+    assert!(scheduler.poll_cover_burst(1200, 1420).is_none());
+
+    // Due at 1550ms
+    let burst = scheduler.poll_cover_burst(1550, 1420);
+    assert!(burst.is_some());
+    let sizes = burst.unwrap();
+    assert!(!sizes.is_empty());
+    assert!(sizes.len() <= 2);
+    for sz in sizes {
+        assert!(cfg_balanced.active_buckets().contains(&sz));
+    }
+
+    // Cover traffic disabled
+    let mut cfg_no_cover = cfg_balanced.clone();
+    cfg_no_cover.cover_traffic_enabled = false;
+    scheduler.update_config(cfg_no_cover);
+    assert!(scheduler.poll_cover_burst(3000, 1420).is_none());
+
+    // Record authentic egress resets idle interval
+    scheduler.update_config(cfg_balanced);
+    scheduler.record_egress(5000);
+    assert!(scheduler.poll_cover_burst(5200, 1420).is_none());
+}
+
+#[test]
+fn test_profile_store_update_daita_config() {
+    use yip_core::profile::{DaitaConfig, DaitaMode};
+
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("profiles.json");
+    let mut store = ProfileStore::new(config_path);
+
+    let profile = Profile::new("daita-test".into(), "net-daita".into(), RouteMode::MeshOnly);
+    let id = profile.id.clone();
+    store.add(profile).unwrap();
+
+    let cfg = DaitaConfig::for_mode(DaitaMode::MaxResilience);
+    let updated = store.update_daita_config(&id, cfg.clone()).unwrap();
+    assert!(updated.daita_enabled);
+    assert_eq!(updated.daita_config, Some(cfg.clone()));
+    assert_eq!(store.get(&id).unwrap().daita_config, Some(cfg));
+
+    // Disable DAITA
+    let disabled_cfg = DaitaConfig::for_mode(DaitaMode::Disabled);
+    let updated_disabled = store
+        .update_daita_config(&id, disabled_cfg.clone())
+        .unwrap();
+    assert!(!updated_disabled.daita_enabled);
+    assert_eq!(updated_disabled.daita_config, Some(disabled_cfg));
+
+    // Non-existent profile
+    let res = store.update_daita_config("unknown-id", DaitaConfig::default());
     assert!(matches!(res, Err(YipError::Profile(_))));
 }

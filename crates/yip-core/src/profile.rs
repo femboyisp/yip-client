@@ -31,6 +31,232 @@ pub enum SplitMode {
     Include,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DaitaMode {
+    #[default]
+    Disabled,
+    LowOverhead,
+    Balanced,
+    MaxResilience,
+}
+
+impl DaitaMode {
+    pub const fn default_buckets(&self) -> &'static [usize] {
+        match self {
+            Self::Disabled => &[],
+            Self::LowOverhead => &[256, 1024, 1420],
+            Self::Balanced => &[256, 512, 1024, 1420],
+            Self::MaxResilience => &[512, 1420],
+        }
+    }
+
+    pub const fn default_cover_interval_ms(&self) -> Option<u64> {
+        match self {
+            Self::Disabled => None,
+            Self::LowOverhead => Some(800),
+            Self::Balanced => Some(500),
+            Self::MaxResilience => Some(150),
+        }
+    }
+
+    pub const fn default_burst_max(&self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::LowOverhead => 1,
+            Self::Balanced => 2,
+            Self::MaxResilience => 4,
+        }
+    }
+
+    pub const fn default_jitter_max_ms(&self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::LowOverhead => 1,
+            Self::Balanced => 2,
+            Self::MaxResilience => 4,
+        }
+    }
+
+    pub const fn expected_overhead_range(&self) -> (u32, u32) {
+        match self {
+            Self::Disabled => (0, 0),
+            Self::LowOverhead => (5, 10),
+            Self::Balanced => (15, 25),
+            Self::MaxResilience => (40, 80),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct DaitaConfig {
+    #[serde(default)]
+    pub mode: DaitaMode,
+    #[serde(default = "default_true")]
+    pub padding_enabled: bool,
+    #[serde(default = "default_true")]
+    pub cover_traffic_enabled: bool,
+    #[serde(default)]
+    pub custom_buckets: Vec<usize>,
+    #[serde(default)]
+    pub cover_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub max_burst_packets: u32,
+    #[serde(default)]
+    pub max_jitter_ms: u32,
+}
+
+impl Default for DaitaConfig {
+    fn default() -> Self {
+        Self::for_mode(DaitaMode::Balanced)
+    }
+}
+
+impl DaitaConfig {
+    pub fn for_mode(mode: DaitaMode) -> Self {
+        Self {
+            mode,
+            padding_enabled: mode != DaitaMode::Disabled,
+            cover_traffic_enabled: mode != DaitaMode::Disabled,
+            custom_buckets: Vec::new(),
+            cover_interval_ms: mode.default_cover_interval_ms(),
+            max_burst_packets: mode.default_burst_max(),
+            max_jitter_ms: mode.default_jitter_max_ms(),
+        }
+    }
+
+    pub fn active_buckets(&self) -> &[usize] {
+        if !self.custom_buckets.is_empty() {
+            &self.custom_buckets
+        } else {
+            self.mode.default_buckets()
+        }
+    }
+
+    pub fn active_cover_interval_ms(&self) -> Option<u64> {
+        if self.cover_interval_ms.is_some() {
+            self.cover_interval_ms
+        } else {
+            self.mode.default_cover_interval_ms()
+        }
+    }
+
+    /// Round raw packet length up to discrete quantization bucket (DAITA), bounded by mtu.
+    pub fn quantize_packet_len(&self, raw_len: usize, mtu: usize) -> usize {
+        if !self.padding_enabled || self.mode == DaitaMode::Disabled {
+            return raw_len;
+        }
+        let buckets = self.active_buckets();
+        if buckets.is_empty() {
+            return raw_len;
+        }
+        for &b in buckets {
+            if b >= raw_len {
+                if b <= mtu {
+                    return b;
+                } else {
+                    return mtu.max(raw_len);
+                }
+            }
+        }
+        mtu.max(raw_len)
+    }
+
+    /// Calculate required padding bytes for an outbound packet.
+    pub fn calculate_padding_bytes(&self, raw_len: usize, mtu: usize) -> usize {
+        let target_len = self.quantize_packet_len(raw_len, mtu);
+        target_len.saturating_sub(raw_len)
+    }
+
+    /// Validate DAITA parameters.
+    pub fn validate(&self) -> Result<(), YipError> {
+        for &b in &self.custom_buckets {
+            if b == 0 || b > 65535 {
+                return Err(YipError::Profile(format!(
+                    "Invalid DAITA bucket size {b}: must be between 1 and 65535"
+                )));
+            }
+        }
+        if self.max_burst_packets > 64 {
+            return Err(YipError::Profile(
+                "DAITA max_burst_packets cannot exceed 64 packets".to_string(),
+            ));
+        }
+        if self.max_jitter_ms > 1000 {
+            return Err(YipError::Profile(
+                "DAITA max_jitter_ms cannot exceed 1000 ms".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Client-side Cover Traffic & Burst Scheduler.
+#[derive(Debug, Clone)]
+pub struct DaitaCoverScheduler {
+    config: DaitaConfig,
+    last_egress_ms: u64,
+    prng_state: u64,
+}
+
+impl DaitaCoverScheduler {
+    pub fn new(config: DaitaConfig, initial_time_ms: u64) -> Self {
+        Self {
+            config,
+            last_egress_ms: initial_time_ms,
+            prng_state: initial_time_ms | 1,
+        }
+    }
+
+    pub fn config(&self) -> &DaitaConfig {
+        &self.config
+    }
+
+    pub fn update_config(&mut self, config: DaitaConfig) {
+        self.config = config;
+    }
+
+    pub fn record_egress(&mut self, now_ms: u64) {
+        self.last_egress_ms = now_ms;
+    }
+
+    fn next_prng(&mut self) -> u64 {
+        let mut x = self.prng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.prng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Check if idle cover burst is due. If due, returns vector of decoy packet sizes to generate.
+    pub fn poll_cover_burst(&mut self, now_ms: u64, mtu: usize) -> Option<Vec<usize>> {
+        if !self.config.cover_traffic_enabled || self.config.mode == DaitaMode::Disabled {
+            return None;
+        }
+        let interval = self.config.active_cover_interval_ms()?;
+        if now_ms < self.last_egress_ms.saturating_add(interval) {
+            return None;
+        }
+
+        self.last_egress_ms = now_ms;
+        let max_burst = self.config.max_burst_packets.max(1) as usize;
+        let count = 1 + (self.next_prng() as usize % max_burst);
+
+        let buckets = self.config.active_buckets().to_vec();
+        let mut sizes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let size = if !buckets.is_empty() {
+                let idx = self.next_prng() as usize % buckets.len();
+                buckets[idx].min(mtu)
+            } else {
+                256.min(mtu)
+            };
+            sizes.push(size);
+        }
+        Some(sizes)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct SplitTunnelConfig {
     #[serde(default)]
@@ -227,6 +453,8 @@ pub struct Profile {
     #[serde(default = "default_true")]
     pub daita_enabled: bool,
     #[serde(default)]
+    pub daita_config: Option<DaitaConfig>,
+    #[serde(default)]
     pub auto_connect: bool,
     #[serde(default)]
     pub certificate: Option<crate::certificate::MeshCertificate>,
@@ -251,6 +479,7 @@ impl Profile {
             route_mode,
             split_tunnel: None,
             daita_enabled: true,
+            daita_config: Some(DaitaConfig::for_mode(DaitaMode::Balanced)),
             auto_connect: false,
             certificate: None,
             ca_server: None,
@@ -417,6 +646,22 @@ impl ProfileStore {
         config.validate()?;
         if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
             profile.split_tunnel = Some(config);
+            Ok(profile.clone())
+        } else {
+            Err(YipError::Profile(format!("Profile {profile_id} not found")))
+        }
+    }
+
+    /// Update or configure DAITA traffic analysis defense settings for a specific profile.
+    pub fn update_daita_config(
+        &mut self,
+        profile_id: &str,
+        config: DaitaConfig,
+    ) -> Result<Profile, YipError> {
+        config.validate()?;
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.daita_enabled = config.mode != DaitaMode::Disabled;
+            profile.daita_config = Some(config);
             Ok(profile.clone())
         } else {
             Err(YipError::Profile(format!("Profile {profile_id} not found")))

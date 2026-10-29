@@ -6,9 +6,18 @@ use yip_core::certificate::{
 };
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
-use yip_core::profile::{Profile, ProfileStore, SplitTunnelConfig};
+use yip_core::profile::{DaitaConfig, Profile, ProfileStore, SplitTunnelConfig};
 use yip_core::storage::SecretStore;
 use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct DaitaShapingResult {
+    pub raw_len: usize,
+    pub padded_len: usize,
+    pub padding_bytes: usize,
+    pub bucket: usize,
+    pub overhead_pct: f64,
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CertificateInfo {
@@ -340,6 +349,66 @@ impl AppState {
         let config = profile.split_tunnel.as_ref().cloned().unwrap_or_default();
         Ok(config.should_route_overlay(ip, domain, app))
     }
+
+    pub fn get_daita_config_inner(&self, profile_id: &str) -> Result<DaitaConfig, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile {profile_id} not found"))?;
+        Ok(profile.daita_config.clone().unwrap_or_default())
+    }
+
+    pub fn update_daita_config_inner(
+        &self,
+        profile_id: &str,
+        config: DaitaConfig,
+    ) -> Result<Profile, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let updated = store
+            .update_daita_config(profile_id, config.clone())
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+
+        // Update active telemetry DAITA mode if active profile
+        if let Some(active) = store.get_active() {
+            if active.id == profile_id {
+                if let Ok(mut telem) = self.telemetry.lock() {
+                    let mut stats = telem.daita_stats().clone();
+                    stats.active_mode = config.mode;
+                    telem.set_daita_stats(stats);
+                }
+            }
+        }
+
+        Ok(updated)
+    }
+
+    pub fn simulate_daita_shaping_inner(
+        &self,
+        profile_id: &str,
+        raw_packet_len: usize,
+    ) -> Result<DaitaShapingResult, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile {profile_id} not found"))?;
+        let config = profile.daita_config.clone().unwrap_or_default();
+        let padded_len = config.quantize_packet_len(raw_packet_len, 1420);
+        let padding_bytes = config.calculate_padding_bytes(raw_packet_len, 1420);
+        let overhead_pct = if raw_packet_len > 0 {
+            (padding_bytes as f64 / raw_packet_len as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        Ok(DaitaShapingResult {
+            raw_len: raw_packet_len,
+            padded_len,
+            padding_bytes,
+            bucket: padded_len,
+            overhead_pct,
+        })
+    }
 }
 
 #[tauri::command]
@@ -470,6 +539,32 @@ pub async fn evaluate_split_route(
         domain.as_deref(),
         app.as_deref(),
     )
+}
+
+#[tauri::command]
+pub async fn get_daita_config(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<DaitaConfig, String> {
+    state.get_daita_config_inner(&profile_id)
+}
+
+#[tauri::command]
+pub async fn update_daita_config(
+    state: State<'_, AppState>,
+    profile_id: String,
+    config: DaitaConfig,
+) -> Result<Profile, String> {
+    state.update_daita_config_inner(&profile_id, config)
+}
+
+#[tauri::command]
+pub async fn simulate_daita_shaping(
+    state: State<'_, AppState>,
+    profile_id: String,
+    raw_packet_len: usize,
+) -> Result<DaitaShapingResult, String> {
+    state.simulate_daita_shaping_inner(&profile_id, raw_packet_len)
 }
 
 #[cfg(test)]
@@ -676,5 +771,38 @@ mod tests {
             .evaluate_split_route_inner(&prof2_id, None, None, Some("steam"))
             .unwrap();
         assert!(route_other_app);
+
+        // 11. DAITA Defense Configuration & Packet Length Shaping Simulation
+        use yip_core::profile::DaitaMode;
+        let default_daita = state.get_daita_config_inner(&prof2_id).unwrap();
+        assert_eq!(default_daita.mode, DaitaMode::Balanced);
+        assert!(default_daita.padding_enabled);
+        assert!(default_daita.cover_traffic_enabled);
+
+        // Simulate shaping for 100-byte packet under Balanced preset ([256, 512, 1024, 1420])
+        let sim_100 = state.simulate_daita_shaping_inner(&prof2_id, 100).unwrap();
+        assert_eq!(sim_100.raw_len, 100);
+        assert_eq!(sim_100.padded_len, 256);
+        assert_eq!(sim_100.padding_bytes, 156);
+        assert!((sim_100.overhead_pct - 156.0).abs() < 0.01);
+
+        // Update to MaxResilience (buckets: [512, 1420])
+        let max_res_cfg = DaitaConfig::for_mode(DaitaMode::MaxResilience);
+        let updated_daita_prof = state
+            .update_daita_config_inner(&prof2_id, max_res_cfg)
+            .unwrap();
+        assert_eq!(
+            updated_daita_prof.daita_config.unwrap().mode,
+            DaitaMode::MaxResilience
+        );
+
+        // Verify telemetry active mode synchronized
+        let snap_daita = state.get_telemetry_inner().unwrap();
+        assert_eq!(snap_daita.daita_stats.active_mode, DaitaMode::MaxResilience);
+
+        // Under MaxResilience, 100 bytes rounds to 512 bucket
+        let sim_max_100 = state.simulate_daita_shaping_inner(&prof2_id, 100).unwrap();
+        assert_eq!(sim_max_100.padded_len, 512);
+        assert_eq!(sim_max_100.padding_bytes, 412);
     }
 }

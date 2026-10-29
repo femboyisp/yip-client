@@ -264,7 +264,7 @@
   }
 </script>
 
-<aside class="w-full md:w-56 flex-shrink-0 bg-card border-b md:border-b-0 md:border-r border-cardBorder flex flex-col justify-between p-4">
+<aside class="w-full md:w-56 h-auto md:h-full min-h-0 flex-shrink-0 bg-card border-b md:border-b-0 md:border-r border-cardBorder flex flex-col justify-between p-4 overflow-y-auto">
   <div class="space-y-5">
     <!-- Brand Title Header -->
     <div class="flex items-center justify-between pb-3 border-b border-cardBorder">

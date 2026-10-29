@@ -1,3 +1,4 @@
+use crate::profile::DaitaMode;
 use serde::{Deserialize, Serialize};
 
 /// Detailed counters for Reed-Solomon / packet FEC recovery.
@@ -132,6 +133,20 @@ pub struct BypassStats {
     pub active_excluded_domains: u32,
 }
 
+/// Detailed statistics tracking DAITA defense packet length quantization and cover traffic overhead.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct DaitaStats {
+    #[serde(default)]
+    pub active_mode: DaitaMode,
+    pub authentic_packets: u64,
+    pub authentic_bytes: u64,
+    pub padding_bytes: u64,
+    pub cover_packets: u64,
+    pub cover_bytes: u64,
+    pub overhead_percent: f64,
+    pub current_burst_jitter_ms: u32,
+}
+
 /// Normalized telemetry snapshot with rolling sparkline history, FEC counters, route table, and jitter histogram.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct TelemetrySnapshot {
@@ -154,6 +169,8 @@ pub struct TelemetrySnapshot {
     pub hybrid_security_bits: u32,
     #[serde(default)]
     pub bypass_stats: BypassStats,
+    #[serde(default)]
+    pub daita_stats: DaitaStats,
 }
 
 fn default_active_kem() -> String {
@@ -181,6 +198,7 @@ pub struct TelemetryEngine {
     pqc_handshakes: u64,
     hybrid_security_bits: u32,
     bypass_stats: BypassStats,
+    daita_stats: DaitaStats,
 }
 
 impl TelemetryEngine {
@@ -197,6 +215,7 @@ impl TelemetryEngine {
             pqc_handshakes: 1,
             hybrid_security_bits: 320,
             bypass_stats: BypassStats::default(),
+            daita_stats: DaitaStats::default(),
         }
     }
 
@@ -306,6 +325,7 @@ impl TelemetryEngine {
             pqc_handshakes: self.pqc_handshakes,
             hybrid_security_bits: self.hybrid_security_bits,
             bypass_stats: self.bypass_stats.clone(),
+            daita_stats: self.daita_stats.clone(),
         }
     }
 
@@ -337,5 +357,50 @@ impl TelemetryEngine {
     /// Read-only reference to current bypass statistics.
     pub fn bypass_stats(&self) -> &BypassStats {
         &self.bypass_stats
+    }
+
+    /// Record authentic payload and padding overhead.
+    pub fn record_authentic_traffic(&mut self, payload_bytes: u64, padding_bytes: u64) {
+        self.daita_stats.authentic_packets = self.daita_stats.authentic_packets.saturating_add(1);
+        self.daita_stats.authentic_bytes = self
+            .daita_stats
+            .authentic_bytes
+            .saturating_add(payload_bytes);
+        self.daita_stats.padding_bytes =
+            self.daita_stats.padding_bytes.saturating_add(padding_bytes);
+        self.recompute_daita_overhead();
+    }
+
+    /// Record decoy cover packet and overhead bytes.
+    pub fn record_cover_traffic(&mut self, cover_bytes: u64) {
+        self.daita_stats.cover_packets = self.daita_stats.cover_packets.saturating_add(1);
+        self.daita_stats.cover_bytes = self.daita_stats.cover_bytes.saturating_add(cover_bytes);
+        self.recompute_daita_overhead();
+    }
+
+    fn recompute_daita_overhead(&mut self) {
+        let total_overhead = self
+            .daita_stats
+            .padding_bytes
+            .saturating_add(self.daita_stats.cover_bytes);
+        let total_traffic = self
+            .daita_stats
+            .authentic_bytes
+            .saturating_add(total_overhead);
+        self.daita_stats.overhead_percent = if total_traffic > 0 {
+            (total_overhead as f64 / total_traffic as f64) * 100.0
+        } else {
+            0.0
+        };
+    }
+
+    /// Set full DAITA statistics.
+    pub fn set_daita_stats(&mut self, stats: DaitaStats) {
+        self.daita_stats = stats;
+    }
+
+    /// Read-only reference to current DAITA statistics.
+    pub fn daita_stats(&self) -> &DaitaStats {
+        &self.daita_stats
     }
 }

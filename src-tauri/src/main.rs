@@ -82,6 +82,9 @@ fn main() {
             commands::get_split_tunnel_config,
             commands::update_split_tunnel_config,
             commands::evaluate_split_route,
+            commands::get_daita_config,
+            commands::update_daita_config,
+            commands::simulate_daita_shaping,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

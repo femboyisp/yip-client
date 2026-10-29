@@ -330,7 +330,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // Check Badges & MTU Margins
     await expect(page.getByText('DERP RELAY').first()).toBeVisible();
-    await expect(page.getByText('1420 B')).toBeVisible();
+    await expect(page.getByText('1420 B', { exact: true }).first()).toBeVisible();
     await expect(page.getByText('(+140 B)')).toBeVisible();
 
     // Collapse Table
@@ -542,6 +542,61 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText(/● OVERLAY \(ROUTED INTO MESH\)|○ BYPASS \(DIRECT EGRESS\)/)).toBeVisible();
 
     // 9. Strict Zero-Emoji Rule check
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
+
+  test('23. DAITA Traffic Analysis Defense: verifies presets (Disabled, Low Overhead, Balanced, Max Resilience), parameter controls, live packet shaping simulation, and zero-emoji compliance', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Verify DAITA Defense Card renders
+    await expect(page.getByText('DAITA TRAFFIC ANALYSIS DEFENSE')).toBeVisible();
+    await expect(page.getByText('// PACKET SHAPING SIMULATOR')).toBeVisible();
+    await expect(page.getByText('// OVERHEAD TELEMETRY')).toBeVisible();
+
+    // 2. Preset Switching: Low Overhead
+    const lowOverheadBtn = page.getByRole('button', { name: /LOW OVERHEAD/i });
+    await lowOverheadBtn.click();
+    await expect(page.getByText('256, 1024, 1420 B')).toBeVisible();
+
+    // 3. Preset Switching: Max Resilience
+    const maxResBtn = page.getByRole('button', { name: /MAX RESILIENCE/i });
+    await maxResBtn.click();
+    await expect(page.getByText('512, 1420 B')).toBeVisible();
+
+    // 4. Preset Switching: Disabled
+    const disabledBtn = page.getByRole('button', { name: 'DISABLED 0% OVR Raw payload sizes on wire. Zero padding or decoy overhead. High vulnerability to DPI packet size profiling.' });
+    await disabledBtn.click();
+    await expect(page.getByText('BYPASS / DISABLED')).toBeVisible();
+    await expect(page.getByText('NONE (RAW LENGTHS)')).toBeVisible();
+
+    // 5. Preset Switching: Balanced
+    const balancedBtn = page.getByRole('button', { name: /BALANCED/i });
+    await balancedBtn.click();
+    await expect(page.getByText('ACTIVE DEFENSE')).toBeVisible();
+    await expect(page.getByText('256, 512, 1024, 1420 B')).toBeVisible();
+
+    // 6. Cover interval and burst selector
+    const interval150Btn = page.getByRole('button', { name: '150ms', exact: true });
+    await interval150Btn.click();
+    await expect(page.getByText('150 ms')).toBeVisible();
+
+    const burst4Btn = page.getByRole('button', { name: '4 pkts', exact: true });
+    await burst4Btn.click();
+    await expect(page.getByText('4 pkts').first()).toBeVisible();
+
+    // 7. Test Packet Shaping Simulator
+    const tlsBtn = page.getByRole('button', { name: 'TLS CLIENTHELLO (480B)' });
+    await tlsBtn.click();
+    await expect(page.getByText('INPUT: 480 B → WIRE: 512 B (+32 B)')).toBeVisible();
+
+    const mediaBtn = page.getByRole('button', { name: 'MEDIA CHUNK (1340B)' });
+    await mediaBtn.click();
+    await expect(page.getByText('INPUT: 1340 B → WIRE: 1420 B (+80 B)')).toBeVisible();
+
+    // 8. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();

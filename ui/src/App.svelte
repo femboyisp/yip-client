@@ -12,18 +12,21 @@
     renewCertificate,
     revokeCertificate,
     updateSplitTunnelConfig,
+    updateDaitaConfig,
     type DaemonStatus,
     type Profile,
     type PeerInfo,
     type TelemetrySnapshot,
     type CertificateInfo,
     type SplitTunnelConfig,
+    type DaitaConfig,
   } from '$lib/api';
   import HeroCard from '$lib/components/HeroCard.svelte';
   import CertificateStatusCard from '$lib/components/CertificateStatusCard.svelte';
   import EqualizerSparkline from '$lib/components/EqualizerSparkline.svelte';
   import DiagnosticPanel from '$lib/components/DiagnosticPanel.svelte';
   import SplitTunnelCard from '$lib/components/SplitTunnelCard.svelte';
+  import DaitaDefenseCard from '$lib/components/DaitaDefenseCard.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
   import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
 
@@ -97,6 +100,13 @@
     await refreshData();
   }
 
+  async function handleUpdateDaita(config: DaitaConfig) {
+    const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+    const updated = await updateDaitaConfig(targetId, config);
+    profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
+    await refreshData();
+  }
+
   async function toggleConnection() {
     if (status.connected) {
       await disconnect();
@@ -150,7 +160,7 @@
   });
 </script>
 
-<div class="min-h-screen bg-oled text-neutral-200 flex flex-col md:flex-row font-sans selection:bg-neonOrange selection:text-black">
+<div class="h-full w-full max-h-screen bg-oled text-neutral-200 flex flex-col md:flex-row font-sans selection:bg-neonOrange selection:text-black overflow-hidden">
   <!-- Left Column: Foxy Sleek Network Sidebar -->
   <NetworkSidebar
     {profiles}
@@ -163,7 +173,7 @@
   />
 
   <!-- Main View Area -->
-  <main class="flex-1 flex flex-col min-w-0 bg-oled overflow-y-auto">
+  <main class="flex-1 h-full min-h-0 flex flex-col min-w-0 bg-oled overflow-y-auto">
     <!-- Top System Header Bar -->
     <header class="border-b border-cardBorder bg-neutral-950/40 px-6 py-3 flex items-center justify-between text-xs font-mono">
       <div class="flex items-center gap-3">
@@ -224,7 +234,14 @@
         onupdate={handleUpdateSplitTunnel}
       />
 
-      <!-- 6. Active Mesh Peers Matrix -->
+      <!-- 6. DAITA Traffic Analysis Defense (Bucketing & Decoy Bursts) -->
+      <DaitaDefenseCard
+        {activeProfile}
+        daitaStats={telemetry.daita_stats}
+        onupdate={handleUpdateDaita}
+      />
+
+      <!-- 7. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

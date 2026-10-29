@@ -62,6 +62,37 @@ export interface CertificateInfo {
 
 export type SplitMode = 'Exclude' | 'Include';
 
+export type DaitaMode = 'Disabled' | 'LowOverhead' | 'Balanced' | 'MaxResilience';
+
+export interface DaitaConfig {
+  mode: DaitaMode;
+  padding_enabled: boolean;
+  cover_traffic_enabled: boolean;
+  custom_buckets: number[];
+  cover_interval_ms?: number | null;
+  max_burst_packets: number;
+  max_jitter_ms: number;
+}
+
+export interface DaitaStats {
+  active_mode: DaitaMode;
+  authentic_packets: number;
+  authentic_bytes: number;
+  padding_bytes: number;
+  cover_packets: number;
+  cover_bytes: number;
+  overhead_percent: number;
+  current_burst_jitter_ms: number;
+}
+
+export interface DaitaShapingResult {
+  raw_len: number;
+  padded_len: number;
+  padding_bytes: number;
+  bucket: number;
+  overhead_pct: number;
+}
+
 export interface SplitTunnelConfig {
   enabled: boolean;
   mode: SplitMode;
@@ -86,6 +117,7 @@ export interface Profile {
   network_id: string;
   route_mode: 'MeshOnly' | 'ExitNode' | 'SplitTunnel';
   split_tunnel?: SplitTunnelConfig;
+  daita_config?: DaitaConfig;
   endpoint?: string;
   assigned_ip?: string;
   daita_enabled?: boolean;
@@ -134,6 +166,7 @@ export interface TelemetrySnapshot {
   pqc_handshakes?: number;
   hybrid_security_bits?: number;
   bypass_stats?: BypassStats;
+  daita_stats?: DaitaStats;
 }
 
 // In-browser mock fallback state for testing and browser preview
@@ -153,6 +186,16 @@ let mockProfiles: Profile[] = [
       domains: ['*.netflix.com', 'internal.lan'],
       apps: ['steam', 'discord'],
     },
+    daita_config: {
+      mode: 'Balanced',
+      padding_enabled: true,
+      cover_traffic_enabled: true,
+      custom_buckets: [],
+      cover_interval_ms: 500,
+      max_burst_packets: 2,
+      max_jitter_ms: 2,
+    },
+    daita_enabled: true,
     created_at: '2026-10-27T18:00:00Z',
     updated_at: '2026-10-27T18:00:00Z',
   },
@@ -168,6 +211,16 @@ let mockProfiles: Profile[] = [
       domains: ['*.corp.internal'],
       apps: ['slack'],
     },
+    daita_config: {
+      mode: 'MaxResilience',
+      padding_enabled: true,
+      cover_traffic_enabled: true,
+      custom_buckets: [],
+      cover_interval_ms: 150,
+      max_burst_packets: 4,
+      max_jitter_ms: 4,
+    },
+    daita_enabled: true,
     created_at: '2026-10-27T18:30:00Z',
     updated_at: '2026-10-27T18:30:00Z',
   },
@@ -176,6 +229,16 @@ let mockProfiles: Profile[] = [
     name: 'us-east-exit',
     network_id: 'us-east-egress',
     route_mode: 'ExitNode',
+    daita_config: {
+      mode: 'LowOverhead',
+      padding_enabled: true,
+      cover_traffic_enabled: true,
+      custom_buckets: [],
+      cover_interval_ms: 800,
+      max_burst_packets: 1,
+      max_jitter_ms: 1,
+    },
+    daita_enabled: true,
     created_at: '2026-10-27T19:00:00Z',
     updated_at: '2026-10-27T19:00:00Z',
   },
@@ -414,6 +477,16 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
       active_excluded_apps: 2,
       active_excluded_cidrs: 2,
       active_excluded_domains: 2,
+    },
+    daita_stats: {
+      active_mode: 'Balanced',
+      authentic_packets: 14205,
+      authentic_bytes: 18450000,
+      padding_bytes: 3240000,
+      cover_packets: 1250,
+      cover_bytes: 640000,
+      overhead_percent: 17.4,
+      current_burst_jitter_ms: 2,
     },
   };
 }
@@ -687,4 +760,99 @@ export async function evaluateSplitRoute(
   }
 
   return cfg.mode === 'Exclude' ? !matched : matched;
+}
+
+export async function getDaitaConfig(profileId: string): Promise<DaitaConfig> {
+  if (isTauriEnvironment()) {
+    return await invoke<DaitaConfig>('get_daita_config', { profileId });
+  }
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  return (
+    prof?.daita_config ?? {
+      mode: 'Balanced',
+      padding_enabled: true,
+      cover_traffic_enabled: true,
+      custom_buckets: [],
+      cover_interval_ms: 500,
+      max_burst_packets: 2,
+      max_jitter_ms: 2,
+    }
+  );
+}
+
+export async function updateDaitaConfig(
+  profileId: string,
+  config: DaitaConfig
+): Promise<Profile> {
+  if (isTauriEnvironment()) {
+    return await invoke<Profile>('update_daita_config', { profileId, config });
+  }
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  if (!prof) {
+    throw new Error(`Profile ${profileId} not found`);
+  }
+  prof.daita_config = { ...config };
+  prof.daita_enabled = config.mode !== 'Disabled';
+  return { ...prof };
+}
+
+export async function simulateDaitaShaping(
+  profileId: string,
+  rawPacketLen: number
+): Promise<DaitaShapingResult> {
+  if (isTauriEnvironment()) {
+    return await invoke<DaitaShapingResult>('simulate_daita_shaping', {
+      profileId,
+      rawPacketLen,
+    });
+  }
+
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  const cfg = prof?.daita_config ?? {
+    mode: 'Balanced',
+    padding_enabled: true,
+    cover_traffic_enabled: true,
+    custom_buckets: [],
+    cover_interval_ms: 500,
+    max_burst_packets: 2,
+    max_jitter_ms: 2,
+  };
+
+  if (!cfg.padding_enabled || cfg.mode === 'Disabled') {
+    return {
+      raw_len: rawPacketLen,
+      padded_len: rawPacketLen,
+      padding_bytes: 0,
+      bucket: rawPacketLen,
+      overhead_pct: 0,
+    };
+  }
+
+  const buckets =
+    cfg.custom_buckets.length > 0
+      ? cfg.custom_buckets
+      : cfg.mode === 'LowOverhead'
+      ? [256, 1024, 1420]
+      : cfg.mode === 'MaxResilience'
+      ? [512, 1420]
+      : [256, 512, 1024, 1420];
+
+  let target = 1420;
+  for (const b of buckets) {
+    if (b >= rawPacketLen) {
+      target = b;
+      break;
+    }
+  }
+  const padded = Math.min(1420, Math.max(rawPacketLen, target));
+  const padding = padded - rawPacketLen;
+  const overhead = rawPacketLen > 0 ? (padding / rawPacketLen) * 100 : 0;
+
+  return {
+    raw_len: rawPacketLen,
+    padded_len: padded,
+    padding_bytes: padding,
+    bucket: padded,
+    overhead_pct: +overhead.toFixed(1),
+  };
 }

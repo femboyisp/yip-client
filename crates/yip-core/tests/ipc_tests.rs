@@ -417,4 +417,42 @@ fn test_jitter_histogram_and_diagnostics() {
 
     let snap2 = bypass_engine.snapshot(100.0, 50.0, 5.0);
     assert_eq!(snap2.bypass_stats, custom_stats);
+
+    // 6. DAITA cover and padding overhead telemetry
+    use yip_core::profile::DaitaMode;
+    use yip_core::telemetry::DaitaStats;
+    let mut daita_engine = TelemetryEngine::new(10);
+    assert_eq!(*daita_engine.daita_stats(), DaitaStats::default());
+
+    // 800 authentic bytes + 224 padding bytes = 1024 wire bytes
+    daita_engine.record_authentic_traffic(800, 224);
+    assert_eq!(daita_engine.daita_stats().authentic_packets, 1);
+    assert_eq!(daita_engine.daita_stats().authentic_bytes, 800);
+    assert_eq!(daita_engine.daita_stats().padding_bytes, 224);
+
+    // 512 cover bytes
+    daita_engine.record_cover_traffic(512);
+    assert_eq!(daita_engine.daita_stats().cover_packets, 1);
+    assert_eq!(daita_engine.daita_stats().cover_bytes, 512);
+
+    // Total overhead: 224 + 512 = 736 bytes
+    // Total traffic: 800 + 736 = 1536 bytes
+    // Overhead percent: 736 / 1536 * 100 ~ 47.916%
+    assert!((daita_engine.daita_stats().overhead_percent - 47.916).abs() < 0.1);
+
+    let custom_daita = DaitaStats {
+        active_mode: DaitaMode::Balanced,
+        authentic_packets: 120,
+        authentic_bytes: 100_000,
+        padding_bytes: 15_000,
+        cover_packets: 10,
+        cover_bytes: 5_000,
+        overhead_percent: 16.67,
+        current_burst_jitter_ms: 2,
+    };
+    daita_engine.set_daita_stats(custom_daita.clone());
+    assert_eq!(*daita_engine.daita_stats(), custom_daita);
+
+    let snap3 = daita_engine.snapshot(50.0, 10.0, 8.0);
+    assert_eq!(snap3.daita_stats, custom_daita);
 }
