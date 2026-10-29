@@ -89,6 +89,8 @@ fn main() {
             commands::get_fec_config,
             commands::update_fec_config,
             commands::simulate_fec_loss,
+            commands::get_nat_status,
+            commands::run_stun_probe,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

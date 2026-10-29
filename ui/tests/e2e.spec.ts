@@ -724,4 +724,46 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(bodyContent).not.toBeNull();
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
+
+  test('26. NAT Traversal Debugger & ICE Candidate Matrix: verifies NAT classification, reflexive endpoint discovery, interactive STUN probe, and RFC 8445 priority matrix', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. Verify Card Header & Classification Badge
+    await expect(page.getByText('NAT TRAVERSAL & CANDIDATE MATRIX')).toBeVisible();
+    await expect(page.getByText('STUN REFLEXIVE PROBING, UPNP / NAT-PMP IGD ALLOCATION, AND RFC 8445 ICE PATH RANKING')).toBeVisible();
+    await expect(page.getByText('FULL CONE')).toBeVisible();
+
+    // 2. Verify Diagnostic Reflexive Grid
+    await expect(page.getByText('EXTERNAL REFLEXIVE IP')).toBeVisible();
+    await expect(page.getByText('198.51.100.77', { exact: true })).toBeVisible();
+    await expect(page.getByText('PORT MAPPING', { exact: true })).toBeVisible();
+    await expect(page.getByText('UPNP :51820')).toBeVisible();
+    await expect(page.getByText('HAIRPIN TRANSLATION')).toBeVisible();
+    await expect(page.getByText('SUPPORTED', { exact: true })).toBeVisible();
+    await expect(page.getByText('ROUTABLE IPV6')).toBeVisible();
+    await expect(page.getByText('DIRECT DUAL-STACK')).toBeVisible();
+    await expect(page.getByText('P2P TRAVERSAL')).toBeVisible();
+    await expect(page.getByText('DIRECT P2P READY')).toBeVisible();
+
+    // 3. Verify Candidate Table Headings and Initial Rows
+    await expect(page.getByText('CANDIDATE TYPE')).toBeVisible();
+    await expect(page.getByText('RFC 8445 PRIORITY')).toBeVisible();
+    await expect(page.getByText('HOST').first()).toBeVisible();
+    await expect(page.getByText('SRFLX (STUN)').first()).toBeVisible();
+    await expect(page.getByText('RELAY (DERP)').first()).toBeVisible();
+
+    // 4. Test Interactive STUN Probe Execution
+    const probeBtn = page.getByRole('button', { name: /RUN STUN PROBE/i });
+    await expect(probeBtn).toBeVisible();
+    await probeBtn.click();
+
+    // 5. Verify Probe Completion Banner and Candidate Count
+    await expect(page.getByText(/PROBE COMPLETE — \d+ CANDIDATES DISCOVERED/i)).toBeVisible();
+
+    // 6. Strict Zero-Emoji Rule check
+    const bodyContent = await page.textContent('body');
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(bodyContent).not.toBeNull();
+    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  });
 });

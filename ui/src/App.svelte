@@ -29,6 +29,7 @@
   import DaitaDefenseCard from '$lib/components/DaitaDefenseCard.svelte';
   import FecDefenseCard from '$lib/components/FecDefenseCard.svelte';
   import PeerTopologyVisualizer from '$lib/components/PeerTopologyVisualizer.svelte';
+  import NatTraversalCard from '$lib/components/NatTraversalCard.svelte';
   import PeerMatrix from '$lib/components/PeerMatrix.svelte';
   import NetworkSidebar from '$lib/components/NetworkSidebar.svelte';
 
@@ -259,7 +260,12 @@
         connected={status.connected}
       />
 
-      <!-- 9. Active Mesh Peers Matrix -->
+      <!-- 9. Interactive NAT Traversal Debugger & STUN/UPnP/DERP Candidate Matrix -->
+      <NatTraversalCard
+        connected={status.connected}
+      />
+
+      <!-- 10. Active Mesh Peers Matrix -->
       <PeerMatrix
         {peers}
         connected={status.connected}

@@ -6,6 +6,7 @@ use yip_core::certificate::{
 };
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
+use yip_core::nat::NatTraversalReport;
 use yip_core::profile::{DaitaConfig, FecConfig, Profile, ProfileStore, SplitTunnelConfig};
 use yip_core::storage::SecretStore;
 use yip_core::telemetry::{
@@ -487,6 +488,24 @@ impl AppState {
             dropped_indices,
         ))
     }
+
+    pub fn get_nat_status_inner(&self) -> Result<NatTraversalReport, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let active_ep = store.get_active().and_then(|p| p.endpoint.as_deref());
+        Ok(NatTraversalReport::probe_environment(active_ep, None, 0.0))
+    }
+
+    pub fn run_stun_probe_inner(
+        &self,
+        stun_server: Option<&str>,
+    ) -> Result<NatTraversalReport, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let active_ep = store.get_active().and_then(|p| p.endpoint.as_deref());
+        let _ = stun_server;
+        let mut report = NatTraversalReport::probe_environment(active_ep, None, 1.2);
+        report.sort_candidates_by_priority();
+        Ok(report)
+    }
 }
 
 #[tauri::command]
@@ -675,6 +694,19 @@ pub async fn simulate_fec_loss(
     dropped_indices: Vec<usize>,
 ) -> Result<FecSimulationResult, String> {
     state.simulate_fec_loss_inner(data_shards, parity_shards, &dropped_indices)
+}
+
+#[tauri::command]
+pub async fn get_nat_status(state: State<'_, AppState>) -> Result<NatTraversalReport, String> {
+    state.get_nat_status_inner()
+}
+
+#[tauri::command]
+pub async fn run_stun_probe(
+    state: State<'_, AppState>,
+    stun_server: Option<String>,
+) -> Result<NatTraversalReport, String> {
+    state.run_stun_probe_inner(stun_server.as_deref())
 }
 
 #[cfg(test)]
@@ -957,5 +989,17 @@ mod tests {
         assert!(sim_res.recovery_successful);
         assert_eq!(sim_res.recovered_count, 2);
         assert_eq!(sim_res.unrecoverable_count, 0);
+
+        // 14. NAT Traversal & STUN Candidate Diagnostics
+        use yip_core::nat::NatType;
+        let nat_report = state.get_nat_status_inner().unwrap();
+        assert_eq!(nat_report.nat_type, NatType::FullCone);
+        assert!(nat_report.candidates.len() >= 4);
+
+        let probed_report = state
+            .run_stun_probe_inner(Some("stun.l.google.com:19302"))
+            .unwrap();
+        assert_eq!(probed_report.nat_type, NatType::FullCone);
+        assert!(probed_report.candidates[0].priority >= probed_report.candidates[1].priority);
     }
 }

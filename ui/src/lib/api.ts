@@ -125,6 +125,46 @@ export interface MeshTopologyGraph {
   avg_rtt_ms: number;
 }
 
+export type NatType =
+  | 'DirectPublic'
+  | 'FullCone'
+  | 'RestrictedCone'
+  | 'PortRestricted'
+  | 'Symmetric';
+
+export type PortMappingProtocol = 'None' | 'Upnp' | 'NatPmp' | 'Pcp';
+
+export interface PortMappingStatus {
+  protocol: PortMappingProtocol;
+  external_port: number | null;
+  internal_port: number;
+  lease_duration_secs: number;
+  active: boolean;
+}
+
+export type IceCandidateType = 'Host' | 'Srflx' | 'Prflx' | 'Relay';
+
+export interface IceCandidate {
+  id: string;
+  candidate_type: IceCandidateType;
+  endpoint: string;
+  protocol: string;
+  priority: number;
+  rtt_ms: number;
+  selected: boolean;
+}
+
+export interface NatTraversalReport {
+  nat_type: NatType;
+  external_ip: string | null;
+  local_endpoint: string;
+  hairpinning: boolean;
+  ipv6_direct: boolean;
+  port_mapping: PortMappingStatus;
+  candidates: IceCandidate[];
+  probe_timestamp: string;
+}
+
 export interface SplitTunnelConfig {
   enabled: boolean;
   mode: SplitMode;
@@ -1113,4 +1153,84 @@ export async function simulateFecLoss(
     effective_goodput_pct: effectiveGoodputPct,
     packet_slots: packetSlots,
   };
+}
+
+let mockNatReport: NatTraversalReport = {
+  nat_type: 'FullCone',
+  external_ip: '198.51.100.77',
+  local_endpoint: '192.168.1.142:51820',
+  hairpinning: true,
+  ipv6_direct: true,
+  port_mapping: {
+    protocol: 'Upnp',
+    external_port: 51820,
+    internal_port: 51820,
+    lease_duration_secs: 7200,
+    active: true,
+  },
+  candidates: [
+    {
+      id: 'cand-host-v6',
+      candidate_type: 'Host',
+      endpoint: '[2600:1700:8490::42]:51820',
+      protocol: 'UDP',
+      priority: 2130706431,
+      rtt_ms: 2.1,
+      selected: true,
+    },
+    {
+      id: 'cand-host-v4',
+      candidate_type: 'Host',
+      endpoint: '192.168.1.142:51820',
+      protocol: 'UDP',
+      priority: 2113929215,
+      rtt_ms: 0.8,
+      selected: false,
+    },
+    {
+      id: 'cand-srflx-stun',
+      candidate_type: 'Srflx',
+      endpoint: '198.51.100.77:51820',
+      protocol: 'UDP',
+      priority: 1694498815,
+      rtt_ms: 14.8,
+      selected: false,
+    },
+    {
+      id: 'cand-relay-derp',
+      candidate_type: 'Relay',
+      endpoint: 'relay-us-east.yip.mesh:443',
+      protocol: 'DERP/HTTPS',
+      priority: 16777215,
+      rtt_ms: 28.4,
+      selected: false,
+    },
+  ],
+  probe_timestamp: '2026-10-28T21:00:00Z',
+};
+
+export async function getNatStatus(): Promise<NatTraversalReport> {
+  if (isTauriEnvironment()) {
+    return await invoke<NatTraversalReport>('get_nat_status');
+  }
+  return { ...mockNatReport };
+}
+
+export async function runStunProbe(stunServer?: string): Promise<NatTraversalReport> {
+  if (isTauriEnvironment()) {
+    return await invoke<NatTraversalReport>('run_stun_probe', { stunServer });
+  }
+
+  const updatedCandidates = mockNatReport.candidates.map((cand) => ({
+    ...cand,
+    rtt_ms: +(cand.rtt_ms + (Math.random() * 1.5 - 0.7)).toFixed(1),
+  }));
+
+  mockNatReport = {
+    ...mockNatReport,
+    candidates: updatedCandidates,
+    probe_timestamp: new Date().toISOString(),
+  };
+
+  return { ...mockNatReport };
 }
