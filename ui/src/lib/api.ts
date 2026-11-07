@@ -360,6 +360,46 @@ export interface TelemetrySnapshot {
   daita_stats?: DaitaStats;
 }
 
+export type AuditLevel = 'INFO' | 'WARN' | 'SEC_CRIT';
+
+export type AuditEventType =
+  | 'KEM_RENEGOTIATION'
+  | 'EPOCH_ROTATION'
+  | 'FROST_CERT_UPDATE'
+  | 'ANTI_REPLAY_ALERT'
+  | 'PCAP_EXPORT'
+  | 'KEYLOG_EXPORT';
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp_ms: number;
+  level: AuditLevel;
+  event_type: AuditEventType;
+  peer_id: string;
+  peer_name?: string | null;
+  epoch: number;
+  kem_algo: string;
+  summary: string;
+  details: any;
+}
+
+export interface PeerCryptoStatus {
+  peer: string;
+  node_addr?: string | null;
+  endpoint?: string | null;
+  session_state: string;
+  cipher_suite: string;
+  current_epoch?: number | null;
+  current_epoch_age_secs?: number | null;
+  next_epoch?: number | null;
+  previous_epoch?: number | null;
+  rekey_in_flight: boolean;
+  send_counter?: number | null;
+  replay_floor?: number | null;
+  replay_latest?: number | null;
+  last_accepted_init_tai64n?: number | null;
+}
+
 // In-browser mock fallback state for testing and browser preview
 let mockConnected = true;
 let mockActiveProfileId = 'femboy-core';
@@ -489,6 +529,107 @@ let mockPeers: PeerInfo[] = [
 const mockSparklines: number[] = [
   18, 24, 32, 28, 45, 52, 60, 58, 64, 72, 85, 78, 65, 70, 80,
   88, 92, 85, 76, 79, 84, 91, 95, 88, 82, 86, 90, 94, 92, 89
+];
+
+let mockAuditLogs: AuditLogEntry[] = [
+  {
+    id: 'audit-1731000000000-0001',
+    timestamp_ms: Date.now() - 320000,
+    level: 'INFO',
+    event_type: 'KEM_RENEGOTIATION',
+    peer_id: '7a8b9c0d1e2f3a4b',
+    peer_name: 'core-relay-us-east',
+    epoch: 1,
+    kem_algo: 'ML-KEM-768 (FIPS 203)',
+    summary: 'Initial post-quantum hybrid KEM handshake established',
+    details: {
+      cipher_suite: 'ChaCha20Poly1305-BLAKE3',
+      pq_security_level: 3,
+      rekey_interval_secs: 1800
+    }
+  },
+  {
+    id: 'audit-1731000000000-0002',
+    timestamp_ms: Date.now() - 185000,
+    level: 'INFO',
+    event_type: 'EPOCH_ROTATION',
+    peer_id: '7a8b9c0d1e2f3a4b',
+    peer_name: 'core-relay-us-east',
+    epoch: 2,
+    kem_algo: 'ML-KEM-768 (FIPS 203)',
+    summary: 'Forward-secrecy epoch rotation completed',
+    details: {
+      prev_epoch: 1,
+      new_epoch: 2,
+      trigger: 'scheduled_timer'
+    }
+  },
+  {
+    id: 'audit-1731000000000-0003',
+    timestamp_ms: Date.now() - 42000,
+    level: 'WARN',
+    event_type: 'ANTI_REPLAY_ALERT',
+    peer_id: '4b3c2d1e0f9a8b7c',
+    peer_name: 'home-nas',
+    epoch: 2,
+    kem_algo: 'ML-KEM-768 (FIPS 203)',
+    summary: 'Out-of-window packet rejected by sliding replay filter',
+    details: {
+      packet_counter: 12,
+      replay_floor: 40,
+      action: 'dropped'
+    }
+  },
+  {
+    id: 'audit-1731000000000-0004',
+    timestamp_ms: Date.now() - 15000,
+    level: 'SEC_CRIT',
+    event_type: 'FROST_CERT_UPDATE',
+    peer_id: 'ca-coordinator-01',
+    peer_name: 'coordinator.yip.mesh',
+    epoch: 2,
+    kem_algo: 'ML-KEM-1024',
+    summary: 'Quorum threshold signature re-enrolled (2-of-3 threshold)',
+    details: {
+      quorum: '2/3',
+      threshold_root: 'ca-root-frost-v2'
+    }
+  }
+];
+
+let mockCryptoSessions: PeerCryptoStatus[] = [
+  {
+    peer: '7a8b9c0d1e2f3a4b',
+    node_addr: 'fd00:yip:4f9a::1',
+    endpoint: '198.51.100.10:51820',
+    session_state: 'Established',
+    cipher_suite: 'ML-KEM-768+X25519-ChaCha20Poly1305',
+    current_epoch: 4,
+    current_epoch_age_secs: 185,
+    next_epoch: 5,
+    previous_epoch: 3,
+    rekey_in_flight: false,
+    send_counter: 14209,
+    replay_floor: 14100,
+    replay_latest: 14209,
+    last_accepted_init_tai64n: null
+  },
+  {
+    peer: '4b3c2d1e0f9a8b7c',
+    node_addr: 'fd00:yip:4f9a::12',
+    endpoint: '203.0.113.45:51820',
+    session_state: 'Established',
+    cipher_suite: 'ML-KEM-768+X25519-ChaCha20Poly1305',
+    current_epoch: 2,
+    current_epoch_age_secs: 42,
+    next_epoch: null,
+    previous_epoch: 1,
+    rekey_in_flight: false,
+    send_counter: 3840,
+    replay_floor: 3800,
+    replay_latest: 3840,
+    last_accepted_init_tai64n: null
+  }
 ];
 
 function isTauriEnvironment(): boolean {
@@ -1643,4 +1784,213 @@ export async function setMnemonicBackupStatus(
   }
 
   return updated;
+}
+
+export async function getAuditLogs(
+  level?: string | null,
+  query?: string | null
+): Promise<AuditLogEntry[]> {
+  if (isTauriEnvironment()) {
+    return await invoke<AuditLogEntry[]>('get_audit_logs', {
+      level: level ?? null,
+      query: query ?? null,
+    });
+  }
+
+  let filtered = [...mockAuditLogs];
+  if (level && level !== 'ALL') {
+    filtered = filtered.filter((e) => e.level === level);
+  }
+  if (query && query.trim().length > 0) {
+    const q = query.trim().toLowerCase();
+    filtered = filtered.filter(
+      (e) =>
+        e.id.toLowerCase().includes(q) ||
+        e.peer_id.toLowerCase().includes(q) ||
+        (e.peer_name && e.peer_name.toLowerCase().includes(q)) ||
+        e.summary.toLowerCase().includes(q) ||
+        e.kem_algo.toLowerCase().includes(q) ||
+        e.event_type.toLowerCase().includes(q)
+    );
+  }
+  return filtered;
+}
+
+export async function recordAuditEvent(entry: AuditLogEntry): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke<void>('record_audit_event', { entry });
+    return;
+  }
+  mockAuditLogs.unshift(entry);
+}
+
+export async function exportAuditLogs(
+  format: 'json' | 'csv' | string,
+  level?: string | null,
+  query?: string | null
+): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('export_audit_logs', {
+      format,
+      level: level ?? null,
+      query: query ?? null,
+    });
+  }
+
+  const logs = await getAuditLogs(level, query);
+  if (format.toLowerCase() === 'json') {
+    return JSON.stringify(logs, null, 2);
+  }
+
+  // CSV
+  const header = 'id,timestamp_ms,level,event_type,peer_id,peer_name,epoch,kem_algo,summary,details\r\n';
+  const rows = logs.map((e) => {
+    const details = typeof e.details === 'string' ? e.details : JSON.stringify(e.details);
+    return `"${e.id}",${e.timestamp_ms},"${e.level}","${e.event_type}","${e.peer_id}","${e.peer_name ?? ''}",${e.epoch},"${e.kem_algo}","${e.summary.replace(/"/g, '""')}","${details.replace(/"/g, '""')}"\r\n`;
+  });
+  return header + rows.join('');
+}
+
+export async function exportSessionKeylog(): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('export_session_keylog');
+  }
+
+  return [
+    '# YIP SSLKEYLOGFILE Session Secret Export',
+    '# Compatible with Wireshark TLS / Forward-Secrecy Session Decryption',
+    'CLIENT_TRAFFIC_SECRET_0 5959595959595959595959595959595959595959595959595959595959595959 7171717171717171717171717171717171717171717171717171717171717171',
+    'CLIENT_TRAFFIC_SECRET_0 6262626262626262626262626262626262626262626262626262626262626262 8383838383838383838383838383838383838383838383838383838383838383'
+  ].join('\r\n') + '\r\n';
+}
+
+export async function exportWiresharkDissector(ports?: number[]): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('export_wireshark_dissector', { ports: ports ?? null });
+  }
+
+  const activePorts = ports && ports.length > 0 ? ports : [51820, 443];
+  const portRegistrations = activePorts.map((p) => `udp_table:add(${p}, proto_yip)`).join('\n');
+
+  return `-- Wireshark Packet Dissector for YIP Post-Quantum Overlay Tunnel Protocol
+-- Automatically generated by YIP Cryptographic Audit Engine
+local proto_yip = Proto("yip", "YIP Post-Quantum Overlay Protocol")
+
+local packet_types = {
+    [0] = "Handshake Init",
+    [1] = "Handshake Response",
+    [2] = "Data Packet",
+    [3] = "Control Message",
+    [4] = "Gossip Sync",
+    [5] = "Decoy Traffic"
+}
+
+local f_type        = ProtoField.uint8("yip.type", "Packet Type", base.DEC, packet_types)
+local f_flags       = ProtoField.uint8("yip.flags", "Flags", base.HEX)
+local f_epoch       = ProtoField.uint64("yip.epoch", "Forward-Secrecy Epoch", base.DEC)
+local f_nonce       = ProtoField.uint64("yip.nonce", "Anti-Replay Counter", base.DEC)
+local f_sender_id   = ProtoField.bytes("yip.sender_id", "Sender Index / Peer Hash", base.SPACE)
+local f_payload_len = ProtoField.uint16("yip.payload_len", "Encrypted Payload Length", base.DEC)
+local f_payload     = ProtoField.bytes("yip.payload", "Encrypted Payload", base.SPACE)
+local f_auth_tag    = ProtoField.bytes("yip.auth_tag", "Authentication Tag (BLAKE3/Poly1305)", base.SPACE)
+
+proto_yip.fields = { f_type, f_flags, f_epoch, f_nonce, f_sender_id, f_payload_len, f_payload, f_auth_tag }
+
+function proto_yip.dissector(buffer, pinfo, tree)
+    local length = buffer:len()
+    if length < 28 then return end
+    pinfo.cols.protocol = "YIP"
+    local ptype = buffer(0, 1):uint()
+    local type_str = packet_types[ptype] or string.format("Unknown (0x%02x)", ptype)
+    local epoch = buffer(2, 8):uint64()
+    local nonce = buffer(10, 8):uint64()
+    pinfo.cols.info = string.format("[%s] Epoch=%s Nonce=%s Length=%d", type_str, tostring(epoch), tostring(nonce), length)
+
+    local subtree = tree:add(proto_yip, buffer(), string.format("YIP Tunnel Packet (%d bytes)", length))
+    subtree:add(f_type, buffer(0, 1))
+    subtree:add(f_flags, buffer(1, 1))
+    subtree:add(f_epoch, buffer(2, 8))
+    subtree:add(f_nonce, buffer(10, 8))
+    subtree:add(f_sender_id, buffer(18, 8))
+    subtree:add(f_payload_len, buffer(26, 2))
+    if length >= 44 then
+        subtree:add(f_payload, buffer(28, length - 44))
+        subtree:add(f_auth_tag, buffer(length - 16, 16))
+    end
+end
+
+local udp_table = DissectorTable.get("udp.port")
+if udp_table then
+${portRegistrations}
+end
+`;
+}
+
+export async function exportPcapngCapture(packetCount?: number): Promise<Uint8Array> {
+  if (isTauriEnvironment()) {
+    const raw = await invoke<number[]>('export_pcapng_capture', {
+      packetCount: packetCount ?? null,
+    });
+    return new Uint8Array(raw);
+  }
+
+  // Pure binary mock Section Header Block (0x0A0D0D0A) + IDB + EPB
+  const count = packetCount ?? 20;
+  const buffer = new Uint8Array(64 + count * 48);
+  // SHB magic: 0x0A0D0D0A
+  buffer[0] = 0x0a;
+  buffer[1] = 0x0d;
+  buffer[2] = 0x0d;
+  buffer[3] = 0x0a;
+  // Length: 28
+  buffer[4] = 28;
+  // Byte order: 0x1A2E3B4C
+  buffer[8] = 0x4c;
+  buffer[9] = 0x3b;
+  buffer[10] = 0x2e;
+  buffer[11] = 0x1a;
+  // Versions
+  buffer[12] = 1;
+  buffer[14] = 0;
+  // Section length: -1
+  for (let i = 16; i < 24; i++) buffer[i] = 0xff;
+  buffer[24] = 28; // trailer length
+
+  return buffer;
+}
+
+export async function getCryptoSessions(): Promise<PeerCryptoStatus[]> {
+  if (isTauriEnvironment()) {
+    return await invoke<PeerCryptoStatus[]>('get_crypto_sessions');
+  }
+  return [...mockCryptoSessions];
+}
+
+export async function triggerPeerRekey(peerId: string): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('trigger_peer_rekey', { peerId });
+  }
+
+  const peer = mockCryptoSessions.find((p) => p.peer === peerId);
+  if (peer) {
+    peer.current_epoch = (peer.current_epoch ?? 1) + 1;
+    peer.current_epoch_age_secs = 0;
+    peer.rekey_in_flight = false;
+  }
+
+  const logEntry: AuditLogEntry = {
+    id: `audit-${Date.now()}-mock-rekey`,
+    timestamp_ms: Date.now(),
+    level: 'INFO',
+    event_type: 'EPOCH_ROTATION',
+    peer_id: peerId,
+    peer_name: peerId === '7a8b9c0d1e2f3a4b' ? 'core-relay-us-east' : null,
+    epoch: (peer?.current_epoch ?? 1),
+    kem_algo: 'ML-KEM-768 (FIPS 203)',
+    summary: `Manual forward-secrecy epoch rekey completed for peer ${peerId}`,
+    details: { result: 'Handshake completed' },
+  };
+  mockAuditLogs.unshift(logEntry);
+
+  return `Forward-secrecy rekey initiated for peer ${peerId}`;
 }

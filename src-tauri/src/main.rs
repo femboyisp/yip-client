@@ -101,6 +101,14 @@ fn main() {
             commands::restore_node_from_mnemonic,
             commands::get_mnemonic_backup_status,
             commands::set_mnemonic_backup_status,
+            commands::get_audit_logs,
+            commands::record_audit_event,
+            commands::export_audit_logs,
+            commands::export_session_keylog,
+            commands::export_wireshark_dissector,
+            commands::export_pcapng_capture,
+            commands::get_crypto_sessions,
+            commands::trigger_peer_rekey,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

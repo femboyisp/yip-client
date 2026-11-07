@@ -41,6 +41,36 @@ fn default_true() -> bool {
     true
 }
 
+/// Detailed forward-secrecy epoch and anti-replay status for a peer session.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct PeerCryptoStatus {
+    pub peer: String,
+    #[serde(default)]
+    pub node_addr: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    pub session_state: String,
+    pub cipher_suite: String,
+    #[serde(default)]
+    pub current_epoch: Option<u64>,
+    #[serde(default)]
+    pub current_epoch_age_secs: Option<u64>,
+    #[serde(default)]
+    pub next_epoch: Option<u64>,
+    #[serde(default)]
+    pub previous_epoch: Option<u64>,
+    #[serde(default)]
+    pub rekey_in_flight: bool,
+    #[serde(default)]
+    pub send_counter: Option<u64>,
+    #[serde(default)]
+    pub replay_floor: Option<u64>,
+    #[serde(default)]
+    pub replay_latest: Option<u64>,
+    #[serde(default)]
+    pub last_accepted_init_tai64n: Option<u64>,
+}
+
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.
 #[derive(Debug, Clone)]
 pub struct IpcClient {
@@ -83,8 +113,17 @@ impl IpcClient {
             if res.get("status").and_then(|s| s.as_str()) == Some("error") {
                 let msg = res
                     .get("message")
+                    .or_else(|| res.get("error"))
                     .and_then(|m| m.as_str())
                     .unwrap_or("unknown error");
+                return Err(YipError::Ipc(msg.to_string()));
+            }
+            if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                let msg = res
+                    .get("error")
+                    .and_then(|m| m.as_str())
+                    .or_else(|| res.get("message").and_then(|m| m.as_str()))
+                    .unwrap_or("daemon error");
                 return Err(YipError::Ipc(msg.to_string()));
             }
             Ok(res)
@@ -133,5 +172,36 @@ impl IpcClient {
         let peers: Vec<PeerInfo> = serde_json::from_value(res["peers"].clone())
             .map_err(|e| YipError::Ipc(format!("Failed to parse peers: {e}")))?;
         Ok(peers)
+    }
+
+    /// Query active cryptographic session parameters for all peers or a target peer.
+    pub async fn get_crypto_status(
+        &self,
+        peer: Option<&str>,
+    ) -> Result<Vec<PeerCryptoStatus>, YipError> {
+        let mut payload = serde_json::json!({ "cmd": "get_crypto_status" });
+        if let Some(p) = peer {
+            payload["peer"] = serde_json::Value::String(p.to_string());
+        }
+        let res = self.send_query(&payload).await?;
+        let sessions_val = res
+            .get("sessions")
+            .cloned()
+            .unwrap_or(serde_json::Value::Array(Vec::new()));
+        let sessions: Vec<PeerCryptoStatus> = serde_json::from_value(sessions_val)
+            .map_err(|e| YipError::Ipc(format!("Failed to parse crypto status: {e}")))?;
+        Ok(sessions)
+    }
+
+    /// Request the daemon to trigger an immediate forward-secrecy epoch rekey with a peer.
+    pub async fn trigger_rekey(&self, peer: &str) -> Result<String, YipError> {
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "trigger_rekey", "peer": peer }))
+            .await?;
+        let msg = res
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Rekey initiated");
+        Ok(msg.to_string())
     }
 }

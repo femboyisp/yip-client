@@ -25,6 +25,7 @@
   import CertificateStatusCard from '$lib/components/CertificateStatusCard.svelte';
   import EqualizerSparkline from '$lib/components/EqualizerSparkline.svelte';
   import DiagnosticPanel from '$lib/components/DiagnosticPanel.svelte';
+  import CryptographicAuditCard from '$lib/components/CryptographicAuditCard.svelte';
   import SplitTunnelCard from '$lib/components/SplitTunnelCard.svelte';
   import DaitaDefenseCard from '$lib/components/DaitaDefenseCard.svelte';
   import FecDefenseCard from '$lib/components/FecDefenseCard.svelte';
@@ -245,6 +246,11 @@
       <!-- 4. Mesh Diagnostics & Telemetry Jitter Engine -->
       <DiagnosticPanel
         {telemetry}
+        connected={status.connected}
+      />
+
+      <!-- 4b. Cryptographic Session Audit Trail & PCAPng / Wireshark Dissector Exporter -->
+      <CryptographicAuditCard
         connected={status.connected}
       />
 
