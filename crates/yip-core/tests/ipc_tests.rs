@@ -582,3 +582,53 @@ fn test_jitter_histogram_and_diagnostics() {
     assert_eq!(sim_d.packet_slots[10], PacketSlotStatus::ParityLost);
     assert_eq!(sim_d.packet_slots[11], PacketSlotStatus::ParityIntact);
 }
+
+#[tokio::test]
+async fn test_ipc_get_crypto_status_and_trigger_rekey() {
+    let dir = tempdir().unwrap();
+    let socket_path = dir.path().join("yipd_crypto.sock");
+    let _mock = MockYipd::bind(&socket_path).await.unwrap();
+
+    let client = IpcClient::new(socket_path);
+
+    // Query all crypto sessions
+    let sessions = client
+        .get_crypto_status(None)
+        .await
+        .expect("get_crypto_status failed");
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].peer, "7a8b9c0d1e2f3a4b");
+    assert_eq!(sessions[0].session_state, "Established");
+    assert_eq!(sessions[0].current_epoch, Some(4));
+    assert_eq!(sessions[0].current_epoch_age_secs, Some(185));
+    assert_eq!(sessions[0].next_epoch, Some(5));
+    assert_eq!(sessions[0].previous_epoch, Some(3));
+    assert!(!sessions[0].rekey_in_flight);
+    assert_eq!(sessions[0].send_counter, Some(14209));
+
+    // Query specific peer
+    let single = client
+        .get_crypto_status(Some("4b3c2d1e0f9a8b7c"))
+        .await
+        .expect("get_crypto_status single peer failed");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].peer, "4b3c2d1e0f9a8b7c");
+    assert_eq!(single[0].current_epoch, Some(2));
+
+    // Trigger rekey with valid peer
+    let ack = client
+        .trigger_rekey("7a8b9c0d1e2f3a4b")
+        .await
+        .expect("trigger_rekey failed");
+    assert!(ack.contains("Forward-secrecy rekey initiated"));
+
+    // Trigger rekey with empty peer fails
+    let err = client
+        .trigger_rekey("")
+        .await
+        .expect_err("empty peer should fail");
+    match err {
+        YipError::Ipc(msg) => assert!(msg.contains("missing peer")),
+        other => panic!("expected YipError::Ipc, got {other:?}"),
+    }
+}

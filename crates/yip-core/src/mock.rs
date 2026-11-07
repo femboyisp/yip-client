@@ -71,6 +71,72 @@ impl MockYipd {
                                 "security_bits": 320,
                                 "message": "Hybrid post-quantum handshake completed"
                             }),
+                            "get_crypto_status" => {
+                                let peer_filter = parsed.get("peer").and_then(|p| p.as_str());
+                                let mock_sessions = vec![
+                                    serde_json::json!({
+                                        "peer": "7a8b9c0d1e2f3a4b",
+                                        "node_addr": "fd00:yip:4f9a::1",
+                                        "endpoint": "198.51.100.10:51820",
+                                        "session_state": "Established",
+                                        "cipher_suite": "ML-KEM-768+X25519-ChaCha20Poly1305",
+                                        "current_epoch": 4,
+                                        "current_epoch_age_secs": 185,
+                                        "next_epoch": 5,
+                                        "previous_epoch": 3,
+                                        "rekey_in_flight": false,
+                                        "send_counter": 14209,
+                                        "replay_floor": 14100,
+                                        "replay_latest": 14209,
+                                        "last_accepted_init_tai64n": null
+                                    }),
+                                    serde_json::json!({
+                                        "peer": "4b3c2d1e0f9a8b7c",
+                                        "node_addr": "fd00:yip:4f9a::12",
+                                        "endpoint": "203.0.113.45:51820",
+                                        "session_state": "Established",
+                                        "cipher_suite": "ML-KEM-768+X25519-ChaCha20Poly1305",
+                                        "current_epoch": 2,
+                                        "current_epoch_age_secs": 42,
+                                        "next_epoch": null,
+                                        "previous_epoch": 1,
+                                        "rekey_in_flight": false,
+                                        "send_counter": 3840,
+                                        "replay_floor": 3800,
+                                        "replay_latest": 3840,
+                                        "last_accepted_init_tai64n": null
+                                    }),
+                                ];
+
+                                let filtered: Vec<serde_json::Value> =
+                                    if let Some(target) = peer_filter {
+                                        mock_sessions
+                                            .into_iter()
+                                            .filter(|s| s["peer"] == target)
+                                            .collect()
+                                    } else {
+                                        mock_sessions
+                                    };
+
+                                serde_json::json!({
+                                    "status": "ok",
+                                    "ok": true,
+                                    "sessions": filtered
+                                })
+                            }
+                            "trigger_rekey" => {
+                                let peer =
+                                    parsed.get("peer").and_then(|p| p.as_str()).unwrap_or("");
+                                if peer.is_empty() {
+                                    serde_json::json!({ "status": "error", "ok": false, "error": "missing peer parameter" })
+                                } else {
+                                    serde_json::json!({
+                                        "status": "ok",
+                                        "ok": true,
+                                        "message": format!("Forward-secrecy rekey initiated for peer {peer}")
+                                    })
+                                }
+                            }
                             _ => {
                                 serde_json::json!({ "status": "error", "message": "unknown command" })
                             }

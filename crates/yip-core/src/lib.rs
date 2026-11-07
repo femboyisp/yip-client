@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod certificate;
 pub mod crypto;
 pub mod dns;

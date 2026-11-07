@@ -1,12 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::State;
+use yip_core::audit::{
+    AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, KeylogExporter, PcapngBuilder,
+    SessionKeyEntry, WiresharkDissectorExporter,
+};
 use yip_core::certificate::{
     hex_encode, CertificateStatus, MeshCertificate, ThresholdCaCoordinator,
 };
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
-use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
+use yip_core::ipc::{DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo};
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
     BackupQuiz, MnemonicBackupStatus, MnemonicGenerationResult, MnemonicValidationResult,
@@ -63,6 +67,7 @@ pub struct AppState {
     pub keyring: Arc<dyn SecretStore>,
     pub coordinator: Arc<ThresholdCaCoordinator>,
     pub tray_prefs: Mutex<TrayPreferences>,
+    pub audit_store: Mutex<CryptoAuditStore>,
 }
 
 impl AppState {
@@ -78,6 +83,50 @@ impl AppState {
             2,
             3,
         ));
+        let mut audit_store = CryptoAuditStore::new(1000);
+        audit_store.record_event(
+            AuditLevel::Info,
+            AuditEventType::KemRenegotiation,
+            "core-relay-us-east",
+            Some("core-relay-us-east".to_string()),
+            1,
+            "ML-KEM-768 (FIPS 203)",
+            "Initial post-quantum hybrid KEM handshake established",
+            serde_json::json!({
+                "cipher_suite": "ChaCha20Poly1305-BLAKE3",
+                "pq_security_level": 3,
+                "rekey_interval_secs": 1800
+            }),
+        );
+        audit_store.record_event(
+            AuditLevel::Info,
+            AuditEventType::EpochRotation,
+            "core-relay-us-east",
+            Some("core-relay-us-east".to_string()),
+            2,
+            "ML-KEM-768 (FIPS 203)",
+            "Forward-secrecy epoch rotation completed",
+            serde_json::json!({
+                "prev_epoch": 1,
+                "new_epoch": 2,
+                "trigger": "scheduled_timer"
+            }),
+        );
+        audit_store.record_event(
+            AuditLevel::Warn,
+            AuditEventType::AntiReplayAlert,
+            "home-nas",
+            Some("home-nas".to_string()),
+            2,
+            "ML-KEM-768 (FIPS 203)",
+            "Out-of-window packet rejected by sliding replay filter",
+            serde_json::json!({
+                "packet_counter": 12,
+                "replay_floor": 40,
+                "action": "dropped"
+            }),
+        );
+
         Self {
             client,
             profiles: Mutex::new(profiles),
@@ -85,6 +134,7 @@ impl AppState {
             keyring,
             coordinator,
             tray_prefs: Mutex::new(TrayPreferences::default()),
+            audit_store: Mutex::new(audit_store),
         }
     }
 
@@ -683,6 +733,150 @@ impl AppState {
 
         Ok(status)
     }
+
+    pub fn get_audit_logs_inner(
+        &self,
+        level: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<AuditLogEntry>, String> {
+        let store = self.audit_store.lock().map_err(|e| e.to_string())?;
+        let parsed_level = match level {
+            Some(l) if !l.trim().is_empty() && !l.eq_ignore_ascii_case("ALL") => {
+                Some(l.parse::<AuditLevel>()?)
+            }
+            _ => None,
+        };
+        Ok(store.filter(parsed_level, query, None))
+    }
+
+    pub fn record_audit_event_inner(&self, entry: AuditLogEntry) -> Result<(), String> {
+        let mut store = self.audit_store.lock().map_err(|e| e.to_string())?;
+        store.record(entry);
+        Ok(())
+    }
+
+    pub fn export_audit_logs_inner(
+        &self,
+        format: &str,
+        level: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<String, String> {
+        let store = self.audit_store.lock().map_err(|e| e.to_string())?;
+        let parsed_level = match level {
+            Some(l) if !l.trim().is_empty() && !l.eq_ignore_ascii_case("ALL") => {
+                Some(l.parse::<AuditLevel>()?)
+            }
+            _ => None,
+        };
+
+        match format.trim().to_lowercase().as_str() {
+            "csv" => Ok(store.export_csv(parsed_level, query)),
+            "json" => store
+                .export_json(parsed_level, query)
+                .map_err(|e| e.to_string()),
+            other => Err(format!(
+                "Unsupported export format '{other}', expected 'csv' or 'json'"
+            )),
+        }
+    }
+
+    pub fn export_session_keylog_inner(&self) -> Result<String, String> {
+        let sample_keys = vec![
+            SessionKeyEntry {
+                peer_id: "core-relay-us-east".to_string(),
+                peer_name: Some("core-relay-us-east".to_string()),
+                epoch: 2,
+                cipher_suite: "ChaCha20-Poly1305".to_string(),
+                client_random: [0x59; 32],
+                traffic_secret: [0x71; 32],
+            },
+            SessionKeyEntry {
+                peer_id: "home-nas".to_string(),
+                peer_name: Some("home-nas".to_string()),
+                epoch: 1,
+                cipher_suite: "ChaCha20-Poly1305".to_string(),
+                client_random: [0x62; 32],
+                traffic_secret: [0x83; 32],
+            },
+        ];
+
+        let out = KeylogExporter::export_sslkeylogfile(&sample_keys);
+
+        if let Ok(mut store) = self.audit_store.lock() {
+            store.record_event(
+                AuditLevel::Info,
+                AuditEventType::KeylogExport,
+                "local",
+                None,
+                2,
+                "ML-KEM-768",
+                "Exported session keylog in SSLKEYLOGFILE format",
+                serde_json::json!({ "entry_count": sample_keys.len() }),
+            );
+        }
+
+        Ok(out)
+    }
+
+    pub fn export_wireshark_dissector_inner(ports: Option<Vec<u16>>) -> Result<String, String> {
+        let ports_ref = ports.as_deref().unwrap_or(&[51820, 443]);
+        Ok(WiresharkDissectorExporter::generate_lua_dissector(
+            ports_ref,
+        ))
+    }
+
+    pub fn export_pcapng_capture_inner(
+        &self,
+        packet_count: Option<usize>,
+    ) -> Result<Vec<u8>, String> {
+        let count = packet_count.unwrap_or(20);
+        let capture = PcapngBuilder::generate_sample_capture(count);
+
+        if let Ok(mut store) = self.audit_store.lock() {
+            store.record_event(
+                AuditLevel::Info,
+                AuditEventType::PcapExport,
+                "local",
+                None,
+                2,
+                "ML-KEM-768",
+                format!("Exported PCAPng capture with {count} packets"),
+                serde_json::json!({ "packet_count": count, "size_bytes": capture.len() }),
+            );
+        }
+
+        Ok(capture)
+    }
+
+    pub async fn get_crypto_sessions_inner(&self) -> Result<Vec<PeerCryptoStatus>, String> {
+        self.client
+            .get_crypto_status(None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn trigger_peer_rekey_inner(&self, peer_id: &str) -> Result<String, String> {
+        let res = self
+            .client
+            .trigger_rekey(peer_id)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Ok(mut store) = self.audit_store.lock() {
+            store.record_event(
+                AuditLevel::Info,
+                AuditEventType::EpochRotation,
+                peer_id,
+                None,
+                0,
+                "ML-KEM-768",
+                format!("Initiated manual rekey for peer {peer_id}"),
+                serde_json::json!({ "result": res }),
+            );
+        }
+
+        Ok(res)
+    }
 }
 
 #[tauri::command]
@@ -981,6 +1175,63 @@ pub fn set_mnemonic_backup_status(
     verified: bool,
 ) -> Result<MnemonicBackupStatus, String> {
     state.set_mnemonic_backup_status_inner(&profile_id, verified)
+}
+
+#[tauri::command]
+pub fn get_audit_logs(
+    state: State<'_, AppState>,
+    level: Option<String>,
+    query: Option<String>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    state.get_audit_logs_inner(level.as_deref(), query.as_deref())
+}
+
+#[tauri::command]
+pub fn record_audit_event(state: State<'_, AppState>, entry: AuditLogEntry) -> Result<(), String> {
+    state.record_audit_event_inner(entry)
+}
+
+#[tauri::command]
+pub fn export_audit_logs(
+    state: State<'_, AppState>,
+    format: String,
+    level: Option<String>,
+    query: Option<String>,
+) -> Result<String, String> {
+    state.export_audit_logs_inner(&format, level.as_deref(), query.as_deref())
+}
+
+#[tauri::command]
+pub fn export_session_keylog(state: State<'_, AppState>) -> Result<String, String> {
+    state.export_session_keylog_inner()
+}
+
+#[tauri::command]
+pub fn export_wireshark_dissector(ports: Option<Vec<u16>>) -> Result<String, String> {
+    AppState::export_wireshark_dissector_inner(ports)
+}
+
+#[tauri::command]
+pub fn export_pcapng_capture(
+    state: State<'_, AppState>,
+    packet_count: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    state.export_pcapng_capture_inner(packet_count)
+}
+
+#[tauri::command]
+pub async fn get_crypto_sessions(
+    state: State<'_, AppState>,
+) -> Result<Vec<PeerCryptoStatus>, String> {
+    state.get_crypto_sessions_inner().await
+}
+
+#[tauri::command]
+pub async fn trigger_peer_rekey(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<String, String> {
+    state.trigger_peer_rekey_inner(&peer_id).await
 }
 
 #[cfg(test)]
@@ -1372,5 +1623,87 @@ mod tests {
             .set_mnemonic_backup_status_inner(&restored_prof.id, true)
             .unwrap();
         assert!(updated_status.backed_up);
+    }
+
+    #[tokio::test]
+    async fn test_audit_and_dissector_commands() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd_audit.sock");
+        let profile_path = dir.path().join("profiles.json");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+
+        let client = IpcClient::new(socket_path);
+        let profiles = ProfileStore::new(profile_path);
+        let telemetry = TelemetryEngine::new(30);
+        let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
+        let state = AppState::new(client, profiles, telemetry, keyring);
+
+        // Initial logs from default seed
+        let logs = state.get_audit_logs_inner(None, None).unwrap();
+        assert_eq!(logs.len(), 3);
+
+        // Filter by level
+        let warn_logs = state.get_audit_logs_inner(Some("WARN"), None).unwrap();
+        assert_eq!(warn_logs.len(), 1);
+        assert_eq!(warn_logs[0].level, AuditLevel::Warn);
+
+        // Filter by query
+        let relay_logs = state
+            .get_audit_logs_inner(None, Some("core-relay"))
+            .unwrap();
+        assert_eq!(relay_logs.len(), 2);
+
+        // Record a new audit event
+        state
+            .record_audit_event_inner(AuditLogEntry {
+                id: "test-001".to_string(),
+                timestamp_ms: 12345678,
+                level: AuditLevel::SecCrit,
+                event_type: AuditEventType::FrostCertUpdate,
+                peer_id: "sec-node".to_string(),
+                peer_name: Some("Security Node".to_string()),
+                epoch: 10,
+                kem_algo: "ML-KEM-1024".to_string(),
+                summary: "Threshold quorum re-sign complete".to_string(),
+                details: serde_json::json!({ "signers": 3 }),
+            })
+            .unwrap();
+
+        let crit_logs = state.get_audit_logs_inner(Some("SEC_CRIT"), None).unwrap();
+        assert_eq!(crit_logs.len(), 1);
+        assert_eq!(crit_logs[0].peer_id, "sec-node");
+
+        // Export JSON and CSV
+        let json = state.export_audit_logs_inner("json", None, None).unwrap();
+        assert!(json.contains("test-001"));
+        let csv = state.export_audit_logs_inner("csv", None, None).unwrap();
+        assert!(csv.contains("SEC_CRIT"));
+
+        // Export session keylog
+        let keylog = state.export_session_keylog_inner().unwrap();
+        assert!(keylog.contains("CLIENT_TRAFFIC_SECRET_0"));
+
+        // Export Wireshark dissector
+        let dissector =
+            AppState::export_wireshark_dissector_inner(Some(vec![51820, 8443])).unwrap();
+        assert!(dissector.contains("proto_yip"));
+        assert!(dissector.contains("51820"));
+        assert!(dissector.contains("8443"));
+
+        // Export PCAPng capture
+        let pcap = state.export_pcapng_capture_inner(Some(5)).unwrap();
+        assert_eq!(&pcap[0..4], &[0x0A, 0x0D, 0x0D, 0x0A]);
+
+        // Get crypto status from daemon
+        let sessions = state.get_crypto_sessions_inner().await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].peer, "7a8b9c0d1e2f3a4b");
+
+        // Trigger peer rekey
+        let rekey_ack = state
+            .trigger_peer_rekey_inner("7a8b9c0d1e2f3a4b")
+            .await
+            .unwrap();
+        assert!(rekey_ack.contains("Forward-secrecy rekey initiated"));
     }
 }
