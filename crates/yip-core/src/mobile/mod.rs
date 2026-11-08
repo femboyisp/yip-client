@@ -4,6 +4,7 @@
 
 pub mod channel;
 pub mod engine;
+pub mod ffi_jni;
 
 pub use channel::{
     EgressProtector, FdPacketChannel, MockPacketChannel, MockPacketController, PacketChannel,
@@ -17,6 +18,7 @@ pub use engine::{
 
 /// Mobile VPN configuration payload passed from platform service into YIP core.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct MobileConfig {
     pub overlay_ipv6: String,
     pub route_mode: String,

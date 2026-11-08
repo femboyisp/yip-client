@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Unit tests for mobile packet channels, socket protectors, and mobile configurations.
 
@@ -8,6 +8,10 @@ use std::sync::Arc;
 use yip_core::mobile::channel::FdPacketChannel;
 use yip_core::mobile::channel::{
     EgressProtector, MockPacketChannel, PacketChannel, SocketProtectCallback,
+};
+use yip_core::mobile::ffi_jni::{
+    handle_to_stats_json, parse_config_json, serialize_stats_json, stop_tunnel_handle,
+    validate_tunnel_fd,
 };
 use yip_core::mobile::{
     decode_packet, encode_packet, MobileConfig, MobilePeer, MobileStats, MobileTunnelEngine,
@@ -561,4 +565,100 @@ fn assert_tunnel_handle_send_sync<T: Send + Sync>() {}
 #[test]
 fn test_mobile_tunnel_handle_traits() {
     assert_tunnel_handle_send_sync::<MobileTunnelHandle>();
+}
+
+#[test]
+fn test_jni_validate_tunnel_fd() {
+    assert!(validate_tunnel_fd(-1).is_err());
+    assert!(validate_tunnel_fd(-999).is_err());
+    assert_eq!(validate_tunnel_fd(0).unwrap(), 0);
+    assert_eq!(validate_tunnel_fd(3).unwrap(), 3);
+    assert_eq!(validate_tunnel_fd(1024).unwrap(), 1024);
+}
+
+#[test]
+fn test_jni_parse_config_json() {
+    let valid_full_json = r#"{
+        "overlay_ipv6": "fd00:7969:70::2",
+        "route_mode": "vpn",
+        "mtu": 1380,
+        "keepalive_interval_secs": 20,
+        "excluded_apps": ["com.android.chrome", "org.mozilla.firefox"]
+    }"#;
+    let config = parse_config_json(valid_full_json).expect("parse valid full config");
+    assert_eq!(config.overlay_ipv6, "fd00:7969:70::2");
+    assert_eq!(config.route_mode, "vpn");
+    assert_eq!(config.mtu, 1380);
+    assert_eq!(config.keepalive_interval_secs, 20);
+    assert_eq!(
+        config.excluded_apps,
+        vec!["com.android.chrome", "org.mozilla.firefox"]
+    );
+
+    let partial_json = r#"{
+        "overlay_ipv6": "fd00:7969:70::3"
+    }"#;
+    let partial_config = parse_config_json(partial_json).expect("parse partial config");
+    assert_eq!(partial_config.overlay_ipv6, "fd00:7969:70::3");
+    assert_eq!(partial_config.route_mode, "vpn");
+    assert_eq!(partial_config.mtu, 1420);
+    assert_eq!(partial_config.keepalive_interval_secs, 25);
+    assert!(partial_config.excluded_apps.is_empty());
+
+    let invalid_json = "{not_json";
+    assert!(parse_config_json(invalid_json).is_err());
+
+    let wrong_type_json = r#"{"mtu": "not_a_number"}"#;
+    assert!(parse_config_json(wrong_type_json).is_err());
+}
+
+#[test]
+fn test_jni_serialize_stats_json() {
+    let stats = MobileStats {
+        rx_bytes: 1234567,
+        tx_bytes: 7654321,
+        rx_packets: 4096,
+        tx_packets: 8192,
+        replay_drops: 12,
+        active_peers: 3,
+    };
+    let json = serialize_stats_json(&stats).expect("serialize stats json");
+    assert!(json.contains("\"rx_bytes\":1234567"));
+    assert!(json.contains("\"tx_bytes\":7654321"));
+    assert!(json.contains("\"rx_packets\":4096"));
+    assert!(json.contains("\"tx_packets\":8192"));
+    assert!(json.contains("\"replay_drops\":12"));
+    assert!(json.contains("\"active_peers\":3"));
+
+    let deserialized: MobileStats = serde_json::from_str(&json).expect("deserialize stats");
+    assert_eq!(stats, deserialized);
+}
+
+#[tokio::test]
+#[allow(unsafe_code)]
+async fn test_jni_null_safety_and_handle_stats() {
+    // Null handle check
+    let null_stats = unsafe { handle_to_stats_json(0) }.expect("null handle query");
+    assert_eq!(null_stats, None);
+
+    let null_stop = unsafe { stop_tunnel_handle(0) };
+    assert!(!null_stop);
+
+    // Active handle check
+    let (channel, _controller) = MockPacketChannel::pair(16);
+    let protector = EgressProtector::new(None);
+    let config = MobileConfig::default();
+    let engine = MobileTunnelEngine::new(Box::new(channel), protector, config, Vec::new())
+        .expect("engine new");
+    let handle = engine.start();
+    let raw = Box::into_raw(Box::new(handle)) as jni::sys::jlong;
+    assert_ne!(raw, 0);
+
+    let stats_res = unsafe { handle_to_stats_json(raw) }.expect("query stats");
+    assert!(stats_res.is_some());
+    let stats_json = stats_res.unwrap();
+    assert!(stats_json.contains("rx_bytes"));
+
+    let stopped = unsafe { stop_tunnel_handle(raw) };
+    assert!(stopped);
 }
