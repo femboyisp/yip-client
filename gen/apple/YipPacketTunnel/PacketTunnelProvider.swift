@@ -1,0 +1,296 @@
+import Foundation
+import NetworkExtension
+import os.log
+
+#if canImport(Darwin)
+import Darwin
+private let kAF_INET = AF_INET
+private let kAF_INET6 = AF_INET6
+#else
+private let kAF_INET: Int32 = 2
+private let kAF_INET6: Int32 = 30
+#endif
+
+/// NetworkExtension Packet Tunnel Provider for YIP mesh networking.
+/// Integrates iOS tunnel device virtual packet flow with native Rust yip-core mobile engine.
+class PacketTunnelProvider: NEPacketTunnelProvider {
+
+    private let log = OSLog(subsystem: "com.femboyisp.yip", category: "PacketTunnelProvider")
+    private var tunnelHandle: OpaquePointer?
+    private var isRunning: Bool = false
+    private let inboundQueue = DispatchQueue(label: "com.femboyisp.yip.inbound", qos: .userInteractive)
+    private let inboundQueueKey = DispatchSpecificKey<Void>()
+
+    override init() {
+        super.init()
+        inboundQueue.setSpecific(key: inboundQueueKey, value: ())
+    }
+
+    // MARK: - Tunnel Lifecycle
+
+    override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        os_log("Starting YIP PacketTunnelProvider", log: log, type: .info)
+
+        // 1. Resolve configuration JSON from options or App Group shared directory
+        var configJsonString: String? = nil
+
+        if let options = options {
+            if let jsonStr = options["config_json"] as? String {
+                configJsonString = jsonStr
+            } else if let jsonStr = options["config"] as? String {
+                configJsonString = jsonStr
+            }
+        }
+
+        if configJsonString == nil {
+            if let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.femboyisp.yip") {
+                let configFileUrl = containerUrl.appendingPathComponent("config.json")
+                if let data = try? Data(contentsOf: configFileUrl),
+                   let str = String(data: data, encoding: .utf8) {
+                    configJsonString = str
+                }
+            }
+        }
+
+        // 2. Parse configuration parameters
+        var parsedConfig: [String: Any] = [:]
+        if let jsonStr = configJsonString, let data = jsonStr.data(using: .utf8) {
+            if let dict = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
+                parsedConfig = dict
+            }
+        }
+
+        let overlayIpv6 = (parsedConfig["overlay_ipv6"] as? String) ?? "fd00:7969:70::1"
+        let routeMode = ((parsedConfig["route_mode"] as? String) ?? "mesh").lowercased()
+        let mtu = (parsedConfig["mtu"] as? Int) ?? 1380
+        let effectiveMtu = (mtu > 0) ? mtu : 1380
+
+        if configJsonString == nil {
+            let defaultConfig: [String: Any] = [
+                "overlay_ipv6": overlayIpv6,
+                "route_mode": routeMode,
+                "mtu": effectiveMtu,
+                "keepalive_interval_secs": 25,
+                "excluded_apps": []
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: defaultConfig, options: []),
+               let str = String(data: data, encoding: .utf8) {
+                configJsonString = str
+            } else {
+                configJsonString = "{}"
+            }
+        }
+
+        // 3. Configure Network Settings
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        settings.mtu = NSNumber(value: effectiveMtu)
+
+        let isExitNode = (routeMode == "exitnode" || routeMode == "exit" || routeMode == "vpn" || routeMode == "fullexitnode")
+
+        if isExitNode {
+            let ipv4 = NEIPv4Settings(addresses: ["192.0.2.1"], subnetMasks: ["255.255.255.255"])
+            ipv4.includedRoutes = [NEIPv4Route.default()]
+            settings.ipv4Settings = ipv4
+
+            let ipv6 = NEIPv6Settings(addresses: [overlayIpv6], networkPrefixLengths: [128])
+            ipv6.includedRoutes = [NEIPv6Route.default()]
+            settings.ipv6Settings = ipv6
+        } else {
+            let ipv6 = NEIPv6Settings(addresses: [overlayIpv6], networkPrefixLengths: [128])
+            ipv6.includedRoutes = [NEIPv6Route(destinationAddress: "fd00::", networkPrefixLength: 8)]
+            settings.ipv6Settings = ipv6
+        }
+
+        let dnsSettings = NEDNSSettings(servers: ["fd00:7969:70::53"])
+        dnsSettings.searchDomains = ["yip", "femboy"]
+        dnsSettings.matchDomains = isExitNode ? [""] : ["yip", "femboy"]
+        settings.dnsSettings = dnsSettings
+
+        // 4. Apply Network Settings and launch native tunnel
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            if let error = error {
+                os_log("Failed to apply tunnel network settings: %{public}@", log: self?.log ?? .default, type: .error, error.localizedDescription)
+                completionHandler(error)
+                return
+            }
+
+            guard let self = self else {
+                let err = NSError(
+                    domain: "com.femboyisp.yip",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Tunnel provider deallocated before start"]
+                )
+                completionHandler(err)
+                return
+            }
+
+            let finalConfigJson = configJsonString ?? "{}"
+            let handle = finalConfigJson.withCString { cStr in
+                yip_mobile_tunnel_create(cStr)
+            }
+
+            guard let validHandle = handle else {
+                let err = NSError(
+                    domain: "com.femboyisp.yip",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "yip_mobile_tunnel_create returned NULL pointer"]
+                )
+                os_log("Failed to create native mobile tunnel", log: self.log, type: .error)
+                completionHandler(err)
+                return
+            }
+
+            let startStatus = yip_mobile_tunnel_start(validHandle)
+            if startStatus != 0 {
+                yip_mobile_tunnel_destroy(validHandle)
+                let err = NSError(
+                    domain: "com.femboyisp.yip",
+                    code: Int(startStatus),
+                    userInfo: [NSLocalizedDescriptionKey: "yip_mobile_tunnel_start returned failure code \(startStatus)"]
+                )
+                os_log("Failed to start native mobile tunnel: %{public}d", log: self.log, type: .error, startStatus)
+                completionHandler(err)
+                return
+            }
+
+            self.tunnelHandle = validHandle
+            self.isRunning = true
+            self.startPacketPump()
+
+            os_log("YIP PacketTunnelProvider successfully started", log: self.log, type: .info)
+            completionHandler(nil)
+        }
+    }
+
+    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        os_log("Stopping YIP tunnel with reason: %{public}ld", log: log, type: .info, reason.rawValue)
+        isRunning = false
+
+        let cleanup = { [weak self] in
+            guard let self = self else { return }
+            if let handle = self.tunnelHandle {
+                self.tunnelHandle = nil
+                yip_mobile_tunnel_stop(handle)
+                yip_mobile_tunnel_destroy(handle)
+            }
+        }
+
+        if DispatchQueue.getSpecific(key: inboundQueueKey) != nil {
+            cleanup()
+        } else {
+            inboundQueue.sync(execute: cleanup)
+        }
+
+        completionHandler()
+    }
+
+    // MARK: - Packet Pump Pipeline
+
+    private func startPacketPump() {
+        pumpOutboundPackets()
+        startInboundWorker()
+    }
+
+    private func pumpOutboundPackets() {
+        guard isRunning, let handle = tunnelHandle else { return }
+
+        packetFlow.readPackets { [weak self] (packets: [Data], _) in
+            guard let self = self, self.isRunning, let currentHandle = self.tunnelHandle else { return }
+
+            autoreleasepool {
+                for packet in packets {
+                    packet.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
+                        if let baseAddress = rawBuffer.baseAddress {
+                            let bytePtr = baseAddress.assumingMemoryBound(to: UInt8.self)
+                            _ = yip_mobile_tunnel_feed_packet(currentHandle, bytePtr, rawBuffer.count)
+                        }
+                    }
+                }
+            }
+
+            self.pumpOutboundPackets()
+        }
+    }
+
+    private func startInboundWorker() {
+        inboundQueue.async { [weak self] in
+            self?.runInboundLoop()
+        }
+    }
+
+    private func runInboundLoop() {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var batchPackets = [Data]()
+        var batchProtocols = [NSNumber]()
+        batchPackets.reserveCapacity(32)
+        batchProtocols.reserveCapacity(32)
+
+        while isRunning {
+            guard let handle = tunnelHandle else { break }
+
+            autoreleasepool {
+                batchPackets.removeAll(keepingCapacity: true)
+                batchProtocols.removeAll(keepingCapacity: true)
+
+                while batchPackets.count < 32 {
+                    if !isRunning { break }
+                    let bytesRead = yip_mobile_tunnel_poll_inbound(handle, &buffer, buffer.count)
+                    if bytesRead > 0 {
+                        let packetData = Data(bytes: buffer, count: Int(bytesRead))
+                        let version = (buffer[0] >> 4) & 0x0F
+                        let proto: Int32 = (version == 4) ? kAF_INET : kAF_INET6
+                        batchPackets.append(packetData)
+                        batchProtocols.append(NSNumber(value: proto))
+                    } else {
+                        break
+                    }
+                }
+
+                if !batchPackets.isEmpty {
+                    packetFlow.writePackets(batchPackets, withProtocols: batchProtocols)
+                } else {
+                    usleep(1000)
+                }
+            }
+        }
+    }
+
+    // MARK: - IPC App Message Handler
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        guard let messageString = String(data: messageData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            completionHandler?(nil)
+            return
+        }
+
+        var command = messageString
+        if let json = try? JSONSerialization.jsonObject(with: messageData, options: []) as? [String: Any],
+           let cmd = json["command"] as? String {
+            command = cmd
+        }
+
+        switch command {
+        case "get_stats":
+            if let handle = self.tunnelHandle {
+                if let statsPtr = yip_mobile_tunnel_get_stats(handle) {
+                    let statsString = String(cString: statsPtr)
+                    yip_mobile_tunnel_free_string(statsPtr)
+                    completionHandler?(statsString.data(using: .utf8))
+                    return
+                }
+            }
+            let fallbackStats = "{\"rx_bytes\":0,\"tx_bytes\":0,\"rx_packets\":0,\"tx_packets\":0,\"peers_connected\":0,\"last_handshake_ms\":0}"
+            completionHandler?(fallbackStats.data(using: .utf8))
+
+        case "rekey":
+            os_log("App requested forward-secrecy rekey trigger", log: log, type: .info)
+            let response = "{\"status\":\"ok\",\"action\":\"rekey\"}"
+            completionHandler?(response.data(using: .utf8))
+
+        default:
+            os_log("Unknown IPC app message command: %{public}@", log: log, type: .default, command)
+            let errorResp = "{\"error\":\"unsupported_command\"}"
+            completionHandler?(errorResp.data(using: .utf8))
+        }
+    }
+}

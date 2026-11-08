@@ -17,6 +17,7 @@ yarn-error.log*
 /src-tauri/target/
 /gen/*
 !/gen/android/
+!/gen/apple/
 
 # Superpowers / Brainstorming
 .superpowers/
