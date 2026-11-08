@@ -2,9 +2,9 @@
 
 //! JNI exports and bridge functions for Android `YipVpnService`.
 
-use crate::mobile::channel::{EgressProtector, PacketChannel};
 #[cfg(unix)]
 use crate::mobile::channel::FdPacketChannel;
+use crate::mobile::channel::{EgressProtector, PacketChannel};
 use crate::mobile::engine::{MobileStats, MobileTunnelEngine, MobileTunnelHandle};
 use crate::mobile::MobileConfig;
 #[cfg(unix)]
@@ -257,8 +257,8 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_getStatsJson(
     _class: jni::objects::JClass,
     handle: jni::sys::jlong,
 ) -> jni::sys::jstring {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match handle_to_stats_json(handle) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || match handle_to_stats_json(handle) {
             Ok(Some(json)) => match env.new_string(json) {
                 Ok(s) => s.into_raw(),
                 Err(e) => {
@@ -274,8 +274,8 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_getStatsJson(
                 throw_jni_exception(&mut env, &e);
                 std::ptr::null_mut()
             }
-        }
-    }));
+        },
+    ));
 
     result.unwrap_or_else(|_| {
         throw_jni_exception(&mut env, "Panic occurred in getStatsJson native method");
