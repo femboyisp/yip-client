@@ -1,3 +1,4 @@
+use crate::mobile::MobileVpnBridge;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::State;
@@ -68,6 +69,7 @@ pub struct AppState {
     pub coordinator: Arc<ThresholdCaCoordinator>,
     pub tray_prefs: Mutex<TrayPreferences>,
     pub audit_store: Mutex<CryptoAuditStore>,
+    pub mobile_bridge: Arc<MobileVpnBridge>,
 }
 
 impl AppState {
@@ -127,6 +129,9 @@ impl AppState {
             }),
         );
 
+        let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
+        let mobile_bridge = Arc::new(MobileVpnBridge::new(is_mobile));
+
         Self {
             client,
             profiles: Mutex::new(profiles),
@@ -135,6 +140,7 @@ impl AppState {
             coordinator,
             tray_prefs: Mutex::new(TrayPreferences::default()),
             audit_store: Mutex::new(audit_store),
+            mobile_bridge,
         }
     }
 
@@ -153,18 +159,45 @@ impl AppState {
     }
 
     pub async fn get_status_inner(&self) -> Result<DaemonStatus, String> {
-        self.client.status().await.map_err(|e| e.to_string())
+        if self.mobile_bridge.is_mobile() {
+            self.mobile_bridge.get_mobile_status()
+        } else {
+            self.client.status().await.map_err(|e| e.to_string())
+        }
     }
 
     pub async fn connect_profile_inner(&self, profile_id: &str) -> Result<(), String> {
-        self.client
-            .connect_network(profile_id)
-            .await
-            .map_err(|e| e.to_string())
+        if self.mobile_bridge.is_mobile() {
+            let profile = {
+                let store = self.profiles.lock().map_err(|e| e.to_string())?;
+                store
+                    .get(profile_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Profile not found: {profile_id}"))?
+            };
+            self.mobile_bridge.connect_mobile_profile(&profile)?;
+            if let Ok(mut store) = self.profiles.lock() {
+                let _ = store.set_active(Some(profile_id.to_string()));
+            }
+            Ok(())
+        } else {
+            self.client
+                .connect_network(profile_id)
+                .await
+                .map_err(|e| e.to_string())
+        }
     }
 
     pub async fn disconnect_inner(&self) -> Result<(), String> {
-        self.client.disconnect().await.map_err(|e| e.to_string())
+        if self.mobile_bridge.is_mobile() {
+            self.mobile_bridge.disconnect_mobile()?;
+            if let Ok(mut store) = self.profiles.lock() {
+                let _ = store.set_active(None);
+            }
+            Ok(())
+        } else {
+            self.client.disconnect().await.map_err(|e| e.to_string())
+        }
     }
 
     pub fn list_profiles_inner(&self) -> Result<Vec<Profile>, String> {
@@ -188,14 +221,22 @@ impl AppState {
     }
 
     pub async fn list_peers_inner(&self) -> Result<Vec<PeerInfo>, String> {
-        self.client.list_peers().await.map_err(|e| e.to_string())
+        if self.mobile_bridge.is_mobile() {
+            Ok(self.mobile_bridge.list_mobile_peers())
+        } else {
+            self.client.list_peers().await.map_err(|e| e.to_string())
+        }
     }
 
     pub fn get_telemetry_inner(&self) -> Result<TelemetrySnapshot, String> {
-        let mut telem = self.telemetry.lock().map_err(|e| e.to_string())?;
-        telem.record_sample(24.8, 100.0);
-        telem.record_rtt_sample(6.2);
-        Ok(telem.snapshot(24.8, 6.2, 6.2))
+        if self.mobile_bridge.is_mobile() {
+            self.mobile_bridge.get_mobile_telemetry()
+        } else {
+            let mut telem = self.telemetry.lock().map_err(|e| e.to_string())?;
+            telem.record_sample(24.8, 100.0);
+            telem.record_rtt_sample(6.2);
+            Ok(telem.snapshot(24.8, 6.2, 6.2))
+        }
     }
 
     pub async fn export_diagnostics_inner(&self) -> Result<String, String> {
@@ -1705,5 +1746,86 @@ mod tests {
             .await
             .unwrap();
         assert!(rekey_ack.contains("Forward-secrecy rekey initiated"));
+    }
+
+    #[tokio::test]
+    async fn test_mobile_bridge_command_lifecycle() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let profile_path = dir.path().join("profiles.json");
+
+        let client = IpcClient::new(socket_path);
+        let profiles = ProfileStore::new(profile_path);
+        let telemetry = TelemetryEngine::new(30);
+        let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
+        let state = AppState::new(client, profiles, telemetry, keyring);
+
+        // 1. Enable mobile mode
+        state.mobile_bridge.set_mobile_mode(true);
+        assert!(state.mobile_bridge.is_mobile());
+
+        // 2. Initial status before connection
+        let status = state.get_status_inner().await.unwrap();
+        assert!(!status.connected);
+        assert!(status.overlay_ip.is_none());
+        assert!(status.network_id.is_none());
+        assert_eq!(status.active_kem.as_deref(), Some("ML-KEM-768 (FIPS 203)"));
+
+        // 3. Save a mobile profile
+        let mut prof = Profile::new(
+            "Mobile-Node-1".to_string(),
+            "net-mesh-mobile-99".to_string(),
+            RouteMode::FullExitNode,
+        );
+        prof.assigned_ip = Some("fd00:7969:70::99".to_string());
+        prof.endpoint = Some("127.0.0.1:51820".to_string());
+        let prof_id = prof.id.clone();
+        state.save_profile_inner(prof).unwrap();
+
+        // 4. Connect mobile profile
+        state.connect_profile_inner(&prof_id).await.unwrap();
+
+        // 5. Verify status when connected
+        let status = state.get_status_inner().await.unwrap();
+        assert!(status.connected);
+        assert_eq!(status.overlay_ip.as_deref(), Some("fd00:7969:70::99"));
+        assert_eq!(status.network_id.as_deref(), Some("net-mesh-mobile-99"));
+        assert_eq!(status.active_kem.as_deref(), Some("ML-KEM-768 (FIPS 203)"));
+        assert!(state.mobile_bridge.tunnel_handle().is_some());
+        assert_eq!(
+            state
+                .mobile_bridge
+                .active_profile()
+                .as_ref()
+                .map(|p| p.id.as_str()),
+            Some(prof_id.as_str())
+        );
+
+        // 6. Verify telemetry snapshot
+        let telem = state.get_telemetry_inner().unwrap();
+        assert!(telem.down_mbps > 0.0);
+        assert!(telem.up_mbps > 0.0);
+        assert!(!telem.sparkline_samples.is_empty());
+        assert_eq!(telem.active_kem, "ML-KEM-768 (FIPS 203)");
+
+        // 7. Verify peers via mobile bridge
+        let peers = state.list_peers_inner().await.unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].ip, "127.0.0.1:51820");
+
+        // 8. Disconnect mobile profile
+        state.disconnect_inner().await.unwrap();
+
+        // 9. Verify status after disconnect
+        let status = state.get_status_inner().await.unwrap();
+        assert!(!status.connected);
+        assert!(status.overlay_ip.is_none());
+        assert!(status.network_id.is_none());
+        assert!(state.mobile_bridge.tunnel_handle().is_none());
+        assert!(state.mobile_bridge.active_profile().is_none());
+
+        // 10. Switch off mobile mode and verify
+        state.mobile_bridge.set_mobile_mode(false);
+        assert!(!state.mobile_bridge.is_mobile());
     }
 }
