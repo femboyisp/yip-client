@@ -1,0 +1,346 @@
+package com.femboyisp.yip
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import org.json.JSONObject
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+
+class YipVpnService : VpnService() {
+
+    companion object {
+        init {
+            try {
+                System.loadLibrary("yip_app")
+            } catch (_: UnsatisfiedLinkError) {
+                System.loadLibrary("yip_core")
+            }
+        }
+
+        private const val TAG = "YipVpnService"
+        const val ACTION_CONNECT = "com.femboyisp.yip.CONNECT"
+        const val ACTION_DISCONNECT = "com.femboyisp.yip.DISCONNECT"
+        const val EXTRA_CONFIG_JSON = "com.femboyisp.yip.EXTRA_CONFIG_JSON"
+        const val NOTIFICATION_CHANNEL_ID = "yip_vpn_channel"
+        const val NOTIFICATION_CHANNEL_NAME = "YIP Mesh Service"
+        const val NOTIFICATION_ID = 1001
+    }
+
+    private external fun startTunnel(tunFd: Int, configJson: String, socketProtector: Any): Long
+    private external fun stopTunnel(handle: Long)
+    private external fun getStatsJson(handle: Long): String
+
+    private var vpnInterface: ParcelFileDescriptor? = null
+    private var tunnelHandle: Long = 0L
+    private var telemetryExecutor: ScheduledExecutorService? = null
+    private var lastRxBytes: Long = 0L
+    private var lastTxBytes: Long = 0L
+    private var lastTimestampMs: Long = 0L
+
+    fun protectSocket(socketFd: Int): Boolean = protect(socketFd)
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent != null) {
+            when (intent.action) {
+                ACTION_DISCONNECT -> {
+                    Log.i(TAG, "Handling ACTION_DISCONNECT request")
+                    disconnect()
+                    return START_NOT_STICKY
+                }
+                ACTION_CONNECT -> {
+                    val configJson = intent.getStringExtra(EXTRA_CONFIG_JSON) ?: "{}"
+                    Log.i(TAG, "Handling ACTION_CONNECT request")
+                    connect(configJson)
+                    return START_STICKY
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    @Synchronized
+    private fun connect(configJson: String) {
+        disconnect()
+
+        val parsedConfig = try {
+            JSONObject(configJson)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to parse config JSON: ${e.message}", e)
+            JSONObject()
+        }
+
+        val overlayIpv6 = parsedConfig.optString("overlay_ipv6", "fd00:7969:70::1")
+        val routeMode = parsedConfig.optString("route_mode", "mesh").lowercase(Locale.ROOT)
+        val mtu = parsedConfig.optInt("mtu", 1380)
+
+        val builder = Builder()
+            .setSession("yip")
+            .setMtu(if (mtu > 0) mtu else 1380)
+
+        try {
+            builder.addAddress(overlayIpv6, 128)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to add overlay IPv6 address $overlayIpv6: ${e.message}", e)
+            stopSelf()
+            return
+        }
+
+        when (routeMode) {
+            "exitnode", "exit", "vpn", "fullexitnode" -> {
+                Log.i(TAG, "Configuring Full ExitNode routing")
+                builder.addRoute("::", 0)
+                builder.addRoute("0.0.0.0", 0)
+            }
+            "splittunnel", "split" -> {
+                Log.i(TAG, "Configuring SplitTunnel routing")
+                builder.addRoute("fd00::", 8)
+            }
+            else -> {
+                Log.i(TAG, "Configuring MeshOnly routing")
+                builder.addRoute("fd00::", 8)
+            }
+        }
+
+        val excludedApps = parsedConfig.optJSONArray("excluded_apps")
+        if (excludedApps != null) {
+            for (i in 0 until excludedApps.length()) {
+                val appPkg = excludedApps.optString(i)
+                if (!appPkg.isNullOrBlank()) {
+                    try {
+                        builder.addDisallowedApplication(appPkg)
+                        Log.d(TAG, "Excluded application package: $appPkg")
+                    } catch (e: PackageManager.NameNotFoundException) {
+                        Log.w(TAG, "Application package not found for split tunneling: $appPkg", e)
+                    }
+                }
+            }
+        }
+
+        val pfd = try {
+            builder.establish()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to establish VPN interface: ${e.message}", e)
+            stopSelf()
+            return
+        }
+
+        if (pfd == null) {
+            Log.e(TAG, "VpnService.Builder.establish() returned null")
+            stopSelf()
+            return
+        }
+
+        vpnInterface = pfd
+        val rawFd = pfd.detachFd()
+
+        val handle = try {
+            startTunnel(rawFd, configJson, this)
+        } catch (e: Exception) {
+            Log.e(TAG, "Native startTunnel threw exception: ${e.message}", e)
+            0L
+        }
+
+        if (handle == 0L) {
+            Log.e(TAG, "startTunnel returned null handle (0)")
+            disconnect()
+            return
+        }
+
+        tunnelHandle = handle
+        Log.i(TAG, "YIP mobile tunnel started successfully with handle $handle")
+
+        createNotificationChannel()
+        val initialNotification = buildNotification("Throughput: 0 B/s", "Security: ML-KEM-768 Hybrid")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                initialNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, initialNotification)
+        }
+
+        startTelemetryUpdates()
+    }
+
+    @Synchronized
+    private fun disconnect() {
+        stopTelemetryUpdates()
+
+        if (tunnelHandle != 0L) {
+            val handle = tunnelHandle
+            tunnelHandle = 0L
+            Log.i(TAG, "Stopping native tunnel handle $handle")
+            try {
+                stopTunnel(handle)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error stopping native tunnel: ${e.message}", e)
+            }
+        }
+
+        try {
+            vpnInterface?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing VPN interface: ${e.message}", e)
+        }
+        vpnInterface = null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        Log.i(TAG, "YipVpnService onDestroy")
+        disconnect()
+        super.onDestroy()
+    }
+
+    override fun onRevoke() {
+        Log.w(TAG, "VPN permissions revoked by system")
+        disconnect()
+        super.onRevoke()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                NOTIFICATION_CHANNEL_NAME,
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Active YIP post-quantum mesh tunnel telemetry"
+                setShowBadge(false)
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(throughputText: String, pqcStatusText: String): Notification {
+        val disconnectIntent = Intent(this, YipVpnService::class.java).apply {
+            action = ACTION_DISCONNECT
+        }
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val disconnectPendingIntent = PendingIntent.getService(this, 0, disconnectIntent, flags)
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        builder.setContentTitle("YIP Mesh Active")
+            .setContentText("$throughputText | $pqcStatusText")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setOngoing(true)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+            val action = Notification.Action.Builder(
+                null,
+                "DISCONNECT",
+                disconnectPendingIntent
+            ).build()
+            builder.addAction(action)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.addAction(0, "DISCONNECT", disconnectPendingIntent)
+        }
+
+        return builder.build()
+    }
+
+    private fun startTelemetryUpdates() {
+        stopTelemetryUpdates()
+        lastRxBytes = 0L
+        lastTxBytes = 0L
+        lastTimestampMs = System.currentTimeMillis()
+
+        telemetryExecutor = Executors.newSingleThreadScheduledExecutor().apply {
+            scheduleWithFixedDelay({
+                updateNotificationTelemetry()
+            }, 1, 1, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun stopTelemetryUpdates() {
+        telemetryExecutor?.shutdownNow()
+        telemetryExecutor = null
+    }
+
+    private fun updateNotificationTelemetry() {
+        val handle = tunnelHandle
+        if (handle == 0L) return
+
+        val statsJson = try {
+            getStatsJson(handle)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to query stats from native engine: ${e.message}")
+            return
+        }
+
+        if (statsJson.isBlank()) return
+
+        val statsObj = try {
+            JSONObject(statsJson)
+        } catch (_: Exception) {
+            return
+        }
+
+        val currentRxBytes = statsObj.optLong("rx_bytes", 0L)
+        val currentTxBytes = statsObj.optLong("tx_bytes", 0L)
+        val now = System.currentTimeMillis()
+        val timeDeltaSec = ((now - lastTimestampMs) / 1000.0).coerceAtLeast(0.1)
+
+        val rxRate = if (lastTimestampMs > 0 && currentRxBytes >= lastRxBytes) {
+            ((currentRxBytes - lastRxBytes) / timeDeltaSec).toLong()
+        } else {
+            0L
+        }
+        val txRate = if (lastTimestampMs > 0 && currentTxBytes >= lastTxBytes) {
+            ((currentTxBytes - lastTxBytes) / timeDeltaSec).toLong()
+        } else {
+            0L
+        }
+
+        lastRxBytes = currentRxBytes
+        lastTxBytes = currentTxBytes
+        lastTimestampMs = now
+
+        val throughputText = "Rx: ${formatRate(rxRate)} | Tx: ${formatRate(txRate)}"
+        val pqcStatusText = "Security: ML-KEM-768 Hybrid"
+
+        val updatedNotification = buildNotification(throughputText, pqcStatusText)
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        notificationManager?.notify(NOTIFICATION_ID, updatedNotification)
+    }
+
+    private fun formatRate(bytesPerSec: Long): String {
+        if (bytesPerSec < 1024) return "$bytesPerSec B/s"
+        val exp = (Math.log(bytesPerSec.toDouble()) / Math.log(1024.0)).toInt()
+        val pre = "KMGTPE"[exp - 1]
+        return String.format(Locale.US, "%.1f %cB/s", bytesPerSec / Math.pow(1024.0, exp.toDouble()), pre)
+    }
+}
