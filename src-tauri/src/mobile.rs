@@ -6,16 +6,97 @@ use yip_core::certificate::hex_encode;
 use yip_core::ipc::{DaemonStatus, PeerInfo};
 use yip_core::mobile::{
     EgressProtector, MobileConfig, MobilePeer, MobileTunnelEngine, MobileTunnelHandle,
-    MockPacketChannel, MockPacketController,
+    MockPacketChannel, MockPacketController, DEFAULT_IOS_MTU,
 };
 use yip_core::profile::{Profile, RouteMode};
 use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
 
 static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
+/// Default Apple App Group identifier for cross-process coordination with NetworkExtension.
+pub const DEFAULT_IOS_APP_GROUP: &str = "group.com.femboyisp.yip";
+
+/// Target mobile platform for platform-specific VPN extension control and configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub enum PlatformMobileTarget {
+    Android,
+    Ios,
+    GenericMock,
+}
+
+#[allow(dead_code)]
+pub type MobilePlatform = PlatformMobileTarget;
+
+/// Serializable payload matching the iOS PacketTunnelProvider configuration format.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IosProviderConfig {
+    #[serde(flatten)]
+    pub config: MobileConfig,
+    pub peers: Vec<MobilePeer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_addr: Option<String>,
+}
+
+/// Derives or resolves self-certifying overlay IPv6 address for the profile.
+pub fn derive_overlay_ipv6(profile: &Profile) -> String {
+    if let Some(ref ip) = profile.assigned_ip {
+        if !ip.trim().is_empty() {
+            return ip.clone();
+        }
+    }
+    let hash = blake3::hash(profile.network_id.as_bytes());
+    let mut ip_bytes = [0u8; 16];
+    ip_bytes[0] = 0xfd;
+    ip_bytes[1] = 0x00;
+    ip_bytes[2] = 0x79; // 'y'
+    ip_bytes[3] = 0x69; // 'i'
+    ip_bytes[4] = 0x70; // 'p'
+    ip_bytes[5..16].copy_from_slice(&hash.as_bytes()[0..11]);
+    std::net::Ipv6Addr::from(ip_bytes).to_string()
+}
+
+/// Resolves peers configured in the profile or generates fallback mock peer.
+pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, String> {
+    let mut peers = Vec::new();
+    if let Some(ref ep) = profile.endpoint {
+        if let Ok(addr) = ep.parse::<SocketAddr>() {
+            let hash = blake3::hash(profile.network_id.as_bytes());
+            let mut peer_id = [0u8; 8];
+            peer_id.copy_from_slice(&hash.as_bytes()[..8]);
+            let mut traffic_secret = [0u8; 32];
+            traffic_secret.copy_from_slice(hash.as_bytes());
+            peers.push(MobilePeer::new(peer_id, addr, traffic_secret));
+        }
+    }
+
+    if peers.is_empty() {
+        let fallback_addr: SocketAddr = "127.0.0.1:0"
+            .parse()
+            .map_err(|e| format!("Invalid fallback address: {e}"))?;
+        let hash = blake3::hash(profile.network_id.as_bytes());
+        let mut peer_id = [0u8; 8];
+        peer_id.copy_from_slice(&hash.as_bytes()[..8]);
+        let mut traffic_secret = [0u8; 32];
+        traffic_secret.copy_from_slice(hash.as_bytes());
+        peers.push(MobilePeer::new(peer_id, fallback_addr, traffic_secret));
+    }
+    Ok(peers)
+}
+
+/// Resolves route mode string for mobile configuration.
+pub fn resolve_route_mode(route_mode: &RouteMode) -> String {
+    match route_mode {
+        RouteMode::FullExitNode => "vpn".to_string(),
+        RouteMode::SplitTunnel => "split".to_string(),
+        RouteMode::MeshOnly => "mesh".to_string(),
+    }
+}
+
 /// Manages embedded mobile VPN tunnel lifecycle, status queries, and metrics.
 pub struct MobileVpnBridge {
     is_mobile: AtomicBool,
+    platform: Mutex<PlatformMobileTarget>,
     tunnel_handle: Mutex<Option<MobileTunnelHandle>>,
     active_profile: Mutex<Option<Profile>>,
     mock_controller: Mutex<Option<MockPacketController>>,
@@ -31,12 +112,43 @@ impl Default for MobileVpnBridge {
 impl MobileVpnBridge {
     /// Creates a new MobileVpnBridge with specified initial mobile mode.
     pub fn new(is_mobile: bool) -> Self {
+        let default_platform = if cfg!(target_os = "ios") {
+            PlatformMobileTarget::Ios
+        } else if cfg!(target_os = "android") {
+            PlatformMobileTarget::Android
+        } else {
+            PlatformMobileTarget::GenericMock
+        };
+        Self::with_platform(is_mobile, default_platform)
+    }
+
+    /// Creates a new MobileVpnBridge with specified mobile mode and platform target.
+    #[allow(dead_code)]
+    pub fn with_platform(is_mobile: bool, platform: PlatformMobileTarget) -> Self {
         Self {
             is_mobile: AtomicBool::new(is_mobile),
+            platform: Mutex::new(platform),
             tunnel_handle: Mutex::new(None),
             active_profile: Mutex::new(None),
             mock_controller: Mutex::new(None),
             telemetry: Mutex::new(TelemetryEngine::new(30)),
+        }
+    }
+
+    /// Returns current platform target.
+    #[allow(dead_code)]
+    pub fn platform(&self) -> PlatformMobileTarget {
+        self.platform
+            .lock()
+            .map(|p| *p)
+            .unwrap_or(PlatformMobileTarget::GenericMock)
+    }
+
+    /// Sets the platform mobile target.
+    #[allow(dead_code)]
+    pub fn set_platform(&self, platform: PlatformMobileTarget) {
+        if let Ok(mut p) = self.platform.lock() {
+            *p = platform;
         }
     }
 
@@ -51,47 +163,51 @@ impl MobileVpnBridge {
         self.is_mobile.store(enabled, Ordering::SeqCst);
     }
 
+    /// Returns default iOS App Group container identifier.
+    pub fn get_ios_app_group_path(&self) -> String {
+        DEFAULT_IOS_APP_GROUP.to_string()
+    }
+
+    /// Builds and serializes the iOS provider configuration JSON.
+    pub fn build_ios_provider_config(&self, profile: &Profile) -> Result<String, String> {
+        let peers = resolve_profile_peers(profile)?;
+        let route_mode_str = resolve_route_mode(&profile.route_mode);
+        let overlay_ipv6 = derive_overlay_ipv6(profile);
+
+        let config = MobileConfig {
+            overlay_ipv6,
+            route_mode: route_mode_str,
+            mtu: DEFAULT_IOS_MTU,
+            keepalive_interval_secs: 25,
+            excluded_apps: profile
+                .split_tunnel
+                .as_ref()
+                .map(|st| st.apps.clone())
+                .unwrap_or_default(),
+        };
+
+        let provider_config = IosProviderConfig {
+            config,
+            peers,
+            bind_addr: None,
+        };
+
+        serde_json::to_string(&provider_config)
+            .map_err(|e| format!("Failed to serialize iOS provider config: {e}"))
+    }
+
     /// Launches a live embedded tunnel engine for the given profile.
     pub fn connect_mobile_profile(&self, profile: &Profile) -> Result<(), String> {
         self.disconnect_mobile()?;
 
-        let mut peers = Vec::new();
-        if let Some(ref ep) = profile.endpoint {
-            if let Ok(addr) = ep.parse::<SocketAddr>() {
-                let hash = blake3::hash(profile.network_id.as_bytes());
-                let mut peer_id = [0u8; 8];
-                peer_id.copy_from_slice(&hash.as_bytes()[..8]);
-                let mut traffic_secret = [0u8; 32];
-                traffic_secret.copy_from_slice(hash.as_bytes());
-                peers.push(MobilePeer::new(peer_id, addr, traffic_secret));
-            }
-        }
-
-        if peers.is_empty() {
-            let fallback_addr: SocketAddr = "127.0.0.1:0"
-                .parse()
-                .map_err(|e| format!("Invalid fallback address: {e}"))?;
-            let hash = blake3::hash(profile.network_id.as_bytes());
-            let mut peer_id = [0u8; 8];
-            peer_id.copy_from_slice(&hash.as_bytes()[..8]);
-            let mut traffic_secret = [0u8; 32];
-            traffic_secret.copy_from_slice(hash.as_bytes());
-            peers.push(MobilePeer::new(peer_id, fallback_addr, traffic_secret));
-        }
-
-        let route_mode_str = match profile.route_mode {
-            RouteMode::FullExitNode => "vpn".to_string(),
-            RouteMode::SplitTunnel => "split".to_string(),
-            RouteMode::MeshOnly => "mesh".to_string(),
-        };
+        let peers = resolve_profile_peers(profile)?;
+        let route_mode_str = resolve_route_mode(&profile.route_mode);
+        let overlay_ipv6 = derive_overlay_ipv6(profile);
 
         let config = MobileConfig {
-            overlay_ipv6: profile
-                .assigned_ip
-                .clone()
-                .unwrap_or_else(|| "fd00:7969:70::1".to_string()),
+            overlay_ipv6,
             route_mode: route_mode_str,
-            mtu: 1420,
+            mtu: DEFAULT_IOS_MTU,
             keepalive_interval_secs: 25,
             excluded_apps: profile
                 .split_tunnel
@@ -180,10 +296,7 @@ impl MobileVpnBridge {
         let is_running = handle_guard.as_ref().is_some_and(|h| h.is_running());
         if is_running && prof_guard.is_some() {
             let prof = prof_guard.as_ref().unwrap();
-            let overlay_ip = prof
-                .assigned_ip
-                .clone()
-                .or_else(|| Some("fd00:7969:70::1".to_string()));
+            let overlay_ip = Some(derive_overlay_ipv6(prof));
             Ok(DaemonStatus {
                 connected: true,
                 overlay_ip,
@@ -281,5 +394,45 @@ impl MobileVpnBridge {
     #[allow(dead_code)]
     pub fn active_profile(&self) -> Option<Profile> {
         self.active_profile.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_platform_mobile_target_and_app_group() {
+        let bridge = MobileVpnBridge::with_platform(true, PlatformMobileTarget::Ios);
+        assert_eq!(bridge.platform(), PlatformMobileTarget::Ios);
+        assert_eq!(bridge.get_ios_app_group_path(), DEFAULT_IOS_APP_GROUP);
+
+        bridge.set_platform(PlatformMobileTarget::Android);
+        assert_eq!(bridge.platform(), PlatformMobileTarget::Android);
+
+        bridge.set_platform(PlatformMobileTarget::GenericMock);
+        assert_eq!(bridge.platform(), PlatformMobileTarget::GenericMock);
+    }
+
+    #[test]
+    fn test_derive_overlay_ipv6_fallback() {
+        let profile_no_ip = Profile::new(
+            "Node-Without-IP".to_string(),
+            "net-alpha-mesh".to_string(),
+            RouteMode::MeshOnly,
+        );
+        let derived = derive_overlay_ipv6(&profile_no_ip);
+        assert!(
+            derived.starts_with("fd00:7969:"),
+            "Derived IPv6 should start with fd00:7969:, got {derived}"
+        );
+
+        let mut profile_with_ip = Profile::new(
+            "Node-With-IP".to_string(),
+            "net-beta-mesh".to_string(),
+            RouteMode::MeshOnly,
+        );
+        profile_with_ip.assigned_ip = Some("fd00:7969:70::1337".to_string());
+        assert_eq!(derive_overlay_ipv6(&profile_with_ip), "fd00:7969:70::1337");
     }
 }
