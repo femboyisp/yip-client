@@ -1,10 +1,14 @@
-#![allow(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! JNI exports and bridge functions for Android `YipVpnService`.
 
-use crate::mobile::channel::{EgressProtector, FdPacketChannel, PacketChannel};
+use crate::mobile::channel::{EgressProtector, PacketChannel};
+#[cfg(unix)]
+use crate::mobile::channel::FdPacketChannel;
 use crate::mobile::engine::{MobileStats, MobileTunnelEngine, MobileTunnelHandle};
 use crate::mobile::MobileConfig;
+#[cfg(unix)]
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 
 /// Validates that a file descriptor is non-negative.
@@ -27,6 +31,7 @@ pub fn serialize_stats_json(stats: &MobileStats) -> Result<String, String> {
 }
 
 /// Throws a Java exception on error.
+#[allow(unsafe_code)]
 pub fn throw_jni_exception(env: &mut jni::JNIEnv, message: &str) {
     if env
         .throw_new("java/lang/IllegalArgumentException", message)
@@ -36,20 +41,23 @@ pub fn throw_jni_exception(env: &mut jni::JNIEnv, message: &str) {
     }
 }
 
-/// Returns a Tokio runtime handle for background mobile tunnel workers.
+/// Lazily initializes a shared multi-threaded Tokio runtime for the mobile tunnel worker.
 pub fn get_or_init_tokio_handle() -> Result<tokio::runtime::Handle, std::io::Error> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         Ok(handle)
     } else {
-        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-        let rt = RUNTIME.get_or_init(|| {
+        static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, std::io::Error>> =
+            std::sync::OnceLock::new();
+        let rt_res = RUNTIME.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_name("yip-tunnel-worker")
                 .build()
-                .expect("Failed to initialize Tokio runtime for mobile tunnel worker")
         });
-        Ok(rt.handle().clone())
+        match rt_res {
+            Ok(rt) => Ok(rt.handle().clone()),
+            Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+        }
     }
 }
 
@@ -58,6 +66,7 @@ pub fn get_or_init_tokio_handle() -> Result<tokio::runtime::Handle, std::io::Err
 ///
 /// # Safety
 /// If `handle` is non-zero, it must point to a valid `MobileTunnelHandle`.
+#[allow(unsafe_code)]
 pub unsafe fn handle_to_stats_json(handle: jni::sys::jlong) -> Result<Option<String>, String> {
     if handle == 0 {
         return Ok(None);
@@ -73,6 +82,7 @@ pub unsafe fn handle_to_stats_json(handle: jni::sys::jlong) -> Result<Option<Str
 /// # Safety
 /// If `handle` is non-zero, it must have been allocated via `Box::into_raw` for `MobileTunnelHandle`
 /// and not previously freed.
+#[allow(unsafe_code)]
 pub unsafe fn stop_tunnel_handle(handle: jni::sys::jlong) -> bool {
     if handle == 0 {
         return false;
@@ -82,66 +92,46 @@ pub unsafe fn stop_tunnel_handle(handle: jni::sys::jlong) -> bool {
     true
 }
 
-/// JNI entrypoint to initialize and launch the mobile tunnel engine.
-///
-/// # Safety
-/// The caller must provide a valid `JNIEnv` pointer, an open, readable/writable `tun_fd`
-/// whose ownership is transferred to the Rust runtime, and valid Java object references.
-#[no_mangle]
-pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_startTunnel(
-    mut env: jni::JNIEnv,
-    _class: jni::objects::JClass,
+/// Internal helper for starting the tunnel with full RAII descriptor cleanup.
+#[allow(unsafe_code)]
+unsafe fn start_tunnel_inner(
+    env: &mut jni::JNIEnv,
     tun_fd: jni::sys::jint,
     config_json: jni::objects::JString,
     socket_protector: jni::objects::JObject,
-) -> jni::sys::jlong {
-    if let Err(e) = validate_tunnel_fd(tun_fd) {
-        throw_jni_exception(&mut env, &e);
-        return 0;
+) -> Result<jni::sys::jlong, String> {
+    let raw_fd = validate_tunnel_fd(tun_fd)?;
+
+    #[cfg(unix)]
+    let owned_fd = OwnedFd::from_raw_fd(raw_fd);
+
+    #[cfg(not(unix))]
+    {
+        let _ = raw_fd;
+        return Err("TUN file descriptors are only supported on Unix targets".to_string());
     }
 
     if config_json.as_raw().is_null() {
-        throw_jni_exception(&mut env, "config_json must not be null");
-        return 0;
+        return Err("config_json must not be null".to_string());
     }
 
-    let config_str: String = match env.get_string(&config_json) {
-        Ok(s) => s.into(),
-        Err(e) => {
-            throw_jni_exception(&mut env, &format!("Failed to read config string: {e}"));
-            return 0;
-        }
-    };
+    let config_str: String = env
+        .get_string(&config_json)
+        .map_err(|e| format!("Failed to read config string: {e}"))?
+        .into();
 
-    let config = match parse_config_json(&config_str) {
-        Ok(c) => c,
-        Err(e) => {
-            throw_jni_exception(&mut env, &e);
-            return 0;
-        }
-    };
+    let config = parse_config_json(&config_str)?;
 
     let protector = if socket_protector.as_raw().is_null() {
         EgressProtector::new(None)
     } else {
-        let jvm = match env.get_java_vm() {
-            Ok(vm) => vm,
-            Err(e) => {
-                throw_jni_exception(&mut env, &format!("Failed to retrieve JavaVM: {e}"));
-                return 0;
-            }
-        };
+        let jvm = env
+            .get_java_vm()
+            .map_err(|e| format!("Failed to retrieve JavaVM: {e}"))?;
 
-        let global_ref = match env.new_global_ref(socket_protector) {
-            Ok(r) => r,
-            Err(e) => {
-                throw_jni_exception(
-                    &mut env,
-                    &format!("Failed to create global ref for socket protector: {e}"),
-                );
-                return 0;
-            }
-        };
+        let global_ref = env
+            .new_global_ref(socket_protector)
+            .map_err(|e| format!("Failed to create global ref for socket protector: {e}"))?;
 
         let callback = Arc::new(move |fd: i32| -> bool {
             let mut attached_env = match jvm.attach_current_thread() {
@@ -180,51 +170,57 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_startTunnel(
     };
 
     #[cfg(unix)]
-    let channel: Box<dyn PacketChannel> = match FdPacketChannel::from_raw_fd(tun_fd) {
-        Ok(ch) => Box::new(ch),
-        Err(e) => {
-            throw_jni_exception(&mut env, &format!("Failed to create FdPacketChannel: {e}"));
-            return 0;
-        }
-    };
-
-    #[cfg(not(unix))]
     {
-        let _ = (tun_fd, protector, config);
-        throw_jni_exception(
-            &mut env,
-            "TUN file descriptors are only supported on Unix targets",
-        );
-        return 0;
-    }
-
-    #[cfg(unix)]
-    {
-        let rt_handle = match get_or_init_tokio_handle() {
-            Ok(h) => h,
-            Err(e) => {
-                throw_jni_exception(
-                    &mut env,
-                    &format!("Failed to initialize Tokio runtime: {e}"),
-                );
-                return 0;
-            }
-        };
+        // 1. Enter Tokio runtime reactor context FIRST
+        let rt_handle = get_or_init_tokio_handle()
+            .map_err(|e| format!("Failed to initialize Tokio runtime: {e}"))?;
         let _guard = rt_handle.enter();
 
-        let engine = match MobileTunnelEngine::new(channel, protector, config, Vec::new()) {
-            Ok(eng) => eng,
+        // 2. Register TUN FD within the active Tokio reactor
+        let channel: Box<dyn PacketChannel> = match FdPacketChannel::from_owned_fd(owned_fd) {
+            Ok(ch) => Box::new(ch),
             Err(e) => {
-                throw_jni_exception(
-                    &mut env,
-                    &format!("Failed to create MobileTunnelEngine: {e}"),
-                );
-                return 0;
+                return Err(format!("Failed to create FdPacketChannel: {e}"));
             }
         };
 
+        // 3. Construct engine and start event loop
+        let engine = MobileTunnelEngine::new(channel, protector, config, Vec::new())
+            .map_err(|e| format!("Failed to create MobileTunnelEngine: {e}"))?;
+
         let handle = engine.start();
-        Box::into_raw(Box::new(handle)) as jni::sys::jlong
+        Ok(Box::into_raw(Box::new(handle)) as jni::sys::jlong)
+    }
+}
+
+/// JNI entrypoint to initialize and launch the mobile tunnel engine.
+///
+/// # Safety
+/// The caller must provide a valid `JNIEnv` pointer, an open, readable/writable `tun_fd`
+/// whose ownership is transferred to the Rust runtime, and valid Java object references.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_startTunnel(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    tun_fd: jni::sys::jint,
+    config_json: jni::objects::JString,
+    socket_protector: jni::objects::JObject,
+) -> jni::sys::jlong {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        start_tunnel_inner(&mut env, tun_fd, config_json, socket_protector)
+    }));
+
+    match result {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(err_msg)) => {
+            throw_jni_exception(&mut env, &err_msg);
+            0
+        }
+        Err(_) => {
+            throw_jni_exception(&mut env, "Panic occurred in startTunnel native method");
+            0
+        }
     }
 }
 
@@ -234,12 +230,19 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_startTunnel(
 /// The `handle` must be 0 (no-op) or a valid, non-dangling pointer previously returned by
 /// `Java_com_femboyisp_yip_YipVpnService_startTunnel` that has not already been stopped.
 #[no_mangle]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_stopTunnel(
-    _env: jni::JNIEnv,
+    mut env: jni::JNIEnv,
     _class: jni::objects::JClass,
     handle: jni::sys::jlong,
 ) {
-    stop_tunnel_handle(handle);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stop_tunnel_handle(handle);
+    }));
+
+    if result.is_err() {
+        throw_jni_exception(&mut env, "Panic occurred in stopTunnel native method");
+    }
 }
 
 /// JNI entrypoint to query real-time tunnel telemetry serialized as JSON.
@@ -248,26 +251,34 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_stopTunnel(
 /// The `handle` must be 0 (returns empty string) or a valid, active pointer previously returned
 /// by `Java_com_femboyisp_yip_YipVpnService_startTunnel`.
 #[no_mangle]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_getStatsJson(
     mut env: jni::JNIEnv,
     _class: jni::objects::JClass,
     handle: jni::sys::jlong,
 ) -> jni::sys::jstring {
-    match handle_to_stats_json(handle) {
-        Ok(Some(json)) => match env.new_string(json) {
-            Ok(s) => s.into_raw(),
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match handle_to_stats_json(handle) {
+            Ok(Some(json)) => match env.new_string(json) {
+                Ok(s) => s.into_raw(),
+                Err(e) => {
+                    throw_jni_exception(&mut env, &format!("Failed to create JNI string: {e}"));
+                    std::ptr::null_mut()
+                }
+            },
+            Ok(None) => match env.new_string("") {
+                Ok(s) => s.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            },
             Err(e) => {
-                throw_jni_exception(&mut env, &format!("Failed to create JNI string: {e}"));
+                throw_jni_exception(&mut env, &e);
                 std::ptr::null_mut()
             }
-        },
-        Ok(None) => match env.new_string("") {
-            Ok(s) => s.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        },
-        Err(e) => {
-            throw_jni_exception(&mut env, &e);
-            std::ptr::null_mut()
         }
-    }
+    }));
+
+    result.unwrap_or_else(|_| {
+        throw_jni_exception(&mut env, "Panic occurred in getStatsJson native method");
+        std::ptr::null_mut()
+    })
 }
