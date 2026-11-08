@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![deny(unsafe_code)]
 
 mod commands;
 mod mobile;
@@ -110,6 +111,8 @@ fn main() {
             commands::export_pcapng_capture,
             commands::get_crypto_sessions,
             commands::trigger_peer_rekey,
+            commands::get_mobile_provider_config,
+            commands::get_ios_app_group_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

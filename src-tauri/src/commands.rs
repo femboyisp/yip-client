@@ -918,6 +918,33 @@ impl AppState {
 
         Ok(res)
     }
+
+    pub fn get_mobile_provider_config_inner(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<String, String> {
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let profile = match profile_id {
+            Some(id) => store
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("Profile not found: {id}"))?,
+            None => {
+                if let Some(active) = store.get_active() {
+                    active.clone()
+                } else {
+                    store.list().into_iter().next().ok_or_else(|| {
+                        "No profile available to generate provider config".to_string()
+                    })?
+                }
+            }
+        };
+        self.mobile_bridge.build_ios_provider_config(&profile)
+    }
+
+    pub fn get_ios_app_group_path_inner(&self) -> String {
+        self.mobile_bridge.get_ios_app_group_path()
+    }
 }
 
 #[tauri::command]
@@ -1273,6 +1300,19 @@ pub async fn trigger_peer_rekey(
     peer_id: String,
 ) -> Result<String, String> {
     state.trigger_peer_rekey_inner(&peer_id).await
+}
+
+#[tauri::command]
+pub fn get_mobile_provider_config(
+    profile_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    state.get_mobile_provider_config_inner(profile_id.as_deref())
+}
+
+#[tauri::command]
+pub fn get_ios_app_group_path(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.get_ios_app_group_path_inner())
 }
 
 #[cfg(test)]
@@ -1827,5 +1867,194 @@ mod tests {
         // 10. Switch off mobile mode and verify
         state.mobile_bridge.set_mobile_mode(false);
         assert!(!state.mobile_bridge.is_mobile());
+    }
+
+    #[test]
+    fn test_ios_mobile_provider_config_generation() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let profile_path = dir.path().join("profiles.json");
+
+        let client = IpcClient::new(socket_path);
+        let profiles = ProfileStore::new(profile_path);
+        let telemetry = TelemetryEngine::new(30);
+        let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
+        let state = AppState::new(client, profiles, telemetry, keyring);
+
+        // 1. FullExitNode ("vpn") profile with specified endpoint
+        let mut exit_profile = Profile::new(
+            "iOS-Exit-Node".to_string(),
+            "net-ios-exit-01".to_string(),
+            RouteMode::FullExitNode,
+        );
+        exit_profile.endpoint = Some("198.51.100.1:51820".to_string());
+        exit_profile.assigned_ip = Some("fd00:7969:70::100".to_string());
+        let exit_id = exit_profile.id.clone();
+        state.save_profile_inner(exit_profile).unwrap();
+
+        let json_str = state
+            .get_mobile_provider_config_inner(Some(&exit_id))
+            .expect("generate exit node config");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        assert_eq!(parsed["mtu"].as_u64(), Some(1380));
+        assert_eq!(parsed["route_mode"].as_str(), Some("vpn"));
+        assert_eq!(parsed["overlay_ipv6"].as_str(), Some("fd00:7969:70::100"));
+        assert!(parsed["peers"].as_array().is_some());
+        let peers = parsed["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0]["endpoint"].as_str(), Some("198.51.100.1:51820"));
+
+        // 2. MeshOnly ("mesh") profile without assigned_ip (verifies self-certifying IPv6)
+        let mesh_profile = Profile::new(
+            "iOS-Mesh-Node".to_string(),
+            "net-ios-mesh-02".to_string(),
+            RouteMode::MeshOnly,
+        );
+        let mesh_id = mesh_profile.id.clone();
+        state.save_profile_inner(mesh_profile).unwrap();
+
+        let mesh_json_str = state
+            .get_mobile_provider_config_inner(Some(&mesh_id))
+            .expect("generate mesh node config");
+        let mesh_parsed: serde_json::Value = serde_json::from_str(&mesh_json_str).unwrap();
+
+        assert_eq!(mesh_parsed["mtu"].as_u64(), Some(1380));
+        assert_eq!(mesh_parsed["route_mode"].as_str(), Some("mesh"));
+        let derived_ip = mesh_parsed["overlay_ipv6"].as_str().unwrap();
+        assert!(
+            derived_ip.starts_with("fd00:7969:"),
+            "Derived overlay IP should start with fd00:7969:, got {derived_ip}"
+        );
+
+        // 3. SplitTunnel ("split") profile
+        let mut split_profile = Profile::new(
+            "iOS-Split-Node".to_string(),
+            "net-ios-split-03".to_string(),
+            RouteMode::SplitTunnel,
+        );
+        split_profile.split_tunnel = Some(SplitTunnelConfig {
+            enabled: true,
+            mode: yip_core::profile::SplitMode::Exclude,
+            cidrs: vec![],
+            domains: vec!["local.corp".to_string()],
+            apps: vec!["com.apple.mobilesafari".to_string()],
+        });
+        let split_id = split_profile.id.clone();
+        state.save_profile_inner(split_profile).unwrap();
+
+        let split_json_str = state
+            .get_mobile_provider_config_inner(Some(&split_id))
+            .expect("generate split tunnel config");
+        let split_parsed: serde_json::Value = serde_json::from_str(&split_json_str).unwrap();
+
+        assert_eq!(split_parsed["mtu"].as_u64(), Some(1380));
+        assert_eq!(split_parsed["route_mode"].as_str(), Some("split"));
+        assert_eq!(
+            split_parsed["excluded_apps"].as_array().unwrap()[0].as_str(),
+            Some("com.apple.mobilesafari")
+        );
+
+        // 4. Default resolution without profile_id picks active or first profile
+        let default_json_str = state
+            .get_mobile_provider_config_inner(None)
+            .expect("generate default provider config");
+        let default_parsed: serde_json::Value = serde_json::from_str(&default_json_str).unwrap();
+        assert_eq!(default_parsed["mtu"].as_u64(), Some(1380));
+
+        // 5. Verify App Group helper
+        assert_eq!(
+            state.get_ios_app_group_path_inner(),
+            "group.com.femboyisp.yip"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mobile_bridge_ios_platform_lifecycle() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let profile_path = dir.path().join("profiles.json");
+
+        let client = IpcClient::new(socket_path);
+        let profiles = ProfileStore::new(profile_path);
+        let telemetry = TelemetryEngine::new(30);
+        let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
+        let state = AppState::new(client, profiles, telemetry, keyring);
+
+        // Configure mobile bridge specifically for iOS target
+        state.mobile_bridge.set_mobile_mode(true);
+        state
+            .mobile_bridge
+            .set_platform(crate::mobile::PlatformMobileTarget::Ios);
+        assert_eq!(
+            state.mobile_bridge.platform(),
+            crate::mobile::PlatformMobileTarget::Ios
+        );
+        assert!(state.mobile_bridge.is_mobile());
+
+        // 1. Initial state before connection
+        let initial_status = state.get_status_inner().await.unwrap();
+        assert!(!initial_status.connected);
+        assert!(initial_status.overlay_ip.is_none());
+        assert!(state.mobile_bridge.tunnel_handle().is_none());
+        assert!(state.mobile_bridge.active_profile().is_none());
+
+        // 2. Create and connect profile
+        let mut prof = Profile::new(
+            "iOS-Test-VPN".to_string(),
+            "net-ios-test-lifecycle".to_string(),
+            RouteMode::FullExitNode,
+        );
+        prof.assigned_ip = Some("fd00:7969:70::beef".to_string());
+        prof.endpoint = Some("127.0.0.1:51821".to_string());
+        let prof_id = prof.id.clone();
+        state.save_profile_inner(prof).unwrap();
+
+        state.connect_profile_inner(&prof_id).await.unwrap();
+
+        // 3. Verify connected status
+        let connected_status = state.get_status_inner().await.unwrap();
+        assert!(connected_status.connected);
+        assert_eq!(
+            connected_status.overlay_ip.as_deref(),
+            Some("fd00:7969:70::beef")
+        );
+        assert_eq!(
+            connected_status.network_id.as_deref(),
+            Some("net-ios-test-lifecycle")
+        );
+        assert_eq!(
+            connected_status.active_kem.as_deref(),
+            Some("ML-KEM-768 (FIPS 203)")
+        );
+        assert!(state.mobile_bridge.tunnel_handle().is_some());
+        assert_eq!(
+            state
+                .mobile_bridge
+                .active_profile()
+                .as_ref()
+                .map(|p| p.id.as_str()),
+            Some(prof_id.as_str())
+        );
+
+        // 4. Verify peers and telemetry during connected lifecycle
+        let peers = state.list_peers_inner().await.unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].ip, "127.0.0.1:51821");
+
+        let telem = state.get_telemetry_inner().unwrap();
+        assert!(telem.down_mbps > 0.0);
+        assert!(telem.up_mbps > 0.0);
+
+        // 5. Disconnect lifecycle
+        state.disconnect_inner().await.unwrap();
+
+        // 6. Verify disconnected status
+        let disconnected_status = state.get_status_inner().await.unwrap();
+        assert!(!disconnected_status.connected);
+        assert!(disconnected_status.overlay_ip.is_none());
+        assert!(disconnected_status.network_id.is_none());
+        assert!(state.mobile_bridge.tunnel_handle().is_none());
+        assert!(state.mobile_bridge.active_profile().is_none());
     }
 }

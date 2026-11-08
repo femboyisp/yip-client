@@ -1,0 +1,189 @@
+import Foundation
+import Security
+
+/// Errors encountered during Keychain vault operations.
+public enum KeychainError: Error, LocalizedError {
+    case unhandledStatus(OSStatus)
+    case invalidData
+    case itemNotFound
+
+    public var errorDescription: String? {
+        switch self {
+        case .unhandledStatus(let status):
+            if #available(iOS 11.3, macOS 10.13.4, tvOS 11.3, watchOS 4.3, *) {
+                let message = SecCopyErrorMessageString(status, nil) as String? ?? "Unknown error"
+                return "Keychain error (status \(status)): \(message)"
+            } else {
+                return "Keychain error (status \(status))"
+            }
+        case .invalidData:
+            return "Invalid data encountered in Keychain item"
+        case .itemNotFound:
+            return "Item not found in Keychain"
+        }
+    }
+}
+
+/// Hardware-backed credential and identity secret storage in the Apple Keychain.
+/// Provides shared App Group access between the main iOS application and
+/// the YIP NetworkExtension packet tunnel provider.
+public final class KeychainVault {
+
+    /// Default application access group shared across YIP application and extensions.
+    public static let defaultAccessGroup = "group.com.femboyisp.yip"
+
+    /// Standard keys used for cryptographic identity storage in YIP mesh.
+    public enum KnownKey {
+        public static let nodeIdentitySeed = "node_identity_seed"
+        public static let mlkem768PrivateKey = "mlkem768_private_key"
+        public static let mlkem512PrivateKey = "mlkem512_private_key"
+        public static let deviceAuthToken = "device_auth_token"
+    }
+
+    /// The App Group entitlement identifier used for sharing items.
+    public let accessGroup: String
+
+    /// Initializes a new KeychainVault.
+    ///
+    /// - Parameter accessGroup: Security application group identifier.
+    ///   Defaults to "group.com.femboyisp.yip".
+    public init(accessGroup: String = KeychainVault.defaultAccessGroup) {
+        self.accessGroup = accessGroup
+    }
+
+    // MARK: - Query Builder
+
+    private func baseQuery(for key: String) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: key,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
+        ]
+        if !accessGroup.isEmpty {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+
+    // MARK: - Public Secret Operations
+
+    /// Saves a secret to the Keychain.
+    /// Deletes any existing item for `key` before inserting the new entry.
+    ///
+    /// - Parameters:
+    ///   - key: Identifier / account key for the secret.
+    ///   - secretData: Binary data to store securely.
+    /// - Throws: `KeychainError.unhandledStatus` if the operation fails.
+    public func saveSecret(key: String, secretData: Data) throws {
+        // Delete any existing item for this key to prevent duplicate item errors
+        do {
+            try deleteSecret(key: key)
+        } catch KeychainError.itemNotFound {
+            // Expected when saving for the first time
+        }
+
+        var query = baseQuery(for: key)
+        query[kSecValueData as String] = secretData
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+        let status = SecItemAdd(query as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw KeychainError.unhandledStatus(status)
+        }
+    }
+
+    /// Loads a secret from the Keychain.
+    ///
+    /// - Parameter key: Identifier / account key for the secret.
+    /// - Returns: The decrypted secret data, or nil if the item does not exist.
+    /// - Throws: `KeychainError.invalidData` or `KeychainError.unhandledStatus`.
+    public func loadSecret(key: String) throws -> Data? {
+        var query = baseQuery(for: key)
+        query[kSecReturnData as String] = kCFBooleanTrue as Any
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+
+        switch status {
+        case errSecSuccess:
+            guard let data = result as? Data else {
+                throw KeychainError.invalidData
+            }
+            return data
+        case errSecItemNotFound:
+            return nil
+        default:
+            throw KeychainError.unhandledStatus(status)
+        }
+    }
+
+    /// Deletes a secret from the Keychain.
+    ///
+    /// - Parameter key: Identifier / account key for the secret to delete.
+    /// - Throws: `KeychainError.itemNotFound` if the item does not exist,
+    ///   or `KeychainError.unhandledStatus` for other Keychain failures.
+    public func deleteSecret(key: String) throws {
+        let query = baseQuery(for: key)
+        let status = SecItemDelete(query as CFDictionary)
+
+        switch status {
+        case errSecSuccess:
+            return
+        case errSecItemNotFound:
+            throw KeychainError.itemNotFound
+        default:
+            throw KeychainError.unhandledStatus(status)
+        }
+    }
+
+    /// Checks whether a secret exists in the Keychain without loading its payload.
+    ///
+    /// - Parameter key: Identifier / account key to check.
+    /// - Returns: True if the secret exists, false otherwise.
+    public func hasSecret(key: String) -> Bool {
+        var query = baseQuery(for: key)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess
+    }
+
+    /// Deletes a secret if present, ignoring item not found.
+    ///
+    /// - Parameter key: Identifier / account key for the secret to delete.
+    /// - Throws: `KeychainError.unhandledStatus` if a non-notFound failure occurs.
+    public func deleteSecretIfExists(key: String) throws {
+        do {
+            try deleteSecret(key: key)
+        } catch KeychainError.itemNotFound {
+            // Ignored
+        }
+    }
+
+    /// Saves a UTF-8 string secret to the Keychain.
+    ///
+    /// - Parameters:
+    ///   - key: Identifier / account key for the secret.
+    ///   - secretString: String content to store.
+    public func saveSecretString(key: String, secretString: String) throws {
+        guard let data = secretString.data(using: .utf8) else {
+            throw KeychainError.invalidData
+        }
+        try saveSecret(key: key, secretData: data)
+    }
+
+    /// Loads a UTF-8 string secret from the Keychain.
+    ///
+    /// - Parameter key: Identifier / account key for the secret.
+    /// - Returns: The decoded string or nil if the item does not exist.
+    public func loadSecretString(key: String) throws -> String? {
+        guard let data = try loadSecret(key: key) else {
+            return nil
+        }
+        guard let string = String(data: data, encoding: .utf8) else {
+            throw KeychainError.invalidData
+        }
+        return string
+    }
+}

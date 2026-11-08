@@ -7,7 +7,13 @@ use std::sync::Arc;
 #[cfg(unix)]
 use yip_core::mobile::channel::FdPacketChannel;
 use yip_core::mobile::channel::{
-    EgressProtector, MockPacketChannel, PacketChannel, SocketProtectCallback,
+    BufferPacketChannel, BufferPacketController, EgressProtector, MockPacketChannel, PacketChannel,
+    SocketProtectCallback,
+};
+use yip_core::mobile::ffi_c::{
+    yip_mobile_tunnel_create, yip_mobile_tunnel_destroy, yip_mobile_tunnel_feed_packet,
+    yip_mobile_tunnel_free_string, yip_mobile_tunnel_get_stats, yip_mobile_tunnel_poll_inbound,
+    yip_mobile_tunnel_start, yip_mobile_tunnel_stop, YipMobileTunnelWrapper, DEFAULT_IOS_MTU,
 };
 #[cfg(unix)]
 use yip_core::mobile::ffi_jni::launch_tunnel_from_fd;
@@ -798,4 +804,360 @@ async fn test_mobile_tunnel_engine_keepalive_tick() {
     assert_eq!(decoded_payload.len(), 0);
 
     handle.stop();
+}
+
+#[tokio::test]
+async fn test_buffer_packet_channel_pair_and_roundtrip() {
+    let (mut channel, mut controller): (BufferPacketChannel, BufferPacketController) =
+        BufferPacketChannel::pair(16);
+
+    let sample_packet = b"ipv6-test-datagram-payload-buffer";
+    controller
+        .feed_inbound(sample_packet.to_vec())
+        .expect("feed_inbound must succeed");
+
+    let mut read_buf = [0u8; 128];
+    let n = channel
+        .read_packet(&mut read_buf)
+        .await
+        .expect("read_packet must succeed");
+    assert_eq!(n, sample_packet.len());
+    assert_eq!(&read_buf[..n], sample_packet);
+
+    let outbound_payload = b"outbound-encrypted-wire-frame-buffer";
+    channel
+        .write_packet(outbound_payload)
+        .await
+        .expect("write_packet must succeed");
+
+    let mut poll_buf = [0u8; 128];
+    let polled = controller
+        .poll_outbound(&mut poll_buf)
+        .expect("poll_outbound must succeed");
+    assert_eq!(polled, Some(outbound_payload.len()));
+    assert_eq!(&poll_buf[..outbound_payload.len()], outbound_payload);
+
+    let empty_poll = controller
+        .poll_outbound(&mut poll_buf)
+        .expect("empty poll must succeed");
+    assert_eq!(empty_poll, None);
+}
+
+#[tokio::test]
+async fn test_buffer_packet_channel_capacity_and_errors() {
+    let (mut channel, mut controller) = BufferPacketChannel::pair(2);
+
+    controller
+        .feed_inbound(vec![1, 2, 3])
+        .expect("first feed succeeds");
+    controller
+        .feed_inbound(vec![4, 5, 6])
+        .expect("second feed succeeds");
+
+    let err_full = controller
+        .feed_inbound(vec![7, 8, 9])
+        .expect_err("third feed must fail when full");
+    assert!(err_full.to_string().contains("buffer is full"));
+
+    let mut small_buf = [0u8; 2];
+    let err_buf_small = channel
+        .read_packet(&mut small_buf)
+        .await
+        .expect_err("read into too small buffer must fail");
+    assert!(err_buf_small.to_string().contains("exceeds buffer size"));
+
+    channel
+        .write_packet(&[0xcc; 64])
+        .await
+        .expect("write succeeds");
+    let err_poll_small = controller
+        .poll_outbound(&mut small_buf)
+        .expect_err("poll into small buffer must fail");
+    assert!(err_poll_small.to_string().contains("exceeds buffer size"));
+}
+
+#[tokio::test]
+async fn test_buffer_packet_channel_disconnect() {
+    let (channel, mut controller) = BufferPacketChannel::pair(4);
+    drop(channel);
+
+    let err_feed = controller
+        .feed_inbound(vec![1, 2, 3])
+        .expect_err("feed after drop must fail");
+    assert!(err_feed.to_string().contains("channel is closed"));
+
+    let mut buf = [0u8; 64];
+    let err_poll = controller
+        .poll_outbound(&mut buf)
+        .expect_err("poll after drop must fail");
+    assert!(err_poll.to_string().contains("disconnected"));
+
+    let (mut channel2, controller2) = BufferPacketChannel::pair(4);
+    drop(controller2);
+
+    let eof = channel2
+        .read_packet(&mut buf)
+        .await
+        .expect("read on closed tx returns 0");
+    assert_eq!(eof, 0);
+
+    let err_write = channel2
+        .write_packet(&[1, 2])
+        .await
+        .expect_err("write on closed rx must fail");
+    assert!(err_write.to_string().contains("closed"));
+}
+
+#[test]
+fn test_buffer_packet_debug_and_mtu_constant() {
+    let (channel, controller) = BufferPacketChannel::pair(8);
+    let ch_dbg = format!("{channel:?}");
+    let ctrl_dbg = format!("{controller:?}");
+    assert!(ch_dbg.contains("BufferPacketChannel"));
+    assert!(ctrl_dbg.contains("BufferPacketController"));
+    assert_eq!(DEFAULT_IOS_MTU, 1380);
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn test_c_abi_lifecycle_full() {
+    let config_json = std::ffi::CString::new(
+        r#"{"overlay_ipv6":"fd00:7969:70::1","route_mode":"vpn","mtu":1380,"keepalive_interval_secs":25}"#,
+    )
+    .expect("CString new");
+
+    let handle = unsafe { yip_mobile_tunnel_create(config_json.as_ptr()) };
+    assert!(!handle.is_null(), "tunnel handle must not be null");
+
+    let start_res = unsafe { yip_mobile_tunnel_start(handle) };
+    assert_eq!(start_res, 0, "tunnel start must succeed");
+
+    let sample_packet = [0x45, 0x00, 0x00, 0x28, 0x01, 0x02, 0x03, 0x04];
+    let feed_res = unsafe {
+        yip_mobile_tunnel_feed_packet(handle, sample_packet.as_ptr(), sample_packet.len())
+    };
+    assert_eq!(feed_res, 0, "feed_packet must succeed");
+
+    let mut out_buf = [0u8; 1500];
+    let poll_res =
+        unsafe { yip_mobile_tunnel_poll_inbound(handle, out_buf.as_mut_ptr(), out_buf.len()) };
+    assert_eq!(poll_res, 0, "poll on empty inbound queue must return 0");
+
+    let stats_ptr = unsafe { yip_mobile_tunnel_get_stats(handle) };
+    assert!(!stats_ptr.is_null(), "stats string must not be null");
+
+    let stats_str = unsafe {
+        std::ffi::CStr::from_ptr(stats_ptr)
+            .to_str()
+            .expect("valid UTF-8")
+    };
+    let stats: MobileStats = serde_json::from_str(stats_str).expect("parse MobileStats JSON");
+    assert_eq!(stats.replay_drops, 0);
+
+    unsafe {
+        yip_mobile_tunnel_free_string(stats_ptr);
+        yip_mobile_tunnel_stop(handle);
+        let start_after_stop = yip_mobile_tunnel_start(handle);
+        assert_eq!(start_after_stop, -1, "start after stop must fail");
+        yip_mobile_tunnel_destroy(handle);
+    }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn test_c_abi_null_safety_and_invalid_inputs() {
+    unsafe {
+        // Null pointer handling
+        assert!(yip_mobile_tunnel_create(std::ptr::null()).is_null());
+
+        let invalid_json = std::ffi::CString::new("{bad_json").expect("valid CString");
+        assert!(yip_mobile_tunnel_create(invalid_json.as_ptr()).is_null());
+
+        assert_eq!(yip_mobile_tunnel_start(std::ptr::null_mut()), -1);
+
+        let data = [0x01, 0x02, 0x03];
+        assert_eq!(
+            yip_mobile_tunnel_feed_packet(std::ptr::null_mut(), data.as_ptr(), data.len()),
+            -1
+        );
+
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            yip_mobile_tunnel_poll_inbound(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len()),
+            -1
+        );
+
+        assert!(yip_mobile_tunnel_get_stats(std::ptr::null_mut()).is_null());
+
+        // Safe no-ops on null pointers
+        yip_mobile_tunnel_free_string(std::ptr::null());
+        yip_mobile_tunnel_stop(std::ptr::null_mut());
+        yip_mobile_tunnel_destroy(std::ptr::null_mut());
+
+        // Test with a valid handle for parameter boundary errors
+        let valid_json = std::ffi::CString::new(
+            r#"{"overlay_ipv6":"fd00:7969:70::2","route_mode":"vpn","mtu":0}"#,
+        )
+        .expect("valid CString");
+        let handle = yip_mobile_tunnel_create(valid_json.as_ptr());
+        assert!(!handle.is_null());
+
+        // Null data or zero len on valid handle
+        assert_eq!(
+            yip_mobile_tunnel_feed_packet(handle, std::ptr::null(), 10),
+            -1
+        );
+        assert_eq!(yip_mobile_tunnel_feed_packet(handle, data.as_ptr(), 0), -1);
+        assert_eq!(
+            yip_mobile_tunnel_feed_packet(handle, data.as_ptr(), 70000),
+            -1
+        );
+
+        // Null buf or zero max_len on valid handle
+        assert_eq!(
+            yip_mobile_tunnel_poll_inbound(handle, std::ptr::null_mut(), 64),
+            -1
+        );
+        assert_eq!(
+            yip_mobile_tunnel_poll_inbound(handle, buf.as_mut_ptr(), 0),
+            -1
+        );
+
+        yip_mobile_tunnel_destroy(handle);
+    }
+}
+
+#[tokio::test]
+#[allow(unsafe_code)]
+async fn test_c_abi_inbound_packet_delivery_and_polling() {
+    let remote_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind remote UDP");
+    let remote_addr = remote_socket.local_addr().expect("remote addr");
+
+    let peer_key = [0x55u8; 32];
+    let peer_id = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let peer = MobilePeer::new(peer_id, remote_addr, peer_key);
+
+    let config = MobileConfig {
+        overlay_ipv6: "fd00:7969:70::99".to_string(),
+        mtu: 1380,
+        ..Default::default()
+    };
+
+    let handle = YipMobileTunnelWrapper::new_with_peers(config, vec![peer], Some("127.0.0.1:0"))
+        .expect("wrapper creation succeeds");
+
+    let wrapper_ref = unsafe { &*(handle as *const YipMobileTunnelWrapper) };
+    let local_addr = wrapper_ref.local_addr().expect("bound local address");
+
+    // Construct an encrypted data packet sent from remote to the tunnel engine
+    let test_payload = b"encrypted-inbound-tun-packet-content";
+    let header = PacketHeader {
+        packet_type: PACKET_TYPE_DATA,
+        flags: 0,
+        epoch: 1,
+        nonce: 10,
+        sender_id: peer_id,
+        payload_len: test_payload.len() as u16,
+    };
+    let wire = encode_packet(&peer_key, &header, test_payload);
+
+    remote_socket
+        .send_to(&wire, local_addr)
+        .await
+        .expect("send wire frame");
+
+    // Poll inbound packet from C-ABI
+    let mut out_buf = [0u8; 1500];
+    let mut bytes_polled = 0;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let res =
+            unsafe { yip_mobile_tunnel_poll_inbound(handle, out_buf.as_mut_ptr(), out_buf.len()) };
+        if res > 0 {
+            bytes_polled = res;
+            break;
+        }
+    }
+
+    assert_eq!(bytes_polled as usize, test_payload.len());
+    assert_eq!(&out_buf[..bytes_polled as usize], test_payload);
+
+    // Verify stats through C-ABI
+    let stats_ptr = unsafe { yip_mobile_tunnel_get_stats(handle) };
+    assert!(!stats_ptr.is_null());
+    let stats_str = unsafe {
+        std::ffi::CStr::from_ptr(stats_ptr)
+            .to_str()
+            .expect("valid UTF-8")
+    };
+    let stats: MobileStats = serde_json::from_str(stats_str).expect("valid stats JSON");
+    assert!(stats.rx_packets >= 1);
+    assert!(stats.rx_bytes >= wire.len() as u64);
+
+    unsafe {
+        yip_mobile_tunnel_free_string(stats_ptr);
+        yip_mobile_tunnel_destroy(handle);
+    }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn test_c_abi_feed_packet_queue_overflow() {
+    let config_json = std::ffi::CString::new(
+        r#"{"overlay_ipv6":"fd00:7969:70::1","route_mode":"vpn","mtu":1380,"keepalive_interval_secs":0}"#,
+    )
+    .expect("CString");
+
+    let handle = unsafe { yip_mobile_tunnel_create(config_json.as_ptr()) };
+    assert!(!handle.is_null());
+
+    let packet = [0x55u8; 128];
+    let mut filled = false;
+    for _ in 0..300 {
+        let res = unsafe { yip_mobile_tunnel_feed_packet(handle, packet.as_ptr(), packet.len()) };
+        if res == -1 {
+            filled = true;
+            break;
+        }
+    }
+    assert!(
+        filled,
+        "feeding beyond bounded capacity must eventually return -1"
+    );
+
+    unsafe {
+        yip_mobile_tunnel_destroy(handle);
+    }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn test_c_abi_wrapper_methods_and_invalid_utf8() {
+    let invalid_utf8 = [0xff, 0xfe, 0x00];
+    let res =
+        unsafe { yip_mobile_tunnel_create(invalid_utf8.as_ptr() as *const std::os::raw::c_char) };
+    assert!(res.is_null());
+
+    let bad_bind_json = std::ffi::CString::new(
+        r#"{"overlay_ipv6":"fd00:7969:70::1","bind_addr":"999.999.999.999:9999"}"#,
+    )
+    .expect("CString");
+    let res_bad_bind = unsafe { yip_mobile_tunnel_create(bad_bind_json.as_ptr()) };
+    assert!(res_bad_bind.is_null());
+
+    let config = MobileConfig::default();
+    let handle =
+        YipMobileTunnelWrapper::new_with_peers(config, Vec::new(), None).expect("new_with_peers");
+    let wrapper = unsafe { &*(handle as *const YipMobileTunnelWrapper) };
+    assert!(wrapper.is_running());
+    let _stats = wrapper.stats();
+    let _addr = wrapper.local_addr();
+    wrapper.stop();
+    assert!(!wrapper.is_running());
+
+    unsafe {
+        yip_mobile_tunnel_destroy(handle);
+    }
 }
