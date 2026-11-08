@@ -3,10 +3,16 @@
 //! Mobile tunnel abstraction, packet channel, and runtime components.
 
 pub mod channel;
+pub mod engine;
 
 pub use channel::{
     EgressProtector, FdPacketChannel, MockPacketChannel, MockPacketController, PacketChannel,
     SocketProtectCallback,
+};
+pub use engine::{
+    decode_packet, encode_packet, MobilePeer, MobileStats, MobileTunnelEngine, MobileTunnelHandle,
+    PacketHeader, PACKET_TYPE_CONTROL, PACKET_TYPE_DATA, PACKET_TYPE_DECOY, PACKET_TYPE_GOSSIP,
+    PACKET_TYPE_HANDSHAKE_INIT, PACKET_TYPE_HANDSHAKE_RESP,
 };
 
 /// Mobile VPN configuration payload passed from platform service into YIP core.

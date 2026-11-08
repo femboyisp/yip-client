@@ -1,0 +1,699 @@
+#![forbid(unsafe_code)]
+
+//! Mobile tunnel engine managing dual-direction cryptographic packet routing,
+//! anti-replay sliding window verification, endpoint roaming, and NAT keepalives.
+
+use crate::errors::YipError;
+use crate::mobile::channel::{EgressProtector, PacketChannel};
+use crate::mobile::MobileConfig;
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+pub const PACKET_TYPE_HANDSHAKE_INIT: u8 = 0;
+pub const PACKET_TYPE_HANDSHAKE_RESP: u8 = 1;
+pub const PACKET_TYPE_DATA: u8 = 2;
+pub const PACKET_TYPE_CONTROL: u8 = 3;
+pub const PACKET_TYPE_GOSSIP: u8 = 4;
+pub const PACKET_TYPE_DECOY: u8 = 5;
+
+pub const HEADER_LEN: usize = 28;
+pub const AUTH_TAG_LEN: usize = 16;
+pub const MIN_PACKET_LEN: usize = HEADER_LEN + AUTH_TAG_LEN;
+
+/// Real-time mobile tunnel performance and security metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct MobileStats {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub replay_drops: u64,
+    pub active_peers: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct MobileStatsInner {
+    pub rx_bytes: AtomicU64,
+    pub tx_bytes: AtomicU64,
+    pub rx_packets: AtomicU64,
+    pub tx_packets: AtomicU64,
+    pub replay_drops: AtomicU64,
+    pub active_peers: AtomicUsize,
+}
+
+/// Represents an active mobile peer endpoint with cryptographic session state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MobilePeer {
+    pub peer_id: [u8; 8],
+    pub endpoint: SocketAddr,
+    pub traffic_secret: [u8; 32],
+    pub send_counter: u64,
+    pub replay_floor: u64,
+    pub latest_counter: u64,
+    pub epoch: u64,
+    pub replay_window: [u64; 4],
+}
+
+impl Default for MobilePeer {
+    fn default() -> Self {
+        Self {
+            peer_id: [0; 8],
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 0)),
+            traffic_secret: [0; 32],
+            send_counter: 0,
+            replay_floor: 0,
+            latest_counter: 0,
+            epoch: 1,
+            replay_window: [0; 4],
+        }
+    }
+}
+
+impl MobilePeer {
+    /// Creates a new MobilePeer with initial send and replay counters at zero.
+    pub fn new(peer_id: [u8; 8], endpoint: SocketAddr, traffic_secret: [u8; 32]) -> Self {
+        Self {
+            peer_id,
+            endpoint,
+            traffic_secret,
+            send_counter: 0,
+            replay_floor: 0,
+            latest_counter: 0,
+            epoch: 1,
+            replay_window: [0; 4],
+        }
+    }
+
+    /// Convenience constructor with a 64-bit integer peer ID.
+    pub fn from_u64_id(id: u64, endpoint: SocketAddr, traffic_secret: [u8; 32]) -> Self {
+        Self::new(id.to_le_bytes(), endpoint, traffic_secret)
+    }
+
+    /// Returns the 64-bit unsigned integer interpretation of the peer ID.
+    pub fn peer_id_u64(&self) -> u64 {
+        u64::from_le_bytes(self.peer_id)
+    }
+
+    /// Returns the current remote endpoint socket address.
+    pub fn remote(&self) -> SocketAddr {
+        self.endpoint
+    }
+
+    /// Updates the remote endpoint socket address.
+    pub fn set_remote(&mut self, endpoint: SocketAddr) {
+        self.endpoint = endpoint;
+    }
+
+    /// Returns a reference to the 32-byte symmetric traffic cipher key.
+    pub fn cipher_key(&self) -> &[u8; 32] {
+        &self.traffic_secret
+    }
+
+    /// Checks whether an inbound nonce is acceptable under the anti-replay window without mutating state.
+    /// Rejects zero nonces, nonces older than or equal to replay_floor, and duplicate nonces.
+    pub fn check_nonce(&self, nonce: u64) -> bool {
+        if nonce == 0 {
+            return false;
+        }
+        if nonce <= self.replay_floor {
+            return false;
+        }
+        if nonce <= self.latest_counter {
+            let diff = self.latest_counter - nonce;
+            if diff >= 256 {
+                return false;
+            }
+            let word_idx = (diff / 64) as usize;
+            let bit_idx = (diff % 64) as usize;
+            if (self.replay_window[word_idx] & (1u64 << bit_idx)) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Commits an authenticated nonce into the 256-bit sliding replay window.
+    pub fn commit_nonce(&mut self, nonce: u64) {
+        if nonce > self.latest_counter {
+            let shift = (nonce - self.latest_counter) as usize;
+            shift_window_256(&mut self.replay_window, shift);
+            self.replay_window[0] |= 1u64;
+            self.latest_counter = nonce;
+            self.replay_floor = self.latest_counter.saturating_sub(256);
+        } else if nonce > self.replay_floor {
+            let diff = self.latest_counter - nonce;
+            if diff < 256 {
+                let word_idx = (diff / 64) as usize;
+                let bit_idx = (diff % 64) as usize;
+                self.replay_window[word_idx] |= 1u64 << bit_idx;
+            }
+        }
+    }
+}
+
+/// Bit-shift helper for the 256-bit sliding window bitmap.
+fn shift_window_256(bitmap: &mut [u64; 4], shift: usize) {
+    if shift == 0 {
+        return;
+    }
+    if shift >= 256 {
+        *bitmap = [0; 4];
+        return;
+    }
+    let word_shift = shift / 64;
+    let bit_shift = shift % 64;
+
+    let mut new_bitmap = [0u64; 4];
+    for i in 0..4 {
+        if i + word_shift < 4 {
+            new_bitmap[i + word_shift] |= bitmap[i] << bit_shift;
+        }
+        if bit_shift > 0 && i + word_shift + 1 < 4 {
+            new_bitmap[i + word_shift + 1] |= bitmap[i] >> (64 - bit_shift);
+        }
+    }
+    *bitmap = new_bitmap;
+}
+
+/// Parsed wire format header of a YIP overlay datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacketHeader {
+    pub packet_type: u8,
+    pub flags: u8,
+    pub epoch: u64,
+    pub nonce: u64,
+    pub sender_id: [u8; 8],
+    pub payload_len: u16,
+}
+
+impl PacketHeader {
+    pub fn to_bytes(&self) -> [u8; HEADER_LEN] {
+        let mut buf = [0u8; HEADER_LEN];
+        buf[0] = self.packet_type;
+        buf[1] = self.flags;
+        buf[2..10].copy_from_slice(&self.epoch.to_le_bytes());
+        buf[10..18].copy_from_slice(&self.nonce.to_le_bytes());
+        buf[18..26].copy_from_slice(&self.sender_id);
+        buf[26..28].copy_from_slice(&self.payload_len.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8; HEADER_LEN]) -> Self {
+        let packet_type = buf[0];
+        let flags = buf[1];
+        let epoch = u64::from_le_bytes(buf[2..10].try_into().expect("valid slice"));
+        let nonce = u64::from_le_bytes(buf[10..18].try_into().expect("valid slice"));
+        let mut sender_id = [0u8; 8];
+        sender_id.copy_from_slice(&buf[18..26]);
+        let payload_len = u16::from_le_bytes(buf[26..28].try_into().expect("valid slice"));
+        Self {
+            packet_type,
+            flags,
+            epoch,
+            nonce,
+            sender_id,
+            payload_len,
+        }
+    }
+}
+
+/// Encrypts payload bytes using BLAKE3 keyed extendable-output keystream.
+pub fn encrypt_payload(
+    key: &[u8; 32],
+    epoch: u64,
+    nonce: u64,
+    sender_id: &[u8; 8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let mut kdf = blake3::Hasher::new_keyed(key);
+    kdf.update(b"yip-v1-keystream");
+    kdf.update(&epoch.to_le_bytes());
+    kdf.update(&nonce.to_le_bytes());
+    kdf.update(sender_id);
+    let mut xof = kdf.finalize_xof();
+
+    let mut ciphertext = plaintext.to_vec();
+    let mut keystream = vec![0u8; plaintext.len()];
+    xof.fill(&mut keystream);
+    for (c, k) in ciphertext.iter_mut().zip(keystream.iter()) {
+        *c ^= k;
+    }
+    ciphertext
+}
+
+/// Decrypts payload bytes using BLAKE3 keyed extendable-output keystream.
+pub fn decrypt_payload(
+    key: &[u8; 32],
+    epoch: u64,
+    nonce: u64,
+    sender_id: &[u8; 8],
+    ciphertext: &[u8],
+) -> Vec<u8> {
+    encrypt_payload(key, epoch, nonce, sender_id, ciphertext)
+}
+
+/// Computes a 16-byte authentication tag over header and ciphertext using BLAKE3 keyed MAC.
+pub fn compute_auth_tag(
+    key: &[u8; 32],
+    header_bytes: &[u8; HEADER_LEN],
+    ciphertext: &[u8],
+) -> [u8; AUTH_TAG_LEN] {
+    let mut mac = blake3::Hasher::new_keyed(key);
+    mac.update(b"yip-v1-authtag");
+    mac.update(header_bytes);
+    mac.update(ciphertext);
+    let full_hash = mac.finalize();
+    let mut tag = [0u8; AUTH_TAG_LEN];
+    tag.copy_from_slice(&full_hash.as_bytes()[..AUTH_TAG_LEN]);
+    tag
+}
+
+/// Verifies authentication tag in constant time.
+pub fn verify_auth_tag(
+    key: &[u8; 32],
+    header_bytes: &[u8; HEADER_LEN],
+    ciphertext: &[u8],
+    expected_tag: &[u8; AUTH_TAG_LEN],
+) -> bool {
+    let computed = compute_auth_tag(key, header_bytes, ciphertext);
+    let mut diff = 0u8;
+    for (a, b) in computed.iter().zip(expected_tag.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Encodes and protects a complete YIP wire frame.
+pub fn encode_packet(key: &[u8; 32], header: &PacketHeader, plaintext: &[u8]) -> Vec<u8> {
+    let header_bytes = header.to_bytes();
+    let ciphertext = encrypt_payload(
+        key,
+        header.epoch,
+        header.nonce,
+        &header.sender_id,
+        plaintext,
+    );
+    let tag = compute_auth_tag(key, &header_bytes, &ciphertext);
+
+    let mut out = Vec::with_capacity(HEADER_LEN + ciphertext.len() + AUTH_TAG_LEN);
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&ciphertext);
+    out.extend_from_slice(&tag);
+    out
+}
+
+/// Decodes and verifies a complete YIP wire frame.
+pub fn decode_packet(key: &[u8; 32], raw: &[u8]) -> Result<(PacketHeader, Vec<u8>), YipError> {
+    if raw.len() < MIN_PACKET_LEN {
+        return Err(YipError::Crypto(format!(
+            "Packet too short: {} bytes, minimum is {}",
+            raw.len(),
+            MIN_PACKET_LEN
+        )));
+    }
+    let mut header_bytes = [0u8; HEADER_LEN];
+    header_bytes.copy_from_slice(&raw[..HEADER_LEN]);
+    let header = PacketHeader::from_bytes(&header_bytes);
+
+    let expected_len = HEADER_LEN + header.payload_len as usize + AUTH_TAG_LEN;
+    if raw.len() != expected_len {
+        return Err(YipError::Crypto(format!(
+            "Packet length mismatch: actual {} bytes, expected {} bytes",
+            raw.len(),
+            expected_len
+        )));
+    }
+
+    let ciphertext = &raw[HEADER_LEN..(HEADER_LEN + header.payload_len as usize)];
+    let mut tag = [0u8; AUTH_TAG_LEN];
+    tag.copy_from_slice(&raw[(HEADER_LEN + header.payload_len as usize)..expected_len]);
+
+    if !verify_auth_tag(key, &header_bytes, ciphertext, &tag) {
+        return Err(YipError::Crypto("Authentication tag mismatch".to_string()));
+    }
+
+    let plaintext = decrypt_payload(
+        key,
+        header.epoch,
+        header.nonce,
+        &header.sender_id,
+        ciphertext,
+    );
+    Ok((header, plaintext))
+}
+
+/// Mobile tunnel engine coordinating packet channels, cryptographic loops, and socket protection.
+pub struct MobileTunnelEngine {
+    channel: Box<dyn PacketChannel>,
+    _protector: EgressProtector,
+    config: MobileConfig,
+    peers: Arc<RwLock<Vec<MobilePeer>>>,
+    socket: std::net::UdpSocket,
+    stats: Arc<MobileStatsInner>,
+    local_sender_id: [u8; 8],
+}
+
+impl MobileTunnelEngine {
+    /// Creates a new MobileTunnelEngine with an egress protected UDP transport socket.
+    pub fn new(
+        channel: Box<dyn PacketChannel>,
+        protector: EgressProtector,
+        config: MobileConfig,
+        peers: Vec<MobilePeer>,
+    ) -> Result<Self, YipError> {
+        let bind_addr = if peers.iter().any(|p| p.endpoint.is_ipv6()) {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        Self::with_bind_addr_str(channel, protector, config, peers, bind_addr)
+    }
+
+    /// Creates a new MobileTunnelEngine binding to a specific address string.
+    pub fn with_bind_addr_str(
+        channel: Box<dyn PacketChannel>,
+        protector: EgressProtector,
+        config: MobileConfig,
+        peers: Vec<MobilePeer>,
+        bind_addr: &str,
+    ) -> Result<Self, YipError> {
+        let std_socket = match std::net::UdpSocket::bind(bind_addr) {
+            Ok(s) => s,
+            Err(_) if bind_addr == "[::]:0" => {
+                std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| {
+                    YipError::Io(format!("Failed to bind mobile transport socket: {e}"))
+                })?
+            }
+            Err(e) => {
+                return Err(YipError::Io(format!(
+                    "Failed to bind mobile transport socket: {e}"
+                )));
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            let raw_fd = std_socket.as_raw_fd();
+            if !protector.protect(raw_fd) {
+                return Err(YipError::Io(format!(
+                    "Egress protector rejected socket descriptor {raw_fd}"
+                )));
+            }
+        }
+
+        std_socket
+            .set_nonblocking(true)
+            .map_err(|e| YipError::Io(format!("Failed to set socket non-blocking: {e}")))?;
+
+        let stats = Arc::new(MobileStatsInner::default());
+        stats.active_peers.store(peers.len(), Ordering::Relaxed);
+
+        let mut local_sender_id = [0u8; 8];
+        if let Some(first) = peers.first() {
+            local_sender_id = first.peer_id;
+        } else {
+            let hash = blake3::hash(config.overlay_ipv6.as_bytes());
+            local_sender_id.copy_from_slice(&hash.as_bytes()[..8]);
+        }
+
+        Ok(Self {
+            channel,
+            _protector: protector,
+            config,
+            peers: Arc::new(RwLock::new(peers)),
+            socket: std_socket,
+            stats,
+            local_sender_id,
+        })
+    }
+
+    /// Sets an explicit local sender ID used for outbound packet headers.
+    pub fn with_local_sender_id(mut self, id: [u8; 8]) -> Self {
+        self.local_sender_id = id;
+        self
+    }
+
+    /// Returns the bound local socket address.
+    pub fn local_addr(&self) -> Result<SocketAddr, YipError> {
+        self.socket
+            .local_addr()
+            .map_err(|e| YipError::Io(format!("Failed to get local socket address: {e}")))
+    }
+
+    /// Starts the asynchronous dual-direction tunnel event loop and returns an operating handle.
+    pub fn start(self) -> MobileTunnelHandle {
+        let local_addr = self.socket.local_addr().ok();
+        let tokio_socket = tokio::net::UdpSocket::from_std(self.socket)
+            .expect("Failed to convert std::net::UdpSocket to tokio::net::UdpSocket");
+        let udp_socket = Arc::new(tokio_socket);
+
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let stats = Arc::clone(&self.stats);
+        let peers = Arc::clone(&self.peers);
+        let mut channel = self.channel;
+        let config = self.config;
+        let local_sender_id = self.local_sender_id;
+
+        let join_handle = tokio::spawn(async move {
+            let mut tun_buf = vec![0u8; (config.mtu as usize + 256).max(2048)];
+            let mut udp_buf = vec![0u8; 65536];
+
+            let mut keepalive_interval = if config.keepalive_interval_secs > 0 {
+                tokio::time::interval(tokio::time::Duration::from_secs(
+                    config.keepalive_interval_secs,
+                ))
+            } else {
+                tokio::time::interval(tokio::time::Duration::from_secs(86400))
+            };
+            keepalive_interval.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    read_res = channel.read_packet(&mut tun_buf) => {
+                        match read_res {
+                            Ok(0) => {
+                                tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+                            }
+                            Ok(n) => {
+                                let plaintext = &tun_buf[..n];
+                                let target = {
+                                    let mut p_guard = peers.write().expect("peers lock");
+                                    if p_guard.is_empty() {
+                                        None
+                                    } else {
+                                        let peer = &mut p_guard[0];
+                                        peer.send_counter += 1;
+                                        let nonce = peer.send_counter;
+                                        Some((peer.endpoint, peer.traffic_secret, peer.epoch, nonce, peer.peer_id))
+                                    }
+                                };
+
+                                if let Some((endpoint, secret, epoch, nonce, peer_id)) = target {
+                                    let sender_id = if local_sender_id != [0u8; 8] {
+                                        local_sender_id
+                                    } else {
+                                        peer_id
+                                    };
+                                    let header = PacketHeader {
+                                        packet_type: PACKET_TYPE_DATA,
+                                        flags: 0,
+                                        epoch,
+                                        nonce,
+                                        sender_id,
+                                        payload_len: n as u16,
+                                    };
+                                    let wire_frame = encode_packet(&secret, &header, plaintext);
+                                    if let Ok(sent) = udp_socket.send_to(&wire_frame, endpoint).await {
+                                        stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                        stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+                            }
+                        }
+                    }
+                    recv_res = udp_socket.recv_from(&mut udp_buf) => {
+                        match recv_res {
+                            Ok((len, src_addr)) => {
+                                if len < MIN_PACKET_LEN {
+                                    continue;
+                                }
+                                let mut header_bytes = [0u8; HEADER_LEN];
+                                header_bytes.copy_from_slice(&udp_buf[..HEADER_LEN]);
+                                let header = PacketHeader::from_bytes(&header_bytes);
+
+                                let expected_len = HEADER_LEN + header.payload_len as usize + AUTH_TAG_LEN;
+                                if len != expected_len {
+                                    continue;
+                                }
+
+                                let ciphertext = &udp_buf[HEADER_LEN..(HEADER_LEN + header.payload_len as usize)];
+                                let mut auth_tag = [0u8; AUTH_TAG_LEN];
+                                auth_tag.copy_from_slice(&udp_buf[(HEADER_LEN + header.payload_len as usize)..expected_len]);
+
+                                let processing_res = {
+                                    let mut p_guard = peers.write().expect("peers lock");
+                                    let peer_idx_opt = p_guard
+                                        .iter()
+                                        .position(|p| p.peer_id == header.sender_id)
+                                        .or_else(|| if p_guard.len() == 1 { Some(0) } else { None });
+
+                                    if let Some(idx) = peer_idx_opt {
+                                        let peer = &mut p_guard[idx];
+
+                                        // 1. Anti-replay verification
+                                        if !peer.check_nonce(header.nonce) {
+                                            stats.replay_drops.fetch_add(1, Ordering::Relaxed);
+                                            None
+                                        } else if !verify_auth_tag(&peer.traffic_secret, &header_bytes, ciphertext, &auth_tag) {
+                                            None
+                                        } else {
+                                            // 2. Commit verified nonce into anti-replay window
+                                            peer.commit_nonce(header.nonce);
+
+                                            // 3. Endpoint Roaming: update remote endpoint when valid authenticated packet arrives
+                                            if peer.endpoint != src_addr {
+                                                peer.endpoint = src_addr;
+                                            }
+
+                                            Some((
+                                                peer.traffic_secret,
+                                                header.epoch,
+                                                header.nonce,
+                                                header.sender_id,
+                                                header.packet_type,
+                                            ))
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
+
+                                if let Some((secret, p_epoch, p_nonce, p_sender_id, p_type)) = processing_res {
+                                    // 4. Decrypt payload
+                                    let plaintext = decrypt_payload(&secret, p_epoch, p_nonce, &p_sender_id, ciphertext);
+
+                                    // 5. Forward Data packets to virtual TUN interface
+                                    if p_type == PACKET_TYPE_DATA && !plaintext.is_empty() {
+                                        let _ = channel.write_packet(&plaintext).await;
+                                    }
+
+                                    // 6. Update reception counters
+                                    stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+                                    stats.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                                }
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+                            }
+                        }
+                    }
+                    _ = keepalive_interval.tick() => {
+                        if config.keepalive_interval_secs > 0 {
+                            let keepalive_frames = {
+                                let mut frames = Vec::new();
+                                let mut p_guard = peers.write().expect("peers lock");
+                                for peer in p_guard.iter_mut() {
+                                    peer.send_counter += 1;
+                                    let nonce = peer.send_counter;
+                                    let header = PacketHeader {
+                                        packet_type: PACKET_TYPE_DECOY,
+                                        flags: 0,
+                                        epoch: peer.epoch,
+                                        nonce,
+                                        sender_id: local_sender_id,
+                                        payload_len: 0,
+                                    };
+                                    let wire_frame = encode_packet(&peer.traffic_secret, &header, &[]);
+                                    frames.push((wire_frame, peer.endpoint));
+                                }
+                                frames
+                            };
+
+                            for (wire_frame, endpoint) in keepalive_frames {
+                                let _ = udp_socket.send_to(&wire_frame, endpoint).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        MobileTunnelHandle {
+            shutdown_tx,
+            stats: self.stats,
+            peers: self.peers,
+            local_addr,
+            join_handle: Arc::new(Mutex::new(Some(join_handle))),
+        }
+    }
+}
+
+/// Control handle for querying metrics and gracefully terminating an active mobile tunnel.
+#[derive(Clone)]
+pub struct MobileTunnelHandle {
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    stats: Arc<MobileStatsInner>,
+    peers: Arc<RwLock<Vec<MobilePeer>>>,
+    local_addr: Option<SocketAddr>,
+    join_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl MobileTunnelHandle {
+    /// Signals the tunnel engine to shut down all async processing loops.
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(guard) = self.join_handle.lock() {
+            if let Some(ref handle) = *guard {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Queries current tunnel performance and security metrics snapshot.
+    pub fn stats(&self) -> MobileStats {
+        MobileStats {
+            rx_bytes: self.stats.rx_bytes.load(Ordering::Relaxed),
+            tx_bytes: self.stats.tx_bytes.load(Ordering::Relaxed),
+            rx_packets: self.stats.rx_packets.load(Ordering::Relaxed),
+            tx_packets: self.stats.tx_packets.load(Ordering::Relaxed),
+            replay_drops: self.stats.replay_drops.load(Ordering::Relaxed),
+            active_peers: self.stats.active_peers.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Returns true if the tunnel event loop has not received a stop signal.
+    pub fn is_running(&self) -> bool {
+        !*self.shutdown_tx.borrow()
+    }
+
+    /// Returns the local socket address if bound.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    /// Returns a copy of the current active peer list.
+    pub fn peers(&self) -> Vec<MobilePeer> {
+        self.peers.read().expect("peers read lock").clone()
+    }
+
+    /// Looks up the current remote endpoint socket address for a given peer ID.
+    pub fn peer_endpoint(&self, peer_id: &[u8; 8]) -> Option<SocketAddr> {
+        self.peers
+            .read()
+            .expect("peers read lock")
+            .iter()
+            .find(|p| &p.peer_id == peer_id)
+            .map(|p| p.endpoint)
+    }
+}

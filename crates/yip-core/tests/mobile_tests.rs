@@ -9,7 +9,10 @@ use yip_core::mobile::channel::FdPacketChannel;
 use yip_core::mobile::channel::{
     EgressProtector, MockPacketChannel, PacketChannel, SocketProtectCallback,
 };
-use yip_core::mobile::MobileConfig;
+use yip_core::mobile::{
+    decode_packet, encode_packet, MobileConfig, MobilePeer, MobileStats, MobileTunnelEngine,
+    MobileTunnelHandle, PacketHeader, PACKET_TYPE_DATA,
+};
 
 #[tokio::test]
 async fn test_mock_packet_channel_roundtrip() {
@@ -191,4 +194,371 @@ async fn test_fd_packet_channel_unix_socketpair() {
         .expect("read_packet reply must succeed");
     assert_eq!(n2, reply_packet.len());
     assert_eq!(&buf[..n2], reply_packet);
+}
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_outbound_and_inbound_flow() {
+    let (channel, mut controller) = MockPacketChannel::pair(32);
+
+    let server_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind server UDP socket");
+    let server_addr = server_socket
+        .local_addr()
+        .expect("local addr for server UDP socket");
+
+    let peer_id = [1, 2, 3, 4, 5, 6, 7, 8];
+    let traffic_secret = [0x5au8; 32];
+    let peer = MobilePeer::new(peer_id, server_addr, traffic_secret);
+
+    let config = MobileConfig {
+        keepalive_interval_secs: 0,
+        ..Default::default()
+    };
+
+    let protector = EgressProtector::default();
+    let engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        protector,
+        config,
+        vec![peer],
+        "127.0.0.1:0",
+    )
+    .expect("create MobileTunnelEngine");
+
+    let engine_addr = engine
+        .local_addr()
+        .expect("local addr for tunnel transport");
+    let handle = engine.start();
+
+    // 1. Outbound flow: virtual TUN -> UDP transport
+    let outbound_ip = b"4500003c1a2b00004001a1b2c0a80101c0a801020800";
+    controller
+        .send_inbound(outbound_ip)
+        .await
+        .expect("send outbound IP to mock channel");
+
+    let mut udp_recv_buf = [0u8; 1024];
+    let (wire_len, from_addr) = server_socket
+        .recv_from(&mut udp_recv_buf)
+        .await
+        .expect("receive outbound UDP packet");
+
+    assert_eq!(from_addr, engine_addr);
+    let (header, decrypted) =
+        decode_packet(&traffic_secret, &udp_recv_buf[..wire_len]).expect("decode wire frame");
+    assert_eq!(header.packet_type, PACKET_TYPE_DATA);
+    assert_eq!(header.nonce, 1);
+    assert_eq!(decrypted, outbound_ip);
+
+    let stats_out = handle.stats();
+    assert_eq!(stats_out.tx_packets, 1);
+    assert_eq!(stats_out.tx_bytes, wire_len as u64);
+
+    // 2. Inbound flow: UDP transport -> virtual TUN
+    let inbound_ip = b"4500003c2b3c00004001b2c3c0a80102c0a801010000";
+    let in_header = PacketHeader {
+        packet_type: PACKET_TYPE_DATA,
+        flags: 0,
+        epoch: 1,
+        nonce: 1,
+        sender_id: peer_id,
+        payload_len: inbound_ip.len() as u16,
+    };
+    let wire_in = encode_packet(&traffic_secret, &in_header, inbound_ip);
+    server_socket
+        .send_to(&wire_in, engine_addr)
+        .await
+        .expect("send inbound packet to tunnel engine");
+
+    let received_tun = controller
+        .recv_outbound()
+        .await
+        .expect("receive decrypted packet from mock controller");
+    assert_eq!(received_tun, inbound_ip);
+
+    let stats_in = handle.stats();
+    assert_eq!(stats_in.rx_packets, 1);
+    assert_eq!(stats_in.rx_bytes, wire_in.len() as u64);
+    assert_eq!(stats_in.replay_drops, 0);
+    assert_eq!(stats_in.active_peers, 1);
+
+    handle.stop();
+    assert!(!handle.is_running());
+}
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_anti_replay_filter() {
+    let (channel, mut controller) = MockPacketChannel::pair(32);
+
+    let server_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind server UDP socket");
+    let server_addr = server_socket
+        .local_addr()
+        .expect("local addr for server UDP socket");
+
+    let peer_id = [9, 8, 7, 6, 5, 4, 3, 2];
+    let traffic_secret = [0x7eu8; 32];
+    let peer = MobilePeer::new(peer_id, server_addr, traffic_secret);
+
+    let config = MobileConfig {
+        keepalive_interval_secs: 0,
+        ..Default::default()
+    };
+
+    let engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        EgressProtector::default(),
+        config,
+        vec![peer],
+        "127.0.0.1:0",
+    )
+    .expect("create MobileTunnelEngine");
+
+    let engine_addr = engine.local_addr().expect("local addr");
+    let handle = engine.start();
+
+    let make_wire_packet = |nonce: u64, payload: &[u8]| -> Vec<u8> {
+        let header = PacketHeader {
+            packet_type: PACKET_TYPE_DATA,
+            flags: 0,
+            epoch: 1,
+            nonce,
+            sender_id: peer_id,
+            payload_len: payload.len() as u16,
+        };
+        encode_packet(&traffic_secret, &header, payload)
+    };
+
+    // 1. Initial valid packet with nonce = 10
+    let p10 = make_wire_packet(10, b"packet-10");
+    server_socket
+        .send_to(&p10, engine_addr)
+        .await
+        .expect("send packet 10");
+    let r10 = controller.recv_outbound().await.expect("receive packet 10");
+    assert_eq!(r10, b"packet-10");
+    assert_eq!(handle.stats().replay_drops, 0);
+
+    // 2. Replay duplicate packet with nonce = 10 (must be dropped)
+    server_socket
+        .send_to(&p10, engine_addr)
+        .await
+        .expect("send duplicate packet 10");
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    assert_eq!(handle.stats().replay_drops, 1);
+
+    // 3. Out-of-order valid packet within window (nonce = 8)
+    let p8 = make_wire_packet(8, b"packet-8");
+    server_socket
+        .send_to(&p8, engine_addr)
+        .await
+        .expect("send packet 8");
+    let r8 = controller.recv_outbound().await.expect("receive packet 8");
+    assert_eq!(r8, b"packet-8");
+    assert_eq!(handle.stats().replay_drops, 1);
+
+    // 4. Replay duplicate packet with nonce = 8 (must be dropped)
+    server_socket
+        .send_to(&p8, engine_addr)
+        .await
+        .expect("send duplicate packet 8");
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    assert_eq!(handle.stats().replay_drops, 2);
+
+    // 5. Large forward jump to nonce = 300 (advances replay_floor to 44)
+    let p300 = make_wire_packet(300, b"packet-300");
+    server_socket
+        .send_to(&p300, engine_addr)
+        .await
+        .expect("send packet 300");
+    let r300 = controller
+        .recv_outbound()
+        .await
+        .expect("receive packet 300");
+    assert_eq!(r300, b"packet-300");
+    assert_eq!(handle.stats().replay_drops, 2);
+
+    // 6. Stale packet with nonce = 20 (older than replay_floor 44, must be dropped)
+    let p20 = make_wire_packet(20, b"packet-20");
+    server_socket
+        .send_to(&p20, engine_addr)
+        .await
+        .expect("send stale packet 20");
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    assert_eq!(handle.stats().replay_drops, 3);
+
+    // 7. Nonce 0 is invalid (must be dropped)
+    let p0 = make_wire_packet(0, b"packet-0");
+    server_socket
+        .send_to(&p0, engine_addr)
+        .await
+        .expect("send packet 0");
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    assert_eq!(handle.stats().replay_drops, 4);
+
+    handle.stop();
+}
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_peer_roaming() {
+    let (channel, mut controller) = MockPacketChannel::pair(32);
+
+    let server_socket_1 = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind server socket 1");
+    let server_addr_1 = server_socket_1
+        .local_addr()
+        .expect("local addr for server 1");
+
+    let server_socket_2 = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind server socket 2");
+    let server_addr_2 = server_socket_2
+        .local_addr()
+        .expect("local addr for server 2");
+    assert_ne!(server_addr_1, server_addr_2);
+
+    let peer_id = [11, 22, 33, 44, 55, 66, 77, 88];
+    let traffic_secret = [0x33u8; 32];
+    let peer = MobilePeer::new(peer_id, server_addr_1, traffic_secret);
+
+    let config = MobileConfig {
+        keepalive_interval_secs: 0,
+        ..Default::default()
+    };
+
+    let engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        EgressProtector::default(),
+        config,
+        vec![peer],
+        "127.0.0.1:0",
+    )
+    .expect("create MobileTunnelEngine");
+
+    let engine_addr = engine.local_addr().expect("local addr");
+    let handle = engine.start();
+
+    // Verify initial endpoint is server_addr_1
+    assert_eq!(handle.peer_endpoint(&peer_id), Some(server_addr_1));
+
+    // Send valid authenticated packet from server_socket_2 (simulating endpoint roaming)
+    let roamed_payload = b"roamed-ping-message";
+    let header = PacketHeader {
+        packet_type: PACKET_TYPE_DATA,
+        flags: 0,
+        epoch: 1,
+        nonce: 1,
+        sender_id: peer_id,
+        payload_len: roamed_payload.len() as u16,
+    };
+    let wire_roamed = encode_packet(&traffic_secret, &header, roamed_payload);
+    server_socket_2
+        .send_to(&wire_roamed, engine_addr)
+        .await
+        .expect("send roamed packet from server 2");
+
+    let tun_received = controller
+        .recv_outbound()
+        .await
+        .expect("receive roamed payload from tun controller");
+    assert_eq!(tun_received, roamed_payload);
+
+    // Verify endpoint roaming dynamically updated peer endpoint to server_addr_2
+    assert_eq!(handle.peer_endpoint(&peer_id), Some(server_addr_2));
+    assert_eq!(handle.peers()[0].endpoint, server_addr_2);
+
+    // Verify subsequent outbound traffic is directed to the new roamed endpoint (server_addr_2)
+    let outbound_reply = b"outbound-reply-to-roamed-peer";
+    controller
+        .send_inbound(outbound_reply)
+        .await
+        .expect("send outbound reply");
+
+    let mut buf = [0u8; 512];
+    let (n, from) = server_socket_2
+        .recv_from(&mut buf)
+        .await
+        .expect("receive reply on server socket 2");
+    assert_eq!(from, engine_addr);
+
+    let (reply_header, decrypted_reply) =
+        decode_packet(&traffic_secret, &buf[..n]).expect("decode outbound reply");
+    assert_eq!(reply_header.packet_type, PACKET_TYPE_DATA);
+    assert_eq!(decrypted_reply, outbound_reply);
+
+    handle.stop();
+}
+
+#[test]
+fn test_mobile_stats_and_peer_serde() {
+    let stats = MobileStats {
+        rx_bytes: 1024,
+        tx_bytes: 2048,
+        rx_packets: 10,
+        tx_packets: 20,
+        replay_drops: 2,
+        active_peers: 1,
+    };
+    let json = serde_json::to_string(&stats).expect("serialize stats");
+    let deserialized: MobileStats = serde_json::from_str(&json).expect("deserialize stats");
+    assert_eq!(stats, deserialized);
+
+    let peer = MobilePeer::from_u64_id(
+        0x0102030405060708,
+        "127.0.0.1:51820".parse().unwrap(),
+        [0x99; 32],
+    );
+    assert_eq!(peer.peer_id_u64(), 0x0102030405060708);
+    assert_eq!(peer.remote(), "127.0.0.1:51820".parse().unwrap());
+    assert_eq!(peer.cipher_key(), &[0x99; 32]);
+
+    let peer_json = serde_json::to_string(&peer).expect("serialize peer");
+    let deserialized_peer: MobilePeer = serde_json::from_str(&peer_json).expect("deserialize peer");
+    assert_eq!(peer, deserialized_peer);
+}
+
+#[test]
+fn test_mobile_peer_anti_replay_window_direct() {
+    let mut peer = MobilePeer::default();
+    assert!(!peer.check_nonce(0));
+
+    // First nonce = 10
+    assert!(peer.check_nonce(10));
+    peer.commit_nonce(10);
+    assert_eq!(peer.latest_counter, 10);
+    assert_eq!(peer.replay_floor, 0);
+
+    // Duplicate 10
+    assert!(!peer.check_nonce(10));
+
+    // In-window out of order: 9, 8, 1
+    assert!(peer.check_nonce(9));
+    assert!(peer.check_nonce(8));
+    assert!(peer.check_nonce(1));
+    peer.commit_nonce(9);
+    assert!(!peer.check_nonce(9));
+    assert!(peer.check_nonce(8));
+
+    // Advance window by 300
+    assert!(peer.check_nonce(310));
+    peer.commit_nonce(310);
+    assert_eq!(peer.latest_counter, 310);
+    assert_eq!(peer.replay_floor, 310 - 256); // 54
+
+    // Nonce 50 is below replay_floor (54)
+    assert!(!peer.check_nonce(50));
+    assert!(!peer.check_nonce(54));
+
+    // Nonce 55 is above floor
+    assert!(peer.check_nonce(55));
+}
+
+fn assert_tunnel_handle_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn test_mobile_tunnel_handle_traits() {
+    assert_tunnel_handle_send_sync::<MobileTunnelHandle>();
 }
