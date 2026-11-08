@@ -4,16 +4,23 @@
 
 pub mod channel;
 pub mod engine;
+pub mod ffi_c;
 pub mod ffi_jni;
 
 pub use channel::{
-    EgressProtector, FdPacketChannel, MockPacketChannel, MockPacketController, PacketChannel,
-    SocketProtectCallback,
+    BufferPacketChannel, BufferPacketController, EgressProtector, FdPacketChannel,
+    MockPacketChannel, MockPacketController, PacketChannel, SocketProtectCallback,
 };
 pub use engine::{
     decode_packet, encode_packet, MobilePeer, MobileStats, MobileTunnelEngine, MobileTunnelHandle,
     PacketHeader, PACKET_TYPE_CONTROL, PACKET_TYPE_DATA, PACKET_TYPE_DECOY, PACKET_TYPE_GOSSIP,
     PACKET_TYPE_HANDSHAKE_INIT, PACKET_TYPE_HANDSHAKE_RESP,
+};
+pub use ffi_c::{
+    yip_mobile_tunnel_create, yip_mobile_tunnel_destroy, yip_mobile_tunnel_feed_packet,
+    yip_mobile_tunnel_free_string, yip_mobile_tunnel_get_stats, yip_mobile_tunnel_poll_inbound,
+    yip_mobile_tunnel_start, yip_mobile_tunnel_stop, YipMobileHandle, YipMobileTunnelWrapper,
+    DEFAULT_IOS_MTU,
 };
 
 /// Mobile VPN configuration payload passed from platform service into YIP core.

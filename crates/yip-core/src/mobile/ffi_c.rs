@@ -1,0 +1,319 @@
+#![deny(unsafe_code)]
+
+//! Universal C-ABI exports for mobile VPN tunnel integrations (e.g. Apple NetworkExtension).
+
+use crate::errors::YipError;
+use crate::mobile::channel::{BufferPacketChannel, BufferPacketController, EgressProtector};
+use crate::mobile::engine::{MobilePeer, MobileStats, MobileTunnelEngine, MobileTunnelHandle};
+use crate::mobile::ffi_jni::get_or_init_tokio_handle;
+use crate::mobile::MobileConfig;
+
+/// Default MTU for iOS NetworkExtension tunnels to prevent fragmentation on cellular networks.
+pub const DEFAULT_IOS_MTU: u16 = 1380;
+
+/// Opaque C handle representing a mobile tunnel session.
+#[repr(C)]
+pub struct YipMobileHandle {
+    _private: [u8; 0],
+}
+
+/// Internal wrapper holding the active mobile tunnel engine handle and packet queues.
+pub struct YipMobileTunnelWrapper {
+    tunnel_handle: std::sync::Mutex<Option<MobileTunnelHandle>>,
+    controller: std::sync::Mutex<BufferPacketController>,
+}
+
+#[derive(serde::Deserialize)]
+struct MobileConfigPayload {
+    #[serde(flatten)]
+    config: MobileConfig,
+    #[serde(default)]
+    peers: Vec<MobilePeer>,
+    #[serde(default)]
+    bind_addr: Option<String>,
+}
+
+impl YipMobileTunnelWrapper {
+    /// Creates a new tunnel wrapper with specified config, peers, and optional bind address.
+    pub fn new_with_peers(
+        mut config: MobileConfig,
+        peers: Vec<MobilePeer>,
+        bind_addr: Option<&str>,
+    ) -> Result<*mut YipMobileHandle, YipError> {
+        if config.mtu == 0 {
+            config.mtu = DEFAULT_IOS_MTU;
+        }
+
+        let rt_handle = get_or_init_tokio_handle()
+            .map_err(|e| YipError::Io(format!("Failed to initialize Tokio runtime: {e}")))?;
+        let _guard = rt_handle.enter();
+
+        let (channel, controller) = BufferPacketChannel::pair(256);
+        let bind_str = bind_addr.unwrap_or("[::]:0");
+        let engine = MobileTunnelEngine::with_bind_addr_str(
+            Box::new(channel),
+            EgressProtector::default(),
+            config,
+            peers,
+            bind_str,
+        )?;
+
+        let tunnel_handle = engine.start();
+        let wrapper = Box::new(Self {
+            tunnel_handle: std::sync::Mutex::new(Some(tunnel_handle)),
+            controller: std::sync::Mutex::new(controller),
+        });
+
+        #[allow(unsafe_code)]
+        Ok(Box::into_raw(wrapper) as *mut YipMobileHandle)
+    }
+
+    /// Checks if the tunnel engine event loop is currently active.
+    pub fn is_running(&self) -> bool {
+        if let Ok(guard) = self.tunnel_handle.lock() {
+            if let Some(ref h) = *guard {
+                return h.is_running();
+            }
+        }
+        false
+    }
+
+    /// Stops the tunnel engine event loop.
+    pub fn stop(&self) {
+        if let Ok(guard) = self.tunnel_handle.lock() {
+            if let Some(ref h) = *guard {
+                h.stop();
+            }
+        }
+    }
+
+    /// Returns a snapshot of tunnel performance and security metrics.
+    pub fn stats(&self) -> MobileStats {
+        if let Ok(guard) = self.tunnel_handle.lock() {
+            if let Some(ref h) = *guard {
+                return h.stats();
+            }
+        }
+        MobileStats::default()
+    }
+
+    /// Returns the local bound UDP address of the tunnel, if active.
+    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        if let Ok(guard) = self.tunnel_handle.lock() {
+            if let Some(ref h) = *guard {
+                return h.local_addr();
+            }
+        }
+        None
+    }
+}
+
+/// Creates and initializes a mobile tunnel from a JSON configuration string.
+/// Returns an opaque pointer to `YipMobileHandle`, or NULL on failure.
+///
+/// # Safety
+/// If non-null, `config_json` must point to a valid null-terminated C string.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_create(
+    config_json: *const std::os::raw::c_char,
+) -> *mut YipMobileHandle {
+    std::panic::catch_unwind(|| {
+        if config_json.is_null() {
+            return std::ptr::null_mut();
+        }
+
+        let c_str = match std::ffi::CStr::from_ptr(config_json).to_str() {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        let parsed: MobileConfigPayload = match serde_json::from_str(c_str) {
+            Ok(p) => p,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        match YipMobileTunnelWrapper::new_with_peers(
+            parsed.config,
+            parsed.peers,
+            parsed.bind_addr.as_deref(),
+        ) {
+            Ok(handle) => handle,
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Starts or confirms running status of the mobile tunnel event loop.
+/// Returns 0 on success, or -1 on failure.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle` previously returned by `yip_mobile_tunnel_create`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_start(
+    handle: *mut YipMobileHandle,
+) -> std::os::raw::c_int {
+    std::panic::catch_unwind(|| {
+        if handle.is_null() {
+            return -1;
+        }
+        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        match wrapper.tunnel_handle.lock() {
+            Ok(guard) => {
+                if let Some(ref h) = *guard {
+                    if h.is_running() {
+                        0
+                    } else {
+                        -1
+                    }
+                } else {
+                    -1
+                }
+            }
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
+}
+
+/// Injects an outbound raw IP packet from the OS into the tunnel.
+/// Returns 0 on success, or -1 on error.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// If non-null, `data` must point to a readable memory buffer of at least `len` bytes.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_feed_packet(
+    handle: *mut YipMobileHandle,
+    data: *const u8,
+    len: usize,
+) -> std::os::raw::c_int {
+    std::panic::catch_unwind(|| {
+        if handle.is_null() || data.is_null() || len == 0 || len > 65535 {
+            return -1;
+        }
+        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        let slice = std::slice::from_raw_parts(data, len);
+        let packet = slice.to_vec();
+
+        match wrapper.controller.lock() {
+            Ok(ctrl) => {
+                if ctrl.feed_inbound(packet).is_ok() {
+                    0
+                } else {
+                    -1
+                }
+            }
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
+}
+
+/// Polls for a decrypted inbound packet ready for injection into the OS TUN interface.
+/// Returns number of bytes copied into `out_buf` (> 0), 0 if queue is empty, or -1 on error.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// If non-null, `out_buf` must point to a writable memory buffer of at least `max_len` bytes.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_poll_inbound(
+    handle: *mut YipMobileHandle,
+    out_buf: *mut u8,
+    max_len: usize,
+) -> std::os::raw::c_int {
+    std::panic::catch_unwind(|| {
+        if handle.is_null() || out_buf.is_null() || max_len == 0 {
+            return -1;
+        }
+        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        let slice = std::slice::from_raw_parts_mut(out_buf, max_len);
+
+        match wrapper.controller.lock() {
+            Ok(mut ctrl) => match ctrl.poll_outbound(slice) {
+                Ok(Some(n)) => n as std::os::raw::c_int,
+                Ok(None) => 0,
+                Err(_) => -1,
+            },
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
+}
+
+/// Queries current tunnel metrics snapshot as a null-terminated JSON string.
+/// The caller must free the returned string using `yip_mobile_tunnel_free_string`.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_get_stats(
+    handle: *mut YipMobileHandle,
+) -> *const std::os::raw::c_char {
+    std::panic::catch_unwind(|| {
+        if handle.is_null() {
+            return std::ptr::null();
+        }
+        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        let stats = wrapper.stats();
+
+        match serde_json::to_string(&stats) {
+            Ok(json) => match std::ffi::CString::new(json) {
+                Ok(c_str) => c_str.into_raw(),
+                Err(_) => std::ptr::null(),
+            },
+            Err(_) => std::ptr::null(),
+        }
+    })
+    .unwrap_or(std::ptr::null())
+}
+
+/// Frees a string previously allocated by `yip_mobile_tunnel_get_stats`.
+///
+/// # Safety
+/// If non-null, `ptr` must point to a C string allocated by `yip_mobile_tunnel_get_stats` that has not yet been freed.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_free_string(ptr: *const std::os::raw::c_char) {
+    let _ = std::panic::catch_unwind(|| {
+        if !ptr.is_null() {
+            let _ = std::ffi::CString::from_raw(ptr as *mut std::os::raw::c_char);
+        }
+    });
+}
+
+/// Stops an active mobile tunnel session.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_stop(handle: *mut YipMobileHandle) {
+    let _ = std::panic::catch_unwind(|| {
+        if !handle.is_null() {
+            let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+            wrapper.stop();
+        }
+    });
+}
+
+/// Stops the mobile tunnel and frees all associated memory.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle` allocated by `yip_mobile_tunnel_create` that has not yet been destroyed.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_destroy(handle: *mut YipMobileHandle) {
+    let _ = std::panic::catch_unwind(|| {
+        if !handle.is_null() {
+            let boxed = Box::from_raw(handle as *mut YipMobileTunnelWrapper);
+            boxed.stop();
+            drop(boxed);
+        }
+    });
+}

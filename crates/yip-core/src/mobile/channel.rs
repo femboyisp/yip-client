@@ -161,6 +161,114 @@ impl PacketChannel for MockPacketChannel {
     }
 }
 
+/// Bounded in-memory packet channel connecting the asynchronous tunnel engine
+/// with an external synchronous or non-blocking packet controller (e.g. Apple NetworkExtension).
+pub struct BufferPacketChannel {
+    inbound_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    outbound_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
+/// Controller handle for injecting inbound IP packets and polling outbound decrypted packets.
+pub struct BufferPacketController {
+    inbound_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    outbound_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+impl std::fmt::Debug for BufferPacketChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BufferPacketChannel").finish()
+    }
+}
+
+impl std::fmt::Debug for BufferPacketController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BufferPacketController").finish()
+    }
+}
+
+impl BufferPacketChannel {
+    /// Creates a paired channel and controller with the specified bounded capacity.
+    pub fn pair(capacity: usize) -> (Self, BufferPacketController) {
+        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(capacity);
+        let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(capacity);
+        let channel = Self {
+            inbound_rx,
+            outbound_tx,
+        };
+        let controller = BufferPacketController {
+            inbound_tx,
+            outbound_rx,
+        };
+        (channel, controller)
+    }
+}
+
+#[async_trait::async_trait]
+impl PacketChannel for BufferPacketChannel {
+    async fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize, YipError> {
+        match self.inbound_rx.recv().await {
+            Some(pkt) => {
+                if pkt.len() > buf.len() {
+                    return Err(YipError::Io(format!(
+                        "packet size {} exceeds buffer size {}",
+                        pkt.len(),
+                        buf.len()
+                    )));
+                }
+                buf[..pkt.len()].copy_from_slice(&pkt);
+                Ok(pkt.len())
+            }
+            None => Ok(0),
+        }
+    }
+
+    async fn write_packet(&mut self, buf: &[u8]) -> Result<(), YipError> {
+        self.outbound_tx
+            .send(buf.to_vec())
+            .await
+            .map_err(|e| YipError::Io(format!("buffer outbound channel closed: {e}")))
+    }
+}
+
+impl BufferPacketController {
+    /// Injects an inbound raw IP packet into the channel for the tunnel engine to encrypt and route.
+    /// Fails with YipError::Io if the queue is full or closed.
+    pub fn feed_inbound(&self, packet: Vec<u8>) -> Result<(), YipError> {
+        self.inbound_tx.try_send(packet).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                YipError::Io("inbound packet buffer is full".to_string())
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                YipError::Io("inbound packet channel is closed".to_string())
+            }
+        })
+    }
+
+    /// Polls for an outbound decrypted packet produced by the tunnel engine.
+    /// Returns Ok(Some(bytes_copied)) if a packet was read into `buf`.
+    /// Returns Ok(None) if no packet is currently available (empty queue).
+    /// Returns Err(YipError::Io) if the packet exceeds `buf.len()` or the channel is disconnected.
+    pub fn poll_outbound(&mut self, buf: &mut [u8]) -> Result<Option<usize>, YipError> {
+        match self.outbound_rx.try_recv() {
+            Ok(packet) => {
+                if packet.len() > buf.len() {
+                    return Err(YipError::Io(format!(
+                        "packet size {} exceeds buffer size {}",
+                        packet.len(),
+                        buf.len()
+                    )));
+                }
+                buf[..packet.len()].copy_from_slice(&packet);
+                Ok(Some(packet.len()))
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Err(YipError::Io(
+                "outbound packet channel disconnected".to_string(),
+            )),
+        }
+    }
+}
+
 #[cfg(unix)]
 /// Packet channel backed by a raw Unix file descriptor (e.g. Linux TUN or Android ParcelFileDescriptor).
 pub struct FdPacketChannel {
