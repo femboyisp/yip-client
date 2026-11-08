@@ -258,6 +258,12 @@ impl PacketChannel for FdPacketChannel {
                     if err.kind() == std::io::ErrorKind::WouldBlock {
                         return Err(err);
                     }
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "interrupted",
+                        ));
+                    }
                     Err(err)
                 } else {
                     Ok(n as usize)
@@ -274,8 +280,7 @@ impl PacketChannel for FdPacketChannel {
     }
 
     async fn write_packet(&mut self, buf: &[u8]) -> Result<(), YipError> {
-        let mut total = 0;
-        while total < buf.len() {
+        loop {
             let mut guard = self
                 .async_fd
                 .writable()
@@ -286,14 +291,20 @@ impl PacketChannel for FdPacketChannel {
                 let n = unsafe {
                     libc::write(
                         inner.as_raw_fd(),
-                        buf[total..].as_ptr() as *const libc::c_void,
-                        buf.len() - total,
+                        buf.as_ptr() as *const libc::c_void,
+                        buf.len(),
                     )
                 };
                 if n < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::WouldBlock {
                         return Err(err);
+                    }
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "interrupted",
+                        ));
                     }
                     Err(err)
                 } else {
@@ -303,17 +314,17 @@ impl PacketChannel for FdPacketChannel {
                 Ok(res) => {
                     let written =
                         res.map_err(|e| YipError::Io(format!("write_packet error: {e}")))?;
-                    if written == 0 {
-                        return Err(YipError::Io(
-                            "write_packet returned 0 bytes written".to_string(),
-                        ));
+                    if written != buf.len() {
+                        return Err(YipError::Io(format!(
+                            "partial packet write on TUN device: wrote {written} of {} bytes",
+                            buf.len()
+                        )));
                     }
-                    total += written;
+                    return Ok(());
                 }
                 Err(_would_block) => continue,
             }
         }
-        Ok(())
     }
 }
 
