@@ -71,8 +71,31 @@ class YipVpnService : VpnService() {
     }
 
     @Synchronized
+    private fun teardownTunnel() {
+        stopTelemetryUpdates()
+
+        if (tunnelHandle != 0L) {
+            val handle = tunnelHandle
+            tunnelHandle = 0L
+            Log.i(TAG, "Stopping native tunnel handle $handle")
+            try {
+                stopTunnel(handle)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error stopping native tunnel: ${e.message}", e)
+            }
+        }
+
+        try {
+            vpnInterface?.close()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Error closing VPN interface: ${e.message}", e)
+        }
+        vpnInterface = null
+    }
+
+    @Synchronized
     private fun connect(configJson: String) {
-        disconnect()
+        teardownTunnel()
 
         val parsedConfig = try {
             JSONObject(configJson)
@@ -178,25 +201,7 @@ class YipVpnService : VpnService() {
 
     @Synchronized
     private fun disconnect() {
-        stopTelemetryUpdates()
-
-        if (tunnelHandle != 0L) {
-            val handle = tunnelHandle
-            tunnelHandle = 0L
-            Log.i(TAG, "Stopping native tunnel handle $handle")
-            try {
-                stopTunnel(handle)
-            } catch (e: Exception) {
-                Log.e(TAG, "Error stopping native tunnel: ${e.message}", e)
-            }
-        }
-
-        try {
-            vpnInterface?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error closing VPN interface: ${e.message}", e)
-        }
-        vpnInterface = null
+        teardownTunnel()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)

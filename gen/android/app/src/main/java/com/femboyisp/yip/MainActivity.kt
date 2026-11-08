@@ -53,7 +53,11 @@ class MainActivity : TauriActivity() {
             action = YipVpnService.ACTION_CONNECT
             putExtra(YipVpnService.EXTRA_CONFIG_JSON, configJson)
         }
-        startService(intent)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
     }
 
     /**
