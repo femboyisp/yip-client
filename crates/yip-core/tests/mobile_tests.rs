@@ -9,13 +9,15 @@ use yip_core::mobile::channel::FdPacketChannel;
 use yip_core::mobile::channel::{
     EgressProtector, MockPacketChannel, PacketChannel, SocketProtectCallback,
 };
+#[cfg(unix)]
+use yip_core::mobile::ffi_jni::launch_tunnel_from_fd;
 use yip_core::mobile::ffi_jni::{
-    handle_to_stats_json, parse_config_json, serialize_stats_json, stop_tunnel_handle,
-    validate_tunnel_fd,
+    get_or_init_tokio_handle, handle_to_stats_json, parse_config_json, serialize_stats_json,
+    stop_tunnel_handle, validate_tunnel_fd,
 };
 use yip_core::mobile::{
     decode_packet, encode_packet, MobileConfig, MobilePeer, MobileStats, MobileTunnelEngine,
-    MobileTunnelHandle, PacketHeader, PACKET_TYPE_DATA,
+    MobileTunnelHandle, PacketHeader, PACKET_TYPE_DATA, PACKET_TYPE_DECOY,
 };
 
 #[tokio::test]
@@ -661,4 +663,139 @@ async fn test_jni_null_safety_and_handle_stats() {
 
     let stopped = unsafe { stop_tunnel_handle(raw) };
     assert!(stopped);
+}
+
+#[test]
+fn test_get_or_init_tokio_handle() {
+    let handle = get_or_init_tokio_handle().expect("tokio runtime handle must initialize");
+    let _guard = handle.enter();
+    assert!(tokio::runtime::Handle::try_current().is_ok());
+}
+
+#[test]
+fn test_egress_protector_debug_formatting() {
+    let p_none = EgressProtector::new(None);
+    let debug_none = format!("{p_none:?}");
+    assert!(debug_none.contains("EgressProtector"));
+    assert!(debug_none.contains("has_callback: false"));
+
+    let p_some = EgressProtector::new(Some(Arc::new(|_| true)));
+    let debug_some = format!("{p_some:?}");
+    assert!(debug_some.contains("has_callback: true"));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+#[allow(unsafe_code)]
+async fn test_fd_packet_channel_raw_fd_methods() {
+    // Negative FD must return error
+    let err = unsafe { FdPacketChannel::from_raw_fd(-1) };
+    assert!(err.is_err());
+
+    let err_new = unsafe { FdPacketChannel::new(-99) };
+    assert!(err_new.is_err());
+
+    let mut fds = [0; 2];
+    let res = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+    assert_eq!(res, 0);
+
+    let ch = unsafe { FdPacketChannel::new(fds[0]) }.expect("new from raw fd");
+    assert_eq!(ch.as_raw_fd(), fds[0]);
+
+    let owned = ch.into_inner();
+    drop(owned);
+    unsafe { libc::close(fds[1]) };
+}
+
+#[tokio::test]
+#[cfg(unix)]
+#[allow(unsafe_code)]
+async fn test_launch_tunnel_from_fd_lifecycle() {
+    let mut fds = [0; 2];
+    let res = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+    assert_eq!(res, 0);
+
+    let config = MobileConfig::default();
+    let protector = EgressProtector::new(None);
+
+    let handle = launch_tunnel_from_fd(fds[0], config, protector).expect("launch tunnel from fd");
+    let initial_stats = handle.stats();
+    assert_eq!(initial_stats.rx_packets, 0);
+
+    handle.stop();
+
+    unsafe { libc::close(fds[1]) };
+}
+
+#[test]
+fn test_decode_packet_error_conditions() {
+    let key = [0x55u8; 32];
+
+    // 1. Packet too short (< 24 bytes)
+    let too_short = b"short-packet";
+    let err_short = decode_packet(&key, too_short).expect_err("packet too short must fail");
+    assert!(err_short.to_string().contains("Packet too short"));
+
+    // 2. Encoded packet with tampered header payload length
+    let header = PacketHeader {
+        packet_type: PACKET_TYPE_DATA,
+        flags: 0,
+        epoch: 1,
+        nonce: 10,
+        sender_id: [0x01; 8],
+        payload_len: 8,
+    };
+    let payload = b"12345678";
+    let mut wire = encode_packet(&key, &header, payload);
+
+    // Tamper payload length in header (bytes 26..28)
+    wire[26] = 0xff;
+    wire[27] = 0x00;
+    let err_mismatch = decode_packet(&key, &wire).expect_err("length mismatch must fail");
+    assert!(err_mismatch.to_string().contains("length mismatch"));
+
+    // 3. Encoded packet with corrupted authentication tag (last 16 bytes)
+    let mut wire2 = encode_packet(&key, &header, payload);
+    let tag_idx = wire2.len() - 1;
+    wire2[tag_idx] ^= 0xff;
+    let err_auth = decode_packet(&key, &wire2).expect_err("auth tag mismatch must fail");
+    assert!(err_auth.to_string().contains("Authentication tag mismatch"));
+}
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_keepalive_tick() {
+    let (channel, _controller) = MockPacketChannel::pair(16);
+    let protector = EgressProtector::new(None);
+
+    let config = MobileConfig {
+        keepalive_interval_secs: 1,
+        ..Default::default()
+    };
+
+    let remote_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind remote UDP");
+    let remote_addr = remote_socket.local_addr().expect("remote local addr");
+
+    let peer = MobilePeer::new([0x01; 8], remote_addr, [0x77u8; 32]);
+    let engine = MobileTunnelEngine::new(Box::new(channel), protector, config, vec![peer])
+        .expect("engine new");
+
+    let handle = engine.start();
+
+    // Wait for keepalive packet on remote socket
+    let mut buf = [0u8; 512];
+    let recv_res = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        remote_socket.recv_from(&mut buf),
+    )
+    .await;
+
+    let (len, _from) = recv_res.expect("timeout").expect("recv_from");
+    let (decoded_header, decoded_payload) =
+        decode_packet(&[0x77u8; 32], &buf[..len]).expect("decode keepalive");
+    assert_eq!(decoded_header.packet_type, PACKET_TYPE_DECOY);
+    assert_eq!(decoded_payload.len(), 0);
+
+    handle.stop();
 }

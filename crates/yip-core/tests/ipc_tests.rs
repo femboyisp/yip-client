@@ -632,3 +632,86 @@ async fn test_ipc_get_crypto_status_and_trigger_rekey() {
         other => panic!("expected YipError::Ipc, got {other:?}"),
     }
 }
+
+#[test]
+fn test_ipc_types_serde_defaults() {
+    let minimal_status_json = r#"{"connected": true}"#;
+    let status: yip_core::ipc::DaemonStatus =
+        serde_json::from_str(minimal_status_json).expect("deserialize status");
+    assert_eq!(status.active_kem.as_deref(), Some("ML-KEM-768 (FIPS 203)"));
+
+    let minimal_peer_json = r#"{
+        "name": "peer-node",
+        "ip": "fd00:7969::1",
+        "rtt_ms": 12.5,
+        "rx_bytes": 1024,
+        "tx_bytes": 2048,
+        "direct": true
+    }"#;
+    let peer: yip_core::ipc::PeerInfo =
+        serde_json::from_str(minimal_peer_json).expect("deserialize peer");
+    assert_eq!(peer.kem_algo, "ML-KEM-768");
+    assert!(peer.pqc_hybrid);
+}
+
+#[tokio::test]
+async fn test_ipc_client_ok_false_responses() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("mock_error.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind listener");
+
+    // Spawn server returning ok: false with error field
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+            let response = "{\"ok\": false, \"error\": \"custom daemon failure\"}\n";
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let client = IpcClient::new(sock_path.to_str().unwrap());
+    let err = client.status().await.expect_err("expected error");
+    assert_eq!(err.to_string(), "IPC error: custom daemon failure");
+    let _ = server_task.await;
+
+    // Test ok: false with message field
+    let sock_path2 = dir.path().join("mock_error2.sock");
+    let listener2 = UnixListener::bind(&sock_path2).expect("bind listener 2");
+    let server_task2 = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener2.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+            let response = "{\"ok\": false, \"message\": \"msg daemon failure\"}\n";
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let client2 = IpcClient::new(sock_path2.to_str().unwrap());
+    let err2 = client2.status().await.expect_err("expected error");
+    assert_eq!(err2.to_string(), "IPC error: msg daemon failure");
+    let _ = server_task2.await;
+
+    // Test ok: false without error or message
+    let sock_path3 = dir.path().join("mock_error3.sock");
+    let listener3 = UnixListener::bind(&sock_path3).expect("bind listener 3");
+    let server_task3 = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener3.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+            let response = "{\"ok\": false}\n";
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let client3 = IpcClient::new(sock_path3.to_str().unwrap());
+    let err3 = client3.status().await.expect_err("expected error");
+    assert_eq!(err3.to_string(), "IPC error: daemon error");
+    let _ = server_task3.await;
+}

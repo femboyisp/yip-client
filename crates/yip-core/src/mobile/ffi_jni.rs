@@ -92,6 +92,32 @@ pub unsafe fn stop_tunnel_handle(handle: jni::sys::jlong) -> bool {
     true
 }
 
+/// Launches the mobile tunnel from an open file descriptor.
+///
+/// Takes ownership of `tun_fd`, ensures the Tokio runtime reactor context is entered,
+/// registers the descriptor into `FdPacketChannel`, constructs `MobileTunnelEngine`,
+/// and starts the asynchronous packet loop.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn launch_tunnel_from_fd(
+    tun_fd: i32,
+    config: MobileConfig,
+    protector: EgressProtector,
+) -> Result<MobileTunnelHandle, crate::errors::YipError> {
+    use crate::errors::YipError;
+    let raw_fd = validate_tunnel_fd(tun_fd).map_err(YipError::Io)?;
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let rt_handle = get_or_init_tokio_handle()
+        .map_err(|e| YipError::Io(format!("Failed to initialize Tokio runtime: {e}")))?;
+    let _guard = rt_handle.enter();
+
+    let channel: Box<dyn PacketChannel> = Box::new(FdPacketChannel::from_owned_fd(owned_fd)?);
+    let engine = MobileTunnelEngine::new(channel, protector, config, Vec::new())?;
+
+    Ok(engine.start())
+}
+
 /// Internal helper for starting the tunnel with full RAII descriptor cleanup.
 #[allow(unsafe_code)]
 unsafe fn start_tunnel_inner(
@@ -100,17 +126,6 @@ unsafe fn start_tunnel_inner(
     config_json: jni::objects::JString,
     socket_protector: jni::objects::JObject,
 ) -> Result<jni::sys::jlong, String> {
-    let raw_fd = validate_tunnel_fd(tun_fd)?;
-
-    #[cfg(unix)]
-    let owned_fd = OwnedFd::from_raw_fd(raw_fd);
-
-    #[cfg(not(unix))]
-    {
-        let _ = raw_fd;
-        return Err("TUN file descriptors are only supported on Unix targets".to_string());
-    }
-
     if config_json.as_raw().is_null() {
         return Err("config_json must not be null".to_string());
     }
@@ -171,25 +186,17 @@ unsafe fn start_tunnel_inner(
 
     #[cfg(unix)]
     {
-        // 1. Enter Tokio runtime reactor context FIRST
-        let rt_handle = get_or_init_tokio_handle()
-            .map_err(|e| format!("Failed to initialize Tokio runtime: {e}"))?;
-        let _guard = rt_handle.enter();
-
-        // 2. Register TUN FD within the active Tokio reactor
-        let channel: Box<dyn PacketChannel> = match FdPacketChannel::from_owned_fd(owned_fd) {
-            Ok(ch) => Box::new(ch),
-            Err(e) => {
-                return Err(format!("Failed to create FdPacketChannel: {e}"));
-            }
-        };
-
-        // 3. Construct engine and start event loop
-        let engine = MobileTunnelEngine::new(channel, protector, config, Vec::new())
-            .map_err(|e| format!("Failed to create MobileTunnelEngine: {e}"))?;
-
-        let handle = engine.start();
+        let handle = launch_tunnel_from_fd(tun_fd, config, protector)
+            .map_err(|e| format!("Failed to launch tunnel: {e}"))?;
         Ok(Box::into_raw(Box::new(handle)) as jni::sys::jlong)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tun_fd;
+        let _ = config;
+        let _ = protector;
+        Err("TUN file descriptors are only supported on Unix targets".to_string())
     }
 }
 
