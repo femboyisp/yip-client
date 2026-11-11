@@ -184,6 +184,28 @@ class VpnRepository(
         )
     }
 
+    fun enrollProfile(profile: Profile) {
+        _profiles.value = _profiles.value + profile
+        switchProfile(profile)
+    }
+
+    fun enrollProfile(
+        name: String,
+        networkId: String,
+        overlayIp: String = "fd00:7969:70::1/64",
+        endpoint: String = ""
+    ): Profile {
+        val newProfile = Profile(
+            id = "prof-${System.currentTimeMillis()}",
+            name = name,
+            networkId = networkId,
+            overlayIp = overlayIp,
+            endpoint = endpoint
+        )
+        enrollProfile(newProfile)
+        return newProfile
+    }
+
     fun setSplitTunneling(enabled: Boolean) {
         _settings.value = _settings.value.copy(splitTunneling = enabled)
     }

@@ -29,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import com.femboyisp.yip.qr.QrScannerSheet
 import com.femboyisp.yip.ui.theme.CardBorder
 import com.femboyisp.yip.ui.theme.NeonOrange
 import com.femboyisp.yip.ui.theme.OledBlack
@@ -50,6 +51,21 @@ fun MainScreen(
     onScanQrClick: () -> Unit = {}
 ) {
     var selectedScreen by rememberSaveable { mutableStateOf(Screen.Tunnel) }
+    var showQrScanner by rememberSaveable { mutableStateOf(false) }
+
+    val handleScanClick = {
+        showQrScanner = true
+        onScanQrClick()
+    }
+
+    if (showQrScanner) {
+        QrScannerSheet(
+            onDismiss = { showQrScanner = false },
+            onProfileEnrolled = {
+                showQrScanner = false
+            }
+        )
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -99,10 +115,10 @@ fun MainScreen(
                 .background(OledBlack)
         ) {
             when (selectedScreen) {
-                Screen.Tunnel -> TunnelScreen()
+                Screen.Tunnel -> TunnelScreen(onScanQrClick = handleScanClick)
                 Screen.Peers -> PeersScreen()
                 Screen.Stats -> StatsScreen()
-                Screen.Settings -> SettingsScreen(onScanQrClick = onScanQrClick)
+                Screen.Settings -> SettingsScreen(onScanQrClick = handleScanClick)
             }
         }
     }
