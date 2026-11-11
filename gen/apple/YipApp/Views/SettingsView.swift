@@ -6,6 +6,7 @@ import UIKit
 public struct SettingsView: View {
     @ObservedObject private var vpn = VpnManager.shared
     @State private var showMnemonicSheet: Bool = false
+    @State private var showQrScannerSheet: Bool = false
     @State private var toastMessage: String?
 
     private let mockMnemonic = "quantum orbital shield matrix neon cipher vector pulse orbit vault beacon prism nexus zero echo flare vertex flux horizon drift kernel siren spark"
@@ -43,6 +44,9 @@ public struct SettingsView: View {
         }
         .sheet(isPresented: $showMnemonicSheet) {
             mnemonicSheet
+        }
+        .sheet(isPresented: $showQrScannerSheet) {
+            QrScannerSheet()
         }
     }
 
@@ -306,7 +310,7 @@ public struct SettingsView: View {
                 title: "Scan QR Ticket",
                 subtitle: "Enroll mesh network via camera ticket QR code",
                 action: {
-                    showToast("Opening QR ticket camera scanner...")
+                    showQrScannerSheet = true
                 }
             )
 

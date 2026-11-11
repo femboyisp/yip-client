@@ -6,6 +6,7 @@ import UIKit
 public struct TunnelView: View {
     @ObservedObject private var vpn = VpnManager.shared
     @State private var showProfileSheet = false
+    @State private var showQrScannerSheet = false
     @State private var copiedToast = false
 
     public init() {}
@@ -49,6 +50,9 @@ public struct TunnelView: View {
         }
         .sheet(isPresented: $showProfileSheet) {
             profileSelectionSheet
+        }
+        .sheet(isPresented: $showQrScannerSheet) {
+            QrScannerSheet()
         }
     }
 
@@ -315,6 +319,28 @@ public struct TunnelView: View {
                             )
                         }
                     }
+                }
+
+                Button(action: {
+                    showProfileSheet = false
+                    showQrScannerSheet = true
+                }) {
+                    HStack {
+                        Image(systemName: "qrcode.viewfinder")
+                            .foregroundColor(.neonOrange)
+                            .font(.system(size: 16))
+                        Text("Scan QR Ticket to Enroll")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.neonOrange)
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(Color.surfaceCard)
+                    .cornerRadius(12)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(Color.neonOrange.opacity(0.5), lineWidth: 1)
+                    )
                 }
 
                 Spacer()
