@@ -10,3 +10,4 @@ build
 local.properties
 key.properties
 keystore.properties
+/app/src/main/jniLibs/

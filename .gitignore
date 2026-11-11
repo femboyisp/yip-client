@@ -22,6 +22,12 @@ yarn-error.log*
 # Superpowers / Brainstorming
 .superpowers/
 
+# Build & Tooling
+/.build/
+/xtool/
+/android/app/build/
+/android/.gradle/
+
 # OS files
 .DS_Store
 Thumbs.db
