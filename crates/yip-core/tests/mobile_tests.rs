@@ -1161,3 +1161,60 @@ fn test_c_abi_wrapper_methods_and_invalid_utf8() {
         yip_mobile_tunnel_destroy(handle);
     }
 }
+
+#[test]
+fn test_parse_mobile_ticket_permutations() {
+    use yip_core::mobile::parse_mobile_ticket;
+
+    // 1. Empty string fails
+    assert!(parse_mobile_ticket("").is_err());
+    assert!(parse_mobile_ticket("   ").is_err());
+
+    // 2. Direct JSON ticket
+    let ticket_json = r#"{"name":"Femboy Mesh","network_id":"net-42","route_mode":"ExitNode","endpoint":"198.51.100.1:51820"}"#;
+    let res = parse_mobile_ticket(ticket_json).expect("parse JSON ticket");
+    let val: serde_json::Value = serde_json::from_str(&res).expect("valid JSON output");
+    assert_eq!(val["name"], "Femboy Mesh");
+    assert_eq!(val["network_id"], "net-42");
+    assert_eq!(val["endpoint"], "198.51.100.1:51820");
+
+    // 3. Base64 encoded ticket
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let b64 = URL_SAFE_NO_PAD.encode(ticket_json.as_bytes());
+    let res_b64 = parse_mobile_ticket(&b64).expect("parse b64 ticket");
+    let val_b64: serde_json::Value = serde_json::from_str(&res_b64).expect("valid JSON output");
+    assert_eq!(val_b64["name"], "Femboy Mesh");
+    assert_eq!(val_b64["network_id"], "net-42");
+
+    // 4. yip://join?ticket=<base64>
+    let uri = format!("yip://join?ticket={b64}");
+    let res_uri = parse_mobile_ticket(&uri).expect("parse yip URI ticket");
+    let val_uri: serde_json::Value = serde_json::from_str(&res_uri).expect("valid JSON output");
+    assert_eq!(val_uri["name"], "Femboy Mesh");
+
+    // 5. yip://join query params fallback
+    let uri_fallback = "yip://join?name=FallbackNet&net=net-99&mode=SplitTunnel&endpoint=10.0.0.1:1234";
+    let res_fallback = parse_mobile_ticket(uri_fallback).expect("parse yip URI query params");
+    let val_fallback: serde_json::Value = serde_json::from_str(&res_fallback).expect("valid JSON output");
+    assert_eq!(val_fallback["name"], "FallbackNet");
+    assert_eq!(val_fallback["network_id"], "net-99");
+    assert_eq!(val_fallback["endpoint"], "10.0.0.1:1234");
+
+    // 6. Direct Profile JSON
+    let profile = yip_core::profile::Profile::new(
+        "DirectProfile".to_string(),
+        "net-direct".to_string(),
+        yip_core::profile::RouteMode::MeshOnly,
+    );
+    let prof_json = serde_json::to_string(&profile).expect("serialize profile");
+    let res_prof = parse_mobile_ticket(&prof_json).expect("parse profile JSON");
+    let val_prof: serde_json::Value = serde_json::from_str(&res_prof).expect("valid JSON output");
+    assert_eq!(val_prof["name"], "DirectProfile");
+    assert_eq!(val_prof["network_id"], "net-direct");
+
+    // 7. Error cases
+    assert!(parse_mobile_ticket("invalid:not-base64-or-json!").is_err());
+    assert!(parse_mobile_ticket(r#"{"name":""}"#).is_err());
+    assert!(parse_mobile_ticket(r#"{"name":"test","network_id":""}"#).is_err());
+}

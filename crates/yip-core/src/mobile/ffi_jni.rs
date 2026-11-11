@@ -289,3 +289,31 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_getStatsJson(
         std::ptr::null_mut()
     })
 }
+
+/// JNI entrypoint to parse and validate an invitation QR ticket string.
+///
+/// # Safety
+/// The caller must provide a valid `JNIEnv` pointer and a valid Java string reference.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_qr_QrParser_parseTicket(
+    mut env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+    ticket_jstr: jni::objects::JString,
+) -> jni::sys::jstring {
+    let ticket_str: String = match env.get_string(&ticket_jstr) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    // Decode and validate ticket payload
+    let profile_json = match crate::mobile::parse_mobile_ticket(&ticket_str) {
+        Ok(json) => json,
+        Err(e) => format!("{{\"error\":\"{}\"}}", e),
+    };
+
+    match env.new_string(profile_json) {
+        Ok(jstr) => jstr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
