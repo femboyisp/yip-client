@@ -109,16 +109,6 @@ fun MainScreen() {
 }
 
 @Composable
-fun TunnelScreen() {
-    ScreenPlaceholder(Screen.Tunnel)
-}
-
-@Composable
-fun PeersScreen() {
-    ScreenPlaceholder(Screen.Peers)
-}
-
-@Composable
 fun StatsScreen() {
     ScreenPlaceholder(Screen.Stats)
 }
