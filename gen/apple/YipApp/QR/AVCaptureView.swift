@@ -96,6 +96,12 @@ public final class AVCaptureViewController: UIViewController {
         stopCaptureSession()
     }
 
+    private func notifyError(_ message: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.coordinator?.onError?(message)
+        }
+    }
+
     private func checkCameraPermissionsAndConfigure() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -105,13 +111,13 @@ public final class AVCaptureViewController: UIViewController {
                 if granted {
                     self?.setupCaptureSession()
                 } else {
-                    self?.coordinator?.onError?("Camera access denied by user")
+                    self?.notifyError("Camera access denied by user")
                 }
             }
         case .denied, .restricted:
-            coordinator?.onError?("Camera access restricted or denied")
+            notifyError("Camera access restricted or denied")
         @unknown default:
-            coordinator?.onError?("Unknown camera authorization status")
+            notifyError("Unknown camera authorization status")
         }
     }
 
@@ -125,7 +131,7 @@ public final class AVCaptureViewController: UIViewController {
             guard let videoDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
                     ?? AVCaptureDevice.default(for: .video) else {
                 self.captureSession.commitConfiguration()
-                self.coordinator?.onError?("No video capture device found")
+                self.notifyError("No video capture device found")
                 return
             }
 
@@ -135,12 +141,12 @@ public final class AVCaptureViewController: UIViewController {
                     self.captureSession.addInput(videoInput)
                 } else {
                     self.captureSession.commitConfiguration()
-                    self.coordinator?.onError?("Cannot add video input to session")
+                    self.notifyError("Cannot add video input to session")
                     return
                 }
             } catch {
                 self.captureSession.commitConfiguration()
-                self.coordinator?.onError?("Unable to create device input: \(error.localizedDescription)")
+                self.notifyError("Unable to create device input: \(error.localizedDescription)")
                 return
             }
 
@@ -153,7 +159,7 @@ public final class AVCaptureViewController: UIViewController {
                 }
             } else {
                 self.captureSession.commitConfiguration()
-                self.coordinator?.onError?("Cannot add metadata output to session")
+                self.notifyError("Cannot add metadata output to session")
                 return
             }
 
