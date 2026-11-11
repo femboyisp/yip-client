@@ -4,7 +4,7 @@ import XCTest
 final class KeychainVaultTests: XCTestCase {
 
     func testSaveAndLoadSecretData() throws {
-        let vault = KeychainVault(accessGroup: "test.group.femboyisp.yip")
+        let vault = KeychainVault(accessGroup: "test.group.femboyisp.yip", useInMemoryStore: true)
         let key = "test_key_bytes"
         let sampleData = Data([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03])
 
@@ -23,7 +23,7 @@ final class KeychainVaultTests: XCTestCase {
     }
 
     func testSaveAndLoadSecretString() throws {
-        let vault = KeychainVault(accessGroup: "test.group.femboyisp.yip")
+        let vault = KeychainVault(accessGroup: "test.group.femboyisp.yip", useInMemoryStore: true)
         let key = "test_key_string"
         let secretString = "mlkem768-quantum-secure-seed-9876543210"
 
@@ -38,7 +38,7 @@ final class KeychainVaultTests: XCTestCase {
     }
 
     func testDeleteNonexistentSecretThrowsItemNotFound() {
-        let vault = KeychainVault(accessGroup: "test.group.femboyisp.yip")
+        let vault = KeychainVault(accessGroup: "test.group.femboyisp.yip", useInMemoryStore: true)
         let key = "definitely_nonexistent_key_9999"
 
         XCTAssertThrowsError(try vault.deleteSecret(key: key)) { error in

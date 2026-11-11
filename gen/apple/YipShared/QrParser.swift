@@ -108,16 +108,17 @@ public final class QrParser {
                 }
             }
 
-            if let ticket = ticketParam, !ticket.isEmpty {
+            if let ticket = ticketParam?.trimmingCharacters(in: .whitespacesAndNewlines), !ticket.isEmpty {
                 jsonStr = decodeBase64Safe(ticket)
-            } else if let net = netParam, !net.isEmpty {
+            } else if let net = netParam?.trimmingCharacters(in: .whitespacesAndNewlines), !net.isEmpty {
+                let trimmedName = nameParam?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let parsed = ParsedTicket(
                     id: "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
-                    name: (nameParam?.isEmpty == false) ? nameParam! : "Enrolled Mesh",
+                    name: (trimmedName?.isEmpty == false) ? trimmedName! : "Enrolled Mesh",
                     networkId: net,
-                    routeMode: modeParam ?? "MeshOnly",
-                    endpoint: endpointParam ?? "",
-                    overlayIp: overlayIpParam ?? "fd00:7969:70::1/64"
+                    routeMode: modeParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "MeshOnly",
+                    endpoint: endpointParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                    overlayIp: overlayIpParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "fd00:7969:70::1/64"
                 )
                 return .success(parsed)
             } else {
@@ -227,7 +228,7 @@ public final class QrParser {
                 ?? (dict["networkId"] as? String)
                 ?? (dict["net"] as? String)
 
-            guard let net = networkId, !net.isEmpty else {
+            guard let net = networkId?.trimmingCharacters(in: .whitespacesAndNewlines), !net.isEmpty else {
                 return .failure(.missingNetworkId)
             }
 

@@ -123,5 +123,8 @@ final class QrParserTests: XCTestCase {
 
         let missingNetResult = QrParser.parse("{\"name\":\"Incomplete\"}")
         XCTAssertEqual(missingNetResult, .failure(.missingNetworkId))
+
+        let whitespaceNetResult = QrParser.parse("{\"name\":\"Whitespace\",\"network_id\":\"   \"}")
+        XCTAssertEqual(whitespaceNetResult, .failure(.missingNetworkId))
     }
 }

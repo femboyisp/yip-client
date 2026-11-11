@@ -76,6 +76,11 @@ public struct QrScannerSheet: View {
                    let image = UIImage(data: data) {
                     await MainActor.run {
                         decodeImageQr(image)
+                        selectedPhotoItem = nil
+                    }
+                } else {
+                    await MainActor.run {
+                        selectedPhotoItem = nil
                     }
                 }
             }
