@@ -195,7 +195,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func pumpOutboundPackets() {
-        guard isRunning, let handle = tunnelHandle else { return }
+        guard isRunning, tunnelHandle != nil else { return }
 
         packetFlow.readPackets { [weak self] (packets: [Data], _) in
             guard let self = self, self.isRunning, let currentHandle = self.tunnelHandle else { return }
@@ -282,7 +282,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
             }
-            let fallbackStats = "{\"rx_bytes\":0,\"tx_bytes\":0,\"rx_packets\":0,\"tx_packets\":0,\"peers_connected\":0,\"last_handshake_ms\":0}"
+            let fallbackStats = "{\"rx_bytes\":0,\"tx_bytes\":0,\"rx_packets\":0,\"tx_packets\":0,\"replay_drops\":0,\"active_peers\":0}"
             completionHandler?(fallbackStats.data(using: .utf8))
 
         case "rekey":

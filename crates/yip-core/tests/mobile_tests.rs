@@ -973,6 +973,21 @@ fn test_c_abi_null_safety_and_invalid_inputs() {
         let invalid_json = std::ffi::CString::new("{bad_json").expect("valid CString");
         assert!(yip_mobile_tunnel_create(invalid_json.as_ptr()).is_null());
 
+        // Empty string and empty JSON payload handling
+        let empty_str = std::ffi::CString::new("").expect("valid CString");
+        let empty_handle = yip_mobile_tunnel_create(empty_str.as_ptr());
+        assert!(!empty_handle.is_null());
+        assert_eq!(yip_mobile_tunnel_start(empty_handle), 0);
+        yip_mobile_tunnel_stop(empty_handle);
+        yip_mobile_tunnel_destroy(empty_handle);
+
+        let empty_obj = std::ffi::CString::new("{}").expect("valid CString");
+        let obj_handle = yip_mobile_tunnel_create(empty_obj.as_ptr());
+        assert!(!obj_handle.is_null());
+        assert_eq!(yip_mobile_tunnel_start(obj_handle), 0);
+        yip_mobile_tunnel_stop(obj_handle);
+        yip_mobile_tunnel_destroy(obj_handle);
+
         assert_eq!(yip_mobile_tunnel_start(std::ptr::null_mut()), -1);
 
         let data = [0x01, 0x02, 0x03];

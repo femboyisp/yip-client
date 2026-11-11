@@ -124,13 +124,21 @@ pub unsafe extern "C" fn yip_mobile_tunnel_create(
         }
 
         let c_str = match std::ffi::CStr::from_ptr(config_json).to_str() {
-            Ok(s) => s,
+            Ok(s) => s.trim(),
             Err(_) => return std::ptr::null_mut(),
         };
 
-        let parsed: MobileConfigPayload = match serde_json::from_str(c_str) {
-            Ok(p) => p,
-            Err(_) => return std::ptr::null_mut(),
+        let parsed: MobileConfigPayload = if c_str.is_empty() {
+            MobileConfigPayload {
+                config: MobileConfig::default(),
+                peers: Vec::new(),
+                bind_addr: None,
+            }
+        } else {
+            match serde_json::from_str(c_str) {
+                Ok(p) => p,
+                Err(_) => return std::ptr::null_mut(),
+            }
         };
 
         match YipMobileTunnelWrapper::new_with_peers(
