@@ -75,6 +75,21 @@ class VpnRepository(
         )
     )
 
+    private val initialDownHistory = listOf(
+        140f, 220f, 380f, 510f, 620f, 580f, 730f, 790f, 820f, 850f,
+        838f, 845f, 840f, 855f, 842f
+    )
+
+    private val initialUpHistory = listOf(
+        70f, 110f, 190f, 260f, 310f, 330f, 370f, 395f, 410f, 418f,
+        425f, 415f, 420f, 422f, 419f
+    )
+
+    private val initialLatencyHistory = listOf(
+        29.2f, 27.5f, 32.1f, 26.4f, 25.1f, 27.8f, 24.2f, 24.8f, 25.3f, 24.1f,
+        25.0f, 24.5f, 24.2f, 24.6f, 24.5f
+    )
+
     private val _profiles = MutableStateFlow(initialProfiles)
     val profiles: StateFlow<List<Profile>> = _profiles.asStateFlow()
 
@@ -96,6 +111,31 @@ class VpnRepository(
 
     private val _peers = MutableStateFlow(initialPeers)
     val peers: StateFlow<List<PeerInfo>> = _peers.asStateFlow()
+
+    private val _telemetry = MutableStateFlow(
+        TelemetrySnapshot(
+            downHistory = initialDownHistory,
+            upHistory = initialUpHistory,
+            latencyHistory = initialLatencyHistory,
+            fecStats = FecStats(
+                recoveredPackets = 14208L,
+                unrecoverablePackets = 124L,
+                totalPackets = 14332L,
+                recoveryRate = 99.13
+            ),
+            natProbe = NatProbeInfo(
+                stunType = StunNatType.PORT_RESTRICTED,
+                publicEndpoint = "198.51.100.42:48922",
+                localEndpoint = "192.168.1.142:51820",
+                holePunchStatus = "Direct Hole-Punched",
+                stunRttMs = 14.2
+            )
+        )
+    )
+    val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
+
+    private val _settings = MutableStateFlow(NetworkSettings())
+    val settings: StateFlow<NetworkSettings> = _settings.asStateFlow()
 
     fun toggleConnect() {
         if (_vpnState.value.connected) {
@@ -144,6 +184,14 @@ class VpnRepository(
         )
     }
 
+    fun setSplitTunneling(enabled: Boolean) {
+        _settings.value = _settings.value.copy(splitTunneling = enabled)
+    }
+
+    fun setDaitaMode(mode: DaitaMode) {
+        _settings.value = _settings.value.copy(daitaMode = mode)
+    }
+
     fun updateTelemetry(downMbps: Double, upMbps: Double, rttMs: Double) {
         val current = _vpnState.value
         if (current.connected) {
@@ -151,6 +199,17 @@ class VpnRepository(
                 downMbps = downMbps,
                 upMbps = upMbps,
                 rttMs = rttMs
+            )
+
+            val currentTele = _telemetry.value
+            val newDown = (currentTele.downHistory + downMbps.toFloat()).takeLast(30)
+            val newUp = (currentTele.upHistory + upMbps.toFloat()).takeLast(30)
+            val newLatency = (currentTele.latencyHistory + rttMs.toFloat()).takeLast(30)
+
+            _telemetry.value = currentTele.copy(
+                downHistory = newDown,
+                upHistory = newUp,
+                latencyHistory = newLatency
             )
         }
     }

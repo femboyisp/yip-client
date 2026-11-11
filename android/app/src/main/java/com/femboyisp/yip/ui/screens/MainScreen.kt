@@ -26,14 +26,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.femboyisp.yip.ui.theme.CardBorder
 import com.femboyisp.yip.ui.theme.NeonOrange
 import com.femboyisp.yip.ui.theme.OledBlack
-import com.femboyisp.yip.ui.theme.TextPrimary
 import com.femboyisp.yip.ui.theme.TextSecondary
 
 enum class Screen(
@@ -48,7 +46,9 @@ enum class Screen(
 }
 
 @Composable
-fun MainScreen() {
+fun MainScreen(
+    onScanQrClick: () -> Unit = {}
+) {
     var selectedScreen by rememberSaveable { mutableStateOf(Screen.Tunnel) }
 
     Scaffold(
@@ -102,32 +102,8 @@ fun MainScreen() {
                 Screen.Tunnel -> TunnelScreen()
                 Screen.Peers -> PeersScreen()
                 Screen.Stats -> StatsScreen()
-                Screen.Settings -> SettingsScreen()
+                Screen.Settings -> SettingsScreen(onScanQrClick = onScanQrClick)
             }
         }
-    }
-}
-
-@Composable
-fun StatsScreen() {
-    ScreenPlaceholder(Screen.Stats)
-}
-
-@Composable
-fun SettingsScreen() {
-    ScreenPlaceholder(Screen.Settings)
-}
-
-@Composable
-private fun ScreenPlaceholder(screen: Screen) {
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = screen.title,
-            style = MaterialTheme.typography.headlineMedium,
-            color = TextPrimary
-        )
     }
 }
