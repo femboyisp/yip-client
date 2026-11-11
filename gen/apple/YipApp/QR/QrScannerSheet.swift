@@ -14,11 +14,9 @@ public struct QrScannerSheet: View {
     @ObservedObject private var vpn = VpnManager.shared
 
     @State private var pendingTicket: ParsedTicket?
-    @State private var showEnrollConfirmation: Bool = false
-    @State private var showManualPasteSheet: Bool = false
+    @State private var showManualInput: Bool = false
     @State private var manualInputText: String = ""
     @State private var errorMessage: String?
-    @State private var isTorchOn: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem?
 
     public init() {}
@@ -34,46 +32,43 @@ public struct QrScannerSheet: View {
 
     public var body: some View {
         ZStack {
-            Color.oledBlack.ignoresSafeArea()
+            Color.surfaceElevated.ignoresSafeArea()
 
-            // 1. Camera View (VisionKit or AVCapture fallback)
-            cameraFeedView
+            ScrollView {
+                VStack(spacing: 16) {
+                    // Header Bar
+                    headerBar
 
-            // 2. Viewfinder Reticle Overlay
-            reticleOverlay
+                    // Error Banner if present
+                    if let err = errorMessage {
+                        errorCard(err)
+                    }
 
-            // 3. Header & Controls
-            VStack {
-                headerControls
-                Spacer()
-                bottomControls
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 24)
+                    // Contained 300pt Camera Viewfinder Box
+                    cameraCard
 
-            // 4. Error Banner Overlay
-            if let err = errorMessage {
-                VStack {
-                    errorBanner(err)
-                    Spacer()
+                    // Action Buttons Row: From Photos & Manual Input
+                    actionButtonsRow
+
+                    // Inline Expandable Manual Input Card
+                    if showManualInput {
+                        manualInputCard
+                    }
                 }
-                .padding(.top, 70)
                 .padding(.horizontal, 20)
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .padding(.vertical, 16)
             }
 
-            // 5. Enrollment Confirmation Dialog Overlay
-            if showEnrollConfirmation, let ticket = pendingTicket {
+            // Parameter Verification Confirmation Dialog Overlay
+            if let ticket = pendingTicket {
                 Color.oledBlack.opacity(0.85).ignoresSafeArea()
-                confirmationCard(ticket)
+                confirmationDialog(ticket)
                     .padding(24)
                     .transition(.scale.combined(with: .opacity))
             }
         }
-        .sheet(isPresented: $showManualPasteSheet) {
-            manualPasteSheet
-        }
+        .presentationDetents([.fraction(0.85), .large])
+        .presentationDragIndicator(.visible)
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem = newItem else { return }
             Task {
@@ -87,31 +82,131 @@ public struct QrScannerSheet: View {
         }
     }
 
-    // MARK: - Camera Feed View
+    // MARK: - Header Bar
 
-    @ViewBuilder
-    private var cameraFeedView: some View {
-        #if canImport(VisionKit)
-        if shouldUseVisionKit {
-            if #available(iOS 16.0, *) {
-                DataScannerView(
-                    onScan: { payload in
-                        handleScannedPayload(payload)
-                    },
-                    onError: { error in
-                        self.errorMessage = error.localizedDescription
-                    }
-                )
-                .ignoresSafeArea()
+    private var headerBar: some View {
+        HStack(alignment: .center) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(Color.surfaceElevated)
+                        .frame(width: 36, height: 36)
+                        .overlay(Circle().stroke(Color.cardBorder, lineWidth: 1))
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.system(size: 20))
+                        .foregroundColor(.neonOrange)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Scan QR Ticket")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.textPrimary)
+                    Text("Join mesh via invitation code")
+                        .font(.system(size: 13))
+                        .foregroundColor(.textSecondary)
+                }
+            }
+
+            Spacer()
+
+            Button(action: { dismiss() }) {
+                ZStack {
+                    Circle()
+                        .fill(Color.surfaceElevated)
+                        .frame(width: 36, height: 36)
+                        .overlay(Circle().stroke(Color.cardBorder, lineWidth: 1))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.textSecondary)
+                }
+            }
+        }
+    }
+
+    // MARK: - Error Card
+
+    private func errorCard(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(.disconnectedRed)
+                .font(.system(size: 16))
+            Text(message)
+                .font(.system(size: 12))
+                .foregroundColor(.textPrimary)
+            Spacer()
+            Button(action: {
+                errorMessage = nil
+            }) {
+                Text("Retry")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.neonOrange)
+            }
+        }
+        .padding(12)
+        .background(Color.surfaceCard)
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.disconnectedRed, lineWidth: 1)
+        )
+    }
+
+    // MARK: - Camera Viewfinder Card
+
+    private var cameraCard: some View {
+        ZStack {
+            // Camera Feed inside 300pt Card
+            #if canImport(VisionKit)
+            if shouldUseVisionKit {
+                if #available(iOS 16.0, *) {
+                    DataScannerView(
+                        onScan: { payload in
+                            handleScannedPayload(payload)
+                        },
+                        onError: { error in
+                            self.errorMessage = error.localizedDescription
+                        }
+                    )
+                } else {
+                    avCaptureFallbackView
+                }
             } else {
                 avCaptureFallbackView
             }
-        } else {
+            #else
             avCaptureFallbackView
+            #endif
+
+            // Viewfinder Reticle Overlay with Neon Orange Corner Brackets
+            ZStack {
+                ReticleBrackets(
+                    size: 200,
+                    cornerLength: 28,
+                    strokeWidth: 3.5,
+                    color: .neonOrange
+                )
+
+                VStack(spacing: 4) {
+                    Spacer()
+                    Text("ALIGN QR TICKET")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(.neonOrange)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.65))
+                        .cornerRadius(4)
+                        .padding(.bottom, 16)
+                }
+            }
         }
-        #else
-        avCaptureFallbackView
-        #endif
+        .frame(height: 300)
+        .frame(maxWidth: .infinity)
+        .background(Color.surfaceCard)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.cardBorder, lineWidth: 1)
+        )
     }
 
     private var avCaptureFallbackView: some View {
@@ -123,182 +218,160 @@ public struct QrScannerSheet: View {
                 self.errorMessage = err
             }
         )
-        .ignoresSafeArea()
     }
 
-    // MARK: - Reticle Overlay
+    // MARK: - Action Buttons Row
 
-    private var reticleOverlay: some View {
-        ZStack {
-            // Semi-transparent cutout mask
-            GeometryReader { proxy in
-                let width = proxy.size.width
-                let height = proxy.size.height
-                let reticleSize: CGFloat = min(width - 80, 280)
-
-                Color.black.opacity(0.65)
-                    .mask(
-                        ZStack {
-                            Rectangle().fill(Color.white)
-                            RoundedRectangle(cornerRadius: 16)
-                                .frame(width: reticleSize, height: reticleSize)
-                                .blendMode(.destinationOut)
-                        }
-                        .compositingGroup()
-                    )
-
-                // Reticle Corner Brackets
-                ReticleBrackets(
-                    size: reticleSize,
-                    cornerLength: 32,
-                    strokeWidth: 4,
-                    color: .neonOrange
-                )
-                .position(x: width / 2, y: height / 2)
-
-                // Monospace Instructions
-                VStack(spacing: 4) {
-                    Text("ALIGN QR TICKET")
-                        .font(.system(size: 13, weight: .bold, design: .monospaced))
-                        .foregroundColor(.neonOrange)
-                    Text("VisionKit zero-latency mesh enrollment")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundColor(.textSecondary)
-                }
-                .position(x: width / 2, y: (height / 2) + (reticleSize / 2) + 40)
-            }
-        }
-        .ignoresSafeArea()
-    }
-
-    // MARK: - Header Controls
-
-    private var headerControls: some View {
-        HStack {
-            Button(action: {
-                dismiss()
-            }) {
-                ZStack {
-                    Circle()
-                        .fill(Color.surfaceElevated.opacity(0.85))
-                        .frame(width: 40, height: 40)
-                        .overlay(Circle().stroke(Color.cardBorder, lineWidth: 1))
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.textPrimary)
-                }
-            }
-
-            Spacer()
-
-            Text("SCAN TICKET")
-                .font(.system(size: 15, weight: .bold, design: .monospaced))
-                .foregroundColor(.textPrimary)
-
-            Spacer()
-
-            Button(action: toggleTorch) {
-                ZStack {
-                    Circle()
-                        .fill(isTorchOn ? Color.neonOrange.opacity(0.2) : Color.surfaceElevated.opacity(0.85))
-                        .frame(width: 40, height: 40)
-                        .overlay(Circle().stroke(isTorchOn ? Color.neonOrange : Color.cardBorder, lineWidth: 1))
-                    Image(systemName: isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
-                        .font(.system(size: 15))
-                        .foregroundColor(isTorchOn ? .neonOrange : .textSecondary)
-                }
-            }
-        }
-    }
-
-    // MARK: - Bottom Controls
-
-    private var bottomControls: some View {
-        HStack(spacing: 16) {
+    private var actionButtonsRow: some View {
+        HStack(spacing: 10) {
             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                 HStack(spacing: 8) {
                     Image(systemName: "photo")
-                        .font(.system(size: 15))
-                    Text("Photo Library")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 16))
+                        .foregroundColor(.neonOrange)
+                    Text("From Photos")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.textPrimary)
                 }
-                .foregroundColor(.textPrimary)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(Color.surfaceCard.opacity(0.95))
-                .cornerRadius(12)
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.cardBorder, lineWidth: 1))
+                .padding(.vertical, 12)
+                .background(Color.surfaceCard)
+                .cornerRadius(10)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10).stroke(Color.cardBorder, lineWidth: 1)
+                )
             }
 
             Button(action: {
-                pasteFromClipboard()
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
+                    showManualInput.toggle()
+                }
             }) {
                 HStack(spacing: 8) {
                     Image(systemName: "doc.on.clipboard")
-                        .font(.system(size: 15))
-                    Text("Paste Ticket")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 16))
+                        .foregroundColor(showManualInput ? .neonOrange : .textSecondary)
+                    Text("Manual Input")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.textPrimary)
                 }
-                .foregroundColor(.neonOrange)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(Color.surfaceCard.opacity(0.95))
-                .cornerRadius(12)
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.neonOrange.opacity(0.6), lineWidth: 1))
+                .padding(.vertical, 12)
+                .background(Color.surfaceCard)
+                .cornerRadius(10)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(showManualInput ? Color.neonOrange : Color.cardBorder, lineWidth: 1)
+                )
             }
         }
     }
 
-    // MARK: - Confirmation Card
+    // MARK: - Inline Manual Input Card
 
-    private func confirmationCard(_ ticket: ParsedTicket) -> some View {
-        VStack(spacing: 20) {
-            VStack(spacing: 6) {
-                ZStack {
-                    Circle()
-                        .fill(Color.neonOrange.opacity(0.15))
-                        .frame(width: 56, height: 56)
-                    Image(systemName: "qrcode")
-                        .font(.system(size: 26))
+    private var manualInputCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Paste Ticket Payload or URI")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.textSecondary)
+
+            HStack(spacing: 8) {
+                TextField("yip://ticket?... or JSON payload", text: $manualInputText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(.textPrimary)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+
+                Button(action: {
+                    #if canImport(UIKit)
+                    if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                        manualInputText = clip
+                    }
+                    #endif
+                }) {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 16))
                         .foregroundColor(.neonOrange)
                 }
+            }
+            .padding(12)
+            .background(Color.surfaceElevated)
+            .cornerRadius(8)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1)
+            )
 
-                Text("CONFIRM ENROLLMENT")
-                    .font(.system(size: 16, weight: .bold, design: .monospaced))
+            Button(action: {
+                let trimmed = manualInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    handleScannedPayload(trimmed)
+                }
+            }) {
+                Text("Import Ticket")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.oledBlack)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(manualInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.surfaceElevated : Color.neonOrange)
+                    .cornerRadius(8)
+            }
+            .disabled(manualInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(14)
+        .background(Color.surfaceCard)
+        .cornerRadius(12)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12).stroke(Color.cardBorder, lineWidth: 1)
+        )
+    }
+
+    // MARK: - Parameter Verification Confirmation Dialog
+
+    private func confirmationDialog(_ ticket: ParsedTicket) -> some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 8) {
+                Image(systemName: "qrcode")
+                    .font(.system(size: 22))
+                    .foregroundColor(.neonOrange)
+                Text("Enroll Mesh Network")
+                    .font(.system(size: 17, weight: .bold))
                     .foregroundColor(.textPrimary)
+                Spacer()
+            }
 
-                Text("Verify mesh network ticket details")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Verify mesh parameters before connecting:")
                     .font(.system(size: 12))
                     .foregroundColor(.textSecondary)
-            }
 
-            VStack(spacing: 10) {
-                detailRow(label: "NETWORK NAME", value: ticket.name)
-                detailRow(label: "NETWORK ID", value: ticket.networkId)
-                detailRow(label: "ROUTE MODE", value: ticket.routeMode)
-                if !ticket.endpoint.isEmpty {
-                    detailRow(label: "ENDPOINT", value: ticket.endpoint)
+                VStack(spacing: 8) {
+                    paramRow(label: "Network", value: ticket.name, valueColor: .neonOrange)
+                    paramRow(label: "Network ID", value: ticket.networkId, valueColor: .connectedGreen, isMonospace: true)
+                    paramRow(label: "Route Mode", value: ticket.routeMode)
+                    paramRow(
+                        label: "Endpoint",
+                        value: ticket.endpoint.isEmpty ? "Dynamic Peer Exchange" : ticket.endpoint,
+                        isMonospace: !ticket.endpoint.isEmpty
+                    )
+                    paramRow(label: "Overlay IP", value: ticket.overlayIp, isMonospace: true)
                 }
-                detailRow(label: "OVERLAY IP", value: ticket.overlayIp)
+                .padding(12)
+                .background(Color.surfaceElevated)
+                .cornerRadius(8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1)
+                )
             }
-            .padding(14)
-            .background(Color.surfaceElevated)
-            .cornerRadius(10)
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cardBorder, lineWidth: 1))
 
             HStack(spacing: 12) {
                 Button(action: {
                     pendingTicket = nil
-                    showEnrollConfirmation = false
                 }) {
                     Text("Cancel")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundColor(.textSecondary)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color.surfaceElevated)
-                        .cornerRadius(10)
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cardBorder, lineWidth: 1))
+                        .padding(.vertical, 12)
                 }
 
                 Button(action: {
@@ -306,114 +379,32 @@ public struct QrScannerSheet: View {
                 }) {
                     Text("Enroll & Connect")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.black)
+                        .foregroundColor(.oledBlack)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
+                        .padding(.vertical, 12)
                         .background(Color.neonOrange)
-                        .cornerRadius(10)
+                        .cornerRadius(8)
                 }
             }
         }
         .padding(20)
         .background(Color.surfaceCard)
-        .cornerRadius(18)
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.neonOrange, lineWidth: 1.5))
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16).stroke(Color.cardBorder, lineWidth: 1)
+        )
     }
 
-    private func detailRow(label: String, value: String) -> some View {
+    private func paramRow(label: String, value: String, valueColor: Color = .textPrimary, isMonospace: Bool = false) -> some View {
         HStack {
             Text(label)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(.system(size: 11))
                 .foregroundColor(.textSecondary)
             Spacer()
             Text(value)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundColor(.textPrimary)
-                .multilineTextAlignment(.trailing)
+                .font(isMonospace ? .system(size: 11, design: .monospaced) : .system(size: 11))
+                .foregroundColor(valueColor)
         }
-    }
-
-    // MARK: - Manual Paste Sheet
-
-    private var manualPasteSheet: some View {
-        ZStack {
-            Color.surfaceElevated.ignoresSafeArea()
-
-            VStack(alignment: .leading, spacing: 18) {
-                Text("MANUAL TICKET INPUT")
-                    .font(.system(size: 16, weight: .bold, design: .monospaced))
-                    .foregroundColor(.textPrimary)
-
-                Text("Paste yip://ticket URL, base64 token, or JSON payload:")
-                    .font(.system(size: 12))
-                    .foregroundColor(.textSecondary)
-
-                TextEditor(text: $manualInputText)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(.textPrimary)
-                    .scrollContentBackground(.hidden)
-                    .background(Color.surfaceCard)
-                    .frame(height: 140)
-                    .cornerRadius(8)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1))
-
-                HStack(spacing: 12) {
-                    Button(action: {
-                        showManualPasteSheet = false
-                    }) {
-                        Text("Cancel")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.textSecondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Color.surfaceCard)
-                            .cornerRadius(8)
-                    }
-
-                    Button(action: {
-                        showManualPasteSheet = false
-                        handleScannedPayload(manualInputText)
-                    }) {
-                        Text("Parse Ticket")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.black)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Color.neonOrange)
-                            .cornerRadius(8)
-                    }
-                    .disabled(manualInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                Spacer()
-            }
-            .padding(20)
-        }
-        .presentationDetents([.medium])
-    }
-
-    // MARK: - Error Banner
-
-    private func errorBanner(_ message: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(.disconnectedRed)
-            Text(message)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.textPrimary)
-            Spacer()
-            Button(action: {
-                errorMessage = nil
-            }) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.textSecondary)
-            }
-        }
-        .padding(12)
-        .background(Color.surfaceElevated)
-        .cornerRadius(8)
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.disconnectedRed.opacity(0.8), lineWidth: 1))
     }
 
     // MARK: - Actions
@@ -422,7 +413,6 @@ public struct QrScannerSheet: View {
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        // Tactile Haptic Feedback
         #if canImport(UIKit)
         let generator = UINotificationFeedbackGenerator()
         generator.prepare()
@@ -434,7 +424,6 @@ public struct QrScannerSheet: View {
         case .success(let ticket):
             self.errorMessage = nil
             self.pendingTicket = ticket
-            self.showEnrollConfirmation = true
         case .failure(let err):
             self.errorMessage = err.localizedDescription
         }
@@ -447,21 +436,12 @@ public struct QrScannerSheet: View {
             overlayIp: ticket.overlayIp,
             endpoint: ticket.endpoint
         )
-        dismiss()
-    }
-
-    private func pasteFromClipboard() {
         #if canImport(UIKit)
-        if let clipboardString = UIPasteboard.general.string, !clipboardString.isEmpty {
-            handleScannedPayload(clipboardString)
-        } else {
-            manualInputText = ""
-            showManualPasteSheet = true
-        }
-        #else
-        manualInputText = ""
-        showManualPasteSheet = true
+        let generator = UIImpactFeedbackGenerator(style: .medium)
+        generator.prepare()
+        generator.impactOccurred()
         #endif
+        dismiss()
     }
 
     private func decodeImageQr(_ image: UIImage) {
@@ -484,18 +464,6 @@ public struct QrScannerSheet: View {
         }
         errorMessage = "No valid QR ticket detected in photo"
     }
-
-    private func toggleTorch() {
-        guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-        do {
-            try device.lockForConfiguration()
-            device.torchMode = (device.torchMode == .on) ? .off : .on
-            isTorchOn = device.torchMode == .on
-            device.unlockForConfiguration()
-        } catch {
-            // Torch toggle failed; ignore
-        }
-    }
 }
 
 // MARK: - Reticle Corner Brackets Shape
@@ -506,7 +474,7 @@ public struct ReticleBrackets: View {
     public let strokeWidth: CGFloat
     public let color: Color
 
-    public init(size: CGFloat, cornerLength: CGFloat = 32, strokeWidth: CGFloat = 4, color: Color = .neonOrange) {
+    public init(size: CGFloat, cornerLength: CGFloat = 28, strokeWidth: CGFloat = 3.5, color: Color = .neonOrange) {
         self.size = size
         self.cornerLength = cornerLength
         self.strokeWidth = strokeWidth
@@ -515,7 +483,7 @@ public struct ReticleBrackets: View {
 
     public var body: some View {
         Path { path in
-            let r: CGFloat = 10
+            let r: CGFloat = 8
 
             // Top-Left Corner
             path.move(to: CGPoint(x: 0, y: cornerLength))

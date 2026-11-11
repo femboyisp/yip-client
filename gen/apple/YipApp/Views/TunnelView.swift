@@ -9,8 +9,21 @@ public struct TunnelView: View {
     @State private var showProfileSheet = false
     @State private var showQrScannerSheet = false
     @State private var copiedToast = false
+    @State private var glowPhase = false
 
     public init() {}
+
+    private var glowAlpha: Double {
+        glowPhase ? 0.85 : 0.25
+    }
+
+    private var glowRadiusOffset: CGFloat {
+        glowPhase ? 14.0 : 2.0
+    }
+
+    private var dotPulse: Double {
+        glowPhase ? 1.0 : 0.3
+    }
 
     public var body: some View {
         ZStack {
@@ -42,11 +55,16 @@ public struct TunnelView: View {
                     }
 
                     if copiedToast {
-                        toastBanner("Overlay IPv6 copied to clipboard")
+                        toastBanner("Overlay IPv6 copied")
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
+            }
+        }
+        .onAppear {
+            withAnimation(Animation.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
+                glowPhase = true
             }
         }
         .sheet(isPresented: $showProfileSheet) {
@@ -79,17 +97,26 @@ public struct TunnelView: View {
             Circle()
                 .fill(badgeColor)
                 .frame(width: 8, height: 8)
+                .opacity(vpn.status == .connecting ? dotPulse : 1.0)
             Text(badgeText)
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundColor(badgeColor)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .background(Color.surfaceCard)
         .clipShape(Capsule())
         .overlay(
-            Capsule().stroke(Color.cardBorder, lineWidth: 1)
+            Capsule().stroke(badgeColor.opacity(0.35), lineWidth: 1)
         )
+    }
+
+    private var isConnected: Bool {
+        vpn.status == .connected
+    }
+
+    private var isConnecting: Bool {
+        vpn.status == .connecting || vpn.status == .reasserting
     }
 
     private var powerButton: some View {
@@ -99,30 +126,57 @@ public struct TunnelView: View {
                 vpn.toggleTunnel()
             }) {
                 ZStack {
-                    // Outer Ring
-                    Circle()
-                        .stroke(buttonGlowColor.opacity(0.35), lineWidth: 6)
-                        .frame(width: 172, height: 172)
+                    // Outer Pulsing Glow Rings when Connected or Connecting
+                    if isConnected || isConnecting {
+                        Circle()
+                            .fill(Color.neonOrange.opacity(glowAlpha * 0.25))
+                            .frame(width: 210 + (glowRadiusOffset * 2), height: 210 + (glowRadiusOffset * 2))
 
-                    // Inner Circle
+                        Circle()
+                            .stroke(Color.neonOrange.opacity(glowAlpha * 0.45), lineWidth: 3)
+                            .frame(width: 210 + (glowRadiusOffset * 2) - 8, height: 210 + (glowRadiusOffset * 2) - 8)
+                    }
+
+                    // Main Button Body
                     Circle()
-                        .fill(Color.surfaceElevated)
-                        .frame(width: 154, height: 154)
+                        .fill(Color(hex: 0x090909))
+                        .frame(width: 210, height: 210)
                         .overlay(
-                            Circle().stroke(buttonGlowColor, lineWidth: 2)
+                            Circle()
+                                .stroke(
+                                    isConnected || isConnecting
+                                        ? Color.neonOrange.opacity(glowAlpha)
+                                        : Color.cardBorder,
+                                    lineWidth: isConnected ? 3 : 2
+                                )
                         )
 
                     // Icon and Label
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
                         Image(systemName: "power")
-                            .font(.system(size: 44, weight: .bold))
-                            .foregroundColor(buttonGlowColor)
+                            .font(.system(size: 54, weight: .bold))
+                            .foregroundColor(
+                                isConnected
+                                    ? Color.neonOrange
+                                    : (isConnecting ? Color.neonOrange.opacity(glowAlpha) : Color.textSecondary)
+                            )
 
                         Text(buttonTitle)
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(.textPrimary)
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .tracking(1.4)
+                            .foregroundColor(
+                                isConnected || isConnecting ? Color.neonOrange : Color.textPrimary
+                            )
+
+                        if isConnected {
+                            Text("ACTIVE")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .tracking(1.2)
+                                .foregroundColor(.connectedGreen)
+                        }
                     }
                 }
+                .frame(width: 240, height: 240)
             }
             .buttonStyle(ScaleButtonStyle())
         }
@@ -241,7 +295,7 @@ public struct TunnelView: View {
                                 .stroke(Color.cardBorder, lineWidth: 1)
                         )
 
-                    Image(systemName: "network")
+                    Image(systemName: "globe")
                         .font(.system(size: 20))
                         .foregroundColor(.neonOrange)
                 }
@@ -327,20 +381,21 @@ public struct TunnelView: View {
                     showQrScannerSheet = true
                 }) {
                     HStack {
+                        Spacer()
                         Image(systemName: "qrcode.viewfinder")
                             .foregroundColor(.neonOrange)
                             .font(.system(size: 16))
-                        Text("Scan QR Ticket to Enroll")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.neonOrange)
+                        Text("Scan QR Ticket")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.textPrimary)
                         Spacer()
                     }
                     .padding(14)
                     .background(Color.surfaceCard)
-                    .cornerRadius(12)
+                    .cornerRadius(10)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(Color.neonOrange.opacity(0.5), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color.cardBorder, lineWidth: 1)
                     )
                 }
 
@@ -416,8 +471,8 @@ public struct TunnelView: View {
         switch vpn.status {
         case .connected:
             return "DISCONNECT"
-        case .connecting:
-            return "CONNECTING"
+        case .connecting, .reasserting:
+            return "CONNECTING..."
         default:
             return "CONNECT"
         }
@@ -441,7 +496,7 @@ public struct TunnelView: View {
 private struct ScaleButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
-            .animation(.easeInOut(duration: 0.15), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.90 : 1.0)
+            .animation(.spring(response: 0.35, dampingFraction: 0.6), value: configuration.isPressed)
     }
 }

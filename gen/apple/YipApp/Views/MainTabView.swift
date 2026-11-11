@@ -18,13 +18,13 @@ public struct MainTabView: View {
         public var icon: String {
             switch self {
             case .tunnel:
-                return "network"
+                return "key.fill"
             case .peers:
-                return "person.2"
+                return "point.3.filled.connected.trianglepath.dotted"
             case .stats:
-                return "chart.xyaxis.line"
+                return "chart.bar.fill"
             case .settings:
-                return "gearshape"
+                return "gearshape.fill"
             }
         }
     }

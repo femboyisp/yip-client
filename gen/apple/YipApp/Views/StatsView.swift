@@ -166,14 +166,14 @@ public struct StatsView: View {
             HStack(spacing: 12) {
                 ratePill(
                     label: "DOWN",
-                    value: String(format: "%.1f Mbps", vpn.status == .connected ? vpn.downMbps : 842.1),
+                    value: String(format: "%.1f Mbps", vpn.downMbps),
                     color: .connectedGreen,
                     icon: "arrow.down"
                 )
 
                 ratePill(
                     label: "UP",
-                    value: String(format: "%.1f Mbps", vpn.status == .connected ? vpn.upMbps : 419.8),
+                    value: String(format: "%.1f Mbps", vpn.upMbps),
                     color: .neonOrange,
                     icon: "arrow.up"
                 )
@@ -301,7 +301,7 @@ public struct StatsView: View {
                     }
                 }
                 Spacer()
-                Text(String(format: "%.1f ms", vpn.status == .connected ? vpn.rttMs : 24.5))
+                Text(String(format: "%.1f ms", vpn.rttMs))
                     .font(.system(size: 15, weight: .bold, design: .monospaced))
                     .foregroundColor(vpn.rttMs < 35.0 ? .connectedGreen : .warningYellow)
             }

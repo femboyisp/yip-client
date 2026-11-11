@@ -154,7 +154,7 @@ public struct PeersView: View {
     private var emptyState: some View {
         VStack(spacing: 12) {
             Spacer()
-            Image(systemName: "person.2.slash")
+            Image(systemName: "point.3.filled.connected.trianglepath.dotted")
                 .font(.system(size: 36))
                 .foregroundColor(.textSecondary)
             Text(searchQuery.isEmpty ? "No connected peers" : "No peers match \"\(searchQuery)\"")
@@ -222,11 +222,9 @@ public struct PeersView: View {
                 )
             }
 
-            Divider().background(Color.cardBorder)
-
             // Endpoint
             HStack(spacing: 8) {
-                Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+                Image(systemName: "wifi.router")
                     .font(.system(size: 12))
                     .foregroundColor(.textSecondary)
                 Text(peer.endpoint)
