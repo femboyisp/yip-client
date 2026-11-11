@@ -1,4 +1,5 @@
 import SwiftUI
+import YipShared
 import AVFoundation
 import PhotosUI
 #if canImport(VisionKit)

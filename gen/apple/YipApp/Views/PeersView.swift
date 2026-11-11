@@ -1,4 +1,5 @@
 import SwiftUI
+import YipShared
 
 public struct PeersView: View {
     @ObservedObject private var vpn = VpnManager.shared

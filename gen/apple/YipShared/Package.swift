@@ -1,0 +1,36 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "YipShared",
+    platforms: [
+        .iOS(.v17),
+        .macOS(.v14),
+    ],
+    products: [
+        .library(
+            name: "YipShared",
+            targets: ["YipShared"]
+        ),
+    ],
+    targets: [
+        .target(
+            name: "YipShared",
+            path: ".",
+            exclude: [
+                "Package.swift",
+                "Tests",
+            ],
+            sources: [
+                "KeychainVault.swift",
+                "Models.swift",
+                "QrParser.swift",
+            ]
+        ),
+        .testTarget(
+            name: "YipSharedTests",
+            dependencies: ["YipShared"],
+            path: "Tests"
+        ),
+    ]
+)

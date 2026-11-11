@@ -1,5 +1,13 @@
 import Foundation
+#if canImport(Security)
 import Security
+#endif
+
+#if !canImport(Security)
+public typealias OSStatus = Int32
+public let errSecSuccess: OSStatus = 0
+public let errSecItemNotFound: OSStatus = -25300
+#endif
 
 /// Errors encountered during Keychain vault operations.
 public enum KeychainError: Error, LocalizedError {
@@ -10,12 +18,16 @@ public enum KeychainError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .unhandledStatus(let status):
+#if canImport(Security)
             if #available(iOS 11.3, macOS 10.13.4, tvOS 11.3, watchOS 4.3, *) {
                 let message = SecCopyErrorMessageString(status, nil) as String? ?? "Unknown error"
                 return "Keychain error (status \(status)): \(message)"
             } else {
                 return "Keychain error (status \(status))"
             }
+#else
+            return "Keychain error (status \(status))"
+#endif
         case .invalidData:
             return "Invalid data encountered in Keychain item"
         case .itemNotFound:
@@ -53,6 +65,7 @@ public final class KeychainVault {
 
     // MARK: - Query Builder
 
+#if canImport(Security)
     private func baseQuery(for key: String) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -64,6 +77,10 @@ public final class KeychainVault {
         }
         return query
     }
+#else
+    private static let lock = NSLock()
+    private static var mockStore: [String: [String: Data]] = [:]
+#endif
 
     // MARK: - Public Secret Operations
 
@@ -75,6 +92,7 @@ public final class KeychainVault {
     ///   - secretData: Binary data to store securely.
     /// - Throws: `KeychainError.unhandledStatus` if the operation fails.
     public func saveSecret(key: String, secretData: Data) throws {
+#if canImport(Security)
         // Delete any existing item for this key to prevent duplicate item errors
         do {
             try deleteSecret(key: key)
@@ -90,6 +108,13 @@ public final class KeychainVault {
         guard status == errSecSuccess else {
             throw KeychainError.unhandledStatus(status)
         }
+#else
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        var groupStore = Self.mockStore[accessGroup] ?? [:]
+        groupStore[key] = secretData
+        Self.mockStore[accessGroup] = groupStore
+#endif
     }
 
     /// Loads a secret from the Keychain.
@@ -98,6 +123,7 @@ public final class KeychainVault {
     /// - Returns: The decrypted secret data, or nil if the item does not exist.
     /// - Throws: `KeychainError.invalidData` or `KeychainError.unhandledStatus`.
     public func loadSecret(key: String) throws -> Data? {
+#if canImport(Security)
         var query = baseQuery(for: key)
         query[kSecReturnData as String] = kCFBooleanTrue as Any
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -116,6 +142,11 @@ public final class KeychainVault {
         default:
             throw KeychainError.unhandledStatus(status)
         }
+#else
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return Self.mockStore[accessGroup]?[key]
+#endif
     }
 
     /// Deletes a secret from the Keychain.
@@ -124,6 +155,7 @@ public final class KeychainVault {
     /// - Throws: `KeychainError.itemNotFound` if the item does not exist,
     ///   or `KeychainError.unhandledStatus` for other Keychain failures.
     public func deleteSecret(key: String) throws {
+#if canImport(Security)
         let query = baseQuery(for: key)
         let status = SecItemDelete(query as CFDictionary)
 
@@ -135,6 +167,14 @@ public final class KeychainVault {
         default:
             throw KeychainError.unhandledStatus(status)
         }
+#else
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard var groupStore = Self.mockStore[accessGroup], groupStore.removeValue(forKey: key) != nil else {
+            throw KeychainError.itemNotFound
+        }
+        Self.mockStore[accessGroup] = groupStore
+#endif
     }
 
     /// Checks whether a secret exists in the Keychain without loading its payload.
@@ -142,11 +182,17 @@ public final class KeychainVault {
     /// - Parameter key: Identifier / account key to check.
     /// - Returns: True if the secret exists, false otherwise.
     public func hasSecret(key: String) -> Bool {
+#if canImport(Security)
         var query = baseQuery(for: key)
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         let status = SecItemCopyMatching(query as CFDictionary, nil)
         return status == errSecSuccess
+#else
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return Self.mockStore[accessGroup]?[key] != nil
+#endif
     }
 
     /// Deletes a secret if present, ignoring item not found.

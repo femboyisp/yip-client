@@ -1,6 +1,7 @@
 import Foundation
 @preconcurrency import NetworkExtension
 import Combine
+import YipShared
 #if canImport(CYipCore)
 import CYipCore
 #endif

@@ -1,4 +1,5 @@
 import SwiftUI
+import YipShared
 #if canImport(UIKit)
 import UIKit
 #endif

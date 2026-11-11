@@ -1,5 +1,6 @@
 import SwiftUI
 import Charts
+import YipShared
 
 private struct ThroughputPoint: Identifiable {
     let id = UUID()

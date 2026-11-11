@@ -28,7 +28,11 @@ let package = Package(
         ),
         .target(
             name: "YipShared",
-            path: "gen/apple/YipShared"
+            path: "gen/apple/YipShared",
+            exclude: [
+                "Package.swift",
+                "Tests",
+            ]
         ),
         .target(
             name: "YipPacketTunnel",
