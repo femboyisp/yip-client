@@ -57,7 +57,7 @@ npm run tauri dev
 ---
 
 ### 4. Running with the Mock Daemon
-For testing the actual UNIX domain socket IPC commands (`status`, `connect`, `disconnect`, `peers`) without needing root or a running kernel WireGuard driver:
+For testing the actual UNIX domain socket IPC commands (`status`, `connect`, `disconnect`, `peers`) without needing root or a running yipd daemon:
 
 **Terminal 1 (Mock Daemon):**
 ```bash

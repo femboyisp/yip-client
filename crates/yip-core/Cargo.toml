@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -21,6 +24,8 @@ bip39 = { version = "3.0.0", features = ["serde"] }
 async-trait = "0.1"
 jni = { version = "0.21", default-features = false }
 libc = "0.2"
+base64 = "0.21"
+url = "2.5"
 
 [dev-dependencies]
 tempfile = "3.17"

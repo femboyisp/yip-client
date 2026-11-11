@@ -1,6 +1,9 @@
 import Foundation
 import NetworkExtension
 import os.log
+#if canImport(CYipCore)
+import CYipCore
+#endif
 
 #if canImport(Darwin)
 import Darwin
@@ -177,11 +180,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         if DispatchQueue.getSpecific(key: inboundQueueKey) != nil {
             cleanup()
+            completionHandler()
         } else {
-            inboundQueue.sync(execute: cleanup)
+            inboundQueue.async {
+                cleanup()
+                completionHandler()
+            }
         }
-
-        completionHandler()
     }
 
     // MARK: - Packet Pump Pipeline
@@ -192,7 +197,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func pumpOutboundPackets() {
-        guard isRunning, let handle = tunnelHandle else { return }
+        guard isRunning, tunnelHandle != nil else { return }
 
         packetFlow.readPackets { [weak self] (packets: [Data], _) in
             guard let self = self, self.isRunning, let currentHandle = self.tunnelHandle else { return }
@@ -224,6 +229,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         var batchProtocols = [NSNumber]()
         batchPackets.reserveCapacity(32)
         batchProtocols.reserveCapacity(32)
+        var idleSleepUs: useconds_t = 1000
 
         while isRunning {
             guard let handle = tunnelHandle else { break }
@@ -248,8 +254,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 if !batchPackets.isEmpty {
                     packetFlow.writePackets(batchPackets, withProtocols: batchProtocols)
+                    idleSleepUs = 1000
                 } else {
-                    usleep(1000)
+                    usleep(idleSleepUs)
+                    idleSleepUs = min(idleSleepUs * 2, 20_000)
                 }
             }
         }
@@ -279,7 +287,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
             }
-            let fallbackStats = "{\"rx_bytes\":0,\"tx_bytes\":0,\"rx_packets\":0,\"tx_packets\":0,\"peers_connected\":0,\"last_handshake_ms\":0}"
+            let fallbackStats = "{\"rx_bytes\":0,\"tx_bytes\":0,\"rx_packets\":0,\"tx_packets\":0,\"replay_drops\":0,\"active_peers\":0}"
             completionHandler?(fallbackStats.data(using: .utf8))
 
         case "rekey":

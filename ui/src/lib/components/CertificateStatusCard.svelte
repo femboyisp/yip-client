@@ -120,7 +120,7 @@
         Reason: <span class="text-red-300 font-semibold">{revocationReason}</span>
       </div>
       <div class="text-[10px] text-neutral-400">
-        All active WireGuard/YIP sessions were dropped by remote peers. Re-admission refused until fresh threshold credentials are issued.
+        All active YIP transport sessions were dropped by remote peers. Re-admission refused until fresh threshold credentials are issued.
       </div>
     </div>
   {/if}

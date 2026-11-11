@@ -46,6 +46,7 @@ pub(crate) struct MobileStatsInner {
 
 /// Represents an active mobile peer endpoint with cryptographic session state.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct MobilePeer {
     pub peer_id: [u8; 8],
     pub endpoint: SocketAddr,

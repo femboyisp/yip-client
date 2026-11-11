@@ -45,3 +45,133 @@ impl Default for MobileConfig {
         }
     }
 }
+
+/// Parsed representation of an invitation or network ticket.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NetworkTicket {
+    #[serde(default = "default_ticket_version")]
+    pub v: u32,
+    pub name: String,
+    pub network_id: String,
+    #[serde(default = "default_ticket_route_mode")]
+    pub route_mode: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub seeds: Option<Vec<String>>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+fn default_ticket_version() -> u32 {
+    1
+}
+
+fn default_ticket_route_mode() -> String {
+    "MeshOnly".to_string()
+}
+
+/// Parses a raw ticket string, `yip://` URI, or Base64 payload into a validated JSON Profile string.
+pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
+
+    let cleaned = ticket_str.trim();
+    if cleaned.is_empty() {
+        return Err("Invitation ticket is empty".to_string());
+    }
+
+    let decode_b64 = |b64: &str| -> Result<String, String> {
+        let b64_clean = b64.trim();
+        let bytes = URL_SAFE_NO_PAD
+            .decode(b64_clean)
+            .or_else(|_| URL_SAFE.decode(b64_clean))
+            .or_else(|_| STANDARD.decode(b64_clean))
+            .map_err(|e| format!("Invalid Base64 ticket payload: {e}"))?;
+        String::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 in decoded ticket: {e}"))
+    };
+
+    let json_str = if cleaned.starts_with("yip://") {
+        if let Ok(parsed_url) = url::Url::parse(cleaned) {
+            let mut ticket_param = None;
+            let mut name_param = None;
+            let mut net_param = None;
+            let mut mode_param = None;
+            let mut endpoint_param = None;
+
+            for (k, v) in parsed_url.query_pairs() {
+                match k.as_ref() {
+                    "ticket" => ticket_param = Some(v.to_string()),
+                    "name" => name_param = Some(v.to_string()),
+                    "net" | "network_id" => net_param = Some(v.to_string()),
+                    "mode" | "route_mode" => mode_param = Some(v.to_string()),
+                    "endpoint" => endpoint_param = Some(v.to_string()),
+                    _ => {}
+                }
+            }
+
+            if let Some(t) = ticket_param {
+                decode_b64(&t)?
+            } else if let (Some(name), Some(net)) = (name_param, net_param) {
+                let mode = mode_param.unwrap_or_else(|| "MeshOnly".to_string());
+                let ticket = NetworkTicket {
+                    v: 1,
+                    name,
+                    network_id: net,
+                    route_mode: mode,
+                    endpoint: endpoint_param,
+                    seeds: None,
+                    created_at: None,
+                };
+                serde_json::to_string(&ticket)
+                    .map_err(|e| format!("Failed to serialize parsed ticket: {e}"))?
+            } else {
+                return Err("Missing ticket or parameters in yip:// link".to_string());
+            }
+        } else {
+            return Err("Malformed yip:// invitation link".to_string());
+        }
+    } else if cleaned.starts_with('{') {
+        cleaned.to_string()
+    } else {
+        decode_b64(cleaned)?
+    };
+
+    // If it is already a full Profile, return it or validate and re-serialize
+    if let Ok(profile) = serde_json::from_str::<crate::profile::Profile>(&json_str) {
+        if profile.name.trim().is_empty() {
+            return Err("Profile missing valid name".to_string());
+        }
+        if profile.network_id.trim().is_empty() {
+            return Err("Profile missing valid network_id".to_string());
+        }
+        return serde_json::to_string(&profile)
+            .map_err(|e| format!("Failed to serialize profile: {e}"));
+    }
+
+    // Otherwise parse as NetworkTicket
+    let ticket: NetworkTicket =
+        serde_json::from_str(&json_str).map_err(|e| format!("Failed to parse ticket JSON: {e}"))?;
+
+    if ticket.name.trim().is_empty() {
+        return Err("Ticket is missing valid network name".to_string());
+    }
+    if ticket.network_id.trim().is_empty() {
+        return Err("Ticket is missing valid network ID".to_string());
+    }
+
+    let route_mode = match ticket.route_mode.as_str() {
+        "FullExitNode" | "ExitNode" => crate::profile::RouteMode::FullExitNode,
+        "SplitTunnel" => crate::profile::RouteMode::SplitTunnel,
+        _ => crate::profile::RouteMode::MeshOnly,
+    };
+
+    let mut profile = crate::profile::Profile::new(ticket.name, ticket.network_id, route_mode);
+    if let Some(ep) = ticket.endpoint {
+        if !ep.trim().is_empty() {
+            profile.endpoint = Some(ep.trim().to_string());
+        }
+    }
+
+    serde_json::to_string(&profile).map_err(|e| format!("Failed to serialize profile: {e}"))
+}

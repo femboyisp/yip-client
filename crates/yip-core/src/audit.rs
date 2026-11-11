@@ -305,7 +305,7 @@ pub struct SessionKeyEntry {
     pub traffic_secret: [u8; 32],
 }
 
-/// Generator for TLS SSLKEYLOGFILE and WireGuard compatible session keylogs.
+/// Generator for TLS SSLKEYLOGFILE and YIP session keylogs.
 pub struct KeylogExporter;
 
 impl KeylogExporter {
@@ -326,8 +326,8 @@ impl KeylogExporter {
         out
     }
 
-    /// Format session keys in YIP / WireGuard compatible keylog format.
-    pub fn export_wireguard_keylog(entries: &[SessionKeyEntry]) -> String {
+    /// Format session keys in YIP keylog format.
+    pub fn export_yip_keylog(entries: &[SessionKeyEntry]) -> String {
         let mut out = String::new();
         out.push_str("# YIP Cryptographic Session Key Log (Forward Secrecy Ephemeral Keys)\r\n");
         out.push_str(
@@ -782,10 +782,10 @@ mod tests {
             sslkeylog.contains("2222222222222222222222222222222222222222222222222222222222222222")
         );
 
-        let wg_keylog = KeylogExporter::export_wireguard_keylog(&[entry]);
-        assert!(wg_keylog.contains("YIP_CLIENT_SESSION_KEY"));
-        assert!(wg_keylog.contains("7a8b9c0d1e2f3a4b5c6d7e8f 4"));
-        assert!(wg_keylog.contains("# peer=remote-gw"));
+        let yip_keylog = KeylogExporter::export_yip_keylog(&[entry]);
+        assert!(yip_keylog.contains("YIP_CLIENT_SESSION_KEY"));
+        assert!(yip_keylog.contains("7a8b9c0d1e2f3a4b5c6d7e8f 4"));
+        assert!(yip_keylog.contains("# peer=remote-gw"));
     }
 
     #[test]

@@ -1,0 +1,253 @@
+package com.femboyisp.yip.qr
+
+import android.net.Uri
+import android.util.Base64
+import com.femboyisp.yip.data.Profile
+import org.json.JSONObject
+import java.nio.charset.StandardCharsets
+
+data class ParsedTicket(
+    val id: String = "",
+    val name: String,
+    val networkId: String,
+    val routeMode: String = "MeshOnly",
+    val endpoint: String = "",
+    val overlayIp: String = "fd00:7969:70::1/64"
+) {
+    fun toProfile(): Profile {
+        return Profile(
+            id = id.ifBlank { "prof-${System.currentTimeMillis()}" },
+            name = name.ifBlank { "Enrolled Mesh" },
+            networkId = networkId,
+            overlayIp = overlayIp.ifBlank { "fd00:7969:70::1/64" },
+            endpoint = endpoint
+        )
+    }
+}
+
+sealed class QrTicketResult {
+    data class Success(val ticket: ParsedTicket) : QrTicketResult()
+    data class Error(val message: String) : QrTicketResult()
+}
+
+class QrParser {
+    companion object {
+        private var nativeLibraryLoaded = false
+
+        init {
+            try {
+                System.loadLibrary("yip_core")
+                nativeLibraryLoaded = true
+            } catch (_: Throwable) {
+                nativeLibraryLoaded = false
+            }
+        }
+
+        private val instance = QrParser()
+
+        fun isNativeAvailable(): Boolean = nativeLibraryLoaded
+
+        fun parseTicket(ticketStr: String): QrTicketResult {
+            return instance.parseTicketInternal(ticketStr)
+        }
+    }
+
+    private external fun parseTicket(ticket: String): String
+
+    fun parseTicketInternal(ticketStr: String): QrTicketResult {
+        if (nativeLibraryLoaded) {
+            try {
+                val jsonStr = parseTicket(ticketStr)
+                if (jsonStr.isNotBlank()) {
+                    val obj = JSONObject(jsonStr)
+                    if (obj.has("error")) {
+                        val errMsg = obj.getString("error")
+                        val fallback = parseTicketFallback(ticketStr)
+                        if (fallback is QrTicketResult.Success) {
+                            return fallback
+                        }
+                        return QrTicketResult.Error(errMsg)
+                    }
+
+                    val name = obj.optString("name").takeIf { it.isNotBlank() } ?: "Enrolled Mesh"
+                    val net = obj.optString("network_id").takeIf { it.isNotBlank() }
+                        ?: obj.optString("networkId").takeIf { it.isNotBlank() }
+                    val mode = obj.optString("route_mode", obj.optString("routeMode", "MeshOnly"))
+                    val endpoint = obj.optString("endpoint", "")
+                    val overlayIp = obj.optString(
+                        "overlay_ipv6",
+                        obj.optString("overlayIp", "fd00:7969:70::1/64")
+                    )
+                    val id = obj.optString("id", "prof-${System.currentTimeMillis()}")
+
+                    if (!net.isNullOrBlank()) {
+                        return QrTicketResult.Success(
+                            ParsedTicket(
+                                id = id,
+                                name = name,
+                                networkId = net,
+                                routeMode = mode,
+                                endpoint = endpoint,
+                                overlayIp = overlayIp
+                            )
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+                // Fall back to pure Kotlin parser
+            }
+        }
+        return parseTicketFallback(ticketStr)
+    }
+
+    internal fun parseTicketFallback(raw: String): QrTicketResult {
+        val cleaned = raw.trim()
+        if (cleaned.isEmpty()) {
+            return QrTicketResult.Error("Ticket payload is empty")
+        }
+
+        var jsonStr: String? = null
+
+        if (cleaned.startsWith("yip://", ignoreCase = true)) {
+            val queryPart = if (cleaned.contains("?")) cleaned.substringAfter("?") else ""
+            var ticketParam: String? = null
+            var nameParam: String? = null
+            var netParam: String? = null
+            var modeParam: String? = null
+            var endpointParam: String? = null
+            var overlayIpParam: String? = null
+
+            try {
+                val uri = Uri.parse(cleaned)
+                ticketParam = uri.getQueryParameter("ticket")
+                nameParam = uri.getQueryParameter("name")
+                netParam = uri.getQueryParameter("net") ?: uri.getQueryParameter("network_id")
+                modeParam = uri.getQueryParameter("mode") ?: uri.getQueryParameter("route_mode")
+                endpointParam = uri.getQueryParameter("endpoint")
+                overlayIpParam = uri.getQueryParameter("ip")
+            } catch (_: Throwable) {
+                if (queryPart.isNotEmpty()) {
+                    for (pair in queryPart.split("&")) {
+                        val parts = pair.split("=", limit = 2)
+                        if (parts.size == 2) {
+                            val key = parts[0]
+                            val value = java.net.URLDecoder.decode(parts[1], "UTF-8")
+                            when (key) {
+                                "ticket" -> ticketParam = value
+                                "name" -> nameParam = value
+                                "net", "network_id" -> netParam = value
+                                "mode", "route_mode" -> modeParam = value
+                                "endpoint" -> endpointParam = value
+                                "ip" -> overlayIpParam = value
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!ticketParam.isNullOrBlank()) {
+                jsonStr = decodeBase64Safe(ticketParam)
+            } else if (!netParam.isNullOrBlank()) {
+                val mode = modeParam ?: "MeshOnly"
+                val endpoint = endpointParam ?: ""
+                val overlayIp = overlayIpParam ?: "fd00:7969:70::1/64"
+
+                return QrTicketResult.Success(
+                    ParsedTicket(
+                        id = "prof-${System.currentTimeMillis()}",
+                        name = nameParam?.takeIf { it.isNotBlank() } ?: "Enrolled Mesh",
+                        networkId = netParam,
+                        routeMode = mode,
+                        endpoint = endpoint,
+                        overlayIp = overlayIp
+                    )
+                )
+            } else {
+                return QrTicketResult.Error("Missing network ID in invitation link")
+            }
+        } else if (cleaned.startsWith("{")) {
+            jsonStr = cleaned
+        } else {
+            jsonStr = decodeBase64Safe(cleaned)
+        }
+
+        if (jsonStr.isNullOrBlank()) {
+            return QrTicketResult.Error("Unable to decode ticket payload")
+        }
+
+        return try {
+            val obj = JSONObject(jsonStr)
+            val name = obj.optString("name").takeIf { it.isNotBlank() } ?: "Enrolled Mesh"
+            val net = obj.optString("network_id").takeIf { it.isNotBlank() }
+                ?: obj.optString("networkId").takeIf { it.isNotBlank() }
+                ?: return QrTicketResult.Error("Ticket missing required network ID")
+            val mode = obj.optString("route_mode", obj.optString("routeMode", "MeshOnly"))
+            val endpoint = obj.optString("endpoint", "")
+            val overlayIp = obj.optString(
+                "overlay_ipv6",
+                obj.optString("overlayIp", "fd00:7969:70::1/64")
+            )
+            val id = obj.optString("id", "prof-${System.currentTimeMillis()}")
+
+            QrTicketResult.Success(
+                ParsedTicket(
+                    id = id,
+                    name = name,
+                    networkId = net,
+                    routeMode = mode,
+                    endpoint = endpoint,
+                    overlayIp = overlayIp
+                )
+            )
+        } catch (e: Exception) {
+            QrTicketResult.Error("Invalid ticket JSON format: ${e.message}")
+        }
+    }
+
+    private fun decodeBase64Safe(input: String): String? {
+        val clean = input.trim()
+        try {
+            val flags = listOf(
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+                Base64.URL_SAFE or Base64.NO_WRAP,
+                Base64.DEFAULT or Base64.NO_WRAP,
+                Base64.DEFAULT
+            )
+            for (flag in flags) {
+                try {
+                    val bytes = Base64.decode(clean, flag)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val str = String(bytes, StandardCharsets.UTF_8).trim()
+                        if (str.startsWith("{") || str.contains("network_id") || str.contains("name")) {
+                            return str
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        try {
+            val decoders = listOf(
+                java.util.Base64.getUrlDecoder(),
+                java.util.Base64.getDecoder()
+            )
+            for (decoder in decoders) {
+                try {
+                    val bytes = decoder.decode(clean)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val str = String(bytes, StandardCharsets.UTF_8).trim()
+                        if (str.startsWith("{") || str.contains("network_id") || str.contains("name")) {
+                            return str
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        return null
+    }
+}

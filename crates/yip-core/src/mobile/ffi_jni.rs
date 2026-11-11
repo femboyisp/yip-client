@@ -9,6 +9,7 @@ use crate::mobile::engine::{MobileStats, MobileTunnelEngine, MobileTunnelHandle}
 use crate::mobile::MobileConfig;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(target_os = "android")]
 use std::sync::Arc;
 
 /// Validates that a file descriptor is non-negative.
@@ -31,6 +32,7 @@ pub fn serialize_stats_json(stats: &MobileStats) -> Result<String, String> {
 }
 
 /// Throws a Java exception on error.
+#[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 pub fn throw_jni_exception(env: &mut jni::JNIEnv, message: &str) {
     if env
@@ -119,6 +121,7 @@ pub fn launch_tunnel_from_fd(
 }
 
 /// Internal helper for starting the tunnel with full RAII descriptor cleanup.
+#[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 unsafe fn start_tunnel_inner(
     env: &mut jni::JNIEnv,
@@ -206,6 +209,7 @@ unsafe fn start_tunnel_inner(
 /// The caller must provide a valid `JNIEnv` pointer, an open, readable/writable `tun_fd`
 /// whose ownership is transferred to the Rust runtime, and valid Java object references.
 #[no_mangle]
+#[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_startTunnel(
     mut env: jni::JNIEnv,
@@ -237,6 +241,7 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_startTunnel(
 /// The `handle` must be 0 (no-op) or a valid, non-dangling pointer previously returned by
 /// `Java_com_femboyisp_yip_YipVpnService_startTunnel` that has not already been stopped.
 #[no_mangle]
+#[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_stopTunnel(
     mut env: jni::JNIEnv,
@@ -258,6 +263,7 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_stopTunnel(
 /// The `handle` must be 0 (returns empty string) or a valid, active pointer previously returned
 /// by `Java_com_femboyisp_yip_YipVpnService_startTunnel`.
 #[no_mangle]
+#[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_getStatsJson(
     mut env: jni::JNIEnv,
@@ -286,6 +292,59 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_getStatsJson(
 
     result.unwrap_or_else(|_| {
         throw_jni_exception(&mut env, "Panic occurred in getStatsJson native method");
+        std::ptr::null_mut()
+    })
+}
+
+/// JNI entrypoint to parse and validate an invitation QR ticket string.
+///
+/// # Safety
+/// The caller must provide a valid `JNIEnv` pointer and a valid Java string reference.
+#[no_mangle]
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_qr_QrParser_parseTicket(
+    mut env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+    ticket_jstr: jni::objects::JString,
+) -> jni::sys::jstring {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ticket_jstr.as_raw().is_null() {
+            let err_json =
+                serde_json::json!({ "error": "ticket_jstr must not be null" }).to_string();
+            return match env.new_string(err_json) {
+                Ok(jstr) => jstr.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            };
+        }
+
+        let ticket_str: String = match env.get_string(&ticket_jstr) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                let err_json =
+                    serde_json::json!({ "error": format!("Failed to read ticket string: {e}") })
+                        .to_string();
+                return match env.new_string(err_json) {
+                    Ok(jstr) => jstr.into_raw(),
+                    Err(_) => std::ptr::null_mut(),
+                };
+            }
+        };
+
+        // Decode and validate ticket payload with robust JSON escaping
+        let profile_json = match crate::mobile::parse_mobile_ticket(&ticket_str) {
+            Ok(json) => json,
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        };
+
+        match env.new_string(profile_json) {
+            Ok(jstr) => jstr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or_else(|_| {
+        throw_jni_exception(&mut env, "Panic occurred in parseTicket native method");
         std::ptr::null_mut()
     })
 }

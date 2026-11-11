@@ -154,11 +154,11 @@ fn test_keylog_generation_formats() {
     assert_eq!(lines.len(), 2);
     assert!(lines[0].starts_with("CLIENT_TRAFFIC_SECRET_0 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
 
-    let wg_keylog = KeylogExporter::export_wireguard_keylog(&entries);
-    let wg_lines: Vec<&str> = wg_keylog.lines().filter(|l| !l.starts_with('#')).collect();
-    assert_eq!(wg_lines.len(), 2);
-    assert!(wg_lines[0].starts_with("YIP_CLIENT_SESSION_KEY 0102030405060708090a0b0c0d0e0f10 5 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
-    assert!(wg_lines[0].contains("# peer=remote-edge cipher=ChaCha20Poly1305"));
+    let yip_keylog = KeylogExporter::export_yip_keylog(&entries);
+    let yip_lines: Vec<&str> = yip_keylog.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(yip_lines.len(), 2);
+    assert!(yip_lines[0].starts_with("YIP_CLIENT_SESSION_KEY 0102030405060708090a0b0c0d0e0f10 5 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    assert!(yip_lines[0].contains("# peer=remote-edge cipher=ChaCha20Poly1305"));
 }
 
 #[test]

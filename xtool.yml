@@ -1,0 +1,13 @@
+version: 1
+bundleID: com.femboyisp.yip
+product: YipApp
+infoPath: gen/apple/YipApp/Info.plist
+entitlementsPath: gen/apple/YipApp/YipApp.entitlements
+iconPath: src-tauri/icons/icon.png
+resources:
+  - ui/dist
+extensions:
+  - product: YipPacketTunnel
+    bundleID: com.femboyisp.yip.network-extension
+    infoPath: gen/apple/YipPacketTunnel/Info.plist
+    entitlementsPath: gen/apple/YipPacketTunnel/YipPacketTunnel.entitlements
