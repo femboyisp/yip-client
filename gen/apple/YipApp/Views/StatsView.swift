@@ -294,7 +294,7 @@ public struct StatsView: View {
                         Text("ROUND-TRIP LATENCY & JITTER")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
-                        Text("ICMP / WireGuard RTT Jitter")
+                        Text("ICMP / Transport RTT Jitter")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(.textPrimary)
                     }

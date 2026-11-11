@@ -58,7 +58,7 @@ public struct PeersView: View {
                 Text("ACTIVE PEERS")
                     .font(.system(size: 20, weight: .bold, design: .monospaced))
                     .foregroundColor(.textPrimary)
-                Text("WireGuard + ML-KEM Mesh Topology")
+                Text("Post-Quantum ML-KEM Mesh Topology")
                     .font(.system(size: 13, weight: .regular))
                     .foregroundColor(.textSecondary)
             }

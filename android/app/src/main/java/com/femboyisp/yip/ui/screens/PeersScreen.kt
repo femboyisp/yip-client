@@ -106,7 +106,7 @@ fun PeersScreen(
                     letterSpacing = 1.sp
                 )
                 Text(
-                    text = "WireGuard + ML-KEM Mesh Topology",
+                    text = "Post-Quantum ML-KEM Mesh Topology",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )

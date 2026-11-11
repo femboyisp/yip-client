@@ -402,7 +402,7 @@ private fun LatencyJitterCard(
                             color = TextSecondary
                         )
                         Text(
-                            text = "ICMP / WireGuard RTT Jitter",
+                            text = "ICMP / Transport RTT Jitter",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
                         )

@@ -33,7 +33,7 @@ flowchart TD
 
     subgraph Daemon ["Network Daemon (yipd / MockYipd)"]
         Sock["/run/yip/yipd.sock or ~/.yip/yipd.sock"]
-        WireGuard["PQC Encapsulation + TUN/TAP"]
+        Datapath["PQC Encapsulation + TUN/TAP"]
     end
 
     UI <-->|"Tauri IPC (invoke)"| IPC_Handlers

@@ -408,7 +408,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Verify alert banner appears with description
     await expect(page.getByText('SECURITY ALERT: CERTIFICATE REVOKED BY MESH CA QUORUM')).toBeVisible();
     await expect(page.getByText('Key compromise simulated by security test')).toBeVisible();
-    await expect(page.getByText('All active WireGuard/YIP sessions were dropped by remote peers.')).toBeVisible();
+    await expect(page.getByText('All active YIP transport sessions were dropped by remote peers.')).toBeVisible();
 
     // Strict Zero-Emoji Rule Verification across the entire page body including revocation alerts
     const bodyContent = await page.textContent('body');
@@ -523,9 +523,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // 6. Add a new application rule
     const appInput = page.getByPlaceholder('e.g. steam, discord');
-    await appInput.fill('wireguard-go');
+    await appInput.fill('qbittorrent');
     await appInput.press('Enter');
-    await expect(page.getByText('wireguard-go')).toBeVisible();
+    await expect(page.getByText('qbittorrent')).toBeVisible();
 
     // 7. Remove the newly added CIDR rule
     const cidrRow = page.locator('div', { hasText: /^172\.16\.0\.0\/16/ }).first();
