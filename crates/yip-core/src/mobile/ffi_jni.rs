@@ -301,19 +301,40 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_qr_QrParser_parseTicket(
     _this: jni::objects::JObject,
     ticket_jstr: jni::objects::JString,
 ) -> jni::sys::jstring {
-    let ticket_str: String = match env.get_string(&ticket_jstr) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ticket_jstr.as_raw().is_null() {
+            let err_json = serde_json::json!({ "error": "ticket_jstr must not be null" }).to_string();
+            return match env.new_string(err_json) {
+                Ok(jstr) => jstr.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            };
+        }
 
-    // Decode and validate ticket payload
-    let profile_json = match crate::mobile::parse_mobile_ticket(&ticket_str) {
-        Ok(json) => json,
-        Err(e) => format!("{{\"error\":\"{}\"}}", e),
-    };
+        let ticket_str: String = match env.get_string(&ticket_jstr) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                let err_json = serde_json::json!({ "error": format!("Failed to read ticket string: {e}") }).to_string();
+                return match env.new_string(err_json) {
+                    Ok(jstr) => jstr.into_raw(),
+                    Err(_) => std::ptr::null_mut(),
+                };
+            }
+        };
 
-    match env.new_string(profile_json) {
-        Ok(jstr) => jstr.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
+        // Decode and validate ticket payload with robust JSON escaping
+        let profile_json = match crate::mobile::parse_mobile_ticket(&ticket_str) {
+            Ok(json) => json,
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        };
+
+        match env.new_string(profile_json) {
+            Ok(jstr) => jstr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or_else(|_| {
+        throw_jni_exception(&mut env, "Panic occurred in parseTicket native method");
+        std::ptr::null_mut()
+    })
 }
