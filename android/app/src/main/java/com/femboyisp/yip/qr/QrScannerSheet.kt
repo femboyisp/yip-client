@@ -632,6 +632,16 @@ private fun CameraPreviewView(
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    DisposableEffect(lifecycleOwner) {
+        onDispose {
+            try {
+                cameraProviderRef?.unbindAll()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     AndroidView(
         modifier = modifier.fillMaxSize(),
@@ -645,6 +655,7 @@ private fun CameraPreviewView(
             cameraProviderFuture.addListener({
                 try {
                     val cameraProvider = cameraProviderFuture.get()
+                    cameraProviderRef = cameraProvider
                     val preview = Preview.Builder().build().also {
                         it.setSurfaceProvider(previewView.surfaceProvider)
                     }

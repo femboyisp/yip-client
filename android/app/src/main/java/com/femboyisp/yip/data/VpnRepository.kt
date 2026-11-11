@@ -1,5 +1,10 @@
 package com.femboyisp.yip.data
 
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.util.Log
+import com.femboyisp.yip.YipVpnService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -8,12 +13,25 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class VpnRepository(
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 ) {
     companion object {
         val current: VpnRepository by lazy { VpnRepository() }
+
+        fun initialize(context: Context): VpnRepository {
+            current.setContext(context)
+            return current
+        }
+    }
+
+    private var appContext: Context? = null
+    var vpnPrepareHandler: (() -> Boolean)? = null
+
+    fun setContext(context: Context) {
+        appContext = context.applicationContext
     }
 
     private val initialProfiles = listOf(
@@ -146,13 +164,44 @@ class VpnRepository(
     }
 
     fun connect() {
+        if (vpnPrepareHandler?.invoke() == false) {
+            return
+        }
+
         _vpnState.value = _vpnState.value.copy(
             connected = false,
             status = ConnectionStatus.CONNECTING
         )
+
+        val profile = _activeProfile.value ?: initialProfiles.first()
+
+        appContext?.let { ctx ->
+            val configJson = JSONObject().apply {
+                put("overlay_ipv6", profile.overlayIp.substringBefore("/"))
+                put("route_mode", if (_settings.value.splitTunneling) "split" else "mesh")
+                put("mtu", 1380)
+                if (profile.endpoint.isNotBlank()) {
+                    put("endpoint", profile.endpoint)
+                }
+            }.toString()
+
+            val intent = Intent(ctx, YipVpnService::class.java).apply {
+                action = YipVpnService.ACTION_CONNECT
+                putExtra(YipVpnService.EXTRA_CONFIG_JSON, configJson)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ctx.startForegroundService(intent)
+                } else {
+                    ctx.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.e("VpnRepository", "Failed to start YipVpnService: ${e.message}", e)
+            }
+        }
+
         scope.launch {
             delay(500)
-            val profile = _activeProfile.value ?: initialProfiles.first()
             _vpnState.value = VpnState(
                 connected = true,
                 overlayIp = profile.overlayIp,
@@ -173,6 +222,17 @@ class VpnRepository(
             upMbps = 0.0,
             rttMs = 0.0
         )
+
+        appContext?.let { ctx ->
+            val intent = Intent(ctx, YipVpnService::class.java).apply {
+                action = YipVpnService.ACTION_DISCONNECT
+            }
+            try {
+                ctx.startService(intent)
+            } catch (e: Exception) {
+                Log.e("VpnRepository", "Failed to stop YipVpnService: ${e.message}", e)
+            }
+        }
     }
 
     fun switchProfile(profile: Profile) {

@@ -180,11 +180,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         if DispatchQueue.getSpecific(key: inboundQueueKey) != nil {
             cleanup()
+            completionHandler()
         } else {
-            inboundQueue.sync(execute: cleanup)
+            inboundQueue.async {
+                cleanup()
+                completionHandler()
+            }
         }
-
-        completionHandler()
     }
 
     // MARK: - Packet Pump Pipeline
@@ -227,6 +229,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         var batchProtocols = [NSNumber]()
         batchPackets.reserveCapacity(32)
         batchProtocols.reserveCapacity(32)
+        var idleSleepUs: useconds_t = 1000
 
         while isRunning {
             guard let handle = tunnelHandle else { break }
@@ -251,8 +254,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 if !batchPackets.isEmpty {
                     packetFlow.writePackets(batchPackets, withProtocols: batchProtocols)
+                    idleSleepUs = 1000
                 } else {
-                    usleep(1000)
+                    usleep(idleSleepUs)
+                    idleSleepUs = min(idleSleepUs * 2, 20_000)
                 }
             }
         }

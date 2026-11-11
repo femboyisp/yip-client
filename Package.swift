@@ -1,5 +1,9 @@
 // swift-tools-version: 5.9
 import PackageDescription
+import Foundation
+
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let targetLibDir = "\(packageDir)/target/aarch64-apple-ios/release"
 
 let package = Package(
     name: "YipApp",
@@ -40,7 +44,7 @@ let package = Package(
             ],
             linkerSettings: [
                 .unsafeFlags([
-                    "-L/home/zoa/projects/femboy/yip-client/target/aarch64-apple-ios/release",
+                    "-L\(targetLibDir)",
                     "-lyip_core",
                     "-Xlinker", "-headerpad_max_install_names",
                 ]),
@@ -49,12 +53,20 @@ let package = Package(
         .target(
             name: "YipApp",
             dependencies: [
+                "CYipCore",
                 "YipShared",
             ],
             path: "gen/apple/YipApp",
             exclude: [
                 "Info.plist",
                 "YipApp.entitlements",
+            ],
+            linkerSettings: [
+                .unsafeFlags([
+                    "-L\(targetLibDir)",
+                    "-lyip_core",
+                    "-Xlinker", "-headerpad_max_install_names",
+                ]),
             ]
         ),
     ]
