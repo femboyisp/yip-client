@@ -1,0 +1,39 @@
+{
+  "" : {
+    "diagnostics" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp-primary.dia",
+    "emit-module-dependencies" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp-primary-emit-module.d",
+    "emit-module-diagnostics" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp-primary-emit-module.dia",
+    "pch" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp-primary-Bridging-header.pch",
+    "swift-dependencies" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp-primary.swiftdeps"
+  },
+  "/home/zoa/projects/femboy/yip-client/gen/apple/YipApp/ContentView.swift" : {
+    "const-values" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/ContentView.swiftconstvalues",
+    "dependencies" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/ContentView.d",
+    "diagnostics" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/ContentView.dia",
+    "index-unit-output-path" : "/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/ContentView.o",
+    "llvm-bc" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/ContentView.bc",
+    "object" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/ContentView.o",
+    "swift-dependencies" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/ContentView.swiftdeps",
+    "swiftmodule" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/ContentView~partial.swiftmodule"
+  },
+  "/home/zoa/projects/femboy/yip-client/gen/apple/YipApp/VpnManager.swift" : {
+    "const-values" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/VpnManager.swiftconstvalues",
+    "dependencies" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/VpnManager.d",
+    "diagnostics" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/VpnManager.dia",
+    "index-unit-output-path" : "/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/VpnManager.o",
+    "llvm-bc" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/VpnManager.bc",
+    "object" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/VpnManager.o",
+    "swift-dependencies" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/VpnManager.swiftdeps",
+    "swiftmodule" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/VpnManager~partial.swiftmodule"
+  },
+  "/home/zoa/projects/femboy/yip-client/gen/apple/YipApp/YipApp.swift" : {
+    "const-values" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp.swiftconstvalues",
+    "dependencies" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp.d",
+    "diagnostics" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp.dia",
+    "index-unit-output-path" : "/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp.o",
+    "llvm-bc" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp.bc",
+    "object" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp.o",
+    "swift-dependencies" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp.swiftdeps",
+    "swiftmodule" : "/home/zoa/projects/femboy/yip-client/.build/out/Intermediates.noindex/YipApp.build/Debug-iphoneos/YipApp-t.build/Objects-normal/arm64/YipApp~partial.swiftmodule"
+  }
+}

@@ -1,0 +1,61 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "YipApp",
+    platforms: [
+        .iOS(.v17),
+    ],
+    products: [
+        .library(
+            name: "YipApp",
+            targets: ["YipApp"]
+        ),
+        .library(
+            name: "YipPacketTunnel",
+            targets: ["YipPacketTunnel"]
+        ),
+    ],
+    targets: [
+        .target(
+            name: "CYipCore",
+            path: "gen/apple/CYipCore",
+            publicHeadersPath: "include"
+        ),
+        .target(
+            name: "YipShared",
+            path: "gen/apple/YipShared"
+        ),
+        .target(
+            name: "YipPacketTunnel",
+            dependencies: [
+                "CYipCore",
+                "YipShared",
+            ],
+            path: "gen/apple/YipPacketTunnel",
+            exclude: [
+                "Info.plist",
+                "YipPacketTunnel.entitlements",
+                "BridgingHeader.h",
+            ],
+            linkerSettings: [
+                .unsafeFlags([
+                    "-L/home/zoa/projects/femboy/yip-client/target/aarch64-apple-ios/release",
+                    "-lyip_core",
+                    "-Xlinker", "-headerpad_max_install_names",
+                ]),
+            ]
+        ),
+        .target(
+            name: "YipApp",
+            dependencies: [
+                "YipShared",
+            ],
+            path: "gen/apple/YipApp",
+            exclude: [
+                "Info.plist",
+                "YipApp.entitlements",
+            ]
+        ),
+    ]
+)

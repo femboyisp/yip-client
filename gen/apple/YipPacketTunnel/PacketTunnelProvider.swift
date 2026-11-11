@@ -1,6 +1,9 @@
 import Foundation
 import NetworkExtension
 import os.log
+#if canImport(CYipCore)
+import CYipCore
+#endif
 
 #if canImport(Darwin)
 import Darwin

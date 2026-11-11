@@ -1,0 +1,4 @@
+module YipShared {
+header "YipShared-Swift.h"
+export *
+}

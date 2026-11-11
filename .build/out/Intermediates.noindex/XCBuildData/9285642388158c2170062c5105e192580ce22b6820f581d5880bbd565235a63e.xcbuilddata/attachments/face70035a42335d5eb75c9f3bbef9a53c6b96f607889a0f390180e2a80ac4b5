@@ -1,0 +1,4 @@
+module YipPacketTunnel {
+header "YipPacketTunnel-Swift.h"
+export *
+}

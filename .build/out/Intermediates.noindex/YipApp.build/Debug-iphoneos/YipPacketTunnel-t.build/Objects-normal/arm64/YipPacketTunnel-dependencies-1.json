@@ -1,0 +1,386 @@
+[
+  {
+    "isFramework" : true,
+    "moduleName" : "Combine",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/Combine.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "CoreFoundation",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/CoreFoundation.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "Darwin",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/Darwin.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "Dispatch",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/Dispatch.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "Distributed",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/Distributed.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : true,
+    "moduleName" : "ExtensionFoundation",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/ExtensionFoundation.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : true,
+    "moduleName" : "Foundation",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/Foundation.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : true,
+    "moduleName" : "LightweightCodeRequirements",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/LightweightCodeRequirements.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : true,
+    "moduleName" : "Network",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/Network.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : true,
+    "moduleName" : "NetworkExtension",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/NetworkExtension.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "OSLog",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/OSLog.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "ObjectiveC",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/ObjectiveC.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "Observation",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/Observation.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "Swift",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/Swift.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "SwiftOnoneSupport",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/SwiftOnoneSupport.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "System",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/System.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "UniformTypeIdentifiers",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/UniformTypeIdentifiers.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "XPC",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/XPC.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "_Builtin_float",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/_Builtin_float.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "_Concurrency",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/_Concurrency.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "_DarwinFoundation1",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/_DarwinFoundation1.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "_DarwinFoundation2",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/_DarwinFoundation2.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "_DarwinFoundation3",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/_DarwinFoundation3.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "_StringProcessing",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/_StringProcessing.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "isFramework" : false,
+    "moduleName" : "os",
+    "modulePath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/swift\/iphoneos\/prebuilt-modules\/27.2\/os.swiftmodule\/arm64e-apple-ios.swiftmodule"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/CFNetwork.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/CFNetwork-14IG3JTBDU4MJY0RZNYT1XFCZ.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "CFNetwork"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/projects\/femboy\/yip-client\/gen\/apple\/CYipCore\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/Intermediates.noindex\/SwiftExplicitPrecompiledModules\/CYipCore-8B9553PJ6GFU2W8W8IJOQJ4OT.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "CYipCore"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/CoreFoundation.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/CoreFoundation-67EOQ6FAUQQANGDXKFBW3V6DN.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "CoreFoundation"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/Darwin.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/Darwin-4R0JJ6UH8P6V4T99GKTK9W261.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "Darwin"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/dispatch.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/Dispatch-473P7TN9LA3LL5VZTNVVU9CVV.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "Dispatch"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/ExtensionFoundation.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/ExtensionFoundation-3N7AZ10AA0XMWCGV9K68VPL46.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "ExtensionFoundation"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/Foundation.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/Foundation-2L3BH62WMWTI5J1T5XQOKS25J.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "Foundation"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/DarwinBasic.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/MachO-77TFC66CFD7KA521IJ1XCYFZ6.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "MachO"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/Network.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/Network-1176DGVQUEBUPJ0FY1JVS6ARY.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "Network"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/NetworkExtension.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/NetworkExtension-1FH08O4IJFENCU8P1AFG1JOPZ.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "NetworkExtension"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/OSLog.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/OSLog-B411GK7OZHZ9S468YU3FGSNDH.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "OSLog"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/ObjectiveC.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/ObjectiveC-357AJZ4HGEGOCPJPKGRFDHM2C.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "ObjectiveC"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/Security.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/Security-C5NVHBB2IL7QK81V7547QUUO.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "Security"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/lib\/swift\/shims\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/SwiftShims-AB1N4B7J4C42RHZQIFHF3X16U.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "SwiftShims"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/System\/Library\/Frameworks\/UniformTypeIdentifiers.framework\/Modules\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/UniformTypeIdentifiers-8Y1OCE38LA7UN4N9KACFFD8PG.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "UniformTypeIdentifiers"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/xpc.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/XPC-D4XFWJUEIOUXDPW77EWEZY8N.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "XPC"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/DarwinFoundation1.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_AvailabilityInternal-61RQN83HIN6C65859ZRKCN75U.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_AvailabilityInternal"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_Builtin_float-383126J89VLPA4EPVDU3XRTH2.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_Builtin_float"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_Builtin_inttypes-2YHI6NBPK7IKJS0DU06NSRM72.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_Builtin_inttypes"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_Builtin_limits-27YOR31T2A062DUYOE66GIHK9.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_Builtin_limits"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_Builtin_stdarg-ZKYR98MON2VBPS58EFH4A7EJ.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_Builtin_stdarg"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_Builtin_stdatomic-AP4AZBNEGFD3O0A914ACWDAG7.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_Builtin_stdatomic"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_Builtin_stdbool-9FLB51FF4LEOR8BG6R0MORVUE.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_Builtin_stdbool"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_Builtin_stddef-C9PTHD2269SDWSE4O8R7C0440.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_Builtin_stddef"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_Builtin_stdint-75JZ5MFZA6KASYLZTRKJUS7XN.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_Builtin_stdint"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/DarwinFoundation1.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_DarwinFoundation1-78YXWV68LFFLY5Q5VFLZCIC9W.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_DarwinFoundation1"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/DarwinFoundation2.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_DarwinFoundation2-1FNR4ZLPOE76TAG9KOD71FO7I.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_DarwinFoundation2"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/DarwinFoundation3.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_DarwinFoundation3-1GOAAG8TA12W92WO4NENQLKLC.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_DarwinFoundation3"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/lib\/swift\/shims\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/_SwiftConcurrencyShims-9IBWTUZZP81UKJI5UDV6NN7UT.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "_SwiftConcurrencyShims"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/dnssd.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/dnssd-NGYJGV37436RBVGW6D4158XF.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "dnssd"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/os.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/os-2WV8MQ5IPI6W1SYQNMY8XTRD7.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "os"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/os.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/os_object-1ZK65Z1C6WVZYG68FTTD5B986.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "os_object"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/os.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/os_workgroup-AIPSZVJO90U1WXG32JHQE73HY.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "os_workgroup"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/ptrauth-6500ASI3JGODZZ8KGRSMLARD.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "ptrauth"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Toolchains\/XcodeDefault.xctoolchain\/usr\/lib\/clang\/21\/include\/module.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/ptrcheck-4TUXCQ81L7B4UVZLEA8QTYG4.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "ptrcheck"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/c_standard_library.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/string_h-ETKUN5KXE79Y08PQ13M14UMRM.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "string_h"
+  },
+  {
+    "clangModuleMapPath" : "\/home\/zoa\/.swiftpm\/swift-sdks\/darwin.artifactbundle\/Developer\/Platforms\/iPhoneOS.platform\/Developer\/SDKs\/iPhoneOS.sdk\/usr\/include\/DarwinFoundation2.modulemap",
+    "clangModulePath" : "\/home\/zoa\/projects\/femboy\/yip-client\/.build\/out\/SDKExplicitPrecompiledModules\/sys_types-B2W1ZWVTYJVSPTWSLULPLK5VT.pcm",
+    "isBridgingHeaderDependency" : false,
+    "isFramework" : false,
+    "moduleName" : "sys_types"
+  }
+]

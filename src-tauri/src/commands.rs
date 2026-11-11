@@ -1040,7 +1040,10 @@ pub fn set_tray_preferences(
 
 #[tauri::command]
 pub async fn update_tray_menu(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
     crate::tray::update_tray_async(app).await;
+    #[cfg(not(desktop))]
+    let _ = app;
     Ok(())
 }
 

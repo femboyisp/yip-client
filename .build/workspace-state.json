@@ -1,0 +1,27 @@
+{
+  "object" : {
+    "artifacts" : [
+
+    ],
+    "dependencies" : [
+      {
+        "basedOn" : null,
+        "packageRef" : {
+          "identity" : "yip-client",
+          "kind" : "fileSystem",
+          "location" : "/home/zoa/projects/femboy/yip-client",
+          "name" : "yip-client"
+        },
+        "state" : {
+          "name" : "fileSystem",
+          "path" : "/home/zoa/projects/femboy/yip-client"
+        },
+        "subpath" : "yip-client"
+      }
+    ],
+    "prebuilts" : [
+
+    ]
+  },
+  "version" : 7
+}

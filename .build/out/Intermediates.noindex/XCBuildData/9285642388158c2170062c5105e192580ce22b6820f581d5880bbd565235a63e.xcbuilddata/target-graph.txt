@@ -1,0 +1,22 @@
+Target dependency graph (9 targets)
+Target 'AllExcludingTests' in project 'Aggregate'
+➜ Explicit dependency on target 'YipPacketTunnel-Extension-product' in project 'YipApp-Builder'
+➜ Explicit dependency on target 'YipApp-App-product' in project 'YipApp-Builder'
+Target 'YipApp-App-product' in project 'YipApp-Builder'
+➜ Explicit dependency on target 'YipApp-product' in project 'YipApp'
+Target 'YipApp-product' in project 'YipApp'
+➜ Explicit dependency on target 'YipApp' in project 'YipApp'
+➜ Explicit dependency on target 'YipShared' in project 'YipApp'
+Target 'YipApp' in project 'YipApp'
+➜ Explicit dependency on target 'YipShared' in project 'YipApp'
+Target 'YipPacketTunnel-Extension-product' in project 'YipApp-Builder'
+➜ Explicit dependency on target 'YipPacketTunnel-product' in project 'YipApp'
+Target 'YipPacketTunnel-product' in project 'YipApp'
+➜ Explicit dependency on target 'YipPacketTunnel' in project 'YipApp'
+➜ Explicit dependency on target 'CYipCore' in project 'YipApp'
+➜ Explicit dependency on target 'YipShared' in project 'YipApp'
+Target 'YipPacketTunnel' in project 'YipApp'
+➜ Explicit dependency on target 'CYipCore' in project 'YipApp'
+➜ Explicit dependency on target 'YipShared' in project 'YipApp'
+Target 'YipShared' in project 'YipApp' (no dependencies)
+Target 'CYipCore' in project 'YipApp' (no dependencies)

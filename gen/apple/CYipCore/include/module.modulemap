@@ -1,0 +1,4 @@
+module CYipCore [system] {
+    header "yip_mobile.h"
+    export *
+}
