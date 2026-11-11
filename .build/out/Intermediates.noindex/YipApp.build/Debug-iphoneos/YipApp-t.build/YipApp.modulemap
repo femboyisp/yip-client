@@ -1,4 +1,0 @@
-module YipApp {
-header "YipApp-Swift.h"
-export *
-}
