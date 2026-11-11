@@ -570,9 +570,28 @@ fn test_mobile_peer_anti_replay_window_direct() {
 
 fn assert_tunnel_handle_send_sync<T: Send + Sync>() {}
 
-#[test]
-fn test_mobile_tunnel_handle_traits() {
+#[tokio::test]
+async fn test_mobile_tunnel_handle_traits() {
     assert_tunnel_handle_send_sync::<MobileTunnelHandle>();
+
+    let (channel, _controller) = MockPacketChannel::pair(8);
+    let protector = EgressProtector::new(None);
+    let config = MobileConfig::default();
+    let peer = MobilePeer::default();
+    let engine = MobileTunnelEngine::new(Box::new(channel), protector, config, vec![peer])
+        .expect("engine new");
+    let handle = engine.start();
+
+    assert!(handle.is_running());
+    let _ = handle.local_addr();
+    let peers = handle.peers();
+    assert_eq!(peers.len(), 1);
+    let endpoint = handle.peer_endpoint(&[0u8; 8]);
+    assert!(endpoint.is_some());
+    assert!(handle.peer_endpoint(&[99u8; 8]).is_none());
+
+    handle.stop();
+    assert!(!handle.is_running());
 }
 
 #[test]
@@ -1209,9 +1228,11 @@ fn test_parse_mobile_ticket_permutations() {
     assert_eq!(val_uri["name"], "Femboy Mesh");
 
     // 5. yip://join query params fallback
-    let uri_fallback = "yip://join?name=FallbackNet&net=net-99&mode=SplitTunnel&endpoint=10.0.0.1:1234";
+    let uri_fallback =
+        "yip://join?name=FallbackNet&net=net-99&mode=SplitTunnel&endpoint=10.0.0.1:1234";
     let res_fallback = parse_mobile_ticket(uri_fallback).expect("parse yip URI query params");
-    let val_fallback: serde_json::Value = serde_json::from_str(&res_fallback).expect("valid JSON output");
+    let val_fallback: serde_json::Value =
+        serde_json::from_str(&res_fallback).expect("valid JSON output");
     assert_eq!(val_fallback["name"], "FallbackNet");
     assert_eq!(val_fallback["network_id"], "net-99");
     assert_eq!(val_fallback["endpoint"], "10.0.0.1:1234");
@@ -1229,7 +1250,118 @@ fn test_parse_mobile_ticket_permutations() {
     assert_eq!(val_prof["network_id"], "net-direct");
 
     // 7. Error cases
+    assert!(parse_mobile_ticket("").is_err());
+    assert!(parse_mobile_ticket("   ").is_err());
     assert!(parse_mobile_ticket("invalid:not-base64-or-json!").is_err());
+    assert!(parse_mobile_ticket("yip://join").is_err());
+    assert!(parse_mobile_ticket("yip://%").is_err());
     assert!(parse_mobile_ticket(r#"{"name":""}"#).is_err());
     assert!(parse_mobile_ticket(r#"{"name":"test","network_id":""}"#).is_err());
+    assert!(parse_mobile_ticket(r#"{"name":"   ","network_id":"net-1"}"#).is_err());
+    assert!(parse_mobile_ticket(r#"{"name":"test","network_id":"   "}"#).is_err());
+
+    // Profile validation error cases
+    assert!(parse_mobile_ticket(
+        r#"{"id":"prof-1","name":"","network_id":"net-1","route_mode":"MeshOnly"}"#
+    )
+    .is_err());
+    assert!(parse_mobile_ticket(
+        r#"{"id":"prof-1","name":"Prof","network_id":"","route_mode":"MeshOnly"}"#
+    )
+    .is_err());
+
+    // Route mode variations and alternative base64 encoders
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+    let exit_b64 = URL_SAFE
+        .encode(r#"{"name":"ExitNet","network_id":"net-exit","route_mode":"ExitNode"}"#.as_bytes());
+    let res_exit = parse_mobile_ticket(&exit_b64).expect("parse URL_SAFE base64 exit node");
+    let val_exit: serde_json::Value = serde_json::from_str(&res_exit).unwrap();
+    assert_eq!(val_exit["route_mode"], "FullExitNode");
+
+    let full_b64 = STANDARD.encode(
+        r#"{"name":"FullNet","network_id":"net-full","route_mode":"FullExitNode"}"#.as_bytes(),
+    );
+    let res_full = parse_mobile_ticket(&full_b64).expect("parse STANDARD base64 full exit");
+    let val_full: serde_json::Value = serde_json::from_str(&res_full).unwrap();
+    assert_eq!(val_full["route_mode"], "FullExitNode");
+}
+
+#[tokio::test]
+async fn test_buffer_packet_channel_deep_coverage() {
+    let (mut channel, mut controller) = BufferPacketChannel::pair(2);
+
+    let debug_ch = format!("{channel:?}");
+    assert!(debug_ch.contains("BufferPacketChannel"));
+    let debug_ctrl = format!("{controller:?}");
+    assert!(debug_ctrl.contains("BufferPacketController"));
+
+    // Buffer too small on read_packet
+    controller.feed_inbound(vec![0xAA; 32]).unwrap();
+    let mut tiny_buf = [0u8; 8];
+    let err_tiny = channel.read_packet(&mut tiny_buf).await;
+    assert!(err_tiny.is_err());
+
+    // Buffer too small on poll_outbound
+    channel.write_packet(&[0xBB; 64]).await.unwrap();
+    let mut small_out = [0u8; 16];
+    let err_poll = controller.poll_outbound(&mut small_out);
+    assert!(err_poll.is_err());
+
+    // Disconnected on poll_outbound
+    drop(channel);
+    let mut normal_out = [0u8; 128];
+    let err_disc = controller.poll_outbound(&mut normal_out);
+    assert!(err_disc.is_err());
+
+    // Disconnected on feed_inbound
+    let err_feed = controller.feed_inbound(vec![1, 2, 3]);
+    assert!(err_feed.is_err());
+}
+
+#[tokio::test]
+async fn test_mock_packet_channel_standalone_and_overflow() {
+    let mut mock = MockPacketChannel::new(2);
+
+    // Inject and read
+    mock.inject_packet(&[10, 20, 30]).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = mock.read_packet(&mut buf).await.unwrap();
+    assert_eq!(n, 3);
+    assert_eq!(&buf[..3], &[10, 20, 30]);
+
+    // Buffer too small on read
+    mock.inject_packet(&[1, 2, 3, 4, 5, 6, 7, 8]).await.unwrap();
+    let mut tiny = [0u8; 4];
+    assert!(mock.read_packet(&mut tiny).await.is_err());
+
+    // Write and capture
+    mock.write_packet(&[99, 88, 77]).await.unwrap();
+    let captured = mock.capture_packet().await.unwrap();
+    assert_eq!(captured, vec![99, 88, 77]);
+
+    // Controller send_inbound and recv_outbound error branches
+    let (mut ch, mut ctrl) = MockPacketChannel::pair(2);
+    ch.write_packet(&[1, 2, 3]).await.unwrap();
+    let out = ctrl.recv_outbound().await.unwrap();
+    assert_eq!(out, vec![1, 2, 3]);
+
+    drop(ch);
+    assert!(ctrl.recv_outbound().await.is_err());
+    assert!(ctrl.send_inbound(&[1]).await.is_err());
+}
+
+#[test]
+fn test_egress_protector_false_callback() {
+    let p_false = EgressProtector::new(Some(Arc::new(|_| false)));
+    assert!(!p_false.protect(99));
+}
+
+#[test]
+fn test_jni_error_branches_and_validations() {
+    assert!(validate_tunnel_fd(-1).is_err());
+    assert!(validate_tunnel_fd(-100).is_err());
+    assert_eq!(validate_tunnel_fd(0).unwrap(), 0);
+    assert_eq!(validate_tunnel_fd(42).unwrap(), 42);
+
+    assert!(parse_config_json("{corrupt json").is_err());
 }

@@ -150,8 +150,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     }
 
     // Otherwise parse as NetworkTicket
-    let ticket: NetworkTicket = serde_json::from_str(&json_str)
-        .map_err(|e| format!("Failed to parse ticket JSON: {e}"))?;
+    let ticket: NetworkTicket =
+        serde_json::from_str(&json_str).map_err(|e| format!("Failed to parse ticket JSON: {e}"))?;
 
     if ticket.name.trim().is_empty() {
         return Err("Ticket is missing valid network name".to_string());

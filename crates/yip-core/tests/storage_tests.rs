@@ -116,6 +116,8 @@ fn test_keyring_store_with_mock_builder() {
 
     let store = KeyringStore::new("yip-unit-test");
     assert_eq!(store.service(), "yip-unit-test");
+    let cloned_store = store.clone();
+    assert_eq!(cloned_store.service(), "yip-unit-test");
 
     // KeyringStore implements SecretStore
     let secret_store: &dyn SecretStore = &store;
