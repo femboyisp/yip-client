@@ -335,8 +335,8 @@ pub unsafe extern "C" fn yip_mobile_tunnel_destroy(handle: *mut YipMobileHandle)
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_generate_mnemonic() -> *const std::os::raw::c_char {
-    std::panic::catch_unwind(|| {
-        match crate::mnemonic::generate_node_mnemonic_full(None) {
+    std::panic::catch_unwind(
+        || match crate::mnemonic::generate_node_mnemonic_full(None) {
             Ok(res) => match serde_json::to_string(&res) {
                 Ok(json) => match std::ffi::CString::new(json) {
                     Ok(c_str) => c_str.into_raw(),
@@ -345,7 +345,7 @@ pub unsafe extern "C" fn yip_mobile_generate_mnemonic() -> *const std::os::raw::
                 Err(_) => std::ptr::null(),
             },
             Err(_) => std::ptr::null(),
-        }
-    })
+        },
+    )
     .unwrap_or(std::ptr::null())
 }
