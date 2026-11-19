@@ -38,7 +38,7 @@ class YipVpnService : VpnService() {
         const val ACTION_DISCONNECT = "com.femboyisp.yip.DISCONNECT"
         const val EXTRA_CONFIG_JSON = "com.femboyisp.yip.EXTRA_CONFIG_JSON"
         const val NOTIFICATION_CHANNEL_ID = "yip_vpn_channel"
-        const val NOTIFICATION_CHANNEL_NAME = "YIP Mesh Service"
+        const val NOTIFICATION_CHANNEL_NAME = "YIP Service"
         const val NOTIFICATION_ID = 1001
     }
 
@@ -261,7 +261,7 @@ class YipVpnService : VpnService() {
             Notification.Builder(this)
         }
 
-        builder.setContentTitle("YIP Mesh Active")
+        builder.setContentTitle("YIP Active")
             .setContentText("$throughputText | $pqcStatusText")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)

@@ -80,7 +80,7 @@ public struct TunnelView: View {
     private var headerBar: some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("YIP MESH")
+                Text("YIP")
                     .font(.system(size: 20, weight: .bold, design: .monospaced))
                     .foregroundColor(.textPrimary)
                 Text("Post-Quantum Tunnel")

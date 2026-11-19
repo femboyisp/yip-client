@@ -170,7 +170,7 @@ public final class VpnManager: ObservableObject {
         proto.serverAddress = "127.0.0.1"
 
         manager.protocolConfiguration = proto
-        manager.localizedDescription = "YIP Mesh VPN"
+        manager.localizedDescription = "YIP"
         manager.isEnabled = true
 
         manager.saveToPreferences { [weak self] error in

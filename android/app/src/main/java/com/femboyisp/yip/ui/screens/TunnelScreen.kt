@@ -108,7 +108,7 @@ fun TunnelScreen(
         ) {
             Column {
                 Text(
-                    text = "YIP MESH",
+                    text = "YIP",
                     style = MaterialTheme.typography.titleLarge,
                     color = TextPrimary,
                     fontWeight = FontWeight.Bold,
