@@ -54,28 +54,28 @@ final class ModelsTests: XCTestCase {
 
     func testFecStatsDefaultInitialization() {
         let fec = FecStats()
-        XCTAssertEqual(fec.recoveredPackets, 14208)
-        XCTAssertEqual(fec.unrecoverablePackets, 124)
-        XCTAssertEqual(fec.totalPackets, 14332)
-        XCTAssertEqual(fec.recoveryRate, 99.13)
+        XCTAssertEqual(fec.recoveredPackets, 0)
+        XCTAssertEqual(fec.unrecoverablePackets, 0)
+        XCTAssertEqual(fec.totalPackets, 0)
+        XCTAssertEqual(fec.recoveryRate, 0.0)
     }
 
     func testNatProbeInfoDefaultInitialization() {
         let probe = NatProbeInfo()
-        XCTAssertEqual(probe.stunType, .portRestricted)
-        XCTAssertEqual(probe.publicEndpoint, "198.51.100.42:48922")
-        XCTAssertEqual(probe.localEndpoint, "192.168.1.142:443")
-        XCTAssertEqual(probe.holePunchStatus, "Direct Hole-Punched")
-        XCTAssertEqual(probe.stunRttMs, 14.2)
+        XCTAssertEqual(probe.stunType, .openInternet)
+        XCTAssertEqual(probe.publicEndpoint, "")
+        XCTAssertEqual(probe.localEndpoint, "")
+        XCTAssertEqual(probe.holePunchStatus, "Inactive")
+        XCTAssertEqual(probe.stunRttMs, 0.0)
     }
 
     func testTelemetrySnapshotDefaultInitialization() {
         let snapshot = TelemetrySnapshot()
-        XCTAssertEqual(snapshot.downHistory.count, 15)
-        XCTAssertEqual(snapshot.upHistory.count, 15)
-        XCTAssertEqual(snapshot.latencyHistory.count, 15)
-        XCTAssertEqual(snapshot.fecStats.recoveredPackets, 14208)
-        XCTAssertEqual(snapshot.natProbe.stunRttMs, 14.2)
+        XCTAssertEqual(snapshot.downHistory.count, 0)
+        XCTAssertEqual(snapshot.upHistory.count, 0)
+        XCTAssertEqual(snapshot.latencyHistory.count, 0)
+        XCTAssertEqual(snapshot.fecStats.recoveredPackets, 0)
+        XCTAssertEqual(snapshot.natProbe.stunRttMs, 0.0)
     }
 
     func testNetworkSettingsDefaultInitialization() {

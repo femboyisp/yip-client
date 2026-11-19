@@ -32,14 +32,21 @@ pub fn serialize_stats_json(stats: &MobileStats) -> Result<String, String> {
 }
 
 /// Throws a Java exception on error.
-#[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 pub fn throw_jni_exception(env: &mut jni::JNIEnv, message: &str) {
-    if env
-        .throw_new("java/lang/IllegalArgumentException", message)
-        .is_err()
+    #[cfg(target_os = "android")]
     {
-        let _ = env.throw_new("java/lang/RuntimeException", message);
+        if env
+            .throw_new("java/lang/IllegalArgumentException", message)
+            .is_err()
+        {
+            let _ = env.throw_new("java/lang/RuntimeException", message);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = env;
+        let _ = message;
     }
 }
 
@@ -345,6 +352,33 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_qr_QrParser_parseTicket(
 
     result.unwrap_or_else(|_| {
         throw_jni_exception(&mut env, "Panic occurred in parseTicket native method");
+        std::ptr::null_mut()
+    })
+}
+
+/// JNI binding for KeystoreVault.generateMnemonic
+///
+/// # Safety
+/// Standard JNI invocation contract; `env` must be a valid pointer to `JNIEnv`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_security_KeystoreVault_generateMnemonic(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) -> jni::sys::jstring {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let phrase = match crate::mnemonic::generate_node_mnemonic_full(None) {
+            Ok(res) => res.phrase,
+            Err(_) => String::new(),
+        };
+        match env.new_string(phrase) {
+            Ok(jstr) => jstr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or_else(|_| {
+        throw_jni_exception(&mut env, "Panic occurred in generateMnemonic native method");
         std::ptr::null_mut()
     })
 }

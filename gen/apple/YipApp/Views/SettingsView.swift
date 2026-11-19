@@ -1,5 +1,8 @@
 import SwiftUI
 import YipShared
+#if canImport(CYipCore)
+import CYipCore
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -9,8 +12,7 @@ public struct SettingsView: View {
     @State private var showMnemonicSheet: Bool = false
     @State private var showQrScannerSheet: Bool = false
     @State private var toastMessage: String?
-
-    private let mockMnemonic = "quantum orbital shield matrix neon cipher vector pulse orbit vault beacon prism nexus zero echo flare vertex flux horizon drift kernel siren spark"
+    @State private var recoveryMnemonic: String = ""
 
     public init() {}
 
@@ -48,6 +50,9 @@ public struct SettingsView: View {
         }
         .sheet(isPresented: $showQrScannerSheet) {
             QrScannerSheet()
+        }
+        .onAppear {
+            loadOrGenerateMnemonic()
         }
     }
 
@@ -408,7 +413,7 @@ public struct SettingsView: View {
                     .font(.system(size: 12))
                     .foregroundColor(.textSecondary)
 
-                Text(mockMnemonic)
+                Text(recoveryMnemonic.isEmpty ? "Generating hardware-protected identity..." : recoveryMnemonic)
                     .font(.system(size: 13, weight: .regular, design: .monospaced))
                     .foregroundColor(.textPrimary)
                     .lineSpacing(6)
@@ -421,7 +426,7 @@ public struct SettingsView: View {
                     )
 
                 Button(action: {
-                    copyToClipboard(mockMnemonic)
+                    copyToClipboard(recoveryMnemonic)
                     showMnemonicSheet = false
                     showToast("Recovery seed copied to clipboard")
                 }) {
@@ -476,6 +481,31 @@ public struct SettingsView: View {
     private func copyToClipboard(_ text: String) {
         #if canImport(UIKit)
         UIPasteboard.general.string = text
+        #endif
+    }
+
+    private func loadOrGenerateMnemonic() {
+        if !recoveryMnemonic.isEmpty { return }
+        let vault = KeychainVault()
+        if let data = try? vault.loadSecret(key: KeychainVault.KnownKey.nodeIdentitySeed),
+           let saved = String(data: data, encoding: .utf8), !saved.isEmpty {
+            self.recoveryMnemonic = saved
+            return
+        }
+
+        #if canImport(CYipCore)
+        if let ptr = yip_mobile_generate_mnemonic() {
+            let jsonString = String(cString: ptr)
+            yip_mobile_tunnel_free_string(ptr)
+            if let data = jsonString.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let phrase = json["phrase"] as? String {
+                self.recoveryMnemonic = phrase
+                if let phraseData = phrase.data(using: .utf8) {
+                    try? vault.saveSecret(key: KeychainVault.KnownKey.nodeIdentitySeed, secretData: phraseData)
+                }
+            }
+        }
         #endif
     }
 }

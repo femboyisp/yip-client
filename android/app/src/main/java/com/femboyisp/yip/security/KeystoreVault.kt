@@ -29,6 +29,21 @@ data class KeystoreStatus(
 object KeystoreVault {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "yip_mesh_pq_root_key"
+    private const val PREFS_NAME = "yip_secure_vault"
+    private const val ENCRYPTED_MNEMONIC_KEY = "enc_mnemonic"
+    private const val IV_KEY = "enc_mnemonic_iv"
+
+    init {
+        try {
+            System.loadLibrary("yip_app")
+        } catch (_: UnsatisfiedLinkError) {
+            try {
+                System.loadLibrary("yip_core")
+            } catch (_: UnsatisfiedLinkError) {}
+        }
+    }
+
+    private external fun generateMnemonic(): String
 
     fun getStatus(context: Context): KeystoreStatus {
         val hasStrongBox = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -102,5 +117,60 @@ object KeystoreVault {
         } catch (_: Exception) {
             false
         }
+    }
+
+    fun getOrGenerateMnemonic(context: Context): String {
+        ensureHardwareKey(context)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val encBase64 = prefs.getString(ENCRYPTED_MNEMONIC_KEY, null)
+        val ivBase64 = prefs.getString(IV_KEY, null)
+
+        if (encBase64 != null && ivBase64 != null) {
+            try {
+                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+                if (secretKey != null) {
+                    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                    val iv = android.util.Base64.decode(ivBase64, android.util.Base64.NO_WRAP)
+                    val spec = javax.crypto.spec.GCMParameterSpec(128, iv)
+                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secretKey, spec)
+                    val decrypted = cipher.doFinal(android.util.Base64.decode(encBase64, android.util.Base64.NO_WRAP))
+                    val phrase = String(decrypted, Charsets.UTF_8)
+                    if (phrase.isNotBlank()) {
+                        return phrase
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("KeystoreVault", "Failed to decrypt stored mnemonic: ${e.message}")
+            }
+        }
+
+        // Generate real BIP-39 mnemonic from yip-core
+        val rawMnemonic = try {
+            generateMnemonic().trim()
+        } catch (_: Throwable) {
+            ""
+        }
+
+        if (rawMnemonic.isNotBlank()) {
+            try {
+                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+                if (secretKey != null) {
+                    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secretKey)
+                    val iv = cipher.iv
+                    val cipherText = cipher.doFinal(rawMnemonic.toByteArray(Charsets.UTF_8))
+                    prefs.edit()
+                        .putString(ENCRYPTED_MNEMONIC_KEY, android.util.Base64.encodeToString(cipherText, android.util.Base64.NO_WRAP))
+                        .putString(IV_KEY, android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP))
+                        .apply()
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("KeystoreVault", "Failed to encrypt mnemonic: ${e.message}")
+            }
+        }
+
+        return rawMnemonic
     }
 }

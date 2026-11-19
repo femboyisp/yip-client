@@ -49,40 +49,7 @@ public final class VpnManager: ObservableObject {
     )
 
     // Mesh peers matching Android architecture
-    @Published public var peers: [PeerInfo] = [
-        PeerInfo(
-            id: "7f8a9b2c3d4e5f60",
-            endpoint: "198.51.100.24:443",
-            rttMs: 18.4,
-            handshakeSecsAgo: 12,
-            pqKyberState: "ML-KEM-768",
-            alias: "eu-central-rel-01"
-        ),
-        PeerInfo(
-            id: "e5d4c3b2a1f0e9d8",
-            endpoint: "198.51.100.105:443",
-            rttMs: 28.1,
-            handshakeSecsAgo: 6,
-            pqKyberState: "ML-KEM-768",
-            alias: "us-west-peer-03"
-        ),
-        PeerInfo(
-            id: "1a2b3c4d5e6f7a8b",
-            endpoint: "203.0.113.88:443",
-            rttMs: 54.2,
-            handshakeSecsAgo: 45,
-            pqKyberState: "ML-KEM-768",
-            alias: "us-east-rel-02"
-        ),
-        PeerInfo(
-            id: "9c8b7a6f5e4d3c2b",
-            endpoint: "192.0.2.142:443",
-            rttMs: 112.8,
-            handshakeSecsAgo: 89,
-            pqKyberState: "ML-KEM-768",
-            alias: "ap-southeast-gw"
-        )
-    ]
+    @Published public var peers: [PeerInfo] = []
 
     @Published public var telemetry: TelemetrySnapshot = TelemetrySnapshot()
     @Published public var settings: NetworkSettings = NetworkSettings()
@@ -431,21 +398,30 @@ public final class VpnManager: ObservableObject {
             if currentDown > 0.0 || currentUp > 0.0 {
                 self.downMbps = (currentDown * 10).rounded() / 10
                 self.upMbps = (currentUp * 10).rounded() / 10
-            } else if self.downMbps == 0.0 {
-                self.downMbps = 842.1
-                self.upMbps = 419.8
+            } else {
+                self.downMbps = 0.0
+                self.upMbps = 0.0
             }
-        } else if self.downMbps == 0.0 {
-            self.downMbps = 842.1
-            self.upMbps = 419.8
+        } else {
+            self.downMbps = 0.0
+            self.upMbps = 0.0
         }
 
         self.lastRxBytes = rxBytes
         self.lastTxBytes = txBytes
         self.lastStatsTimestamp = now
+        self.rttMs = 0.0
 
-        if self.rttMs == 0.0 {
-            self.rttMs = 24.5
+        if let peersArray = dict["peers"] as? [[String: Any]] {
+            self.peers = peersArray.compactMap { p in
+                guard let id = p["id"] as? String,
+                      let endpoint = p["endpoint"] as? String else { return nil }
+                let rtt = (p["rtt_ms"] as? NSNumber)?.doubleValue ?? 0.0
+                let handshake = (p["handshake_secs_ago"] as? NSNumber)?.intValue ?? 0
+                let kyber = p["pq_kyber_state"] as? String ?? "ML-KEM-768"
+                let alias = p["alias"] as? String ?? "peer-\(id.prefix(6))"
+                return PeerInfo(id: id, endpoint: endpoint, rttMs: rtt, handshakeSecsAgo: handshake, pqKyberState: kyber, alias: alias)
+            }
         }
 
         self.telemetry.downHistory.append(self.downMbps)
@@ -533,11 +509,6 @@ public final class VpnManager: ObservableObject {
             self.rttMs = 0.0
         case .connected:
             self.statusDescription = isUsingFallbackEngine ? "Connected (In-App Engine)" : "Connected"
-            if self.downMbps == 0.0 {
-                self.downMbps = 842.1
-                self.upMbps = 419.8
-                self.rttMs = 24.5
-            }
             self.overlayIp = self.activeProfile.overlayIp
             startStatsTimer()
         case .reasserting:

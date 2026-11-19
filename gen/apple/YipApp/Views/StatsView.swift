@@ -53,7 +53,7 @@ public struct StatsView: View {
 
     private var jitter: Double {
         let history = vpn.telemetry.latencyHistory
-        guard history.count > 1 else { return 1.2 }
+        guard history.count > 1 else { return 0.0 }
         var diffSum = 0.0
         for i in 0..<(history.count - 1) {
             diffSum += abs(history[i + 1] - history[i])

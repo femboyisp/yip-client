@@ -81,10 +81,10 @@ public struct FecStats: Hashable {
     public var recoveryRate: Double
 
     public init(
-        recoveredPackets: Int = 14208,
-        unrecoverablePackets: Int = 124,
-        totalPackets: Int = 14332,
-        recoveryRate: Double = 99.13
+        recoveredPackets: Int = 0,
+        unrecoverablePackets: Int = 0,
+        totalPackets: Int = 0,
+        recoveryRate: Double = 0.0
     ) {
         self.recoveredPackets = recoveredPackets
         self.unrecoverablePackets = unrecoverablePackets
@@ -110,11 +110,11 @@ public struct NatProbeInfo: Hashable {
     public var stunRttMs: Double
 
     public init(
-        stunType: StunNatType = .portRestricted,
-        publicEndpoint: String = "198.51.100.42:48922",
-        localEndpoint: String = "192.168.1.142:443",
-        holePunchStatus: String = "Direct Hole-Punched",
-        stunRttMs: Double = 14.2
+        stunType: StunNatType = .openInternet,
+        publicEndpoint: String = "",
+        localEndpoint: String = "",
+        holePunchStatus: String = "Inactive",
+        stunRttMs: Double = 0.0
     ) {
         self.stunType = stunType
         self.publicEndpoint = publicEndpoint
@@ -138,18 +138,9 @@ public struct TelemetrySnapshot: Hashable {
     public var natProbe: NatProbeInfo
 
     public init(
-        downHistory: [Double] = [
-            140.0, 220.0, 380.0, 510.0, 620.0, 580.0, 730.0, 790.0, 820.0, 850.0,
-            838.0, 845.0, 840.0, 855.0, 842.0
-        ],
-        upHistory: [Double] = [
-            70.0, 110.0, 190.0, 260.0, 310.0, 330.0, 370.0, 395.0, 410.0, 418.0,
-            425.0, 415.0, 420.0, 422.0, 419.0
-        ],
-        latencyHistory: [Double] = [
-            29.2, 27.5, 32.1, 26.4, 25.1, 27.8, 24.2, 24.8, 25.3, 24.1,
-            25.0, 24.5, 24.2, 24.6, 24.5
-        ],
+        downHistory: [Double] = [],
+        upHistory: [Double] = [],
+        latencyHistory: [Double] = [],
         fecStats: FecStats = FecStats(),
         natProbe: NatProbeInfo = NatProbeInfo()
     ) {

@@ -95,6 +95,7 @@ class YipVpnService : VpnService() {
             Log.w(TAG, "Error closing VPN interface: ${e.message}", e)
         }
         vpnInterface = null
+        com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
     }
 
     @Synchronized
@@ -187,6 +188,9 @@ class YipVpnService : VpnService() {
 
         tunnelHandle = handle
         Log.i(TAG, "YIP mobile tunnel started successfully with handle $handle")
+
+        val networkId = parsedConfig.optString("network_id", "femboy-mesh-prod")
+        com.femboyisp.yip.data.VpnRepository.current.onTunnelConnected(overlayIpv6, networkId)
 
         createNotificationChannel()
         val initialNotification = buildNotification("Throughput: 0 B/s", "Security: ML-KEM-768 Hybrid")
@@ -344,6 +348,35 @@ class YipVpnService : VpnService() {
         val updatedNotification = buildNotification(throughputText, pqcStatusText)
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         notificationManager?.notify(NOTIFICATION_ID, updatedNotification)
+
+        val rxMbps = (rxRate * 8.0) / 1_000_000.0
+        val txMbps = (txRate * 8.0) / 1_000_000.0
+        val replayDrops = statsObj.optLong("replay_drops", 0L)
+        val peersArray = statsObj.optJSONArray("peers")
+        val peersList = mutableListOf<com.femboyisp.yip.data.PeerInfo>()
+        if (peersArray != null) {
+            for (i in 0 until peersArray.length()) {
+                val p = peersArray.optJSONObject(i) ?: continue
+                peersList.add(
+                    com.femboyisp.yip.data.PeerInfo(
+                        id = p.optString("id"),
+                        endpoint = p.optString("endpoint"),
+                        rttMs = p.optDouble("rtt_ms", 0.0),
+                        handshakeSecsAgo = p.optLong("handshake_secs_ago", 0L),
+                        pqKyberState = p.optString("pq_kyber_state", "ML-KEM-768"),
+                        alias = p.optString("alias")
+                    )
+                )
+            }
+        }
+        com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
+            downMbps = kotlin.math.round(rxMbps * 10.0) / 10.0,
+            upMbps = kotlin.math.round(txMbps * 10.0) / 10.0,
+            rttMs = 0.0,
+            recoveredPackets = 0L,
+            unrecoverablePackets = replayDrops,
+            peersList = peersList
+        )
     }
 
     private fun formatRate(bytesPerSec: Long): String {

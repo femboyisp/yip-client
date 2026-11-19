@@ -89,9 +89,8 @@ fun SettingsScreen(
 
     val scrollState = rememberScrollState()
 
-    val mockMnemonic = remember {
-        "quantum orbital shield matrix neon cipher vector pulse orbit vault " +
-            "beacon prism nexus zero echo flare vertex flux horizon drift kernel siren spark"
+    val mnemonic = remember(context) {
+        KeystoreVault.getOrGenerateMnemonic(context)
     }
 
     Column(
@@ -222,7 +221,7 @@ fun SettingsScreen(
                         .padding(16.dp)
                 ) {
                     Text(
-                        text = mockMnemonic,
+                        text = mnemonic,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp,
                         lineHeight = 22.sp,
@@ -239,7 +238,7 @@ fun SettingsScreen(
                         .background(SurfaceCard)
                         .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
                         .clickable {
-                            clipboardManager.setText(AnnotatedString(mockMnemonic))
+                            clipboardManager.setText(AnnotatedString(mnemonic))
                             Toast.makeText(context, "Recovery seed copied to clipboard", Toast.LENGTH_SHORT).show()
                         }
                         .padding(vertical = 12.dp),

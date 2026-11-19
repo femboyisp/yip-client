@@ -49,10 +49,10 @@ enum class DaitaMode(val label: String, val description: String) {
 }
 
 data class FecStats(
-    val recoveredPackets: Long = 14208L,
-    val unrecoverablePackets: Long = 124L,
-    val totalPackets: Long = 14332L,
-    val recoveryRate: Double = 99.13
+    val recoveredPackets: Long = 0L,
+    val unrecoverablePackets: Long = 0L,
+    val totalPackets: Long = 0L,
+    val recoveryRate: Double = 0.0
 )
 
 enum class StunNatType(val label: String) {
@@ -63,11 +63,11 @@ enum class StunNatType(val label: String) {
 }
 
 data class NatProbeInfo(
-    val stunType: StunNatType = StunNatType.PORT_RESTRICTED,
-    val publicEndpoint: String = "198.51.100.42:48922",
-    val localEndpoint: String = "192.168.1.142:443",
-    val holePunchStatus: String = "Direct Hole-Punched",
-    val stunRttMs: Double = 14.2
+    val stunType: StunNatType = StunNatType.OPEN,
+    val publicEndpoint: String = "",
+    val localEndpoint: String = "",
+    val holePunchStatus: String = "Inactive",
+    val stunRttMs: Double = 0.0
 )
 
 data class TelemetrySnapshot(

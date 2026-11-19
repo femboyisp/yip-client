@@ -81,6 +81,15 @@ void yip_mobile_tunnel_stop(YipMobileHandle *handle);
  */
 void yip_mobile_tunnel_destroy(YipMobileHandle *handle);
 
+/**
+ * Generates a cryptographically secure 24-word BIP-39 mnemonic phrase and deterministic
+ * node identity credentials as a JSON string.
+ * The caller MUST free the returned pointer using yip_mobile_tunnel_free_string.
+ *
+ * @return Null-terminated JSON string, or NULL on failure.
+ */
+const char *yip_mobile_generate_mnemonic(void);
+
 #ifdef __cplusplus
 }
 #endif

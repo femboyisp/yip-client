@@ -58,55 +58,7 @@ class VpnRepository(
         )
     )
 
-    private val initialPeers = listOf(
-        PeerInfo(
-            id = "7f8a9b2c3d4e5f60",
-            endpoint = "198.51.100.24:443",
-            rttMs = 18.4,
-            handshakeSecsAgo = 12,
-            pqKyberState = "ML-KEM-768",
-            alias = "eu-central-rel-01"
-        ),
-        PeerInfo(
-            id = "e5d4c3b2a1f0e9d8",
-            endpoint = "198.51.100.105:443",
-            rttMs = 28.1,
-            handshakeSecsAgo = 6,
-            pqKyberState = "ML-KEM-768",
-            alias = "us-west-peer-03"
-        ),
-        PeerInfo(
-            id = "1a2b3c4d5e6f7a8b",
-            endpoint = "203.0.113.88:443",
-            rttMs = 54.2,
-            handshakeSecsAgo = 45,
-            pqKyberState = "ML-KEM-768",
-            alias = "us-east-rel-02"
-        ),
-        PeerInfo(
-            id = "9c8b7a6f5e4d3c2b",
-            endpoint = "192.0.2.142:443",
-            rttMs = 112.8,
-            handshakeSecsAgo = 89,
-            pqKyberState = "ML-KEM-768",
-            alias = "ap-southeast-gw"
-        )
-    )
-
-    private val initialDownHistory = listOf(
-        140f, 220f, 380f, 510f, 620f, 580f, 730f, 790f, 820f, 850f,
-        838f, 845f, 840f, 855f, 842f
-    )
-
-    private val initialUpHistory = listOf(
-        70f, 110f, 190f, 260f, 310f, 330f, 370f, 395f, 410f, 418f,
-        425f, 415f, 420f, 422f, 419f
-    )
-
-    private val initialLatencyHistory = listOf(
-        29.2f, 27.5f, 32.1f, 26.4f, 25.1f, 27.8f, 24.2f, 24.8f, 25.3f, 24.1f,
-        25.0f, 24.5f, 24.2f, 24.6f, 24.5f
-    )
+    private val initialPeers = emptyList<PeerInfo>()
 
     private val _profiles = MutableStateFlow(initialProfiles)
     val profiles: StateFlow<List<Profile>> = _profiles.asStateFlow()
@@ -132,22 +84,11 @@ class VpnRepository(
 
     private val _telemetry = MutableStateFlow(
         TelemetrySnapshot(
-            downHistory = initialDownHistory,
-            upHistory = initialUpHistory,
-            latencyHistory = initialLatencyHistory,
-            fecStats = FecStats(
-                recoveredPackets = 14208L,
-                unrecoverablePackets = 124L,
-                totalPackets = 14332L,
-                recoveryRate = 99.13
-            ),
-            natProbe = NatProbeInfo(
-                stunType = StunNatType.PORT_RESTRICTED,
-                publicEndpoint = "198.51.100.42:48922",
-                localEndpoint = "192.168.1.142:443",
-                holePunchStatus = "Direct Hole-Punched",
-                stunRttMs = 14.2
-            )
+            downHistory = emptyList(),
+            upHistory = emptyList(),
+            latencyHistory = emptyList(),
+            fecStats = FecStats(),
+            natProbe = NatProbeInfo()
         )
     )
     val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
@@ -197,21 +138,68 @@ class VpnRepository(
                 }
             } catch (e: Exception) {
                 Log.e("VpnRepository", "Failed to start YipVpnService: ${e.message}", e)
+                _vpnState.value = _vpnState.value.copy(
+                    connected = false,
+                    status = ConnectionStatus.DISCONNECTED
+                )
             }
         }
+    }
 
-        scope.launch {
-            delay(500)
-            _vpnState.value = VpnState(
-                connected = true,
-                overlayIp = profile.overlayIp,
-                networkId = profile.networkId,
-                rttMs = 24.5,
-                downMbps = 842.1,
-                upMbps = 419.8,
-                status = ConnectionStatus.CONNECTED
+    fun onTunnelConnected(overlayIp: String, networkId: String) {
+        _vpnState.value = _vpnState.value.copy(
+            connected = true,
+            status = ConnectionStatus.CONNECTED,
+            overlayIp = overlayIp,
+            networkId = networkId,
+            downMbps = 0.0,
+            upMbps = 0.0,
+            rttMs = 0.0
+        )
+    }
+
+    fun onTunnelDisconnected() {
+        _vpnState.value = _vpnState.value.copy(
+            connected = false,
+            status = ConnectionStatus.DISCONNECTED,
+            downMbps = 0.0,
+            upMbps = 0.0,
+            rttMs = 0.0
+        )
+    }
+
+    fun updateTelemetryFromStats(
+        downMbps: Double,
+        upMbps: Double,
+        rttMs: Double,
+        recoveredPackets: Long,
+        unrecoverablePackets: Long,
+        peersList: List<PeerInfo>
+    ) {
+        _vpnState.value = _vpnState.value.copy(
+            downMbps = downMbps,
+            upMbps = upMbps,
+            rttMs = rttMs
+        )
+        val current = _telemetry.value
+        val newDown = (current.downHistory + downMbps.toFloat()).takeLast(30)
+        val newUp = (current.upHistory + upMbps.toFloat()).takeLast(30)
+        val newLat = (current.latencyHistory + rttMs.toFloat()).takeLast(30)
+        val total = recoveredPackets + unrecoverablePackets
+        val rate = if (total > 0L) (recoveredPackets.toDouble() / total.toDouble() * 100.0) else 0.0
+
+        _telemetry.value = current.copy(
+            downHistory = newDown,
+            upHistory = newUp,
+            latencyHistory = newLat,
+            fecStats = FecStats(
+                recoveredPackets = recoveredPackets,
+                unrecoverablePackets = unrecoverablePackets,
+                totalPackets = total,
+                recoveryRate = kotlin.math.round(rate * 10.0) / 10.0
             )
-        }
+        )
+        _peers.value = peersList
     }
 
     fun disconnect() {

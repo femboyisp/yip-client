@@ -513,6 +513,7 @@ fn test_mobile_stats_and_peer_serde() {
         tx_packets: 20,
         replay_drops: 2,
         active_peers: 1,
+        peers: vec![],
     };
     let json = serde_json::to_string(&stats).expect("serialize stats");
     let deserialized: MobileStats = serde_json::from_str(&json).expect("deserialize stats");
@@ -648,6 +649,7 @@ fn test_jni_serialize_stats_json() {
         tx_packets: 8192,
         replay_drops: 12,
         active_peers: 3,
+        peers: vec![],
     };
     let json = serialize_stats_json(&stats).expect("serialize stats json");
     assert!(json.contains("\"rx_bytes\":1234567"));

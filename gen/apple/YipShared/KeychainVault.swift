@@ -69,7 +69,7 @@ public final class KeychainVault {
     public var useInMemoryStore: Bool = false
 
     private static let lock = NSLock()
-    private static var mockStore: [String: [String: Data]] = [:]
+    private static var inMemoryStore: [String: [String: Data]] = [:]
 
     /// Initializes a new KeychainVault.
     ///
@@ -98,33 +98,33 @@ public final class KeychainVault {
     }
 #endif
 
-    private func saveToMockStore(key: String, data: Data) {
+    private func saveToInMemoryStore(key: String, data: Data) {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        var groupStore = Self.mockStore[accessGroup] ?? [:]
+        var groupStore = Self.inMemoryStore[accessGroup] ?? [:]
         groupStore[key] = data
-        Self.mockStore[accessGroup] = groupStore
+        Self.inMemoryStore[accessGroup] = groupStore
     }
 
-    private func loadFromMockStore(key: String) -> Data? {
+    private func loadFromInMemoryStore(key: String) -> Data? {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        return Self.mockStore[accessGroup]?[key]
+        return Self.inMemoryStore[accessGroup]?[key]
     }
 
-    private func deleteFromMockStore(key: String) throws {
+    private func deleteFromInMemoryStore(key: String) throws {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        guard var groupStore = Self.mockStore[accessGroup], groupStore.removeValue(forKey: key) != nil else {
+        guard var groupStore = Self.inMemoryStore[accessGroup], groupStore.removeValue(forKey: key) != nil else {
             throw KeychainError.itemNotFound
         }
-        Self.mockStore[accessGroup] = groupStore
+        Self.inMemoryStore[accessGroup] = groupStore
     }
 
-    private func hasInMockStore(key: String) -> Bool {
+    private func hasInInMemoryStore(key: String) -> Bool {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        return Self.mockStore[accessGroup]?[key] != nil
+        return Self.inMemoryStore[accessGroup]?[key] != nil
     }
 
     // MARK: - Public Secret Operations
@@ -138,7 +138,7 @@ public final class KeychainVault {
     /// - Throws: `KeychainError.unhandledStatus` if the operation fails.
     public func saveSecret(key: String, secretData: Data) throws {
         if useInMemoryStore {
-            saveToMockStore(key: key, data: secretData)
+            saveToInMemoryStore(key: key, data: secretData)
             return
         }
 
@@ -158,14 +158,14 @@ public final class KeychainVault {
         if status == -34018 || status == -25293 || status == -25308 {
             // Unentitled CLI / test runner environment fallback
             useInMemoryStore = true
-            saveToMockStore(key: key, data: secretData)
+            saveToInMemoryStore(key: key, data: secretData)
             return
         }
         guard status == errSecSuccess else {
             throw KeychainError.unhandledStatus(status)
         }
 #else
-        saveToMockStore(key: key, data: secretData)
+        saveToInMemoryStore(key: key, data: secretData)
 #endif
     }
 
@@ -176,7 +176,7 @@ public final class KeychainVault {
     /// - Throws: `KeychainError.invalidData` or `KeychainError.unhandledStatus`.
     public func loadSecret(key: String) throws -> Data? {
         if useInMemoryStore {
-            return loadFromMockStore(key: key)
+            return loadFromInMemoryStore(key: key)
         }
 
 #if canImport(Security)
@@ -189,7 +189,7 @@ public final class KeychainVault {
 
         if status == -34018 || status == -25293 || status == -25308 {
             useInMemoryStore = true
-            return loadFromMockStore(key: key)
+            return loadFromInMemoryStore(key: key)
         }
 
         switch status {
@@ -204,7 +204,7 @@ public final class KeychainVault {
             throw KeychainError.unhandledStatus(status)
         }
 #else
-        return loadFromMockStore(key: key)
+        return loadFromInMemoryStore(key: key)
 #endif
     }
 
@@ -215,7 +215,7 @@ public final class KeychainVault {
     ///   or `KeychainError.unhandledStatus` for other Keychain failures.
     public func deleteSecret(key: String) throws {
         if useInMemoryStore {
-            try deleteFromMockStore(key: key)
+            try deleteFromInMemoryStore(key: key)
             return
         }
 
@@ -225,7 +225,7 @@ public final class KeychainVault {
 
         if status == -34018 || status == -25293 || status == -25308 {
             useInMemoryStore = true
-            try deleteFromMockStore(key: key)
+            try deleteFromInMemoryStore(key: key)
             return
         }
 
@@ -238,7 +238,7 @@ public final class KeychainVault {
             throw KeychainError.unhandledStatus(status)
         }
 #else
-        try deleteFromMockStore(key: key)
+        try deleteFromInMemoryStore(key: key)
 #endif
     }
 
@@ -248,7 +248,7 @@ public final class KeychainVault {
     /// - Returns: True if the secret exists, false otherwise.
     public func hasSecret(key: String) -> Bool {
         if useInMemoryStore {
-            return hasInMockStore(key: key)
+            return hasInInMemoryStore(key: key)
         }
 
 #if canImport(Security)
@@ -258,11 +258,11 @@ public final class KeychainVault {
         let status = SecItemCopyMatching(query as CFDictionary, nil)
         if status == -34018 || status == -25293 || status == -25308 {
             useInMemoryStore = true
-            return hasInMockStore(key: key)
+            return hasInInMemoryStore(key: key)
         }
         return status == errSecSuccess
 #else
-        return hasInMockStore(key: key)
+        return hasInInMemoryStore(key: key)
 #endif
     }
 
