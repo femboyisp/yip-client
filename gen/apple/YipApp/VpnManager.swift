@@ -93,7 +93,15 @@ public final class VpnManager: ObservableObject {
     @Published public var overlayIp: String = "fd00:7969:70::1337/64"
 
     private var providerManager: NETunnelProviderManager?
-    private let appGroup = "group.com.femboyisp.yip"
+    private var appGroup: String {
+        let candidates = ["group.XTL-FXANBGJ5G4.com.femboyisp.yip", "group.com.femboyisp.yip"]
+        for group in candidates {
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil {
+                return group
+            }
+        }
+        return "group.XTL-FXANBGJ5G4.com.femboyisp.yip"
+    }
     private var fallbackTunnelHandle: OpaquePointer?
     private var statsTimer: Task<Void, Never>?
     private var lastRxBytes: UInt64 = 0

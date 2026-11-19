@@ -42,7 +42,17 @@ public enum KeychainError: Error, LocalizedError {
 public final class KeychainVault {
 
     /// Default application access group shared across YIP application and extensions.
-    public static let defaultAccessGroup = "group.com.femboyisp.yip"
+    public static var defaultAccessGroup: String {
+        #if os(iOS) || os(macOS)
+        let candidates = ["group.XTL-FXANBGJ5G4.com.femboyisp.yip", "group.com.femboyisp.yip"]
+        for group in candidates {
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil {
+                return group
+            }
+        }
+        #endif
+        return "group.XTL-FXANBGJ5G4.com.femboyisp.yip"
+    }
 
     /// Standard keys used for cryptographic identity storage in YIP mesh.
     public enum KnownKey {

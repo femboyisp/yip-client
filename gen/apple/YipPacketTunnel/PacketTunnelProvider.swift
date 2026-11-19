@@ -46,11 +46,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         if configJsonString == nil {
-            if let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.femboyisp.yip") {
-                let configFileUrl = containerUrl.appendingPathComponent("config.json")
-                if let data = try? Data(contentsOf: configFileUrl),
-                   let str = String(data: data, encoding: .utf8) {
-                    configJsonString = str
+            let appGroups = ["group.XTL-FXANBGJ5G4.com.femboyisp.yip", "group.com.femboyisp.yip"]
+            for group in appGroups {
+                if let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                    let configFileUrl = containerUrl.appendingPathComponent("config.json")
+                    if let data = try? Data(contentsOf: configFileUrl),
+                       let str = String(data: data, encoding: .utf8) {
+                        configJsonString = str
+                        break
+                    }
                 }
             }
         }
