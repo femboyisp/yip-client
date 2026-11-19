@@ -74,10 +74,10 @@ class QrParser {
                         ?: obj.optString("networkId").takeIf { it.isNotBlank() }
                     val mode = obj.optString("route_mode", obj.optString("routeMode", "MeshOnly"))
                     val endpoint = obj.optString("endpoint", "")
-                    val overlayIp = obj.optString(
-                        "overlay_ipv6",
-                        obj.optString("overlayIp", "fd00:7969:70::1/64")
-                    )
+                    val overlayIp = obj.optString("overlay_ipv6").takeIf { it.isNotBlank() }
+                        ?: obj.optString("assigned_ip").takeIf { it.isNotBlank() }
+                        ?: obj.optString("overlayIp").takeIf { it.isNotBlank() }
+                        ?: "fd00:7969:70::1/64"
                     val id = obj.optString("id", "prof-${System.currentTimeMillis()}")
 
                     if (!net.isNullOrBlank()) {
@@ -147,7 +147,8 @@ class QrParser {
 
             if (!ticketParam.isNullOrBlank()) {
                 jsonStr = decodeBase64Safe(ticketParam)
-            } else if (!netParam.isNullOrBlank()) {
+            }
+            if (jsonStr == null && !netParam.isNullOrBlank()) {
                 val mode = modeParam ?: "MeshOnly"
                 val endpoint = endpointParam ?: ""
                 val overlayIp = overlayIpParam ?: "fd00:7969:70::1/64"
@@ -162,7 +163,7 @@ class QrParser {
                         overlayIp = overlayIp
                     )
                 )
-            } else {
+            } else if (jsonStr == null && netParam.isNullOrBlank()) {
                 return QrTicketResult.Error("Missing network ID in invitation link")
             }
         } else if (cleaned.startsWith("{")) {

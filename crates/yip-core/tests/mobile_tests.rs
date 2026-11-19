@@ -1239,6 +1239,14 @@ fn test_parse_mobile_ticket_permutations() {
     assert_eq!(val_fallback["network_id"], "net-99");
     assert_eq!(val_fallback["endpoint"], "10.0.0.1:1234");
 
+    // 5b. yip://enroll with opaque ticket and net query params (Cloud Console)
+    let uri_cloud = "yip://enroll?ticket=8385ef5ffef4556fea2909ef7e133b67&net=sandbox-mesh&endpoint=rendezvous.yipmesh.tech:443&ip=fd00:7969:70::5e4c";
+    let res_cloud = parse_mobile_ticket(uri_cloud).expect("parse yip cloud enroll URI");
+    let val_cloud: serde_json::Value = serde_json::from_str(&res_cloud).expect("valid JSON output");
+    assert_eq!(val_cloud["name"], "sandbox-mesh");
+    assert_eq!(val_cloud["network_id"], "sandbox-mesh");
+    assert_eq!(val_cloud["endpoint"], "rendezvous.yipmesh.tech:443");
+
     // 6. Direct Profile JSON
     let profile = yip_core::profile::Profile::new(
         "DirectProfile".to_string(),

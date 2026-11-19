@@ -69,6 +69,22 @@ class QrParserTest {
     }
 
     @Test
+    fun testParseYipCloudEnrollUri() {
+        val uri = "yip://enroll?ticket=8385ef5ffef4556fea2909ef7e133b67&net=sandbox-mesh&endpoint=rendezvous.yipmesh.tech:443&ip=fd00:7969:70::5e4c"
+        val result = QrParser.parseTicket(uri)
+        assertTrue(result is QrTicketResult.Success)
+        val ticket = (result as QrTicketResult.Success).ticket
+        assertEquals("sandbox-mesh", ticket.networkId)
+        assertEquals("rendezvous.yipmesh.tech:443", ticket.endpoint)
+        assertEquals("fd00:7969:70::5e4c", ticket.overlayIp)
+
+        val profile = ticket.toProfile()
+        assertEquals("sandbox-mesh", profile.networkId)
+        assertEquals("rendezvous.yipmesh.tech:443", profile.endpoint)
+        assertEquals("fd00:7969:70::5e4c", profile.overlayIp)
+    }
+
+    @Test
     fun testParseEmptyAndInvalidPayloads() {
         val emptyResult = QrParser.parseTicket("")
         assertTrue(emptyResult is QrTicketResult.Error)

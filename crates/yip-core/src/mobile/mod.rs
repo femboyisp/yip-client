@@ -61,6 +61,8 @@ pub struct NetworkTicket {
     pub seeds: Option<Vec<String>>,
     #[serde(default)]
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub overlay_ipv6: Option<String>,
 }
 
 fn default_ticket_version() -> u32 {
@@ -98,6 +100,7 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
             let mut net_param = None;
             let mut mode_param = None;
             let mut endpoint_param = None;
+            let mut ip_param = None;
 
             for (k, v) in parsed_url.query_pairs() {
                 match k.as_ref() {
@@ -106,13 +109,29 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     "net" | "network_id" => net_param = Some(v.to_string()),
                     "mode" | "route_mode" => mode_param = Some(v.to_string()),
                     "endpoint" => endpoint_param = Some(v.to_string()),
+                    "ip" | "overlay_ipv6" | "overlay_ip" => ip_param = Some(v.to_string()),
                     _ => {}
                 }
             }
 
-            if let Some(t) = ticket_param {
-                decode_b64(&t)?
-            } else if let (Some(name), Some(net)) = (name_param, net_param) {
+            let ticket_json = if let Some(t) = ticket_param {
+                if let Ok(b64_json) = decode_b64(&t) {
+                    if serde_json::from_str::<serde_json::Value>(&b64_json).is_ok() {
+                        Some(b64_json)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(j) = ticket_json {
+                j
+            } else if let Some(net) = net_param {
+                let name = name_param.unwrap_or_else(|| net.clone());
                 let mode = mode_param.unwrap_or_else(|| "MeshOnly".to_string());
                 let ticket = NetworkTicket {
                     v: 1,
@@ -122,11 +141,12 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     endpoint: endpoint_param,
                     seeds: None,
                     created_at: None,
+                    overlay_ipv6: ip_param,
                 };
                 serde_json::to_string(&ticket)
                     .map_err(|e| format!("Failed to serialize parsed ticket: {e}"))?
             } else {
-                return Err("Missing ticket or parameters in yip:// link".to_string());
+                return Err("Missing ticket or network parameters in yip:// link".to_string());
             }
         } else {
             return Err("Malformed yip:// invitation link".to_string());
@@ -170,6 +190,11 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     if let Some(ep) = ticket.endpoint {
         if !ep.trim().is_empty() {
             profile.endpoint = Some(ep.trim().to_string());
+        }
+    }
+    if let Some(ip) = ticket.overlay_ipv6 {
+        if !ip.trim().is_empty() {
+            profile.assigned_ip = Some(ip.trim().to_string());
         }
     }
 
