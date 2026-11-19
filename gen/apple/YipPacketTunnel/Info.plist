@@ -25,7 +25,7 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.networkextension.packet-tunnel</string>
 		<key>NSExtensionPrincipalClass</key>
-		<string>YipPacketTunnel.PacketTunnelProvider</string>
+		<string>PacketTunnelProvider</string>
 	</dict>
 </dict>
 </plist>

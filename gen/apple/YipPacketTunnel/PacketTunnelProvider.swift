@@ -16,7 +16,9 @@ private let kAF_INET6: Int32 = 30
 
 /// NetworkExtension Packet Tunnel Provider for YIP mesh networking.
 /// Integrates iOS tunnel device virtual packet flow with native Rust yip-core mobile engine.
-class PacketTunnelProvider: NEPacketTunnelProvider {
+@objc(PacketTunnelProvider)
+@objcMembers
+public class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private let log = OSLog(subsystem: "com.femboyisp.yip", category: "PacketTunnelProvider")
     private var tunnelHandle: OpaquePointer?
@@ -31,7 +33,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Tunnel Lifecycle
 
-    override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+    public override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         os_log("Starting YIP PacketTunnelProvider", log: log, type: .info)
 
         // 1. Resolve configuration JSON from options or App Group shared directory
@@ -169,7 +171,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+    public override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         os_log("Stopping YIP tunnel with reason: %{public}ld", log: log, type: .info, reason.rawValue)
         isRunning = false
 
@@ -269,7 +271,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - IPC App Message Handler
 
-    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+    public override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         guard let messageString = String(data: messageData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
             completionHandler?(nil)
             return
