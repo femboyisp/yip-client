@@ -40,7 +40,7 @@ fn test_port_mapping_protocol_and_status() {
     let def_status = PortMappingStatus::default();
     assert_eq!(def_status.protocol, PortMappingProtocol::None);
     assert!(!def_status.active);
-    assert_eq!(def_status.internal_port, 51820);
+    assert_eq!(def_status.internal_port, 443);
     assert_eq!(def_status.external_port, None);
 }
 
@@ -92,14 +92,14 @@ fn test_nat_traversal_report_default_and_probe() {
 
     // Probe with Symmetric NAT override
     let sym_report = NatTraversalReport::probe_environment(
-        Some("10.0.0.5:51820"),
+        Some("10.0.0.5:443"),
         Some(NatType::Symmetric),
         5.0,
     );
     assert_eq!(sym_report.nat_type, NatType::Symmetric);
     assert!(!sym_report.hairpinning);
     assert!(!sym_report.port_mapping.active);
-    assert_eq!(sym_report.local_endpoint, "10.0.0.5:51820");
+    assert_eq!(sym_report.local_endpoint, "10.0.0.5:443");
 
     // The relay candidate should now be selected
     let relay_cand = sym_report

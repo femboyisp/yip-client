@@ -132,7 +132,7 @@
 
   async function handleDownloadDissector() {
     try {
-      const lua = await exportWiresharkDissector([51820, 443]);
+      const lua = await exportWiresharkDissector([443, 8443]);
       triggerDownload(lua, 'yip_dissector.lua', 'text/x-lua');
       showFeedback('DISSECTOR DOWNLOADED');
     } catch (e) {

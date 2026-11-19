@@ -860,7 +860,7 @@ impl AppState {
     }
 
     pub fn export_wireshark_dissector_inner(ports: Option<Vec<u16>>) -> Result<String, String> {
-        let ports_ref = ports.as_deref().unwrap_or(&[51820, 443]);
+        let ports_ref = ports.as_deref().unwrap_or(&[443, 8443]);
         Ok(WiresharkDissectorExporter::generate_lua_dissector(
             ports_ref,
         ))
@@ -1769,9 +1769,9 @@ mod tests {
 
         // Export Wireshark dissector
         let dissector =
-            AppState::export_wireshark_dissector_inner(Some(vec![51820, 8443])).unwrap();
+            AppState::export_wireshark_dissector_inner(Some(vec![443, 8443])).unwrap();
         assert!(dissector.contains("proto_yip"));
-        assert!(dissector.contains("51820"));
+        assert!(dissector.contains("443"));
         assert!(dissector.contains("8443"));
 
         // Export PCAPng capture
@@ -1821,7 +1821,7 @@ mod tests {
             RouteMode::FullExitNode,
         );
         prof.assigned_ip = Some("fd00:7969:70::99".to_string());
-        prof.endpoint = Some("127.0.0.1:51820".to_string());
+        prof.endpoint = Some("127.0.0.1:443".to_string());
         let prof_id = prof.id.clone();
         state.save_profile_inner(prof).unwrap();
 
@@ -1854,7 +1854,7 @@ mod tests {
         // 7. Verify peers via mobile bridge
         let peers = state.list_peers_inner().await.unwrap();
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].ip, "127.0.0.1:51820");
+        assert_eq!(peers[0].ip, "127.0.0.1:443");
 
         // 8. Disconnect mobile profile
         state.disconnect_inner().await.unwrap();
@@ -1890,7 +1890,7 @@ mod tests {
             "net-ios-exit-01".to_string(),
             RouteMode::FullExitNode,
         );
-        exit_profile.endpoint = Some("198.51.100.1:51820".to_string());
+        exit_profile.endpoint = Some("198.51.100.1:443".to_string());
         exit_profile.assigned_ip = Some("fd00:7969:70::100".to_string());
         let exit_id = exit_profile.id.clone();
         state.save_profile_inner(exit_profile).unwrap();
@@ -1906,7 +1906,7 @@ mod tests {
         assert!(parsed["peers"].as_array().is_some());
         let peers = parsed["peers"].as_array().unwrap();
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0]["endpoint"].as_str(), Some("198.51.100.1:51820"));
+        assert_eq!(peers[0]["endpoint"].as_str(), Some("198.51.100.1:443"));
 
         // 2. MeshOnly ("mesh") profile without assigned_ip (verifies self-certifying IPv6)
         let mesh_profile = Profile::new(

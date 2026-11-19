@@ -89,7 +89,7 @@ impl Default for PortMappingStatus {
         Self {
             protocol: PortMappingProtocol::None,
             external_port: None,
-            internal_port: 51820,
+            internal_port: 443,
             lease_duration_secs: 0,
             active: false,
         }
@@ -169,7 +169,7 @@ impl NatTraversalReport {
             IceCandidate {
                 id: "cand-host-v6".to_string(),
                 candidate_type: IceCandidateType::Host,
-                endpoint: "[2600:1700:8490::42]:51820".to_string(),
+                endpoint: "[2600:1700:8490::42]:443".to_string(),
                 protocol: "UDP".to_string(),
                 priority: 2130706431,
                 rtt_ms: 2.1,
@@ -178,7 +178,7 @@ impl NatTraversalReport {
             IceCandidate {
                 id: "cand-host-v4".to_string(),
                 candidate_type: IceCandidateType::Host,
-                endpoint: "192.168.1.142:51820".to_string(),
+                endpoint: "192.168.1.142:443".to_string(),
                 protocol: "UDP".to_string(),
                 priority: 2113929215,
                 rtt_ms: 0.8,
@@ -187,7 +187,7 @@ impl NatTraversalReport {
             IceCandidate {
                 id: "cand-srflx-stun".to_string(),
                 candidate_type: IceCandidateType::Srflx,
-                endpoint: "198.51.100.77:51820".to_string(),
+                endpoint: "198.51.100.77:443".to_string(),
                 protocol: "UDP".to_string(),
                 priority: 1694498815,
                 rtt_ms: 14.8,
@@ -207,13 +207,13 @@ impl NatTraversalReport {
         Self {
             nat_type: NatType::FullCone,
             external_ip: Some("198.51.100.77".to_string()),
-            local_endpoint: "192.168.1.142:51820".to_string(),
+            local_endpoint: "192.168.1.142:443".to_string(),
             hairpinning: true,
             ipv6_direct: true,
             port_mapping: PortMappingStatus {
                 protocol: PortMappingProtocol::Upnp,
-                external_port: Some(51820),
-                internal_port: 51820,
+                external_port: Some(443),
+                internal_port: 443,
                 lease_duration_secs: 7200,
                 active: true,
             },
@@ -229,7 +229,7 @@ impl NatTraversalReport {
         override_rtt_jitter: f64,
     ) -> Self {
         let nat_type = override_nat.unwrap_or(NatType::FullCone);
-        let ep = local_endpoint.unwrap_or("192.168.1.142:51820");
+        let ep = local_endpoint.unwrap_or("192.168.1.142:443");
 
         let mut report = Self::generate_default();
         report.nat_type = nat_type;

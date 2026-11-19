@@ -77,7 +77,7 @@ impl MockYipd {
                                     serde_json::json!({
                                         "peer": "7a8b9c0d1e2f3a4b",
                                         "node_addr": "fd00:yip:4f9a::1",
-                                        "endpoint": "198.51.100.10:51820",
+                                        "endpoint": "198.51.100.10:443",
                                         "session_state": "Established",
                                         "cipher_suite": "ML-KEM-768+X25519-ChaCha20Poly1305",
                                         "current_epoch": 4,
@@ -93,7 +93,7 @@ impl MockYipd {
                                     serde_json::json!({
                                         "peer": "4b3c2d1e0f9a8b7c",
                                         "node_addr": "fd00:yip:4f9a::12",
-                                        "endpoint": "203.0.113.45:51820",
+                                        "endpoint": "203.0.113.45:443",
                                         "session_state": "Established",
                                         "cipher_suite": "ML-KEM-768+X25519-ChaCha20Poly1305",
                                         "current_epoch": 2,

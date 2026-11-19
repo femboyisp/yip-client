@@ -22,21 +22,21 @@ public final class VpnManager: ObservableObject {
             name: "Femboy Production",
             networkId: "femboy-mesh-prod",
             overlayIp: "fd00:7969:70::1337/64",
-            endpoint: "vpn.femboy.network:51820"
+            endpoint: "vpn.femboy.network:443"
         ),
         Profile(
             id: "prof-alpha",
             name: "Alpha Testnet",
             networkId: "yip-mesh-alpha",
             overlayIp: "fd00:7969:70::beef/64",
-            endpoint: "alpha.yip.network:51820"
+            endpoint: "alpha.yip.network:443"
         ),
         Profile(
             id: "prof-homelab",
             name: "Home Lab Direct",
             networkId: "homelab-p2p",
             overlayIp: "fd00:7969:70::cafe/64",
-            endpoint: "192.168.1.100:51820"
+            endpoint: "192.168.1.100:443"
         )
     ]
 
@@ -45,14 +45,14 @@ public final class VpnManager: ObservableObject {
         name: "Femboy Production",
         networkId: "femboy-mesh-prod",
         overlayIp: "fd00:7969:70::1337/64",
-        endpoint: "vpn.femboy.network:51820"
+        endpoint: "vpn.femboy.network:443"
     )
 
     // Mesh peers matching Android architecture
     @Published public var peers: [PeerInfo] = [
         PeerInfo(
             id: "7f8a9b2c3d4e5f60",
-            endpoint: "198.51.100.24:51820",
+            endpoint: "198.51.100.24:443",
             rttMs: 18.4,
             handshakeSecsAgo: 12,
             pqKyberState: "ML-KEM-768",
@@ -60,7 +60,7 @@ public final class VpnManager: ObservableObject {
         ),
         PeerInfo(
             id: "e5d4c3b2a1f0e9d8",
-            endpoint: "198.51.100.105:51820",
+            endpoint: "198.51.100.105:443",
             rttMs: 28.1,
             handshakeSecsAgo: 6,
             pqKyberState: "ML-KEM-768",
@@ -68,7 +68,7 @@ public final class VpnManager: ObservableObject {
         ),
         PeerInfo(
             id: "1a2b3c4d5e6f7a8b",
-            endpoint: "203.0.113.88:51820",
+            endpoint: "203.0.113.88:443",
             rttMs: 54.2,
             handshakeSecsAgo: 45,
             pqKyberState: "ML-KEM-768",
@@ -76,7 +76,7 @@ public final class VpnManager: ObservableObject {
         ),
         PeerInfo(
             id: "9c8b7a6f5e4d3c2b",
-            endpoint: "192.0.2.142:51820",
+            endpoint: "192.0.2.142:443",
             rttMs: 112.8,
             handshakeSecsAgo: 89,
             pqKyberState: "ML-KEM-768",

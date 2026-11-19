@@ -358,7 +358,7 @@ impl WiresharkDissectorExporter {
     /// Generate a standalone Wireshark Lua dissector script (`yip_dissector.lua`).
     pub fn generate_lua_dissector(ports: &[u16]) -> String {
         let active_ports = if ports.is_empty() {
-            vec![51820, 443]
+            vec![443, 8443]
         } else {
             ports.to_vec()
         };
@@ -790,9 +790,9 @@ mod tests {
 
     #[test]
     fn test_wireshark_dissector_exporter() {
-        let script = WiresharkDissectorExporter::generate_lua_dissector(&[51820, 8443]);
+        let script = WiresharkDissectorExporter::generate_lua_dissector(&[443, 8443]);
         assert!(script.contains("proto_yip = Proto(\"yip\""));
-        assert!(script.contains("udp_table:add(51820, proto_yip)"));
+        assert!(script.contains("udp_table:add(443, proto_yip)"));
         assert!(script.contains("udp_table:add(8443, proto_yip)"));
         assert!(script.contains("f_epoch"));
         assert!(script.contains("f_nonce"));

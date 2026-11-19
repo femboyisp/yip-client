@@ -7,8 +7,8 @@ test.describe('Network Invitation Ticket & QR Code Engine', () => {
       name: 'femboy-mesh-alpha',
       network_id: 'e4f892a0b1c2d3e4',
       route_mode: 'SplitTunnel' as const,
-      endpoint: '198.51.100.42:51820',
-      seeds: ['node1.mesh.local:51820', 'node2.mesh.local:51820'],
+      endpoint: '198.51.100.42:443',
+      seeds: ['node1.mesh.local:443', 'node2.mesh.local:443'],
     };
 
     const uri = encodeTicket(input);
@@ -19,8 +19,8 @@ test.describe('Network Invitation Ticket & QR Code Engine', () => {
     expect(decoded.name).toBe('femboy-mesh-alpha');
     expect(decoded.network_id).toBe('e4f892a0b1c2d3e4');
     expect(decoded.route_mode).toBe('SplitTunnel');
-    expect(decoded.endpoint).toBe('198.51.100.42:51820');
-    expect(decoded.seeds).toEqual(['node1.mesh.local:51820', 'node2.mesh.local:51820']);
+    expect(decoded.endpoint).toBe('198.51.100.42:443');
+    expect(decoded.seeds).toEqual(['node1.mesh.local:443', 'node2.mesh.local:443']);
   });
 
   test('decodes direct JSON ticket payload', () => {

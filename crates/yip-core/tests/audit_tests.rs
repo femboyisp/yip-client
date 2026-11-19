@@ -163,7 +163,7 @@ fn test_keylog_generation_formats() {
 
 #[test]
 fn test_wireshark_lua_dissector_ports_and_fields() {
-    let lua = WiresharkDissectorExporter::generate_lua_dissector(&[51820, 443, 9999]);
+    let lua = WiresharkDissectorExporter::generate_lua_dissector(&[443, 8443, 9999]);
     assert!(lua.contains("Proto(\"yip\""));
     assert!(lua.contains("f_type"));
     assert!(lua.contains("f_flags"));
@@ -173,8 +173,8 @@ fn test_wireshark_lua_dissector_ports_and_fields() {
     assert!(lua.contains("f_payload_len"));
     assert!(lua.contains("f_payload"));
     assert!(lua.contains("f_auth_tag"));
-    assert!(lua.contains("udp_table:add(51820, proto_yip)"));
     assert!(lua.contains("udp_table:add(443, proto_yip)"));
+    assert!(lua.contains("udp_table:add(8443, proto_yip)"));
     assert!(lua.contains("udp_table:add(9999, proto_yip)"));
 }
 

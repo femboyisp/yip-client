@@ -737,7 +737,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('EXTERNAL REFLEXIVE IP')).toBeVisible();
     await expect(page.getByText('198.51.100.77', { exact: true })).toBeVisible();
     await expect(page.getByText('PORT MAPPING', { exact: true })).toBeVisible();
-    await expect(page.getByText('UPNP :51820')).toBeVisible();
+    await expect(page.getByText('UPNP :443')).toBeVisible();
     await expect(page.getByText('HAIRPIN TRANSLATION')).toBeVisible();
     await expect(page.getByText('SUPPORTED', { exact: true })).toBeVisible();
     await expect(page.getByText('ROUTABLE IPV6')).toBeVisible();

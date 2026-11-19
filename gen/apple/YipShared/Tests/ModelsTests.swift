@@ -9,14 +9,14 @@ final class ModelsTests: XCTestCase {
             name: "Test Mesh",
             networkId: "net-test-1",
             overlayIp: "fd00:7969:70::100/64",
-            endpoint: "192.0.2.1:51820"
+            endpoint: "192.0.2.1:443"
         )
 
         XCTAssertEqual(profile.id, "prof-test-1")
         XCTAssertEqual(profile.name, "Test Mesh")
         XCTAssertEqual(profile.networkId, "net-test-1")
         XCTAssertEqual(profile.overlayIp, "fd00:7969:70::100/64")
-        XCTAssertEqual(profile.endpoint, "192.0.2.1:51820")
+        XCTAssertEqual(profile.endpoint, "192.0.2.1:443")
     }
 
     func testConnectionStatusValues() {
@@ -29,7 +29,7 @@ final class ModelsTests: XCTestCase {
     func testPeerInfoInitialization() {
         let peer = PeerInfo(
             id: "peer-abc",
-            endpoint: "198.51.100.5:51820",
+            endpoint: "198.51.100.5:443",
             rttMs: 14.2,
             handshakeSecsAgo: 3,
             pqKyberState: "ESTABLISHED",
@@ -37,7 +37,7 @@ final class ModelsTests: XCTestCase {
         )
 
         XCTAssertEqual(peer.id, "peer-abc")
-        XCTAssertEqual(peer.endpoint, "198.51.100.5:51820")
+        XCTAssertEqual(peer.endpoint, "198.51.100.5:443")
         XCTAssertEqual(peer.rttMs, 14.2)
         XCTAssertEqual(peer.handshakeSecsAgo, 3)
         XCTAssertEqual(peer.pqKyberState, "ESTABLISHED")
@@ -64,7 +64,7 @@ final class ModelsTests: XCTestCase {
         let probe = NatProbeInfo()
         XCTAssertEqual(probe.stunType, .portRestricted)
         XCTAssertEqual(probe.publicEndpoint, "198.51.100.42:48922")
-        XCTAssertEqual(probe.localEndpoint, "192.168.1.142:51820")
+        XCTAssertEqual(probe.localEndpoint, "192.168.1.142:443")
         XCTAssertEqual(probe.holePunchStatus, "Direct Hole-Punched")
         XCTAssertEqual(probe.stunRttMs, 14.2)
     }

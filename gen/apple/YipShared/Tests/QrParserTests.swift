@@ -5,7 +5,7 @@ final class QrParserTests: XCTestCase {
 
     func testParseDirectJsonTicket() {
         let json = """
-        {"name":"Femboy Mesh","network_id":"net-42","route_mode":"ExitNode","endpoint":"198.51.100.1:51820","overlay_ipv6":"fd00:7969:70::42/64"}
+        {"name":"Femboy Mesh","network_id":"net-42","route_mode":"ExitNode","endpoint":"198.51.100.1:443","overlay_ipv6":"fd00:7969:70::42/64"}
         """
         let result = QrParser.parse(json)
 
@@ -14,13 +14,13 @@ final class QrParserTests: XCTestCase {
             XCTAssertEqual(ticket.name, "Femboy Mesh")
             XCTAssertEqual(ticket.networkId, "net-42")
             XCTAssertEqual(ticket.routeMode, "ExitNode")
-            XCTAssertEqual(ticket.endpoint, "198.51.100.1:51820")
+            XCTAssertEqual(ticket.endpoint, "198.51.100.1:443")
             XCTAssertEqual(ticket.overlayIp, "fd00:7969:70::42/64")
 
             let profile = ticket.toProfile()
             XCTAssertEqual(profile.name, "Femboy Mesh")
             XCTAssertEqual(profile.networkId, "net-42")
-            XCTAssertEqual(profile.endpoint, "198.51.100.1:51820")
+            XCTAssertEqual(profile.endpoint, "198.51.100.1:443")
             XCTAssertEqual(profile.overlayIp, "fd00:7969:70::42/64")
         case .failure(let error):
             XCTFail("Expected success but got error: \(error)")
@@ -29,7 +29,7 @@ final class QrParserTests: XCTestCase {
 
     func testParseBase64Ticket() {
         let json = """
-        {"name":"Alpha Net","network_id":"net-alpha","route_mode":"MeshOnly","endpoint":"10.0.0.1:51820"}
+        {"name":"Alpha Net","network_id":"net-alpha","route_mode":"MeshOnly","endpoint":"10.0.0.1:443"}
         """
         guard let data = json.data(using: .utf8) else {
             XCTFail("Failed to convert json string to Data")
@@ -43,7 +43,7 @@ final class QrParserTests: XCTestCase {
             XCTAssertEqual(ticket.name, "Alpha Net")
             XCTAssertEqual(ticket.networkId, "net-alpha")
             XCTAssertEqual(ticket.routeMode, "MeshOnly")
-            XCTAssertEqual(ticket.endpoint, "10.0.0.1:51820")
+            XCTAssertEqual(ticket.endpoint, "10.0.0.1:443")
         case .failure(let error):
             XCTFail("Expected success but got error: \(error)")
         }
@@ -51,7 +51,7 @@ final class QrParserTests: XCTestCase {
 
     func testParseUrlSafeBase64Ticket() {
         let json = """
-        {"name":"Url Safe Net","network_id":"net-url-safe","route_mode":"MeshOnly","endpoint":"10.0.0.2:51820"}
+        {"name":"Url Safe Net","network_id":"net-url-safe","route_mode":"MeshOnly","endpoint":"10.0.0.2:443"}
         """
         guard let data = json.data(using: .utf8) else {
             XCTFail("Failed to convert json string to Data")
@@ -74,7 +74,7 @@ final class QrParserTests: XCTestCase {
 
     func testParseYipUriWithTicketParam() {
         let json = """
-        {"name":"Secure Ring","network_id":"ring-01","route_mode":"SplitTunnel","endpoint":"vpn.ring.net:51820"}
+        {"name":"Secure Ring","network_id":"ring-01","route_mode":"SplitTunnel","endpoint":"vpn.ring.net:443"}
         """
         guard let data = json.data(using: .utf8) else {
             XCTFail("Failed to convert json string to Data")
@@ -89,7 +89,7 @@ final class QrParserTests: XCTestCase {
             XCTAssertEqual(ticket.name, "Secure Ring")
             XCTAssertEqual(ticket.networkId, "ring-01")
             XCTAssertEqual(ticket.routeMode, "SplitTunnel")
-            XCTAssertEqual(ticket.endpoint, "vpn.ring.net:51820")
+            XCTAssertEqual(ticket.endpoint, "vpn.ring.net:443")
         case .failure(let error):
             XCTFail("Expected success but got error: \(error)")
         }

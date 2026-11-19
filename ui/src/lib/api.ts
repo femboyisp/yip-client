@@ -601,7 +601,7 @@ let mockCryptoSessions: PeerCryptoStatus[] = [
   {
     peer: '7a8b9c0d1e2f3a4b',
     node_addr: 'fd00:yip:4f9a::1',
-    endpoint: '198.51.100.10:51820',
+    endpoint: '198.51.100.10:443',
     session_state: 'Established',
     cipher_suite: 'ML-KEM-768+X25519-ChaCha20Poly1305',
     current_epoch: 4,
@@ -617,7 +617,7 @@ let mockCryptoSessions: PeerCryptoStatus[] = [
   {
     peer: '4b3c2d1e0f9a8b7c',
     node_addr: 'fd00:yip:4f9a::12',
-    endpoint: '203.0.113.45:51820',
+    endpoint: '203.0.113.45:443',
     session_state: 'Established',
     cipher_suite: 'ML-KEM-768+X25519-ChaCha20Poly1305',
     current_epoch: 2,
@@ -1383,13 +1383,13 @@ export async function simulateFecLoss(
 let mockNatReport: NatTraversalReport = {
   nat_type: 'FullCone',
   external_ip: '198.51.100.77',
-  local_endpoint: '192.168.1.142:51820',
+  local_endpoint: '192.168.1.142:443',
   hairpinning: true,
   ipv6_direct: true,
   port_mapping: {
     protocol: 'Upnp',
-    external_port: 51820,
-    internal_port: 51820,
+    external_port: 443,
+    internal_port: 443,
     lease_duration_secs: 7200,
     active: true,
   },
@@ -1397,7 +1397,7 @@ let mockNatReport: NatTraversalReport = {
     {
       id: 'cand-host-v6',
       candidate_type: 'Host',
-      endpoint: '[2600:1700:8490::42]:51820',
+      endpoint: '[2600:1700:8490::42]:443',
       protocol: 'UDP',
       priority: 2130706431,
       rtt_ms: 2.1,
@@ -1406,7 +1406,7 @@ let mockNatReport: NatTraversalReport = {
     {
       id: 'cand-host-v4',
       candidate_type: 'Host',
-      endpoint: '192.168.1.142:51820',
+      endpoint: '192.168.1.142:443',
       protocol: 'UDP',
       priority: 2113929215,
       rtt_ms: 0.8,
@@ -1415,7 +1415,7 @@ let mockNatReport: NatTraversalReport = {
     {
       id: 'cand-srflx-stun',
       candidate_type: 'Srflx',
-      endpoint: '198.51.100.77:51820',
+      endpoint: '198.51.100.77:443',
       protocol: 'UDP',
       priority: 1694498815,
       rtt_ms: 14.8,
@@ -1869,7 +1869,7 @@ export async function exportWiresharkDissector(ports?: number[]): Promise<string
     return await invoke<string>('export_wireshark_dissector', { ports: ports ?? null });
   }
 
-  const activePorts = ports && ports.length > 0 ? ports : [51820, 443];
+  const activePorts = ports && ports.length > 0 ? ports : [443, 8443];
   const portRegistrations = activePorts.map((p) => `udp_table:add(${p}, proto_yip)`).join('\n');
 
   return `-- Wireshark Packet Dissector for YIP Post-Quantum Overlay Tunnel Protocol

@@ -65,7 +65,7 @@ enum class StunNatType(val label: String) {
 data class NatProbeInfo(
     val stunType: StunNatType = StunNatType.PORT_RESTRICTED,
     val publicEndpoint: String = "198.51.100.42:48922",
-    val localEndpoint: String = "192.168.1.142:51820",
+    val localEndpoint: String = "192.168.1.142:443",
     val holePunchStatus: String = "Direct Hole-Punched",
     val stunRttMs: Double = 14.2
 )

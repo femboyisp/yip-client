@@ -103,18 +103,18 @@ fn test_profile_update_existing() {
     let mut store = ProfileStore::new(config_path);
 
     let mut p1 = Profile::new("mesh-1".into(), "net1".into(), RouteMode::MeshOnly);
-    p1.endpoint = Some("1.2.3.4:51820".into());
+    p1.endpoint = Some("1.2.3.4:443".into());
     let id = p1.id.clone();
     store.add(p1).unwrap();
 
     // Add again with different endpoint
     let mut p1_updated = Profile::new("mesh-1".into(), "net1".into(), RouteMode::FullExitNode);
-    p1_updated.endpoint = Some("5.6.7.8:51820".into());
+    p1_updated.endpoint = Some("5.6.7.8:443".into());
     store.add(p1_updated).unwrap();
 
     assert_eq!(store.list().len(), 1);
     let retrieved = store.get(&id).unwrap();
-    assert_eq!(retrieved.endpoint.as_deref(), Some("5.6.7.8:51820"));
+    assert_eq!(retrieved.endpoint.as_deref(), Some("5.6.7.8:443"));
     assert_eq!(retrieved.route_mode, RouteMode::FullExitNode);
 }
 
@@ -175,7 +175,7 @@ fn test_profile_and_route_mode_serde() {
         id: "custom-id".into(),
         name: "test-net".into(),
         network_id: "net-123".into(),
-        endpoint: Some("10.0.0.1:51820".into()),
+        endpoint: Some("10.0.0.1:443".into()),
         assigned_ip: Some("fd00:yip::1".into()),
         route_mode: RouteMode::FullExitNode,
         split_tunnel: None,

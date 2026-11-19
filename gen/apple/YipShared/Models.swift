@@ -112,7 +112,7 @@ public struct NatProbeInfo: Hashable {
     public init(
         stunType: StunNatType = .portRestricted,
         publicEndpoint: String = "198.51.100.42:48922",
-        localEndpoint: String = "192.168.1.142:51820",
+        localEndpoint: String = "192.168.1.142:443",
         holePunchStatus: String = "Direct Hole-Punched",
         stunRttMs: Double = 14.2
     ) {

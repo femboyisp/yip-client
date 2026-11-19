@@ -520,11 +520,11 @@ fn test_mobile_stats_and_peer_serde() {
 
     let peer = MobilePeer::from_u64_id(
         0x0102030405060708,
-        "127.0.0.1:51820".parse().unwrap(),
+        "127.0.0.1:443".parse().unwrap(),
         [0x99; 32],
     );
     assert_eq!(peer.peer_id_u64(), 0x0102030405060708);
-    assert_eq!(peer.remote(), "127.0.0.1:51820".parse().unwrap());
+    assert_eq!(peer.remote(), "127.0.0.1:443".parse().unwrap());
     assert_eq!(peer.cipher_key(), &[0x99; 32]);
 
     let peer_json = serde_json::to_string(&peer).expect("serialize peer");
@@ -1205,12 +1205,12 @@ fn test_parse_mobile_ticket_permutations() {
     assert!(parse_mobile_ticket("   ").is_err());
 
     // 2. Direct JSON ticket
-    let ticket_json = r#"{"name":"Femboy Mesh","network_id":"net-42","route_mode":"ExitNode","endpoint":"198.51.100.1:51820"}"#;
+    let ticket_json = r#"{"name":"Femboy Mesh","network_id":"net-42","route_mode":"ExitNode","endpoint":"198.51.100.1:443"}"#;
     let res = parse_mobile_ticket(ticket_json).expect("parse JSON ticket");
     let val: serde_json::Value = serde_json::from_str(&res).expect("valid JSON output");
     assert_eq!(val["name"], "Femboy Mesh");
     assert_eq!(val["network_id"], "net-42");
-    assert_eq!(val["endpoint"], "198.51.100.1:51820");
+    assert_eq!(val["endpoint"], "198.51.100.1:443");
 
     // 3. Base64 encoded ticket
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
