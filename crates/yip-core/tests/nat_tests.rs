@@ -91,11 +91,8 @@ fn test_nat_traversal_report_default_and_probe() {
     assert!(report.candidates[0].selected);
 
     // Probe with Symmetric NAT override
-    let sym_report = NatTraversalReport::probe_environment(
-        Some("10.0.0.5:443"),
-        Some(NatType::Symmetric),
-        5.0,
-    );
+    let sym_report =
+        NatTraversalReport::probe_environment(Some("10.0.0.5:443"), Some(NatType::Symmetric), 5.0);
     assert_eq!(sym_report.nat_type, NatType::Symmetric);
     assert!(!sym_report.hairpinning);
     assert!(!sym_report.port_mapping.active);

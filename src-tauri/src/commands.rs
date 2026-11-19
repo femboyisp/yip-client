@@ -1768,8 +1768,7 @@ mod tests {
         assert!(keylog.contains("CLIENT_TRAFFIC_SECRET_0"));
 
         // Export Wireshark dissector
-        let dissector =
-            AppState::export_wireshark_dissector_inner(Some(vec![443, 8443])).unwrap();
+        let dissector = AppState::export_wireshark_dissector_inner(Some(vec![443, 8443])).unwrap();
         assert!(dissector.contains("proto_yip"));
         assert!(dissector.contains("443"));
         assert!(dissector.contains("8443"));
