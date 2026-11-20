@@ -21,10 +21,7 @@ pub fn run() {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
-    let socket_path = std::env::var("YIP_SOCKET")
-        .or_else(|_| std::env::var("YIPD_SOCKET"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(format!("{home}/.yip/yipd.sock")));
+    let socket_path = IpcClient::default_socket_path();
     let profile_path = std::env::var("YIP_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(format!("{home}/.config/yip/profiles.json")));
@@ -119,6 +116,7 @@ pub fn run() {
             commands::trigger_peer_rekey,
             commands::get_mobile_provider_config,
             commands::get_ios_app_group_path,
+            commands::derive_node_ipv6,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

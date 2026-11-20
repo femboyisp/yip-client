@@ -1318,6 +1318,18 @@ pub fn get_ios_app_group_path(state: State<'_, AppState>) -> Result<String, Stri
     Ok(state.get_ios_app_group_path_inner())
 }
 
+#[tauri::command]
+pub fn derive_node_ipv6(public_key_hex: String) -> Result<String, String> {
+    let bytes = yip_core::certificate::hex_decode(public_key_hex.trim())
+        .map_err(|e| format!("Invalid public key hex: {e}"))?;
+    if bytes.len() != 32 {
+        return Err("Public key must be exactly 32 bytes".to_string());
+    }
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(&bytes);
+    Ok(yip_core::crypto::node_addr(&pk).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

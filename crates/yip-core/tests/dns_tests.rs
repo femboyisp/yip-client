@@ -115,6 +115,7 @@ fn test_magic_dns_resolve_mesh_peer() {
         direct: true,
         kem_algo: "ML-KEM-768".to_string(),
         pqc_hybrid: true,
+        ..Default::default()
     }];
 
     // Resolve by mesh name with .yip suffix

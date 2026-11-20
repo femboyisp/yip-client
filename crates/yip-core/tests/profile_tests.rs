@@ -349,30 +349,28 @@ fn test_daita_presets_quantization_and_scheduler() {
     use yip_core::profile::{DaitaConfig, DaitaCoverScheduler, DaitaMode};
 
     // 1. Preset defaults
-    let disabled = DaitaMode::Disabled;
+    let disabled = DaitaMode::Off;
+    assert_eq!(disabled, DaitaMode::Disabled);
     assert_eq!(disabled.default_buckets(), &[] as &[usize]);
     assert_eq!(disabled.default_cover_interval_ms(), None);
     assert_eq!(disabled.default_burst_max(), 0);
     assert_eq!(disabled.default_jitter_max_ms(), 0);
     assert_eq!(disabled.expected_overhead_range(), (0, 0));
 
-    let low = DaitaMode::LowOverhead;
-    assert_eq!(low.default_buckets(), &[256, 1024, 1420]);
-    assert_eq!(low.default_cover_interval_ms(), Some(800));
-    assert_eq!(low.default_burst_max(), 1);
-    assert_eq!(low.expected_overhead_range(), (5, 10));
+    let conservative = DaitaMode::Conservative;
+    assert_eq!(conservative, DaitaMode::LowOverhead);
+    assert_eq!(conservative, DaitaMode::Balanced);
+    assert_eq!(conservative.default_buckets(), &[256, 512, 1024, 1420]);
+    assert_eq!(conservative.default_cover_interval_ms(), Some(500));
+    assert_eq!(conservative.default_burst_max(), 2);
+    assert_eq!(conservative.expected_overhead_range(), (15, 25));
 
-    let balanced = DaitaMode::Balanced;
-    assert_eq!(balanced.default_buckets(), &[256, 512, 1024, 1420]);
-    assert_eq!(balanced.default_cover_interval_ms(), Some(500));
-    assert_eq!(balanced.default_burst_max(), 2);
-    assert_eq!(balanced.expected_overhead_range(), (15, 25));
-
-    let max_res = DaitaMode::MaxResilience;
-    assert_eq!(max_res.default_buckets(), &[512, 1420]);
-    assert_eq!(max_res.default_cover_interval_ms(), Some(150));
-    assert_eq!(max_res.default_burst_max(), 4);
-    assert_eq!(max_res.expected_overhead_range(), (40, 80));
+    let aggressive = DaitaMode::Aggressive;
+    assert_eq!(aggressive, DaitaMode::MaxResilience);
+    assert_eq!(aggressive.default_buckets(), &[512, 1420]);
+    assert_eq!(aggressive.default_cover_interval_ms(), Some(150));
+    assert_eq!(aggressive.default_burst_max(), 4);
+    assert_eq!(aggressive.expected_overhead_range(), (40, 80));
 
     // 2. Quantization logic
     let cfg_balanced = DaitaConfig::for_mode(DaitaMode::Balanced);
@@ -502,7 +500,8 @@ fn test_fec_presets_and_profile_store_update() {
     assert_eq!(low.parity_shards, 1);
     assert!((low.effective_overhead_pct() - 5.0).abs() < 0.01);
 
-    let hostile = FecConfig::for_mode(FecMode::HostileWan);
+    let hostile = FecConfig::for_mode(FecMode::Hostile);
+    assert_eq!(hostile.mode, FecMode::Hostile);
     assert_eq!(hostile.mode, FecMode::HostileWan);
     assert_eq!(hostile.data_shards, 7);
     assert_eq!(hostile.parity_shards, 3);

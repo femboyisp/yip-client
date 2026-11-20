@@ -194,6 +194,7 @@ fn test_ipc_types_serde_and_debug() {
         direct: true,
         kem_algo: "ML-KEM-768".to_string(),
         pqc_hybrid: true,
+        ..Default::default()
     };
     let json_peer = serde_json::to_string(&peer).unwrap();
     let deserialized_peer: PeerInfo = serde_json::from_str(&json_peer).unwrap();
@@ -478,6 +479,7 @@ fn test_jitter_histogram_and_diagnostics() {
             direct: true,
             kem_algo: "ML-KEM-768".to_string(),
             pqc_hybrid: true,
+            ..Default::default()
         },
         PeerInfo {
             name: "peer-relay-slow".to_string(),
@@ -488,6 +490,7 @@ fn test_jitter_histogram_and_diagnostics() {
             direct: false,
             kem_algo: "ML-KEM-512".to_string(),
             pqc_hybrid: true,
+            ..Default::default()
         },
     ];
 
@@ -714,4 +717,87 @@ async fn test_ipc_client_ok_false_responses() {
     let err3 = client3.status().await.expect_err("expected error");
     assert_eq!(err3.to_string(), "IPC error: daemon error");
     let _ = server_task3.await;
+}
+
+#[tokio::test]
+async fn test_ipc_client_default_socket_path_resolution() {
+    std::env::set_var("YIP_SOCKET", "/tmp/custom_yip_test.sock");
+    assert_eq!(
+        IpcClient::default_socket_path(),
+        std::path::PathBuf::from("/tmp/custom_yip_test.sock")
+    );
+    std::env::remove_var("YIP_SOCKET");
+}
+
+#[tokio::test]
+async fn test_ipc_client_yipd_status_schema() {
+    let dir = tempdir().unwrap();
+    let sock_path = dir.path().join("yipd_status.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+            let response = serde_json::json!({
+                "ok": true,
+                "node_addr": "fd00:yip:4f9a::1",
+                "device": "yip0",
+                "uptime_secs": 120,
+                "peers": 3,
+                "active_kem": "ML-KEM-768 (FIPS 203)"
+            });
+            let mut payload = serde_json::to_vec(&response).unwrap();
+            payload.push(b'\n');
+            let _ = stream.write_all(&payload).await;
+        }
+    });
+
+    let client = IpcClient::new(&sock_path);
+    let status = client.status().await.unwrap();
+    assert!(status.connected);
+    assert_eq!(status.overlay_ip.as_deref(), Some("fd00:yip:4f9a::1"));
+    assert_eq!(status.active_kem.as_deref(), Some("ML-KEM-768 (FIPS 203)"));
+}
+
+#[tokio::test]
+async fn test_ipc_client_yipd_list_peers_schema() {
+    let dir = tempdir().unwrap();
+    let sock_path = dir.path().join("yipd_peers.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+            let response = serde_json::json!({
+                "ok": true,
+                "peers": [
+                    {
+                        "public_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        "node_addr": "fd00:yip:4f9a::2",
+                        "endpoint": "198.51.100.1:443",
+                        "state": "Established",
+                        "rx_bytes": 4096,
+                        "tx_bytes": 8192,
+                        "rtt_ms": 14.5
+                    }
+                ]
+            });
+            let mut payload = serde_json::to_vec(&response).unwrap();
+            payload.push(b'\n');
+            let _ = stream.write_all(&payload).await;
+        }
+    });
+
+    let client = IpcClient::new(&sock_path);
+    let peers = client.list_peers().await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].name, "peer-01234567");
+    assert_eq!(peers[0].ip, "fd00:yip:4f9a::2");
+    assert_eq!(peers[0].endpoint.as_deref(), Some("198.51.100.1:443"));
+    assert_eq!(peers[0].state.as_deref(), Some("Established"));
+    assert!(peers[0].direct);
 }

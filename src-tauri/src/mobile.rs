@@ -376,6 +376,7 @@ impl MobileVpnBridge {
                         direct: true,
                         kem_algo: "ML-KEM-768 (FIPS 203)".to_string(),
                         pqc_hybrid: true,
+                        ..Default::default()
                     }
                 })
                 .collect()
