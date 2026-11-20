@@ -36,9 +36,21 @@ pub enum DaitaMode {
     #[default]
     #[serde(alias = "Disabled", alias = "disabled", alias = "off")]
     Off,
-    #[serde(alias = "LowOverhead", alias = "low_overhead", alias = "conservative", alias = "Balanced", alias = "balanced")]
+    #[serde(
+        alias = "LowOverhead",
+        alias = "low_overhead",
+        alias = "conservative",
+        alias = "Balanced",
+        alias = "balanced"
+    )]
     Conservative,
-    #[serde(alias = "Aggressive", alias = "aggressive", alias = "MaxResilience", alias = "max_resilience", alias = "max")]
+    #[serde(
+        alias = "Aggressive",
+        alias = "aggressive",
+        alias = "MaxResilience",
+        alias = "max_resilience",
+        alias = "max"
+    )]
     Aggressive,
 }
 

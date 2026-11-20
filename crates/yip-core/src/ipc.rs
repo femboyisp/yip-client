@@ -250,22 +250,29 @@ impl IpcClient {
 
     /// Query active mesh peers and their metrics.
     pub async fn list_peers(&self) -> Result<Vec<PeerInfo>, YipError> {
-        let res = match self.send_query(&serde_json::json!({ "cmd": "list_peers" })).await {
+        let res = match self
+            .send_query(&serde_json::json!({ "cmd": "list_peers" }))
+            .await
+        {
             Ok(r) => r,
-            Err(_) => self.send_query(&serde_json::json!({ "cmd": "peers" })).await?,
+            Err(_) => {
+                self.send_query(&serde_json::json!({ "cmd": "peers" }))
+                    .await?
+            }
         };
         let peers_val = res
             .get("peers")
             .ok_or_else(|| YipError::Ipc("Missing 'peers' field in response".to_string()))?;
 
-        let arr = peers_val
-            .as_array()
-            .ok_or_else(|| YipError::Ipc("Failed to parse peers from yipd response: expected array".to_string()))?;
+        let arr = peers_val.as_array().ok_or_else(|| {
+            YipError::Ipc("Failed to parse peers from yipd response: expected array".to_string())
+        })?;
 
         let mut peers = Vec::with_capacity(arr.len());
         for item in arr {
-            let mut peer: PeerInfo = serde_json::from_value(item.clone())
-                .map_err(|e| YipError::Ipc(format!("Failed to parse peers from yipd response: {e}")))?;
+            let mut peer: PeerInfo = serde_json::from_value(item.clone()).map_err(|e| {
+                YipError::Ipc(format!("Failed to parse peers from yipd response: {e}"))
+            })?;
             if peer.name == "peer" || peer.name.is_empty() {
                 if let Some(pk_arr) = item.get("public_key").and_then(|v| v.as_array()) {
                     let bytes: Vec<u8> = pk_arr
@@ -273,7 +280,8 @@ impl IpcClient {
                         .filter_map(|b| b.as_u64().map(|x| x as u8))
                         .collect();
                     if bytes.len() == 32 {
-                        peer.name = format!("peer-{}", &crate::certificate::hex_encode(&bytes)[..8]);
+                        peer.name =
+                            format!("peer-{}", &crate::certificate::hex_encode(&bytes)[..8]);
                     }
                 } else if let Some(pk_str) = item.get("public_key").and_then(|v| v.as_str()) {
                     peer.name = format!("peer-{}", &pk_str[..pk_str.len().min(8)]);
