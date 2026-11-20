@@ -111,6 +111,26 @@ final class QrParserTests: XCTestCase {
         }
     }
 
+    func testParseYipCloudEnrollUri() {
+        let uri = "yip://enroll?ticket=8385ef5ffef4556fea2909ef7e133b67&net=sandbox-mesh&endpoint=rendezvous.yipmesh.tech:443&ip=fd00:7969:70::5e4c"
+        let result = QrParser.parse(uri)
+        switch result {
+        case .success(let ticket):
+            XCTAssertEqual(ticket.name, "sandbox-mesh")
+            XCTAssertEqual(ticket.networkId, "sandbox-mesh")
+            XCTAssertEqual(ticket.endpoint, "rendezvous.yipmesh.tech:443")
+            XCTAssertEqual(ticket.overlayIp, "fd00:7969:70::5e4c")
+
+            let profile = ticket.toProfile()
+            XCTAssertEqual(profile.name, "sandbox-mesh")
+            XCTAssertEqual(profile.networkId, "sandbox-mesh")
+            XCTAssertEqual(profile.endpoint, "rendezvous.yipmesh.tech:443")
+            XCTAssertEqual(profile.overlayIp, "fd00:7969:70::5e4c")
+        case .failure(let error):
+            XCTFail("Expected success for cloud enroll URI: \(error)")
+        }
+    }
+
     func testParseEmptyAndInvalidPayloads() {
         let emptyResult = QrParser.parse("")
         XCTAssertEqual(emptyResult, .failure(.emptyPayload))

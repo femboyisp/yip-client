@@ -110,18 +110,19 @@ public final class QrParser {
 
             if let ticket = ticketParam?.trimmingCharacters(in: .whitespacesAndNewlines), !ticket.isEmpty {
                 jsonStr = decodeBase64Safe(ticket)
-            } else if let net = netParam?.trimmingCharacters(in: .whitespacesAndNewlines), !net.isEmpty {
+            }
+            if jsonStr == nil, let net = netParam?.trimmingCharacters(in: .whitespacesAndNewlines), !net.isEmpty {
                 let trimmedName = nameParam?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let parsed = ParsedTicket(
                     id: "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
-                    name: (trimmedName?.isEmpty == false) ? trimmedName! : "Enrolled Mesh",
+                    name: (trimmedName?.isEmpty == false) ? trimmedName! : net,
                     networkId: net,
                     routeMode: modeParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "MeshOnly",
                     endpoint: endpointParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
                     overlayIp: overlayIpParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "fd00:7969:70::1/64"
                 )
                 return .success(parsed)
-            } else {
+            } else if jsonStr == nil {
                 return .failure(.missingNetworkId)
             }
         } else if cleaned.hasPrefix("{") {
@@ -176,15 +177,12 @@ public final class QrParser {
             }
         }
 
-        if let ticket = ticketParam, !ticket.isEmpty {
-            if let decoded = decodeBase64Safe(ticket) {
-                return parseJsonPayload(decoded)
-            }
-            return .failure(.invalidBase64)
+        if let ticket = ticketParam, !ticket.isEmpty, let decoded = decodeBase64Safe(ticket) {
+            return parseJsonPayload(decoded)
         } else if let net = netParam, !net.isEmpty {
             let parsed = ParsedTicket(
                 id: "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
-                name: (nameParam?.isEmpty == false) ? nameParam! : "Enrolled Mesh",
+                name: (nameParam?.isEmpty == false) ? nameParam! : net,
                 networkId: net,
                 routeMode: modeParam ?? "MeshOnly",
                 endpoint: endpointParam ?? "",
