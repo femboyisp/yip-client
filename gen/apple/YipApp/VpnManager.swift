@@ -318,11 +318,15 @@ public final class VpnManager: ObservableObject {
         self.startStatsTimer()
         completion?(nil)
         #else
-        self.isUsingFallbackEngine = true
-        self.lastError = nil
-        self.updateStatus(.connected)
-        self.startStatsTimer()
-        completion?(nil)
+        let errorMsg = "Direct fallback tunnel unavailable: CYipCore is not linked"
+        print("YIP: \(errorMsg)")
+        self.lastError = errorMsg
+        self.updateStatus(.disconnected)
+        completion?(NSError(
+            domain: "com.femboyisp.yip",
+            code: -3,
+            userInfo: [NSLocalizedDescriptionKey: errorMsg]
+        ))
         #endif
     }
 
@@ -495,12 +499,15 @@ public final class VpnManager: ObservableObject {
         let userDefaults = UserDefaults(suiteName: appGroup) ?? UserDefaults.standard
         userDefaults.set(data, forKey: "enrolled_profiles")
         userDefaults.set(self.activeProfile?.id, forKey: "active_profile_id")
-        userDefaults.synchronize()
 
-        let vault = KeychainVault(accessGroup: appGroup)
-        try? vault.saveSecret(key: "enrolled_profiles", secretData: data)
-        if let activeId = self.activeProfile?.id {
-            try? vault.saveSecretString(key: "active_profile_id", secretString: activeId)
+        let activeId = self.activeProfile?.id
+        let group = self.appGroup
+        Task.detached(priority: .utility) {
+            let vault = KeychainVault(accessGroup: group)
+            try? vault.saveSecret(key: "enrolled_profiles", secretData: data)
+            if let activeId = activeId {
+                try? vault.saveSecretString(key: "active_profile_id", secretString: activeId)
+            }
         }
     }
 

@@ -12,14 +12,14 @@ data class ParsedTicket(
     val networkId: String,
     val routeMode: String = "MeshOnly",
     val endpoint: String = "",
-    val overlayIp: String = "fd00:7969:70::1/64"
+    val overlayIp: String
 ) {
     fun toProfile(): Profile {
         return Profile(
             id = id.ifBlank { "prof-${System.currentTimeMillis()}" },
             name = name.ifBlank { "Enrolled Mesh" },
             networkId = networkId,
-            overlayIp = overlayIp.ifBlank { "fd00:7969:70::1/64" },
+            overlayIp = overlayIp,
             endpoint = endpoint
         )
     }
@@ -77,8 +77,12 @@ class QrParser {
                     val overlayIp = obj.optString("overlay_ipv6").takeIf { it.isNotBlank() }
                         ?: obj.optString("assigned_ip").takeIf { it.isNotBlank() }
                         ?: obj.optString("overlayIp").takeIf { it.isNotBlank() }
-                        ?: "fd00:7969:70::1/64"
+                        ?: obj.optString("ip").takeIf { it.isNotBlank() }
                     val id = obj.optString("id", "prof-${System.currentTimeMillis()}")
+
+                    if (overlayIp.isNullOrBlank()) {
+                        return QrTicketResult.Error("Ticket missing required overlay IP assignment")
+                    }
 
                     if (!net.isNullOrBlank()) {
                         return QrTicketResult.Success(
@@ -158,7 +162,8 @@ class QrParser {
             if (jsonStr == null && !netParam.isNullOrBlank()) {
                 val mode = modeParam ?: "MeshOnly"
                 val endpoint = endpointParam ?: ""
-                val overlayIp = overlayIpParam ?: "fd00:7969:70::1/64"
+                val overlayIp = overlayIpParam?.takeIf { it.isNotBlank() }
+                    ?: return QrTicketResult.Error("Ticket missing required overlay IP assignment")
 
                 return QrTicketResult.Success(
                     ParsedTicket(
@@ -191,10 +196,11 @@ class QrParser {
                 ?: return QrTicketResult.Error("Ticket missing required network ID")
             val mode = obj.optString("route_mode", obj.optString("routeMode", "MeshOnly"))
             val endpoint = obj.optString("endpoint", "")
-            val overlayIp = obj.optString(
-                "overlay_ipv6",
-                obj.optString("overlayIp", "fd00:7969:70::1/64")
-            )
+            val overlayIp = obj.optString("overlay_ipv6").takeIf { it.isNotBlank() }
+                ?: obj.optString("assigned_ip").takeIf { it.isNotBlank() }
+                ?: obj.optString("overlayIp").takeIf { it.isNotBlank() }
+                ?: obj.optString("ip").takeIf { it.isNotBlank() }
+                ?: return QrTicketResult.Error("Ticket missing required overlay IP assignment")
             val id = obj.optString("id", "prof-${System.currentTimeMillis()}")
 
             QrTicketResult.Success(

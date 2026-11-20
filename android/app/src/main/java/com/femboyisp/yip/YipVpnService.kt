@@ -67,7 +67,7 @@ class YipVpnService : VpnService() {
                     val configJson = intent.getStringExtra(EXTRA_CONFIG_JSON)
                     if (configJson.isNullOrBlank()) {
                         Log.e(TAG, "Config JSON missing from intent, aborting cleanly")
-                        stopSelf()
+                        abortWithError("Configuration missing")
                         return START_NOT_STICKY
                     }
                     Log.i(TAG, "Handling ACTION_CONNECT request")
@@ -103,35 +103,58 @@ class YipVpnService : VpnService() {
         com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
     }
 
+    private fun abortWithError(message: String) {
+        Log.e(TAG, "Aborting VPN service: $message")
+        createNotificationChannel()
+        val notif = buildNotification("Connection Failed", message)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed starting/stopping foreground on abort: ${t.message}")
+        }
+        com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
+        stopSelf()
+    }
+
     @Synchronized
     private fun connect(configJson: String) {
         teardownTunnel()
 
         if (configJson.isBlank()) {
-            Log.e(TAG, "Config JSON is blank, aborting cleanly")
-            stopSelf()
+            abortWithError("Config JSON is blank")
             return
         }
 
         val parsedConfig = try {
             JSONObject(configJson)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to parse config JSON: ${e.message}", e)
-            stopSelf()
+            abortWithError("Failed to parse config JSON: ${e.message}")
             return
         }
 
         val overlayIpv6 = parsedConfig.optString("overlay_ipv6").takeIf { it.isNotBlank() }
         if (overlayIpv6 == null) {
-            Log.e(TAG, "overlay_ipv6 is missing from config, aborting cleanly")
-            stopSelf()
+            abortWithError("overlay_ipv6 is missing from config")
             return
         }
 
         val networkId = parsedConfig.optString("network_id").takeIf { it.isNotBlank() }
         if (networkId == null) {
-            Log.e(TAG, "network_id is missing from config, aborting cleanly")
-            stopSelf()
+            abortWithError("network_id is missing from config")
             return
         }
 
@@ -145,8 +168,7 @@ class YipVpnService : VpnService() {
         try {
             builder.addAddress(overlayIpv6, 128)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to add overlay IPv6 address $overlayIpv6: ${e.message}", e)
-            stopSelf()
+            abortWithError("Failed to add overlay IPv6 address $overlayIpv6: ${e.message}")
             return
         }
 
@@ -190,8 +212,7 @@ class YipVpnService : VpnService() {
         }
 
         if (pfd == null) {
-            Log.e(TAG, "VpnService.Builder.establish() returned null")
-            stopSelf()
+            abortWithError("VpnService.Builder.establish() returned null")
             return
         }
 
@@ -206,8 +227,14 @@ class YipVpnService : VpnService() {
         }
 
         if (handle == 0L) {
-            Log.e(TAG, "startTunnel returned null handle (0)")
-            disconnect()
+            Log.e(TAG, "startTunnel returned null handle (0), closing detached fd $rawFd")
+            try {
+                android.os.ParcelFileDescriptor.adoptFd(rawFd).close()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed closing adopted fd $rawFd: ${t.message}")
+            }
+            vpnInterface = null
+            abortWithError("startTunnel returned null handle (0)")
             return
         }
 

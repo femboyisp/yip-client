@@ -74,6 +74,7 @@ object KeystoreVault {
         )
     }
 
+    @Synchronized
     fun ensureHardwareKey(context: Context): Boolean {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -119,6 +120,7 @@ object KeystoreVault {
         }
     }
 
+    @Synchronized
     fun getOrGenerateMnemonic(context: Context): String {
         ensureHardwareKey(context)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -174,38 +176,31 @@ object KeystoreVault {
         return rawMnemonic
     }
 
+    @Synchronized
     fun saveSecureString(context: Context, key: String, value: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        var encrypted = false
-        try {
-            ensureHardwareKey(context)
-            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-            if (secretKey != null) {
-                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secretKey)
-                val iv = cipher.iv
-                val cipherText = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-                prefs.edit()
-                    .putString("enc_${key}", android.util.Base64.encodeToString(cipherText, android.util.Base64.NO_WRAP))
-                    .putString("iv_${key}", android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP))
-                    .remove("plain_${key}")
-                    .apply()
-                encrypted = true
-            }
-        } catch (e: Exception) {
-            android.util.Log.w("KeystoreVault", "Hardware encryption failed for key $key, falling back: ${e.message}")
-        }
+        ensureHardwareKey(context)
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            ?: throw IllegalStateException("Hardware keystore secret key unavailable for key $key")
 
-        if (!encrypted) {
+        try {
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secretKey)
+            val iv = cipher.iv
+            val cipherText = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
             prefs.edit()
-                .putString("plain_${key}", value)
-                .remove("enc_${key}")
-                .remove("iv_${key}")
+                .putString("enc_${key}", android.util.Base64.encodeToString(cipherText, android.util.Base64.NO_WRAP))
+                .putString("iv_${key}", android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP))
+                .remove("plain_${key}")
                 .apply()
+        } catch (e: Exception) {
+            android.util.Log.e("KeystoreVault", "Hardware encryption failed for key $key: ${e.message}", e)
+            throw IllegalStateException("Hardware encryption failed for key $key: ${e.message}", e)
         }
     }
 
+    @Synchronized
     fun loadSecureString(context: Context, key: String): String? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val encBase64 = prefs.getString("enc_${key}", null)
@@ -228,6 +223,6 @@ object KeystoreVault {
             }
         }
 
-        return prefs.getString("plain_${key}", null)
+        return null
     }
 }

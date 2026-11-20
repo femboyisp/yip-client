@@ -32,7 +32,9 @@ class VpnRepository(
 
     fun setContext(context: Context) {
         appContext = context.applicationContext
-        loadPersistedProfiles()
+        scope.launch(Dispatchers.IO) {
+            loadPersistedProfiles()
+        }
     }
 
     private val initialProfiles = emptyList<Profile>()
@@ -84,8 +86,10 @@ class VpnRepository(
 
     fun connect() {
         val profile = _activeProfile.value
-        if (profile == null) {
-            Log.w("VpnRepository", "Cannot connect: No profile enrolled")
+        val overlayIp = profile?.overlayIp?.substringBefore("/")?.trim()
+        val networkId = profile?.networkId?.trim()
+        if (profile == null || overlayIp.isNullOrBlank() || networkId.isNullOrBlank()) {
+            Log.w("VpnRepository", "Cannot connect: Invalid or missing profile credentials")
             _vpnState.value = _vpnState.value.copy(
                 connected = false,
                 status = ConnectionStatus.DISCONNECTED
@@ -229,20 +233,27 @@ class VpnRepository(
     private fun savePersistedProfiles() {
         val ctx = appContext ?: return
         val currentProfiles = _profiles.value
-        val array = org.json.JSONArray()
-        for (p in currentProfiles) {
-            val obj = JSONObject().apply {
-                put("id", p.id)
-                put("name", p.name)
-                put("networkId", p.networkId)
-                put("overlayIp", p.overlayIp)
-                put("endpoint", p.endpoint)
+        val activeId = _activeProfile.value?.id
+        scope.launch(Dispatchers.IO) {
+            try {
+                val array = org.json.JSONArray()
+                for (p in currentProfiles) {
+                    val obj = JSONObject().apply {
+                        put("id", p.id)
+                        put("name", p.name)
+                        put("networkId", p.networkId)
+                        put("overlayIp", p.overlayIp)
+                        put("endpoint", p.endpoint)
+                    }
+                    array.put(obj)
+                }
+                com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "enrolled_profiles", array.toString())
+                activeId?.let { id ->
+                    com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "active_profile_id", id)
+                }
+            } catch (e: Exception) {
+                Log.e("VpnRepository", "Failed to persist profiles: ${e.message}", e)
             }
-            array.put(obj)
-        }
-        com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "enrolled_profiles", array.toString())
-        _activeProfile.value?.id?.let { activeId ->
-            com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "active_profile_id", activeId)
         }
     }
 

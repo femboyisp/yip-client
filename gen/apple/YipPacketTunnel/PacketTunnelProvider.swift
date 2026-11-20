@@ -69,26 +69,21 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
-        let overlayIpv6 = (parsedConfig["overlay_ipv6"] as? String) ?? "fd00:7969:70::1"
+        guard let overlayIpv6 = (parsedConfig["overlay_ipv6"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !overlayIpv6.isEmpty else {
+            let err = NSError(
+                domain: "com.femboyisp.yip",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "overlay_ipv6 is missing from tunnel configuration"]
+            )
+            os_log("Tunnel startup failed: missing overlay_ipv6", log: log, type: .error)
+            completionHandler(err)
+            return
+        }
+
         let routeMode = ((parsedConfig["route_mode"] as? String) ?? "mesh").lowercased()
         let mtu = (parsedConfig["mtu"] as? Int) ?? 1380
         let effectiveMtu = (mtu > 0) ? mtu : 1380
-
-        if configJsonString == nil {
-            let defaultConfig: [String: Any] = [
-                "overlay_ipv6": overlayIpv6,
-                "route_mode": routeMode,
-                "mtu": effectiveMtu,
-                "keepalive_interval_secs": 25,
-                "excluded_apps": []
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: defaultConfig, options: []),
-               let str = String(data: data, encoding: .utf8) {
-                configJsonString = str
-            } else {
-                configJsonString = "{}"
-            }
-        }
 
         // 3. Configure Network Settings
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")

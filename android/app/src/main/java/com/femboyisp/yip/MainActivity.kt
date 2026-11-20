@@ -40,7 +40,9 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        handleIntentUri(intent)
+        if (savedInstanceState == null) {
+            handleIntentUri(intent)
+        }
 
         setContent {
             YipTheme {

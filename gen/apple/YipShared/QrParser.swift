@@ -14,14 +14,14 @@ public struct ParsedTicket: Equatable {
         networkId: String,
         routeMode: String = "MeshOnly",
         endpoint: String = "",
-        overlayIp: String = "fd00:7969:70::1/64"
+        overlayIp: String
     ) {
         self.id = id.isEmpty ? "prof-\(Int(Date().timeIntervalSince1970 * 1000))" : id
         self.name = name.isEmpty ? "Enrolled Mesh" : name
         self.networkId = networkId
         self.routeMode = routeMode.isEmpty ? "MeshOnly" : routeMode
         self.endpoint = endpoint
-        self.overlayIp = overlayIp.isEmpty ? "fd00:7969:70::1/64" : overlayIp
+        self.overlayIp = overlayIp
     }
 
     public func toProfile() -> Profile {
@@ -38,6 +38,7 @@ public struct ParsedTicket: Equatable {
 public enum QrParserError: LocalizedError, Equatable {
     case emptyPayload
     case missingNetworkId
+    case missingOverlayIp
     case invalidBase64
     case invalidJson
     case unparseableUri
@@ -48,6 +49,8 @@ public enum QrParserError: LocalizedError, Equatable {
             return "Ticket payload is empty"
         case .missingNetworkId:
             return "Ticket missing required network ID"
+        case .missingOverlayIp:
+            return "Ticket missing required overlay IP assignment"
         case .invalidBase64:
             return "Unable to decode base64 ticket payload"
         case .invalidJson:
@@ -112,6 +115,9 @@ public final class QrParser {
                 jsonStr = decodeBase64Safe(ticket)
             }
             if jsonStr == nil, let net = netParam?.trimmingCharacters(in: .whitespacesAndNewlines), !net.isEmpty {
+                guard let overlayIp = overlayIpParam?.trimmingCharacters(in: .whitespacesAndNewlines), !overlayIp.isEmpty else {
+                    return .failure(.missingOverlayIp)
+                }
                 let trimmedName = nameParam?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let parsed = ParsedTicket(
                     id: "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
@@ -119,7 +125,7 @@ public final class QrParser {
                     networkId: net,
                     routeMode: modeParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "MeshOnly",
                     endpoint: endpointParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-                    overlayIp: overlayIpParam?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "fd00:7969:70::1/64"
+                    overlayIp: overlayIp
                 )
                 return .success(parsed)
             } else if jsonStr == nil {
@@ -180,13 +186,16 @@ public final class QrParser {
         if let ticket = ticketParam, !ticket.isEmpty, let decoded = decodeBase64Safe(ticket) {
             return parseJsonPayload(decoded)
         } else if let net = netParam, !net.isEmpty {
+            guard let overlayIp = overlayIpParam?.trimmingCharacters(in: .whitespacesAndNewlines), !overlayIp.isEmpty else {
+                return .failure(.missingOverlayIp)
+            }
             let parsed = ParsedTicket(
                 id: "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
                 name: (nameParam?.isEmpty == false) ? nameParam! : net,
                 networkId: net,
                 routeMode: modeParam ?? "MeshOnly",
                 endpoint: endpointParam ?? "",
-                overlayIp: overlayIpParam ?? "fd00:7969:70::1/64"
+                overlayIp: overlayIp
             )
             return .success(parsed)
         }
@@ -238,8 +247,12 @@ public final class QrParser {
             let endpoint = (dict["endpoint"] as? String) ?? ""
             let overlayIp = (dict["overlay_ipv6"] as? String)
                 ?? (dict["overlayIp"] as? String)
+                ?? (dict["assigned_ip"] as? String)
                 ?? (dict["ip"] as? String)
-                ?? "fd00:7969:70::1/64"
+
+            guard let cleanIp = overlayIp?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanIp.isEmpty else {
+                return .failure(.missingOverlayIp)
+            }
 
             let id = (dict["id"] as? String) ?? "prof-\(Int(Date().timeIntervalSince1970 * 1000))"
 
@@ -249,7 +262,7 @@ public final class QrParser {
                 networkId: net,
                 routeMode: routeMode,
                 endpoint: endpoint,
-                overlayIp: overlayIp
+                overlayIp: cleanIp
             )
 
             return .success(ticket)
