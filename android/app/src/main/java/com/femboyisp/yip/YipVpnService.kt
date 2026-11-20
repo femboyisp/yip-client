@@ -64,7 +64,12 @@ class YipVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
                 ACTION_CONNECT -> {
-                    val configJson = intent.getStringExtra(EXTRA_CONFIG_JSON) ?: "{}"
+                    val configJson = intent.getStringExtra(EXTRA_CONFIG_JSON)
+                    if (configJson.isNullOrBlank()) {
+                        Log.e(TAG, "Config JSON missing from intent, aborting cleanly")
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                     Log.i(TAG, "Handling ACTION_CONNECT request")
                     connect(configJson)
                     return START_STICKY
@@ -102,14 +107,34 @@ class YipVpnService : VpnService() {
     private fun connect(configJson: String) {
         teardownTunnel()
 
+        if (configJson.isBlank()) {
+            Log.e(TAG, "Config JSON is blank, aborting cleanly")
+            stopSelf()
+            return
+        }
+
         val parsedConfig = try {
             JSONObject(configJson)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse config JSON: ${e.message}", e)
-            JSONObject()
+            stopSelf()
+            return
         }
 
-        val overlayIpv6 = parsedConfig.optString("overlay_ipv6", "fd00:7969:70::1")
+        val overlayIpv6 = parsedConfig.optString("overlay_ipv6").takeIf { it.isNotBlank() }
+        if (overlayIpv6 == null) {
+            Log.e(TAG, "overlay_ipv6 is missing from config, aborting cleanly")
+            stopSelf()
+            return
+        }
+
+        val networkId = parsedConfig.optString("network_id").takeIf { it.isNotBlank() }
+        if (networkId == null) {
+            Log.e(TAG, "network_id is missing from config, aborting cleanly")
+            stopSelf()
+            return
+        }
+
         val routeMode = parsedConfig.optString("route_mode", "mesh").lowercase(Locale.ROOT)
         val mtu = parsedConfig.optInt("mtu", 1380)
 
@@ -189,7 +214,6 @@ class YipVpnService : VpnService() {
         tunnelHandle = handle
         Log.i(TAG, "YIP mobile tunnel started successfully with handle $handle")
 
-        val networkId = parsedConfig.optString("network_id", "femboy-mesh-prod")
         com.femboyisp.yip.data.VpnRepository.current.onTunnelConnected(overlayIpv6, networkId)
 
         createNotificationChannel()

@@ -100,7 +100,7 @@ public final class QrParser {
                         modeParam = item.value
                     case "endpoint":
                         endpointParam = item.value
-                    case "ip", "overlay_ipv6", "overlayip":
+                    case "ip", "overlay_ipv6", "overlay_ip", "overlayip":
                         overlayIpParam = item.value
                     default:
                         break
@@ -169,7 +169,7 @@ public final class QrParser {
                     modeParam = value
                 case "endpoint":
                     endpointParam = value
-                case "ip", "overlay_ipv6", "overlayip":
+                case "ip", "overlay_ipv6", "overlay_ip", "overlayip":
                     overlayIpParam = value
                 default:
                     break

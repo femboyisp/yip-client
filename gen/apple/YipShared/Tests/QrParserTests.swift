@@ -131,6 +131,21 @@ final class QrParserTests: XCTestCase {
         }
     }
 
+    func testParseYipUriWithHarmonizedQueryParams() {
+        let uri = "yip://connect?name=Harmonized&networkid=net-harm&routemode=ExitNode&endpoint=10.0.0.2:443&overlay_ip=fd00:7969:70::42"
+        let result = QrParser.parse(uri)
+        switch result {
+        case .success(let ticket):
+            XCTAssertEqual(ticket.name, "Harmonized")
+            XCTAssertEqual(ticket.networkId, "net-harm")
+            XCTAssertEqual(ticket.routeMode, "ExitNode")
+            XCTAssertEqual(ticket.endpoint, "10.0.0.2:443")
+            XCTAssertEqual(ticket.overlayIp, "fd00:7969:70::42")
+        case .failure(let error):
+            XCTFail("Expected success for harmonized URI: \(error)")
+        }
+    }
+
     func testParseEmptyAndInvalidPayloads() {
         let emptyResult = QrParser.parse("")
         XCTAssertEqual(emptyResult, .failure(.emptyPayload))

@@ -32,6 +32,7 @@ class VpnRepository(
 
     fun setContext(context: Context) {
         appContext = context.applicationContext
+        loadPersistedProfiles()
     }
 
     private val initialProfiles = emptyList<Profile>()
@@ -104,6 +105,7 @@ class VpnRepository(
         appContext?.let { ctx ->
             val configJson = JSONObject().apply {
                 put("overlay_ipv6", profile.overlayIp.substringBefore("/"))
+                put("network_id", profile.networkId)
                 put("route_mode", if (_settings.value.splitTunneling) "split" else "mesh")
                 put("mtu", 1380)
                 if (profile.endpoint.isNotBlank()) {
@@ -215,12 +217,68 @@ class VpnRepository(
             networkId = profile.networkId,
             overlayIp = profile.overlayIp
         )
+        savePersistedProfiles()
     }
 
     fun enrollProfile(profile: Profile) {
         val updated = _profiles.value.filter { it.id != profile.id } + profile
         _profiles.value = updated
         switchProfile(profile)
+    }
+
+    private fun savePersistedProfiles() {
+        val ctx = appContext ?: return
+        val currentProfiles = _profiles.value
+        val array = org.json.JSONArray()
+        for (p in currentProfiles) {
+            val obj = JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("networkId", p.networkId)
+                put("overlayIp", p.overlayIp)
+                put("endpoint", p.endpoint)
+            }
+            array.put(obj)
+        }
+        com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "enrolled_profiles", array.toString())
+        _activeProfile.value?.id?.let { activeId ->
+            com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "active_profile_id", activeId)
+        }
+    }
+
+    private fun loadPersistedProfiles() {
+        val ctx = appContext ?: return
+        val profilesJson = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "enrolled_profiles") ?: return
+        val activeId = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "active_profile_id")
+        try {
+            val array = org.json.JSONArray(profilesJson)
+            val list = mutableListOf<Profile>()
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                list.add(
+                    Profile(
+                        id = obj.getString("id"),
+                        name = obj.getString("name"),
+                        networkId = obj.getString("networkId"),
+                        overlayIp = obj.getString("overlayIp"),
+                        endpoint = obj.optString("endpoint", "")
+                    )
+                )
+            }
+            _profiles.value = list
+            val matched = if (!activeId.isNullOrBlank()) list.firstOrNull { it.id == activeId } else null
+            val active = matched ?: list.firstOrNull()
+            if (active != null) {
+                _activeProfile.value = active
+                val current = _vpnState.value
+                _vpnState.value = current.copy(
+                    networkId = active.networkId,
+                    overlayIp = active.overlayIp
+                )
+            }
+        } catch (e: Exception) {
+            Log.w("VpnRepository", "Failed to deserialize enrolled profiles: ${e.message}")
+        }
     }
 
     fun enrollProfile(

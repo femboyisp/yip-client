@@ -61,6 +61,7 @@ public final class VpnManager: ObservableObject {
             name: .NEVPNStatusDidChange,
             object: nil
         )
+        loadPersistedProfiles()
         refreshManager()
     }
 
@@ -135,7 +136,7 @@ public final class VpnManager: ObservableObject {
     }
 
     public func startTunnel(configJson: String? = nil, completion: ((Error?) -> Void)? = nil) {
-        guard activeProfile != nil else {
+        guard let profile = activeProfile else {
             let errorMsg = "No profile enrolled. Please scan QR or enroll ticket first."
             print("YIP: \(errorMsg)")
             self.lastError = errorMsg
@@ -147,10 +148,35 @@ public final class VpnManager: ObservableObject {
             return
         }
 
-        if let config = configJson,
-           let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
+        let effectiveConfigJson: String
+        if let config = configJson, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            effectiveConfigJson = config
+        } else {
+            let cleanIp = profile.overlayIp.components(separatedBy: "/").first ?? profile.overlayIp
+            let configDict: [String: Any] = [
+                "id": profile.id,
+                "name": profile.name,
+                "network_id": profile.networkId,
+                "networkId": profile.networkId,
+                "overlay_ipv6": cleanIp,
+                "overlayIp": profile.overlayIp,
+                "endpoint": profile.endpoint,
+                "route_mode": settings.splitTunneling ? "split" : "mesh",
+                "mtu": 1380,
+                "keepalive_interval_secs": 25,
+                "excluded_apps": []
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: configDict, options: [.prettyPrinted]),
+               let str = String(data: data, encoding: .utf8) {
+                effectiveConfigJson = str
+            } else {
+                effectiveConfigJson = "{}"
+            }
+        }
+
+        if let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
             let configFileUrl = containerUrl.appendingPathComponent("config.json")
-            try? config.data(using: .utf8)?.write(to: configFileUrl)
+            try? effectiveConfigJson.data(using: .utf8)?.write(to: configFileUrl)
         }
 
         guard let manager = providerManager else {
@@ -158,17 +184,17 @@ public final class VpnManager: ObservableObject {
                 Task { @MainActor in
                     guard let self = self else { return }
                     if success, let mgr = self.providerManager {
-                        self.performStart(manager: mgr, configJson: configJson, completion: completion)
+                        self.performStart(manager: mgr, configJson: effectiveConfigJson, completion: completion)
                     } else {
                         // Fallback in-app user-space tunnel engine when NetworkExtension entitlements are missing
-                        self.startFallbackTunnel(configJson: configJson, completion: completion)
+                        self.startFallbackTunnel(configJson: effectiveConfigJson, completion: completion)
                     }
                 }
             }
             return
         }
 
-        performStart(manager: manager, configJson: configJson, completion: completion)
+        performStart(manager: manager, configJson: effectiveConfigJson, completion: completion)
     }
 
     private func performStart(manager: NETunnelProviderManager, configJson: String?, completion: ((Error?) -> Void)?) {
@@ -221,11 +247,17 @@ public final class VpnManager: ObservableObject {
         let configToUse: String
         if let config = configJson, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             configToUse = config
-        } else {
-            let cleanIp = (activeProfile?.overlayIp ?? "fd00:7969:70::1").components(separatedBy: "/").first ?? "fd00:7969:70::1"
+        } else if let profile = activeProfile {
+            let cleanIp = profile.overlayIp.components(separatedBy: "/").first ?? profile.overlayIp
             let fallbackDict: [String: Any] = [
+                "id": profile.id,
+                "name": profile.name,
+                "network_id": profile.networkId,
+                "networkId": profile.networkId,
                 "overlay_ipv6": cleanIp,
-                "route_mode": "mesh",
+                "overlayIp": profile.overlayIp,
+                "endpoint": profile.endpoint,
+                "route_mode": settings.splitTunneling ? "split" : "mesh",
                 "mtu": 1380,
                 "keepalive_interval_secs": 25,
                 "excluded_apps": []
@@ -236,6 +268,8 @@ public final class VpnManager: ObservableObject {
             } else {
                 configToUse = "{}"
             }
+        } else {
+            configToUse = "{}"
         }
 
         #if canImport(CYipCore)
@@ -434,6 +468,7 @@ public final class VpnManager: ObservableObject {
     public func switchProfile(_ profile: Profile) {
         self.activeProfile = profile
         self.overlayIp = profile.overlayIp
+        savePersistedProfiles()
     }
 
     public func enrollProfile(
@@ -449,8 +484,53 @@ public final class VpnManager: ObservableObject {
             overlayIp: overlayIp,
             endpoint: endpoint
         )
+        self.profiles.removeAll { $0.id == newProfile.id }
         self.profiles.append(newProfile)
         self.switchProfile(newProfile)
+    }
+
+    private func savePersistedProfiles() {
+        let encoder = JSONEncoder()
+        guard let data = try? encoder.encode(self.profiles) else { return }
+        let userDefaults = UserDefaults(suiteName: appGroup) ?? UserDefaults.standard
+        userDefaults.set(data, forKey: "enrolled_profiles")
+        userDefaults.set(self.activeProfile?.id, forKey: "active_profile_id")
+        userDefaults.synchronize()
+
+        let vault = KeychainVault(accessGroup: appGroup)
+        try? vault.saveSecret(key: "enrolled_profiles", secretData: data)
+        if let activeId = self.activeProfile?.id {
+            try? vault.saveSecretString(key: "active_profile_id", secretString: activeId)
+        }
+    }
+
+    private func loadPersistedProfiles() {
+        let userDefaults = UserDefaults(suiteName: appGroup) ?? UserDefaults.standard
+        var data = userDefaults.data(forKey: "enrolled_profiles")
+        var activeId = userDefaults.string(forKey: "active_profile_id")
+
+        if data == nil {
+            let vault = KeychainVault(accessGroup: appGroup)
+            data = try? vault.loadSecret(key: "enrolled_profiles")
+        }
+        if activeId == nil {
+            let vault = KeychainVault(accessGroup: appGroup)
+            activeId = try? vault.loadSecretString(key: "active_profile_id")
+        }
+
+        guard let profileData = data,
+              let loaded = try? JSONDecoder().decode([Profile].self, from: profileData) else {
+            return
+        }
+
+        self.profiles = loaded
+        if let activeId = activeId, let match = loaded.first(where: { $0.id == activeId }) {
+            self.activeProfile = match
+            self.overlayIp = match.overlayIp
+        } else if let first = loaded.first {
+            self.activeProfile = first
+            self.overlayIp = first.overlayIp
+        }
     }
 
     public func setSplitTunneling(_ enabled: Bool) {

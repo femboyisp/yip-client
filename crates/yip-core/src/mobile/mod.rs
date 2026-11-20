@@ -103,13 +103,15 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
             let mut ip_param = None;
 
             for (k, v) in parsed_url.query_pairs() {
-                match k.as_ref() {
+                match k.to_ascii_lowercase().as_str() {
                     "ticket" => ticket_param = Some(v.to_string()),
                     "name" => name_param = Some(v.to_string()),
-                    "net" | "network_id" => net_param = Some(v.to_string()),
-                    "mode" | "route_mode" => mode_param = Some(v.to_string()),
+                    "net" | "network_id" | "networkid" => net_param = Some(v.to_string()),
+                    "mode" | "route_mode" | "routemode" => mode_param = Some(v.to_string()),
                     "endpoint" => endpoint_param = Some(v.to_string()),
-                    "ip" | "overlay_ipv6" | "overlay_ip" => ip_param = Some(v.to_string()),
+                    "ip" | "overlay_ipv6" | "overlay_ip" | "overlayip" => {
+                        ip_param = Some(v.to_string())
+                    }
                     _ => {}
                 }
             }

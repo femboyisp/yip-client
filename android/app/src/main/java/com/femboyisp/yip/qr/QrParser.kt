@@ -121,24 +121,31 @@ class QrParser {
                 val uri = Uri.parse(cleaned)
                 ticketParam = uri.getQueryParameter("ticket")
                 nameParam = uri.getQueryParameter("name")
-                netParam = uri.getQueryParameter("net") ?: uri.getQueryParameter("network_id")
-                modeParam = uri.getQueryParameter("mode") ?: uri.getQueryParameter("route_mode")
+                netParam = uri.getQueryParameter("net")
+                    ?: uri.getQueryParameter("network_id")
+                    ?: uri.getQueryParameter("networkid")
+                modeParam = uri.getQueryParameter("mode")
+                    ?: uri.getQueryParameter("route_mode")
+                    ?: uri.getQueryParameter("routemode")
                 endpointParam = uri.getQueryParameter("endpoint")
                 overlayIpParam = uri.getQueryParameter("ip")
+                    ?: uri.getQueryParameter("overlay_ipv6")
+                    ?: uri.getQueryParameter("overlay_ip")
+                    ?: uri.getQueryParameter("overlayip")
             } catch (_: Throwable) {
                 if (queryPart.isNotEmpty()) {
                     for (pair in queryPart.split("&")) {
                         val parts = pair.split("=", limit = 2)
                         if (parts.size == 2) {
-                            val key = parts[0]
+                            val key = parts[0].lowercase()
                             val value = java.net.URLDecoder.decode(parts[1], "UTF-8")
                             when (key) {
                                 "ticket" -> ticketParam = value
                                 "name" -> nameParam = value
-                                "net", "network_id" -> netParam = value
-                                "mode", "route_mode" -> modeParam = value
+                                "net", "network_id", "networkid" -> netParam = value
+                                "mode", "route_mode", "routemode" -> modeParam = value
                                 "endpoint" -> endpointParam = value
-                                "ip" -> overlayIpParam = value
+                                "ip", "overlay_ipv6", "overlay_ip", "overlayip" -> overlayIpParam = value
                             }
                         }
                     }
@@ -156,7 +163,7 @@ class QrParser {
                 return QrTicketResult.Success(
                     ParsedTicket(
                         id = "prof-${System.currentTimeMillis()}",
-                        name = nameParam?.takeIf { it.isNotBlank() } ?: "Enrolled Mesh",
+                        name = nameParam?.takeIf { it.isNotBlank() } ?: netParam,
                         networkId = netParam,
                         routeMode = mode,
                         endpoint = endpoint,

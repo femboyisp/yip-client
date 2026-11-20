@@ -41,6 +41,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,6 +71,8 @@ import com.femboyisp.yip.ui.theme.SurfaceElevated
 import com.femboyisp.yip.ui.theme.TextPrimary
 import com.femboyisp.yip.ui.theme.TextSecondary
 import com.femboyisp.yip.ui.theme.WarningYellow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,8 +92,12 @@ fun SettingsScreen(
 
     val scrollState = rememberScrollState()
 
-    val mnemonic = remember(context) {
-        KeystoreVault.getOrGenerateMnemonic(context)
+    var mnemonic by remember { mutableStateOf("") }
+    LaunchedEffect(context) {
+        val gen = withContext(Dispatchers.IO) {
+            KeystoreVault.getOrGenerateMnemonic(context)
+        }
+        mnemonic = gen
     }
 
     Column(

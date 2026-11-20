@@ -173,4 +173,61 @@ object KeystoreVault {
 
         return rawMnemonic
     }
+
+    fun saveSecureString(context: Context, key: String, value: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var encrypted = false
+        try {
+            ensureHardwareKey(context)
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            if (secretKey != null) {
+                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secretKey)
+                val iv = cipher.iv
+                val cipherText = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+                prefs.edit()
+                    .putString("enc_${key}", android.util.Base64.encodeToString(cipherText, android.util.Base64.NO_WRAP))
+                    .putString("iv_${key}", android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP))
+                    .remove("plain_${key}")
+                    .apply()
+                encrypted = true
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("KeystoreVault", "Hardware encryption failed for key $key, falling back: ${e.message}")
+        }
+
+        if (!encrypted) {
+            prefs.edit()
+                .putString("plain_${key}", value)
+                .remove("enc_${key}")
+                .remove("iv_${key}")
+                .apply()
+        }
+    }
+
+    fun loadSecureString(context: Context, key: String): String? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val encBase64 = prefs.getString("enc_${key}", null)
+        val ivBase64 = prefs.getString("iv_${key}", null)
+
+        if (encBase64 != null && ivBase64 != null) {
+            try {
+                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+                if (secretKey != null) {
+                    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                    val iv = android.util.Base64.decode(ivBase64, android.util.Base64.NO_WRAP)
+                    val spec = javax.crypto.spec.GCMParameterSpec(128, iv)
+                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secretKey, spec)
+                    val decrypted = cipher.doFinal(android.util.Base64.decode(encBase64, android.util.Base64.NO_WRAP))
+                    return String(decrypted, Charsets.UTF_8)
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("KeystoreVault", "Failed to decrypt secure key $key: ${e.message}")
+            }
+        }
+
+        return prefs.getString("plain_${key}", null)
+    }
 }

@@ -6,7 +6,7 @@ public enum ConnectionStatus: String, CaseIterable {
     case connected = "CONNECTED"
 }
 
-public struct Profile: Identifiable, Hashable {
+public struct Profile: Identifiable, Hashable, Codable {
     public let id: String
     public var name: String
     public var networkId: String

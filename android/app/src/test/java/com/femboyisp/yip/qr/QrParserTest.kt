@@ -85,6 +85,19 @@ class QrParserTest {
     }
 
     @Test
+    fun testParseYipUriWithHarmonizedQueryParams() {
+        val uri = "yip://connect?name=Harmonized&networkid=net-harm&routemode=ExitNode&endpoint=10.0.0.2:443&overlay_ip=fd00:7969:70::42"
+        val result = QrParser.parseTicket(uri)
+        assertTrue(result is QrTicketResult.Success)
+        val ticket = (result as QrTicketResult.Success).ticket
+        assertEquals("Harmonized", ticket.name)
+        assertEquals("net-harm", ticket.networkId)
+        assertEquals("ExitNode", ticket.routeMode)
+        assertEquals("10.0.0.2:443", ticket.endpoint)
+        assertEquals("fd00:7969:70::42", ticket.overlayIp)
+    }
+
+    @Test
     fun testParseEmptyAndInvalidPayloads() {
         val emptyResult = QrParser.parseTicket("")
         assertTrue(emptyResult is QrTicketResult.Error)

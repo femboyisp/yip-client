@@ -1247,6 +1247,14 @@ fn test_parse_mobile_ticket_permutations() {
     assert_eq!(val_cloud["network_id"], "sandbox-mesh");
     assert_eq!(val_cloud["endpoint"], "rendezvous.yipmesh.tech:443");
 
+    // 5c. Harmonized query parameter aliases (networkid, routemode, overlayip)
+    let uri_harm = "yip://connect?name=Harmonized&networkid=net-harm&routemode=ExitNode&endpoint=10.0.0.2:443&overlayip=fd00:7969:70::42";
+    let res_harm = parse_mobile_ticket(uri_harm).expect("parse harmonized query params");
+    let val_harm: serde_json::Value = serde_json::from_str(&res_harm).expect("valid JSON output");
+    assert_eq!(val_harm["name"], "Harmonized");
+    assert_eq!(val_harm["network_id"], "net-harm");
+    assert_eq!(val_harm["endpoint"], "10.0.0.2:443");
+
     // 6. Direct Profile JSON
     let profile = yip_core::profile::Profile::new(
         "DirectProfile".to_string(),
