@@ -123,7 +123,12 @@ public struct TunnelView: View {
         VStack(spacing: 14) {
             Button(action: {
                 triggerHaptic()
-                vpn.toggleTunnel()
+                if vpn.activeProfile == nil {
+                    vpn.lastError = "No profile enrolled. Scan a QR ticket to connect."
+                    showQrScannerSheet = true
+                } else {
+                    vpn.toggleTunnel()
+                }
             }) {
                 ZStack {
                     // Outer Pulsing Glow Rings when Connected or Connecting
@@ -184,14 +189,18 @@ public struct TunnelView: View {
 
     private var overlayIpPill: some View {
         Button(action: {
-            copyToClipboard(vpn.overlayIp)
-            triggerHaptic()
-            withAnimation {
-                copiedToast = true
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if vpn.activeProfile == nil {
+                showQrScannerSheet = true
+            } else {
+                copyToClipboard(vpn.overlayIp)
+                triggerHaptic()
                 withAnimation {
-                    copiedToast = false
+                    copiedToast = true
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    withAnimation {
+                        copiedToast = false
+                    }
                 }
             }
         }) {
@@ -283,7 +292,11 @@ public struct TunnelView: View {
 
     private var activeProfileCard: some View {
         Button(action: {
-            showProfileSheet = true
+            if vpn.profiles.isEmpty {
+                showQrScannerSheet = true
+            } else {
+                showProfileSheet = true
+            }
         }) {
             HStack(spacing: 14) {
                 ZStack {
@@ -305,11 +318,11 @@ public struct TunnelView: View {
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(.textSecondary)
 
-                    Text(vpn.activeProfile.name)
+                    Text(vpn.activeProfile?.name ?? "No Profile Enrolled")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.textPrimary)
 
-                    Text(vpn.activeProfile.networkId)
+                    Text(vpn.activeProfile?.networkId ?? "Scan QR or tap to enroll")
                         .font(.system(size: 12, weight: .regular, design: .monospaced))
                         .foregroundColor(.textSecondary)
                 }
@@ -342,36 +355,46 @@ public struct TunnelView: View {
                     .font(.system(size: 13, weight: .regular))
                     .foregroundColor(.textSecondary)
 
-                VStack(spacing: 8) {
-                    ForEach(vpn.profiles) { profile in
-                        let isSelected = profile.id == vpn.activeProfile.id
-                        Button(action: {
-                            vpn.switchProfile(profile)
-                            showProfileSheet = false
-                        }) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(profile.name)
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundColor(.textPrimary)
-                                    Text("\(profile.networkId) · \(profile.overlayIp)")
-                                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                                        .foregroundColor(.textSecondary)
+                if vpn.profiles.isEmpty {
+                    VStack(spacing: 10) {
+                        Text("No Profiles Enrolled")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                } else {
+                    VStack(spacing: 8) {
+                        ForEach(vpn.profiles) { profile in
+                            let isSelected = profile.id == vpn.activeProfile?.id
+                            Button(action: {
+                                vpn.switchProfile(profile)
+                                showProfileSheet = false
+                            }) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(profile.name)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundColor(.textPrimary)
+                                        Text("\(profile.networkId) · \(profile.overlayIp)")
+                                            .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                            .foregroundColor(.textSecondary)
+                                    }
+                                    Spacer()
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.neonOrange)
+                                            .font(.system(size: 20))
+                                    }
                                 }
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundColor(.neonOrange)
-                                        .font(.system(size: 20))
-                                }
+                                .padding(14)
+                                .background(Color.surfaceCard)
+                                .cornerRadius(12)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(isSelected ? Color.neonOrange : Color.cardBorder, lineWidth: 1)
+                                )
                             }
-                            .padding(14)
-                            .background(Color.surfaceCard)
-                            .cornerRadius(12)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .stroke(isSelected ? Color.neonOrange : Color.cardBorder, lineWidth: 1)
-                            )
                         }
                     }
                 }

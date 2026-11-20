@@ -129,14 +129,21 @@ fun TunnelScreen(
         // Large Tactile Connect Button
         TactileConnectButton(
             vpnState = vpnState,
-            onClick = { repository.toggleConnect() },
+            onClick = {
+                if (activeProfile == null) {
+                    Toast.makeText(context, "Scan a QR code to enroll first", Toast.LENGTH_SHORT).show()
+                    onScanQrClick()
+                } else {
+                    repository.toggleConnect()
+                }
+            },
             modifier = Modifier.padding(vertical = 12.dp)
         )
 
         Spacer(modifier = Modifier.height(24.dp))
 
         // Assigned IPv6 Pill
-        val displayIp = vpnState.overlayIp ?: "fd00:7969:70::1337/64"
+        val displayIp = vpnState.overlayIp ?: "Not Enrolled"
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(50))
@@ -254,14 +261,14 @@ fun TunnelScreen(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = activeProfile?.name ?: "Default Mesh",
+                            text = activeProfile?.name ?: "No Profile Enrolled",
                             style = MaterialTheme.typography.titleMedium,
-                            color = TextPrimary,
+                            color = if (activeProfile != null) TextPrimary else TextSecondary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = activeProfile?.networkId ?: "femboy-mesh",
+                            text = activeProfile?.networkId ?: "Scan QR or tap to enroll",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )

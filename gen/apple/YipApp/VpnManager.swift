@@ -16,37 +16,9 @@ public final class VpnManager: ObservableObject {
     @Published public var lastError: String?
 
     // Active profiles matching Android architecture
-    @Published public var profiles: [Profile] = [
-        Profile(
-            id: "prof-prod",
-            name: "Femboy Production",
-            networkId: "femboy-mesh-prod",
-            overlayIp: "fd00:7969:70::1337/64",
-            endpoint: "vpn.femboy.network:443"
-        ),
-        Profile(
-            id: "prof-alpha",
-            name: "Alpha Testnet",
-            networkId: "yip-mesh-alpha",
-            overlayIp: "fd00:7969:70::beef/64",
-            endpoint: "alpha.yip.network:443"
-        ),
-        Profile(
-            id: "prof-homelab",
-            name: "Home Lab Direct",
-            networkId: "homelab-p2p",
-            overlayIp: "fd00:7969:70::cafe/64",
-            endpoint: "192.168.1.100:443"
-        )
-    ]
+    @Published public var profiles: [Profile] = []
 
-    @Published public var activeProfile: Profile = Profile(
-        id: "prof-prod",
-        name: "Femboy Production",
-        networkId: "femboy-mesh-prod",
-        overlayIp: "fd00:7969:70::1337/64",
-        endpoint: "vpn.femboy.network:443"
-    )
+    @Published public var activeProfile: Profile? = nil
 
     // Mesh peers matching Android architecture
     @Published public var peers: [PeerInfo] = []
@@ -57,7 +29,7 @@ public final class VpnManager: ObservableObject {
     @Published public var downMbps: Double = 0.0
     @Published public var upMbps: Double = 0.0
     @Published public var rttMs: Double = 0.0
-    @Published public var overlayIp: String = "fd00:7969:70::1337/64"
+    @Published public var overlayIp: String = "Not Enrolled"
 
     private var providerManager: NETunnelProviderManager?
     private var appGroup: String {
@@ -163,6 +135,18 @@ public final class VpnManager: ObservableObject {
     }
 
     public func startTunnel(configJson: String? = nil, completion: ((Error?) -> Void)? = nil) {
+        guard activeProfile != nil else {
+            let errorMsg = "No profile enrolled. Please scan QR or enroll ticket first."
+            print("YIP: \(errorMsg)")
+            self.lastError = errorMsg
+            completion?(NSError(
+                domain: "com.femboyisp.yip",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: errorMsg]
+            ))
+            return
+        }
+
         if let config = configJson,
            let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
             let configFileUrl = containerUrl.appendingPathComponent("config.json")
@@ -238,7 +222,7 @@ public final class VpnManager: ObservableObject {
         if let config = configJson, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             configToUse = config
         } else {
-            let cleanIp = activeProfile.overlayIp.components(separatedBy: "/").first ?? "fd00:7969:70::1337"
+            let cleanIp = (activeProfile?.overlayIp ?? "fd00:7969:70::1").components(separatedBy: "/").first ?? "fd00:7969:70::1"
             let fallbackDict: [String: Any] = [
                 "overlay_ipv6": cleanIp,
                 "route_mode": "mesh",
@@ -509,7 +493,7 @@ public final class VpnManager: ObservableObject {
             self.rttMs = 0.0
         case .connected:
             self.statusDescription = isUsingFallbackEngine ? "Connected (In-App Engine)" : "Connected"
-            self.overlayIp = self.activeProfile.overlayIp
+            self.overlayIp = self.activeProfile?.overlayIp ?? "Not Enrolled"
             startStatsTimer()
         case .reasserting:
             self.statusDescription = "Reasserting..."

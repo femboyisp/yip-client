@@ -34,43 +34,20 @@ class VpnRepository(
         appContext = context.applicationContext
     }
 
-    private val initialProfiles = listOf(
-        Profile(
-            id = "prof-prod",
-            name = "Femboy Production",
-            networkId = "femboy-mesh-prod",
-            overlayIp = "fd00:7969:70::1337/64",
-            endpoint = "vpn.femboy.network:443"
-        ),
-        Profile(
-            id = "prof-alpha",
-            name = "Alpha Testnet",
-            networkId = "yip-mesh-alpha",
-            overlayIp = "fd00:7969:70::beef/64",
-            endpoint = "alpha.yip.network:443"
-        ),
-        Profile(
-            id = "prof-homelab",
-            name = "Home Lab Direct",
-            networkId = "homelab-p2p",
-            overlayIp = "fd00:7969:70::cafe/64",
-            endpoint = "192.168.1.100:443"
-        )
-    )
-
+    private val initialProfiles = emptyList<Profile>()
     private val initialPeers = emptyList<PeerInfo>()
 
     private val _profiles = MutableStateFlow(initialProfiles)
     val profiles: StateFlow<List<Profile>> = _profiles.asStateFlow()
 
-    private val _activeProfile = MutableStateFlow<Profile?>(initialProfiles.first())
+    private val _activeProfile = MutableStateFlow<Profile?>(null)
     val activeProfile: StateFlow<Profile?> = _activeProfile.asStateFlow()
 
     private val _vpnState = MutableStateFlow(
         VpnState(
             connected = false,
-            overlayIp = initialProfiles.first().overlayIp,
-            networkId = initialProfiles.first().networkId,
+            overlayIp = null,
+            networkId = null,
             rttMs = 0.0,
             downMbps = 0.0,
             upMbps = 0.0,
@@ -105,6 +82,16 @@ class VpnRepository(
     }
 
     fun connect() {
+        val profile = _activeProfile.value
+        if (profile == null) {
+            Log.w("VpnRepository", "Cannot connect: No profile enrolled")
+            _vpnState.value = _vpnState.value.copy(
+                connected = false,
+                status = ConnectionStatus.DISCONNECTED
+            )
+            return
+        }
+
         if (vpnPrepareHandler?.invoke() == false) {
             return
         }
@@ -113,8 +100,6 @@ class VpnRepository(
             connected = false,
             status = ConnectionStatus.CONNECTING
         )
-
-        val profile = _activeProfile.value ?: initialProfiles.first()
 
         appContext?.let { ctx ->
             val configJson = JSONObject().apply {
@@ -233,7 +218,8 @@ class VpnRepository(
     }
 
     fun enrollProfile(profile: Profile) {
-        _profiles.value = _profiles.value + profile
+        val updated = _profiles.value.filter { it.id != profile.id } + profile
+        _profiles.value = updated
         switchProfile(profile)
     }
 
