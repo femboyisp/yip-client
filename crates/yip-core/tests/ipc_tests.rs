@@ -646,15 +646,29 @@ fn test_ipc_types_serde_defaults() {
     let minimal_peer_json = r#"{
         "name": "peer-node",
         "ip": "fd00:7969::1",
-        "rtt_ms": 12.5,
+        "rtt_ms": null,
         "rx_bytes": 1024,
         "tx_bytes": 2048,
         "direct": true
     }"#;
     let peer: yip_core::ipc::PeerInfo =
-        serde_json::from_str(minimal_peer_json).expect("deserialize peer");
+        serde_json::from_str(minimal_peer_json).expect("deserialize peer with null rtt_ms");
+    assert_eq!(peer.rtt_ms, 0.0);
     assert_eq!(peer.kem_algo, "ML-KEM-768");
     assert!(peer.pqc_hybrid);
+
+    let crypto_status_json = r#"{
+        "peer": "peer-1",
+        "session_state": "Established",
+        "cipher_suite": "X25519-MLKEM768-ChaCha20Poly1305",
+        "last_accepted_init_tai64n": "40000000673e449212345678"
+    }"#;
+    let crypto_status: yip_core::ipc::PeerCryptoStatus =
+        serde_json::from_str(crypto_status_json).expect("deserialize crypto status");
+    assert_eq!(
+        crypto_status.last_accepted_init_tai64n.as_deref(),
+        Some("40000000673e449212345678")
+    );
 }
 
 #[tokio::test]

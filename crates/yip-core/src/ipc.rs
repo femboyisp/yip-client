@@ -21,6 +21,14 @@ fn default_status_kem() -> Option<String> {
     Some("ML-KEM-768 (FIPS 203)".to_string())
 }
 
+fn deserialize_null_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<f64>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or(0.0))
+}
+
 /// Mesh peer routing and transfer information.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PeerInfo {
@@ -28,7 +36,7 @@ pub struct PeerInfo {
     pub name: String,
     #[serde(alias = "node_addr", default)]
     pub ip: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_f64")]
     pub rtt_ms: f64,
     #[serde(default)]
     pub rx_bytes: u64,
@@ -102,7 +110,7 @@ pub struct PeerCryptoStatus {
     #[serde(default)]
     pub replay_latest: Option<u64>,
     #[serde(default)]
-    pub last_accepted_init_tai64n: Option<u64>,
+    pub last_accepted_init_tai64n: Option<String>,
 }
 
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.
@@ -290,8 +298,18 @@ impl IpcClient {
             if peer.endpoint.is_none() {
                 if let Some(ep) = item.get("endpoint").and_then(|v| v.as_str()) {
                     peer.endpoint = Some(ep.to_string());
-                    peer.direct = true;
                 }
+            }
+            if let Some(direct_val) = item.get("direct").and_then(|v| v.as_bool()) {
+                peer.direct = direct_val;
+            } else {
+                let is_relay = item.get("relay").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || item
+                        .get("transport")
+                        .and_then(|v| v.as_str())
+                        .map(|t| t.to_lowercase().contains("relay"))
+                        .unwrap_or(false);
+                peer.direct = peer.endpoint.is_some() && !is_relay;
             }
             peers.push(peer);
         }

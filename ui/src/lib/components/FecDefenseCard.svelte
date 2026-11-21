@@ -224,7 +224,7 @@
       <button
         type="button"
         onclick={() => applyPreset('HostileWan')}
-        class="text-left p-3 rounded border transition-all {config.mode === 'HostileWan'
+        class="text-left p-3 rounded border transition-all {config.mode === 'HostileWan' || config.mode === 'Hostile'
           ? 'bg-amber-500/10 border-amber-400 text-amber-400 shadow-sm'
           : 'bg-black border-cardBorder hover:border-neutral-800'}"
       >
