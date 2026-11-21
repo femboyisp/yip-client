@@ -1151,7 +1151,7 @@ fn test_c_abi_feed_packet_queue_overflow() {
 
     let packet = [0x55u8; 128];
     let mut filled = false;
-    for _ in 0..300 {
+    for _ in 0..50_000 {
         let res = unsafe { yip_mobile_tunnel_feed_packet(handle, packet.as_ptr(), packet.len()) };
         if res == -1 {
             filled = true;

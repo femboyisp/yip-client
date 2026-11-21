@@ -62,7 +62,14 @@ export interface CertificateInfo {
 
 export type SplitMode = 'Exclude' | 'Include';
 
-export type DaitaMode = 'Disabled' | 'LowOverhead' | 'Balanced' | 'MaxResilience';
+export type DaitaMode =
+  | 'Disabled'
+  | 'LowOverhead'
+  | 'Balanced'
+  | 'MaxResilience'
+  | 'Off'
+  | 'Conservative'
+  | 'Aggressive';
 
 export interface DaitaConfig {
   mode: DaitaMode;
@@ -183,7 +190,7 @@ export interface BypassStats {
   active_excluded_domains: number;
 }
 
-export type FecMode = 'Adaptive' | 'Off' | 'Low' | 'HostileWan';
+export type FecMode = 'Adaptive' | 'Off' | 'Low' | 'HostileWan' | 'Hostile';
 
 export interface FecConfig {
   mode: FecMode;
@@ -967,6 +974,16 @@ export async function negotiateHybridHandshake(
       algo === 'ML-KEM-768' ? '7a8f9c0e...3d2b' : '4b1e8a9c...f0e1',
     security_bits: algo === 'ML-KEM-768' ? 320 : 256,
   };
+}
+
+export async function deriveNodeIpv6(publicKeyHex: string): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('derive_node_ipv6', { publicKeyHex });
+  }
+  const hex = publicKeyHex.trim().replace(/^0x/, '');
+  const prefix = hex.slice(0, 4) || 'beef';
+  const suffix = hex.slice(-4) || 'cafe';
+  return `fd00:yip:4f9a:${prefix}::${suffix}`;
 }
 
 let mockTrayPreferences: TrayPreferences = {

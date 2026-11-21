@@ -70,14 +70,25 @@
           max_burst_recovery: 2,
         };
         break;
+      case 'Hostile':
       case 'HostileWan':
         newCfg = {
-          mode: 'HostileWan',
+          mode: mode,
           redundancy_pct: 30,
           data_shards: 7,
           parity_shards: 3,
           adaptive_scaling: false,
           max_burst_recovery: 3,
+        };
+        break;
+      default:
+        newCfg = {
+          mode: 'Adaptive',
+          redundancy_pct: 12,
+          data_shards: 10,
+          parity_shards: 2,
+          adaptive_scaling: true,
+          max_burst_recovery: 2,
         };
         break;
     }
@@ -224,7 +235,7 @@
       <button
         type="button"
         onclick={() => applyPreset('HostileWan')}
-        class="text-left p-3 rounded border transition-all {config.mode === 'HostileWan'
+        class="text-left p-3 rounded border transition-all {config.mode === 'HostileWan' || config.mode === 'Hostile'
           ? 'bg-amber-500/10 border-amber-400 text-amber-400 shadow-sm'
           : 'bg-black border-cardBorder hover:border-neutral-800'}"
       >

@@ -172,13 +172,13 @@
   <!-- Top Header Bar -->
   <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-cardBorder pb-3">
     <div class="flex items-center gap-2">
-      <span class="w-1.5 h-3 {config.mode !== 'Disabled' ? 'bg-optimalGreen glow-green' : 'bg-neutral-600'} rounded-xs"></span>
+      <span class="w-1.5 h-3 {config.mode !== 'Disabled' && config.mode !== 'Off' ? 'bg-optimalGreen glow-green' : 'bg-neutral-600'} rounded-xs"></span>
       <div>
         <h2 class="text-xs font-bold tracking-widest text-neutral-200 uppercase">
           DAITA TRAFFIC ANALYSIS DEFENSE
         </h2>
         <div class="text-[10px] text-neutral-500">
-          ALGORITHM: <span class="text-neutral-300">DISCRETE BUCKETING + COVER BURSTS</span> • STATUS: <span class="{config.mode !== 'Disabled' ? 'text-optimalGreen' : 'text-neutral-500'}">{config.mode !== 'Disabled' ? 'ACTIVE DEFENSE' : 'BYPASS / DISABLED'}</span>
+          ALGORITHM: <span class="text-neutral-300">DISCRETE BUCKETING + COVER BURSTS</span> • STATUS: <span class="{config.mode !== 'Disabled' && config.mode !== 'Off' ? 'text-optimalGreen' : 'text-neutral-500'}">{config.mode !== 'Disabled' && config.mode !== 'Off' ? 'ACTIVE DEFENSE' : 'BYPASS / DISABLED'}</span>
         </div>
       </div>
     </div>
@@ -190,28 +190,28 @@
         </span>
       {/if}
       <button
-        onclick={() => setMode(config.mode === 'Disabled' ? 'Balanced' : 'Disabled')}
+        onclick={() => setMode(config.mode === 'Disabled' || config.mode === 'Off' ? 'Balanced' : 'Disabled')}
         disabled={saving}
-        class="text-xs font-bold px-3 py-1.5 rounded border transition-colors cursor-pointer {config.mode !== 'Disabled'
+        class="text-xs font-bold px-3 py-1.5 rounded border transition-colors cursor-pointer {config.mode !== 'Disabled' && config.mode !== 'Off'
           ? 'border-optimalGreen bg-optimalGreen/10 text-optimalGreen hover:bg-optimalGreen/20 glow-green'
           : 'border-cardBorder bg-neutral-900 text-neutral-400 hover:text-neutral-200 hover:border-neutral-600'}"
       >
-        {config.mode !== 'Disabled' ? 'DEFENSE ENGAGED' : 'ENGAGE DAITA DEFENSE'}
+        {config.mode !== 'Disabled' && config.mode !== 'Off' ? 'DEFENSE ENGAGED' : 'ENGAGE DAITA DEFENSE'}
       </button>
     </div>
   </div>
 
   <!-- Mode Presets Selector Grid -->
   <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-    <!-- Preset 1: Disabled -->
+    <!-- Preset 1: Disabled / Off -->
     <button
       onclick={() => setMode('Disabled')}
-      class="text-left p-3 rounded border transition-all cursor-pointer {config.mode === 'Disabled'
+      class="text-left p-3 rounded border transition-all cursor-pointer {config.mode === 'Disabled' || config.mode === 'Off'
         ? 'border-neutral-500 bg-neutral-900/60'
         : 'border-cardBorder bg-neutral-950/40 hover:border-neutral-700'}"
     >
       <div class="flex items-center justify-between mb-1.5">
-        <span class="text-xs font-bold {config.mode === 'Disabled' ? 'text-neutral-200' : 'text-neutral-400'}">DISABLED</span>
+        <span class="text-xs font-bold {config.mode === 'Disabled' || config.mode === 'Off' ? 'text-neutral-200' : 'text-neutral-400'}">DISABLED</span>
         <span class="text-[9px] px-1.5 py-0.5 rounded border border-cardBorder text-neutral-500">0% OVR</span>
       </div>
       <p class="text-[10px] text-neutral-500 leading-tight">
@@ -235,15 +235,15 @@
       </p>
     </button>
 
-    <!-- Preset 3: Balanced -->
+    <!-- Preset 3: Balanced / Conservative -->
     <button
       onclick={() => setMode('Balanced')}
-      class="text-left p-3 rounded border transition-all cursor-pointer {config.mode === 'Balanced'
+      class="text-left p-3 rounded border transition-all cursor-pointer {config.mode === 'Balanced' || config.mode === 'Conservative'
         ? 'border-neonOrange bg-neonOrange/10 glow-orange'
         : 'border-cardBorder bg-neutral-950/40 hover:border-neutral-700'}"
     >
       <div class="flex items-center justify-between mb-1.5">
-        <span class="text-xs font-bold {config.mode === 'Balanced' ? 'text-neonOrange' : 'text-neutral-300'}">BALANCED</span>
+        <span class="text-xs font-bold {config.mode === 'Balanced' || config.mode === 'Conservative' ? 'text-neonOrange' : 'text-neutral-300'}">BALANCED</span>
         <span class="text-[9px] px-1.5 py-0.5 rounded border border-neonOrange/30 text-neonOrange">15-25% OVR</span>
       </div>
       <p class="text-[10px] text-neutral-500 leading-tight">
@@ -251,15 +251,15 @@
       </p>
     </button>
 
-    <!-- Preset 4: Max Resilience -->
+    <!-- Preset 4: Max Resilience / Aggressive -->
     <button
       onclick={() => setMode('MaxResilience')}
-      class="text-left p-3 rounded border transition-all cursor-pointer {config.mode === 'MaxResilience'
+      class="text-left p-3 rounded border transition-all cursor-pointer {config.mode === 'MaxResilience' || config.mode === 'Aggressive'
         ? 'border-neonOrange bg-neonOrange/15 glow-orange'
         : 'border-cardBorder bg-neutral-950/40 hover:border-neutral-700'}"
     >
       <div class="flex items-center justify-between mb-1.5">
-        <span class="text-xs font-bold {config.mode === 'MaxResilience' ? 'text-neonOrange' : 'text-neutral-300'}">MAX RESILIENCE</span>
+        <span class="text-xs font-bold {config.mode === 'MaxResilience' || config.mode === 'Aggressive' ? 'text-neonOrange' : 'text-neutral-300'}">MAX RESILIENCE</span>
         <span class="text-[9px] px-1.5 py-0.5 rounded border border-neonOrange/40 text-neonOrange">CBR STREAM</span>
       </div>
       <p class="text-[10px] text-neutral-500 leading-tight">
