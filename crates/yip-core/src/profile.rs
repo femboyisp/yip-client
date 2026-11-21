@@ -34,55 +34,73 @@ pub enum SplitMode {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DaitaMode {
     #[default]
-    Disabled,
-    LowOverhead,
-    Balanced,
-    MaxResilience,
+    #[serde(alias = "Disabled", alias = "disabled", alias = "off")]
+    Off,
+    #[serde(
+        alias = "LowOverhead",
+        alias = "low_overhead",
+        alias = "conservative",
+        alias = "Balanced",
+        alias = "balanced"
+    )]
+    Conservative,
+    #[serde(
+        alias = "Aggressive",
+        alias = "aggressive",
+        alias = "MaxResilience",
+        alias = "max_resilience",
+        alias = "max"
+    )]
+    Aggressive,
 }
 
 impl DaitaMode {
+    #[allow(non_upper_case_globals)]
+    pub const Disabled: DaitaMode = DaitaMode::Off;
+    #[allow(non_upper_case_globals)]
+    pub const LowOverhead: DaitaMode = DaitaMode::Conservative;
+    #[allow(non_upper_case_globals)]
+    pub const Balanced: DaitaMode = DaitaMode::Conservative;
+    #[allow(non_upper_case_globals)]
+    pub const MaxResilience: DaitaMode = DaitaMode::Aggressive;
+
     pub const fn default_buckets(&self) -> &'static [usize] {
         match self {
-            Self::Disabled => &[],
-            Self::LowOverhead => &[256, 1024, 1420],
-            Self::Balanced => &[256, 512, 1024, 1420],
-            Self::MaxResilience => &[512, 1420],
+            Self::Off => &[],
+            Self::Conservative => &[256, 512, 1024, 1420],
+            Self::Aggressive => &[512, 1420],
         }
     }
 
     pub const fn default_cover_interval_ms(&self) -> Option<u64> {
         match self {
-            Self::Disabled => None,
-            Self::LowOverhead => Some(800),
-            Self::Balanced => Some(500),
-            Self::MaxResilience => Some(150),
+            Self::Off => None,
+            Self::Conservative => Some(500),
+            Self::Aggressive => Some(150),
         }
     }
 
     pub const fn default_burst_max(&self) -> u32 {
         match self {
-            Self::Disabled => 0,
-            Self::LowOverhead => 1,
-            Self::Balanced => 2,
-            Self::MaxResilience => 4,
+            Self::Off => 0,
+            Self::Conservative => 2,
+            Self::Aggressive => 4,
         }
     }
 
     pub const fn default_jitter_max_ms(&self) -> u32 {
         match self {
-            Self::Disabled => 0,
-            Self::LowOverhead => 1,
-            Self::Balanced => 2,
-            Self::MaxResilience => 4,
+            Self::Off => 0,
+            Self::Conservative => 2,
+            Self::Aggressive => 4,
         }
     }
 
     pub const fn expected_overhead_range(&self) -> (u32, u32) {
         match self {
-            Self::Disabled => (0, 0),
-            Self::LowOverhead => (5, 10),
-            Self::Balanced => (15, 25),
-            Self::MaxResilience => (40, 80),
+            Self::Off => (0, 0),
+            Self::Conservative => (15, 25),
+            Self::Aggressive => (40, 80),
         }
     }
 }
@@ -107,7 +125,7 @@ pub struct DaitaConfig {
 
 impl Default for DaitaConfig {
     fn default() -> Self {
-        Self::for_mode(DaitaMode::Balanced)
+        Self::for_mode(DaitaMode::Aggressive)
     }
 }
 
@@ -115,8 +133,8 @@ impl DaitaConfig {
     pub fn for_mode(mode: DaitaMode) -> Self {
         Self {
             mode,
-            padding_enabled: mode != DaitaMode::Disabled,
-            cover_traffic_enabled: mode != DaitaMode::Disabled,
+            padding_enabled: mode != DaitaMode::Off,
+            cover_traffic_enabled: mode != DaitaMode::Off,
             custom_buckets: Vec::new(),
             cover_interval_ms: mode.default_cover_interval_ms(),
             max_burst_packets: mode.default_burst_max(),
@@ -142,7 +160,7 @@ impl DaitaConfig {
 
     /// Round raw packet length up to discrete quantization bucket (DAITA), bounded by mtu.
     pub fn quantize_packet_len(&self, raw_len: usize, mtu: usize) -> usize {
-        if !self.padding_enabled || self.mode == DaitaMode::Disabled {
+        if !self.padding_enabled || self.mode == DaitaMode::Off {
             return raw_len;
         }
         let buckets = self.active_buckets();
@@ -230,7 +248,7 @@ impl DaitaCoverScheduler {
 
     /// Check if idle cover burst is due. If due, returns vector of decoy packet sizes to generate.
     pub fn poll_cover_burst(&mut self, now_ms: u64, mtu: usize) -> Option<Vec<usize>> {
-        if !self.config.cover_traffic_enabled || self.config.mode == DaitaMode::Disabled {
+        if !self.config.cover_traffic_enabled || self.config.mode == DaitaMode::Off {
             return None;
         }
         let interval = self.config.active_cover_interval_ms()?;
@@ -261,10 +279,19 @@ impl DaitaCoverScheduler {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FecMode {
     #[default]
+    #[serde(alias = "adaptive")]
     Adaptive,
+    #[serde(alias = "off")]
     Off,
+    #[serde(alias = "low")]
     Low,
-    HostileWan,
+    #[serde(alias = "HostileWan", alias = "hostile_wan", alias = "hostile")]
+    Hostile,
+}
+
+impl FecMode {
+    #[allow(non_upper_case_globals)]
+    pub const HostileWan: FecMode = FecMode::Hostile;
 }
 
 /// Reed-Solomon Forward Error Correction configuration for wire-speed loss recovery.
@@ -311,7 +338,7 @@ impl FecConfig {
                 adaptive_scaling: true,
                 max_burst_recovery: 2,
             },
-            FecMode::HostileWan => Self {
+            FecMode::Hostile => Self {
                 mode,
                 redundancy_pct: 30,
                 data_shards: 7,
@@ -757,7 +784,7 @@ impl ProfileStore {
     ) -> Result<Profile, YipError> {
         config.validate()?;
         if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
-            profile.daita_enabled = config.mode != DaitaMode::Disabled;
+            profile.daita_enabled = config.mode != DaitaMode::Off;
             profile.daita_config = Some(config);
             Ok(profile.clone())
         } else {

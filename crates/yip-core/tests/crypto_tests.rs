@@ -18,11 +18,11 @@ fn test_generate_hybrid_identity_produces_valid_keys() {
     assert!(!ipv6.is_unspecified());
 
     let octets = ipv6.octets();
-    assert_eq!(octets[0], 0xfd);
-    assert_eq!(octets[1], 0x00);
-    assert_eq!(octets[2], 0x79); // 'y'
-    assert_eq!(octets[3], 0x69); // 'i'
-    assert_eq!(octets[4], 0x70); // 'p'
+    assert_eq!(octets[0], 0xfd, "must be in fd00::/8 ULA space");
+    assert!(yip_core::crypto::verify_addr(
+        ipv6,
+        &identity.ed25519_public_bytes()
+    ));
 }
 
 #[test]

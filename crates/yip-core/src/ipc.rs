@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+pub const DEFAULT_RUN_SOCKET: &str = "/run/yipd/yip.sock";
+pub const DEFAULT_TMP_SOCKET: &str = "/tmp/yipd.sock";
+
 /// Daemon connection and network status.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DaemonStatus {
@@ -21,16 +24,47 @@ fn default_status_kem() -> Option<String> {
 /// Mesh peer routing and transfer information.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PeerInfo {
+    #[serde(alias = "alias", default = "default_peer_name")]
     pub name: String,
+    #[serde(alias = "node_addr", default)]
     pub ip: String,
+    #[serde(default)]
     pub rtt_ms: f64,
+    #[serde(default)]
     pub rx_bytes: u64,
+    #[serde(default)]
     pub tx_bytes: u64,
+    #[serde(default = "default_true")]
     pub direct: bool,
     #[serde(default = "default_kem_algo")]
     pub kem_algo: String,
     #[serde(default = "default_true")]
     pub pqc_hybrid: bool,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+impl Default for PeerInfo {
+    fn default() -> Self {
+        Self {
+            name: default_peer_name(),
+            ip: String::new(),
+            rtt_ms: 0.0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            direct: true,
+            kem_algo: default_kem_algo(),
+            pqc_hybrid: true,
+            endpoint: None,
+            state: None,
+        }
+    }
+}
+
+fn default_peer_name() -> String {
+    "peer".to_string()
 }
 
 fn default_kem_algo() -> String {
@@ -77,7 +111,41 @@ pub struct IpcClient {
     socket_path: PathBuf,
 }
 
+impl Default for IpcClient {
+    fn default() -> Self {
+        Self::new(Self::default_socket_path())
+    }
+}
+
 impl IpcClient {
+    /// Resolves the default UNIX domain socket path for yipd.
+    /// Checks:
+    /// 1. YIP_SOCKET / YIPD_SOCKET env vars
+    /// 2. /run/yipd/yip.sock
+    /// 3. /tmp/yipd.sock
+    /// 4. ~/.yip/yipd.sock
+    pub fn default_socket_path() -> PathBuf {
+        if let Ok(p) = std::env::var("YIP_SOCKET").or_else(|_| std::env::var("YIPD_SOCKET")) {
+            return PathBuf::from(p);
+        }
+        let run_path = Path::new(DEFAULT_RUN_SOCKET);
+        if run_path.exists() {
+            return run_path.to_path_buf();
+        }
+        let tmp_path = Path::new(DEFAULT_TMP_SOCKET);
+        if tmp_path.exists() {
+            return tmp_path.to_path_buf();
+        }
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        let user_path = PathBuf::from(format!("{home}/.yip/yipd.sock"));
+        if user_path.exists() {
+            return user_path;
+        }
+        run_path.to_path_buf()
+    }
+
     /// Create a new `IpcClient` targeting the given UNIX socket path.
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -137,10 +205,26 @@ impl IpcClient {
         let res = self
             .send_query(&serde_json::json!({ "cmd": "status" }))
             .await?;
+        let is_connected = if let Some(c) = res.get("connected").and_then(|v| v.as_bool()) {
+            c
+        } else {
+            // yipd schema returns ok: true, node_addr, device, uptime_secs
+            res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+                && (res.get("node_addr").is_some() || res.get("device").is_some())
+        };
+        let overlay_ip = res
+            .get("overlay_ip")
+            .or_else(|| res.get("node_addr"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let network_id = res
+            .get("network_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         Ok(DaemonStatus {
-            connected: res["connected"].as_bool().unwrap_or(false),
-            overlay_ip: res["overlay_ip"].as_str().map(|s| s.to_string()),
-            network_id: res["network_id"].as_str().map(|s| s.to_string()),
+            connected: is_connected,
+            overlay_ip,
+            network_id,
             active_kem: res["active_kem"]
                 .as_str()
                 .map(|s| s.to_string())
@@ -166,11 +250,51 @@ impl IpcClient {
 
     /// Query active mesh peers and their metrics.
     pub async fn list_peers(&self) -> Result<Vec<PeerInfo>, YipError> {
-        let res = self
-            .send_query(&serde_json::json!({ "cmd": "peers" }))
-            .await?;
-        let peers: Vec<PeerInfo> = serde_json::from_value(res["peers"].clone())
-            .map_err(|e| YipError::Ipc(format!("Failed to parse peers: {e}")))?;
+        let res = match self
+            .send_query(&serde_json::json!({ "cmd": "list_peers" }))
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                self.send_query(&serde_json::json!({ "cmd": "peers" }))
+                    .await?
+            }
+        };
+        let peers_val = res
+            .get("peers")
+            .ok_or_else(|| YipError::Ipc("Missing 'peers' field in response".to_string()))?;
+
+        let arr = peers_val.as_array().ok_or_else(|| {
+            YipError::Ipc("Failed to parse peers from yipd response: expected array".to_string())
+        })?;
+
+        let mut peers = Vec::with_capacity(arr.len());
+        for item in arr {
+            let mut peer: PeerInfo = serde_json::from_value(item.clone()).map_err(|e| {
+                YipError::Ipc(format!("Failed to parse peers from yipd response: {e}"))
+            })?;
+            if peer.name == "peer" || peer.name.is_empty() {
+                if let Some(pk_arr) = item.get("public_key").and_then(|v| v.as_array()) {
+                    let bytes: Vec<u8> = pk_arr
+                        .iter()
+                        .filter_map(|b| b.as_u64().map(|x| x as u8))
+                        .collect();
+                    if bytes.len() == 32 {
+                        peer.name =
+                            format!("peer-{}", &crate::certificate::hex_encode(&bytes)[..8]);
+                    }
+                } else if let Some(pk_str) = item.get("public_key").and_then(|v| v.as_str()) {
+                    peer.name = format!("peer-{}", &pk_str[..pk_str.len().min(8)]);
+                }
+            }
+            if peer.endpoint.is_none() {
+                if let Some(ep) = item.get("endpoint").and_then(|v| v.as_str()) {
+                    peer.endpoint = Some(ep.to_string());
+                    peer.direct = true;
+                }
+            }
+            peers.push(peer);
+        }
         Ok(peers)
     }
 

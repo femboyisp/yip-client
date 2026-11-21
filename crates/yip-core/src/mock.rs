@@ -44,8 +44,11 @@ impl MockYipd {
                         let response = match cmd {
                             "status" => serde_json::json!({
                                 "status": "ok",
+                                "ok": true,
                                 "connected": conn.load(Ordering::SeqCst),
                                 "overlay_ip": if conn.load(Ordering::SeqCst) { Some("fd00:yip:4f9a::2a") } else { None },
+                                "node_addr": if conn.load(Ordering::SeqCst) { Some("fd00:yip:4f9a::2a") } else { None },
+                                "device": "yip0",
                                 "network_id": "e4f892a0b1c2d3e4",
                                 "active_kem": "ML-KEM-768 (FIPS 203)"
                             }),
@@ -57,8 +60,9 @@ impl MockYipd {
                                 conn.store(false, Ordering::SeqCst);
                                 serde_json::json!({ "status": "ok", "message": "Disconnected" })
                             }
-                            "peers" => serde_json::json!({
+                            "peers" | "list_peers" => serde_json::json!({
                                 "status": "ok",
+                                "ok": true,
                                 "peers": [
                                     { "name": "core-relay-us-east", "ip": "fd00:yip:4f9a::1", "rtt_ms": 6.2, "rx_bytes": 18400000, "tx_bytes": 4200000, "direct": true, "kem_algo": "ML-KEM-768", "pqc_hybrid": true },
                                     { "name": "home-nas", "ip": "fd00:yip:4f9a::12", "rtt_ms": 3.1, "rx_bytes": 5800000, "tx_bytes": 1200000, "direct": true, "kem_algo": "ML-KEM-768", "pqc_hybrid": true }

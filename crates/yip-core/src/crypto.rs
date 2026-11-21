@@ -449,6 +449,29 @@ pub struct HybridKeyPair {
     encap_key: ml_kem_512::EncapsulationKey,
 }
 
+pub const OVERLAY_ADDR_CONTEXT_V2: &str = "yip-v2-overlay-ipv6-addr";
+pub const MESH_PREFIX_LEN: u8 = 8;
+
+/// Derive a node's inner IPv6 address from its public key:
+/// `0xfd || BLAKE3-KDF(OVERLAY_ADDR_CONTEXT_V2, pubkey)[0..15]` (occupying fd00::/8).
+pub fn derive_overlay_ipv6(public_key: &[u8; 32]) -> Ipv6Addr {
+    let digest = blake3::derive_key(OVERLAY_ADDR_CONTEXT_V2, public_key);
+    let mut octets = [0u8; 16];
+    octets[0] = 0xfd;
+    octets[1..16].copy_from_slice(&digest[0..15]);
+    Ipv6Addr::from(octets)
+}
+
+/// Derive a node's inner IPv6 address from its public key (alias for `derive_overlay_ipv6`).
+pub fn node_addr(pubkey: &[u8; 32]) -> Ipv6Addr {
+    derive_overlay_ipv6(pubkey)
+}
+
+/// True iff `addr` is the address `pubkey` derives to (self-certification check).
+pub fn verify_addr(addr: Ipv6Addr, pubkey: &[u8; 32]) -> bool {
+    derive_overlay_ipv6(pubkey) == addr
+}
+
 impl HybridKeyPair {
     pub fn ed25519_public_bytes(&self) -> [u8; 32] {
         *self.verifying_key.as_bytes()
@@ -467,18 +490,7 @@ impl HybridKeyPair {
     }
 
     pub fn overlay_ipv6_address(&self) -> Ipv6Addr {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"yip-self-certifying-ipv6-v1");
-        hasher.update(self.verifying_key.as_bytes());
-        let hash = hasher.finalize();
-        let mut bytes = [0u8; 16];
-        bytes[0] = 0xfd;
-        bytes[1] = 0x00;
-        bytes[2] = 0x79;
-        bytes[3] = 0x69;
-        bytes[4] = 0x70;
-        bytes[5..16].copy_from_slice(&hash.as_bytes()[0..11]);
-        Ipv6Addr::from(bytes)
+        node_addr(self.verifying_key.as_bytes())
     }
 }
 
