@@ -543,4 +543,299 @@ mod tests {
 
         proxy.stop();
     }
+
+    #[tokio::test]
+    async fn test_userspace_proxy_stats_and_accessors() {
+        let proxy = UserSpaceProxy::start(0).await.unwrap();
+        assert!(proxy.is_running());
+        let (active, total, rx, tx) = proxy.stats();
+        assert_eq!(active, 0);
+        assert_eq!(total, 0);
+        assert_eq!(rx, 0);
+        assert_eq!(tx, 0);
+
+        let client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        // Give event loop time to accept connection
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (_, total_after, _, _) = proxy.stats();
+        assert_eq!(total_after, 1);
+
+        drop(client);
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn test_userspace_proxy_unsupported_protocol() {
+        let proxy = UserSpaceProxy::start(0).await.unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client.write_all(b"SSH-2.0-OpenSSH\r\n").await.unwrap();
+
+        let mut buf = [0u8; 10];
+        let read_res = client.read(&mut buf).await;
+        // Server closes stream (EOF or connection reset) on unsupported protocol
+        match read_res {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn test_userspace_socks5_invalid_version_and_auth_rejection() {
+        let proxy = UserSpaceProxy::start(0).await.unwrap();
+
+        // 1. Invalid SOCKS version
+        let mut client1 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client1.write_all(&[0x04, 0x01, 0x00]).await.unwrap();
+        let mut buf = [0u8; 2];
+        let read_res = client1.read(&mut buf).await;
+        match read_res {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+
+        // 2. No acceptable auth (only method 0x02 offered)
+        let mut client2 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client2.write_all(&[SOCKS5_VERSION, 1, 0x02]).await.unwrap();
+        let mut reply = [0u8; 2];
+        client2.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [SOCKS5_VERSION, SOCKS5_AUTH_NO_ACCEPTABLE]);
+
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn test_userspace_socks5_invalid_request_header_and_commands() {
+        let proxy = UserSpaceProxy::start(0).await.unwrap();
+
+        // 1. Unsupported command (e.g. 0x02 BIND)
+        let mut client1 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client1
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 2];
+        client1.read_exact(&mut reply).await.unwrap();
+
+        // Send BIND command
+        client1
+            .write_all(&[
+                SOCKS5_VERSION,
+                0x02,
+                0x00,
+                SOCKS5_ATYP_IPV4,
+                127,
+                0,
+                0,
+                1,
+                0,
+                80,
+            ])
+            .await
+            .unwrap();
+        let mut cmd_reply = [0u8; 10];
+        client1.read_exact(&mut cmd_reply).await.unwrap();
+        assert_eq!(cmd_reply[1], SOCKS5_REP_CMD_UNSUPPORTED);
+
+        // 2. Unsupported address type (0x09)
+        let mut client2 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client2
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .unwrap();
+        client2.read_exact(&mut reply).await.unwrap();
+
+        client2
+            .write_all(&[
+                SOCKS5_VERSION,
+                SOCKS5_CMD_CONNECT,
+                0x00,
+                0x09,
+                127,
+                0,
+                0,
+                1,
+                0,
+                80,
+            ])
+            .await
+            .unwrap();
+        let mut addr_reply = [0u8; 10];
+        client2.read_exact(&mut addr_reply).await.unwrap();
+        assert_eq!(addr_reply[1], SOCKS5_REP_ADDR_UNSUPPORTED);
+
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn test_userspace_socks5_connection_refused() {
+        let proxy = UserSpaceProxy::start(0).await.unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+
+        client
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+
+        // Find unused port on 127.0.0.1
+        let dummy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dummy_port = dummy.local_addr().unwrap().port();
+        drop(dummy);
+
+        let req = vec![
+            SOCKS5_VERSION,
+            SOCKS5_CMD_CONNECT,
+            0x00,
+            SOCKS5_ATYP_IPV4,
+            127,
+            0,
+            0,
+            1,
+            (dummy_port >> 8) as u8,
+            (dummy_port & 0xFF) as u8,
+        ];
+        client.write_all(&req).await.unwrap();
+
+        let mut conn_reply = [0u8; 10];
+        client.read_exact(&mut conn_reply).await.unwrap();
+        assert_eq!(conn_reply[1], SOCKS5_REP_CONN_REFUSED);
+
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn test_userspace_socks5_domain_name_roundtrip() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    let mut reply = b"DOM-ACK: ".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = stream.write_all(&reply).await;
+                }
+            }
+        });
+
+        let proxy = UserSpaceProxy::start(0).await.unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+
+        client
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+
+        let domain = b"127.0.0.1";
+        let mut req = vec![
+            SOCKS5_VERSION,
+            SOCKS5_CMD_CONNECT,
+            0x00,
+            SOCKS5_ATYP_DOMAIN,
+            domain.len() as u8,
+        ];
+        req.extend_from_slice(domain);
+        req.push((echo_port >> 8) as u8);
+        req.push((echo_port & 0xFF) as u8);
+
+        client.write_all(&req).await.unwrap();
+
+        let mut conn_reply = [0u8; 10];
+        client.read_exact(&mut conn_reply).await.unwrap();
+        assert_eq!(conn_reply[1], SOCKS5_REP_SUCCESS);
+
+        client.write_all(b"domain-ping").await.unwrap();
+        let mut response = [0u8; 20];
+        let n = client.read(&mut response).await.unwrap();
+        assert_eq!(&response[..n], b"DOM-ACK: domain-ping");
+
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn test_userspace_socks5_ipv6_roundtrip() {
+        let echo_listener = match TcpListener::bind("[::1]:0").await {
+            Ok(l) => l,
+            Err(_) => return, // Skip test if IPv6 loopback unavailable on runner
+        };
+        let echo_port = echo_listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    let mut reply = b"IPV6-ACK: ".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = stream.write_all(&reply).await;
+                }
+            }
+        });
+
+        let proxy = UserSpaceProxy::start(0).await.unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+
+        client
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+
+        let mut req = vec![SOCKS5_VERSION, SOCKS5_CMD_CONNECT, 0x00, SOCKS5_ATYP_IPV6];
+        req.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        req.push((echo_port >> 8) as u8);
+        req.push((echo_port & 0xFF) as u8);
+
+        client.write_all(&req).await.unwrap();
+
+        let mut conn_reply = [0u8; 10];
+        client.read_exact(&mut conn_reply).await.unwrap();
+        assert_eq!(conn_reply[1], SOCKS5_REP_SUCCESS);
+
+        client.write_all(b"ipv6-ping").await.unwrap();
+        let mut response = [0u8; 20];
+        let n = client.read(&mut response).await.unwrap();
+        assert_eq!(&response[..n], b"IPV6-ACK: ipv6-ping");
+
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn test_userspace_http_method_not_allowed_and_bad_gateway() {
+        let proxy = UserSpaceProxy::start(0).await.unwrap();
+
+        // 1. 405 Method Not Allowed
+        let mut client1 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client1
+            .write_all(b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp1 = [0u8; 64];
+        let n1 = client1.read(&mut resp1).await.unwrap();
+        let resp_str1 = String::from_utf8_lossy(&resp1[..n1]);
+        assert!(resp_str1.contains("405 Method Not Allowed"));
+
+        // 2. 502 Bad Gateway
+        let dummy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dummy_port = dummy.local_addr().unwrap().port();
+        drop(dummy);
+
+        let mut client2 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            dummy_port, dummy_port
+        );
+        client2.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut resp2 = [0u8; 64];
+        let n2 = client2.read(&mut resp2).await.unwrap();
+        let resp_str2 = String::from_utf8_lossy(&resp2[..n2]);
+        assert!(resp_str2.contains("502 Bad Gateway"));
+
+        proxy.stop();
+    }
 }
