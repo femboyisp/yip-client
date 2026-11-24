@@ -6,13 +6,24 @@ import YipShared
 import CYipCore
 #endif
 
+public enum ConnectionMode: String, CaseIterable, Identifiable {
+    case auto = "Auto (System VPN with Fallback)"
+    case inAppProxy = "In-App Proxy (SOCKS5 :1080)"
+    case systemVpn = "System VPN (NetworkExtension)"
+
+    public var id: String { rawValue }
+}
+
 @MainActor
 public final class VpnManager: ObservableObject {
     public static let shared = VpnManager()
 
     @Published public private(set) var status: NEVPNStatus = .disconnected
-    @Published public private(set) var statusDescription: String = "Disconnected"
+    @Published public var statusDescription: String = "Disconnected"
     @Published public private(set) var isUsingFallbackEngine: Bool = false
+    @Published public var isProxyRunning: Bool = false
+    @Published public var proxyEndpoint: String = "127.0.0.1:1080"
+    @Published public var connectionMode: ConnectionMode = .auto
     @Published public var lastError: String?
 
     // Active profiles matching Android architecture
@@ -179,6 +190,13 @@ public final class VpnManager: ObservableObject {
             try? effectiveConfigJson.data(using: .utf8)?.write(to: configFileUrl)
         }
 
+        // Direct in-app user-space fallback mode bypasses NetworkExtension entirely
+        if connectionMode == .inAppProxy {
+            print("YIP: In-App Proxy mode selected, bypassing NetworkExtension provisioning")
+            startFallbackTunnel(configJson: effectiveConfigJson, completion: completion)
+            return
+        }
+
         guard let manager = providerManager else {
             refreshManager { [weak self] success in
                 Task { @MainActor in
@@ -313,6 +331,19 @@ public final class VpnManager: ObservableObject {
 
         self.fallbackTunnelHandle = validHandle
         self.isUsingFallbackEngine = true
+
+        let proxyStatus = yip_mobile_start_proxy(validHandle, 1080)
+        if proxyStatus == 0 {
+            print("YIP: In-app user-space SOCKS5/HTTP proxy forwarder active on 127.0.0.1:1080")
+            self.isProxyRunning = true
+            self.proxyEndpoint = "127.0.0.1:1080"
+            self.statusDescription = "Connected (In-App SOCKS5 :1080)"
+        } else {
+            print("YIP: In-app proxy listener status: \(proxyStatus)")
+            self.isProxyRunning = false
+            self.statusDescription = "Connected (Fallback Engine)"
+        }
+
         self.lastError = nil
         self.updateStatus(.connected)
         self.startStatsTimer()
@@ -337,12 +368,15 @@ public final class VpnManager: ObservableObject {
             #if canImport(CYipCore)
             if let handle = fallbackTunnelHandle {
                 fallbackTunnelHandle = nil
+                yip_mobile_stop_proxy(handle)
                 yip_mobile_tunnel_stop(handle)
                 yip_mobile_tunnel_destroy(handle)
             }
             #endif
             isUsingFallbackEngine = false
+            isProxyRunning = false
             updateStatus(.disconnected)
+            statusDescription = "Disconnected"
             return
         }
 

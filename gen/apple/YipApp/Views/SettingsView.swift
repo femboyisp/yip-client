@@ -28,7 +28,10 @@ public struct SettingsView: View {
                     // 1. Hardware Keychain Card
                     hardwareKeychainCard
 
-                    // 2. Split Tunneling Card
+                    // 2. Tunnel Routing Mode Card
+                    tunnelModeCard
+
+                    // 3. Split Tunneling Card
                     splitTunnelingCard
 
                     // 3. DAITA Traffic Shaping Card
@@ -146,6 +149,77 @@ public struct SettingsView: View {
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundColor(.textPrimary)
         }
+    }
+
+    // MARK: - 2. Tunnel Routing Mode
+
+    private var tunnelModeCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.surfaceElevated)
+                        .frame(width: 28, height: 28)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6).stroke(Color.cardBorder, lineWidth: 1)
+                        )
+                    Image(systemName: "network")
+                        .font(.system(size: 14))
+                        .foregroundColor(.neonOrange)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ROUTING ENGINE")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.textSecondary)
+                    Text("Tunnel Mode & Fallback")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.textPrimary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Connection Mode", selection: $vpn.connectionMode) {
+                    ForEach(ConnectionMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accentColor(.neonOrange)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(proxyModeTitle)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.neonOrange)
+                    Text(proxyModeDescription)
+                        .font(.system(size: 11))
+                        .foregroundColor(.textSecondary)
+                }
+                .padding(10)
+                .background(Color.surfaceElevated)
+                .cornerRadius(6)
+            }
+        }
+        .padding(16)
+        .background(Color.surfaceCard)
+        .cornerRadius(12)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12).stroke(Color.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private var isProxyModeActive: Bool {
+        vpn.connectionMode == .inAppProxy || vpn.isUsingFallbackEngine
+    }
+
+    private var proxyModeTitle: String {
+        isProxyModeActive ? "In-App Proxy Forwarder Active" : "System VPN Mode"
+    }
+
+    private var proxyModeDescription: String {
+        isProxyModeActive
+            ? "Bypasses Apple Developer NetworkExtension entitlement restrictions on personal free accounts. Listens on 127.0.0.1:1080."
+            : "Routes all system traffic through NEPacketTunnelProvider (requires paid Apple Developer Program membership)."
     }
 
     // MARK: - 2. Split Tunneling

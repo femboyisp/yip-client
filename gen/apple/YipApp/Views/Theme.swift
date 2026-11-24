@@ -18,6 +18,7 @@ extension Color {
     public static let neonOrange = Color(hex: 0xFF6600)
     public static let connectedGreen = Color(hex: 0x00FF88)
     public static let surfaceCard = Color(hex: 0x121212)
+    public static let cardBg = Color(hex: 0x121212)
     public static let cardBorder = Color(hex: 0x1F1F1F)
     public static let surfaceElevated = Color(hex: 0x1E1E1E)
     public static let disconnectedGray = Color(hex: 0x8E8E93)
