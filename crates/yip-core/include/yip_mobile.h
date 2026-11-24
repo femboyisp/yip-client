@@ -81,6 +81,30 @@ void yip_mobile_tunnel_stop(YipMobileHandle *handle);
  */
 void yip_mobile_tunnel_destroy(YipMobileHandle *handle);
 
+/**
+ * Starts an in-app user-space SOCKS5/HTTP proxy forwarder on 127.0.0.1:<port>.
+ *
+ * @param handle Valid pointer returned by yip_mobile_tunnel_create.
+ * @param port Local TCP port to bind (typically 1080). If 0, default 1080 is used.
+ * @return 0 on success, or negative error code on failure.
+ */
+int yip_mobile_start_proxy(YipMobileHandle *handle, uint16_t port);
+
+/**
+ * Stops any active in-app user-space proxy forwarder.
+ *
+ * @param handle Valid pointer returned by yip_mobile_tunnel_create. NULL is safely ignored.
+ */
+void yip_mobile_stop_proxy(YipMobileHandle *handle);
+
+/**
+ * Checks if an in-app user-space proxy forwarder is currently running.
+ *
+ * @param handle Valid pointer returned by yip_mobile_tunnel_create.
+ * @return 1 if running, 0 if stopped or on invalid handle.
+ */
+int yip_mobile_is_proxy_running(YipMobileHandle *handle);
+
 #ifdef __cplusplus
 }
 #endif

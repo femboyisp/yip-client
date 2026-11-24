@@ -6,6 +6,7 @@ pub mod channel;
 pub mod engine;
 pub mod ffi_c;
 pub mod ffi_jni;
+pub mod proxy;
 
 pub use channel::{
     BufferPacketChannel, BufferPacketController, EgressProtector, FdPacketChannel,
@@ -17,11 +18,13 @@ pub use engine::{
     PACKET_TYPE_HANDSHAKE_INIT, PACKET_TYPE_HANDSHAKE_RESP,
 };
 pub use ffi_c::{
-    yip_mobile_generate_mnemonic, yip_mobile_tunnel_create, yip_mobile_tunnel_destroy,
+    yip_mobile_generate_mnemonic, yip_mobile_is_proxy_running, yip_mobile_start_proxy,
+    yip_mobile_stop_proxy, yip_mobile_tunnel_create, yip_mobile_tunnel_destroy,
     yip_mobile_tunnel_feed_packet, yip_mobile_tunnel_free_string, yip_mobile_tunnel_get_stats,
     yip_mobile_tunnel_poll_inbound, yip_mobile_tunnel_start, yip_mobile_tunnel_stop,
     YipMobileHandle, YipMobileTunnelWrapper, DEFAULT_IOS_MTU,
 };
+pub use proxy::{ProxyStats, UserSpaceProxy, DEFAULT_PROXY_PORT};
 
 /// Mobile VPN configuration payload passed from platform service into YIP core.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

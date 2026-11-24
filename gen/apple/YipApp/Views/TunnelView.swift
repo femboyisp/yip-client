@@ -50,6 +50,10 @@ public struct TunnelView: View {
                     // Active Profile Card
                     activeProfileCard
 
+                    if vpn.isProxyRunning || vpn.isUsingFallbackEngine {
+                        proxyBanner
+                    }
+
                     if let err = vpn.lastError {
                         errorBanner(err)
                     }
@@ -427,6 +431,54 @@ public struct TunnelView: View {
             .padding(20)
         }
         .presentationDetents([.medium])
+    }
+
+    private var proxyBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.neonOrange)
+                        .frame(width: 8, height: 8)
+                    Text("USER-SPACE PROXY ACTIVE")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(.neonOrange)
+                }
+                Spacer()
+                Button(action: copyProxyEndpoint) {
+                    Text("COPY SOCKS5")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.neonOrange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.surfaceElevated)
+                        .cornerRadius(4)
+                }
+            }
+
+            Text("socks5://\(vpn.proxyEndpoint) (HTTP CONNECT supported)")
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundColor(.textPrimary)
+
+            Text("Tunnel running in user-space without Apple NetworkExtension entitlements. Configure your browser or apps to use 127.0.0.1:1080.")
+                .font(.system(size: 11))
+                .foregroundColor(.textSecondary)
+        }
+        .padding(14)
+        .background(Color.surfaceCard)
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10).stroke(Color.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func copyProxyEndpoint() {
+        copyToClipboard("socks5://\(vpn.proxyEndpoint)")
+        copiedToast = true
+        triggerHaptic()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            copiedToast = false
+        }
     }
 
     private func errorBanner(_ message: String) -> some View {

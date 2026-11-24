@@ -1383,3 +1383,41 @@ fn test_jni_error_branches_and_validations() {
 
     assert!(parse_config_json("{corrupt json").is_err());
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn test_c_abi_proxy_lifecycle() {
+    use yip_core::mobile::ffi_c::{
+        yip_mobile_is_proxy_running, yip_mobile_start_proxy, yip_mobile_stop_proxy,
+    };
+
+    // Null safety
+    assert_eq!(
+        unsafe { yip_mobile_start_proxy(std::ptr::null_mut(), 1080) },
+        -1
+    );
+    assert_eq!(
+        unsafe { yip_mobile_is_proxy_running(std::ptr::null_mut()) },
+        0
+    );
+    unsafe { yip_mobile_stop_proxy(std::ptr::null_mut()) };
+
+    // Valid handle
+    let config = r#"{"overlay_ipv6":"fd00:7969:70::1","route_mode":"mesh","mtu":1380}"#;
+    let c_config = std::ffi::CString::new(config).unwrap();
+    let handle = unsafe { yip_mobile_tunnel_create(c_config.as_ptr()) };
+    assert!(!handle.is_null());
+
+    assert_eq!(unsafe { yip_mobile_is_proxy_running(handle) }, 0);
+
+    // Start proxy on ephemeral port
+    let start_res = unsafe { yip_mobile_start_proxy(handle, 0) };
+    assert_eq!(start_res, 0);
+    assert_eq!(unsafe { yip_mobile_is_proxy_running(handle) }, 1);
+
+    // Stop proxy
+    unsafe { yip_mobile_stop_proxy(handle) };
+    assert_eq!(unsafe { yip_mobile_is_proxy_running(handle) }, 0);
+
+    unsafe { yip_mobile_tunnel_destroy(handle) };
+}

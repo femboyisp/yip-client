@@ -21,6 +21,7 @@ pub struct YipMobileHandle {
 pub struct YipMobileTunnelWrapper {
     tunnel_handle: std::sync::Mutex<Option<MobileTunnelHandle>>,
     controller: std::sync::Mutex<BufferPacketController>,
+    proxy: std::sync::Mutex<Option<std::sync::Arc<crate::mobile::proxy::UserSpaceProxy>>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -62,6 +63,7 @@ impl YipMobileTunnelWrapper {
         let wrapper = Box::new(Self {
             tunnel_handle: std::sync::Mutex::new(Some(tunnel_handle)),
             controller: std::sync::Mutex::new(controller),
+            proxy: std::sync::Mutex::new(None),
         });
 
         #[allow(unsafe_code)]
@@ -78,13 +80,59 @@ impl YipMobileTunnelWrapper {
         false
     }
 
-    /// Stops the tunnel engine event loop.
+    /// Stops the tunnel engine event loop and any active in-app proxy.
     pub fn stop(&self) {
+        self.stop_proxy();
         if let Ok(guard) = self.tunnel_handle.lock() {
             if let Some(ref h) = *guard {
                 h.stop();
             }
         }
+    }
+
+    /// Starts an in-app user-space SOCKS5/HTTP proxy forwarder.
+    pub fn start_proxy(&self, port: u16) -> Result<(), YipError> {
+        let rt_handle = get_or_init_tokio_handle()
+            .map_err(|e| YipError::Io(format!("Failed to initialize Tokio runtime: {e}")))?;
+        let _guard = rt_handle.enter();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt_handle.spawn(async move {
+            let res = crate::mobile::proxy::UserSpaceProxy::start(port).await;
+            let _ = tx.send(res);
+        });
+
+        let proxy = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|e| YipError::Io(format!("proxy start timeout or channel closed: {e}")))?
+            .map_err(|e| YipError::Io(format!("proxy start failed: {e}")))?;
+
+        if let Ok(mut guard) = self.proxy.lock() {
+            if let Some(existing) = guard.take() {
+                existing.stop();
+            }
+            *guard = Some(std::sync::Arc::new(proxy));
+        }
+        Ok(())
+    }
+
+    /// Stops any active in-app proxy forwarder.
+    pub fn stop_proxy(&self) {
+        if let Ok(mut guard) = self.proxy.lock() {
+            if let Some(existing) = guard.take() {
+                existing.stop();
+            }
+        }
+    }
+
+    /// Returns whether the in-app proxy is active.
+    pub fn is_proxy_running(&self) -> bool {
+        if let Ok(guard) = self.proxy.lock() {
+            if let Some(ref p) = *guard {
+                return p.is_running();
+            }
+        }
+        false
     }
 
     /// Returns a snapshot of tunnel performance and security metrics.
@@ -324,6 +372,62 @@ pub unsafe extern "C" fn yip_mobile_tunnel_destroy(handle: *mut YipMobileHandle)
             drop(boxed);
         }
     });
+}
+
+/// Starts an in-app user-space SOCKS5/HTTP proxy forwarder on 127.0.0.1:<port>.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_start_proxy(handle: *mut YipMobileHandle, port: u16) -> i32 {
+    std::panic::catch_unwind(|| {
+        if handle.is_null() {
+            return -1;
+        }
+        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        match wrapper.start_proxy(port) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    })
+    .unwrap_or(-3)
+}
+
+/// Stops any active in-app user-space proxy forwarder.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_stop_proxy(handle: *mut YipMobileHandle) {
+    let _ = std::panic::catch_unwind(|| {
+        if !handle.is_null() {
+            let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+            wrapper.stop_proxy();
+        }
+    });
+}
+
+/// Checks if an in-app user-space proxy forwarder is currently running.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_is_proxy_running(handle: *mut YipMobileHandle) -> i32 {
+    std::panic::catch_unwind(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        if wrapper.is_proxy_running() {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
 }
 
 /// Generates a cryptographically secure 24-word BIP-39 mnemonic phrase and deterministic
