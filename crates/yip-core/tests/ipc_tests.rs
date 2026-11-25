@@ -827,7 +827,10 @@ async fn test_ipc_client_extended_coverage() {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut line = String::new();
             let mut reader = tokio::io::BufReader::new(&mut stream);
-            if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await.is_ok() {
+            if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                .await
+                .is_ok()
+            {
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
                 let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
                 let resp = match cmd {
@@ -843,7 +846,9 @@ async fn test_ipc_client_extended_coverage() {
                             }
                         ]
                     }),
-                    "trigger_rekey" => serde_json::json!({ "ok": true, "message": "Epoch rekey initiated" }),
+                    "trigger_rekey" => {
+                        serde_json::json!({ "ok": true, "message": "Epoch rekey initiated" })
+                    }
                     "list_peers" => serde_json::json!({
                         "ok": true,
                         "peers": [
@@ -870,11 +875,17 @@ async fn test_ipc_client_extended_coverage() {
     assert!(client.set_crypto_workers(4).await.is_ok());
 
     // Test get_crypto_status with peer filter
-    let status_res = client.get_crypto_status(Some("fd00:yip:4f9a::3")).await.unwrap();
+    let status_res = client
+        .get_crypto_status(Some("fd00:yip:4f9a::3"))
+        .await
+        .unwrap();
     assert_eq!(status_res.len(), 1);
     assert_eq!(status_res[0].peer, "fd00:yip:4f9a::3");
     assert_eq!(status_res[0].session_state, "Established");
-    assert_eq!(status_res[0].cipher_suite, "PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3");
+    assert_eq!(
+        status_res[0].cipher_suite,
+        "PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3"
+    );
 
     // Test trigger_rekey
     let rekey_msg = client.trigger_rekey("fd00:yip:4f9a::3").await.unwrap();
