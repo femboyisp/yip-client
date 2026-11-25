@@ -188,12 +188,31 @@ fn test_profile_and_route_mode_serde() {
         fec_config: None,
         magic_dns: None,
         mnemonic_backup: None,
+        crypto_workers: 4,
         created_at: "2026-10-27T20:00:00Z".into(),
     };
 
     let serialized = serde_json::to_string(&profile).unwrap();
+    assert!(serialized.contains("\"route_mode\":\"ExitNode\""));
+    assert!(serialized.contains("\"crypto_workers\":4"));
     let deserialized: Profile = serde_json::from_str(&serialized).unwrap();
     assert_eq!(profile, deserialized);
+}
+
+#[test]
+fn test_profile_crypto_workers_config() {
+    let p = Profile::new("mesh".into(), "net".into(), RouteMode::ExitNode).with_crypto_workers(8);
+    assert_eq!(p.crypto_workers, 8);
+    assert_eq!(p.route_mode, RouteMode::ExitNode);
+    assert_eq!(p.route_mode.as_str(), "ExitNode");
+
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(json.contains("\"route_mode\":\"ExitNode\""));
+    assert!(json.contains("\"crypto_workers\":8"));
+
+    let de: Profile = serde_json::from_str(&json).unwrap();
+    assert_eq!(de.crypto_workers, 8);
+    assert_eq!(de.route_mode, RouteMode::ExitNode);
 }
 
 #[test]

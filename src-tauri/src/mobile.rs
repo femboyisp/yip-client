@@ -87,7 +87,7 @@ pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, Strin
 /// Resolves route mode string for mobile configuration.
 pub fn resolve_route_mode(route_mode: &RouteMode) -> String {
     match route_mode {
-        RouteMode::FullExitNode => "vpn".to_string(),
+        RouteMode::ExitNode => "vpn".to_string(),
         RouteMode::SplitTunnel => "split".to_string(),
         RouteMode::MeshOnly => "mesh".to_string(),
     }
@@ -184,10 +184,11 @@ impl MobileVpnBridge {
                 .as_ref()
                 .map(|st| st.apps.clone())
                 .unwrap_or_default(),
+            crypto_workers: profile.crypto_workers,
         };
 
         let provider_config = IosProviderConfig {
-            config,
+            config: config.clone(),
             peers,
             bind_addr: None,
         };
@@ -214,6 +215,7 @@ impl MobileVpnBridge {
                 .as_ref()
                 .map(|st| st.apps.clone())
                 .unwrap_or_default(),
+            crypto_workers: profile.crypto_workers,
         };
 
         let (channel, controller) = MockPacketChannel::pair(128);
@@ -302,6 +304,7 @@ impl MobileVpnBridge {
                 overlay_ip,
                 network_id: Some(prof.network_id.clone()),
                 active_kem: Some("ML-KEM-768 (FIPS 203)".to_string()),
+                crypto_workers: prof.crypto_workers,
             })
         } else {
             Ok(DaemonStatus {
@@ -309,6 +312,7 @@ impl MobileVpnBridge {
                 overlay_ip: None,
                 network_id: None,
                 active_kem: Some("ML-KEM-768 (FIPS 203)".to_string()),
+                crypto_workers: 0,
             })
         }
     }

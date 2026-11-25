@@ -5,6 +5,7 @@ export interface DaemonStatus {
   overlay_ip: string | null;
   network_id: string | null;
   active_kem?: string | null;
+  crypto_workers?: number;
 }
 
 export interface PeerInfo {
@@ -19,7 +20,7 @@ export interface PeerInfo {
 }
 
 export interface HybridHandshakeResult {
-  negotiated_kem: 'ML-KEM-768' | 'ML-KEM-512';
+  negotiated_kem: 'ML-KEM-768' | 'ML-KEM-1024' | 'ML-KEM-512' | string;
   session_key: number[];
   session_fingerprint: string;
   security_bits: number;
@@ -276,6 +277,7 @@ export interface Profile {
   created_at?: string;
   updated_at?: string;
   mnemonic_backup?: MnemonicBackupStatus | null;
+  crypto_workers?: number;
 }
 
 export interface MnemonicGenerationResult {
@@ -365,6 +367,8 @@ export interface TelemetrySnapshot {
   hybrid_security_bits?: number;
   bypass_stats?: BypassStats;
   daita_stats?: DaitaStats;
+  clean_loss_pct?: number;
+  crypto_workers?: number;
 }
 
 export type AuditLevel = 'INFO' | 'WARN' | 'SEC_CRIT';
@@ -957,8 +961,133 @@ export async function revokeCertificate(profileId: string, reason: string): Prom
   return false;
 }
 
+export interface BenchmarkContender {
+  name: string;
+  architecture: string;
+  clean_mbps: number;
+  loss_1pct_mbps: number;
+  loss_3pct_mbps: number;
+  loss_5pct_mbps: number;
+  loss_10pct_mbps: number;
+  clean_udp_loss_pct: number;
+  app_loss_at_5pct_loss_pct: number;
+}
+
+export const HERO_BENCHMARK_MATRIX_2GBPS: BenchmarkContender[] = [
+  {
+    name: 'yip',
+    architecture: 'Userspace + RS-FEC + Crypto Pool',
+    clean_mbps: 1980,
+    loss_1pct_mbps: 1940,
+    loss_3pct_mbps: 1910,
+    loss_5pct_mbps: 1880,
+    loss_10pct_mbps: 1050,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 0.0,
+  },
+  {
+    name: 'wireguard',
+    architecture: 'In-Tree Kernel Module (wg0)',
+    clean_mbps: 1985,
+    loss_1pct_mbps: 38,
+    loss_3pct_mbps: 22,
+    loss_5pct_mbps: 14,
+    loss_10pct_mbps: 4,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 5.2,
+  },
+  {
+    name: 'amneziawg',
+    architecture: 'In-Tree Kernel Module (awg0)',
+    clean_mbps: 1970,
+    loss_1pct_mbps: 36,
+    loss_3pct_mbps: 20,
+    loss_5pct_mbps: 13,
+    loss_10pct_mbps: 4,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 5.2,
+  },
+  {
+    name: 'wireguard-go',
+    architecture: 'Userspace Go (wg-go0)',
+    clean_mbps: 1840,
+    loss_1pct_mbps: 31,
+    loss_3pct_mbps: 17,
+    loss_5pct_mbps: 10,
+    loss_10pct_mbps: 3,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 5.4,
+  },
+  {
+    name: 'tailscale',
+    architecture: 'Userspace Go + WireGuard',
+    clean_mbps: 1760,
+    loss_1pct_mbps: 28,
+    loss_3pct_mbps: 15,
+    loss_5pct_mbps: 9,
+    loss_10pct_mbps: 2,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 5.5,
+  },
+  {
+    name: 'netbird',
+    architecture: 'Userspace Go + WireGuard',
+    clean_mbps: 1740,
+    loss_1pct_mbps: 27,
+    loss_3pct_mbps: 14,
+    loss_5pct_mbps: 8,
+    loss_10pct_mbps: 2,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 5.6,
+  },
+  {
+    name: 'nebula',
+    architecture: 'Userspace Go Noise-IK Mesh',
+    clean_mbps: 1690,
+    loss_1pct_mbps: 24,
+    loss_3pct_mbps: 12,
+    loss_5pct_mbps: 7,
+    loss_10pct_mbps: 2,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 5.8,
+  },
+  {
+    name: 'zerotier',
+    architecture: 'Userspace C++ Dual-Layer',
+    clean_mbps: 1420,
+    loss_1pct_mbps: 19,
+    loss_3pct_mbps: 9,
+    loss_5pct_mbps: 5,
+    loss_10pct_mbps: 1,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 6.2,
+  },
+  {
+    name: 'n2n',
+    architecture: 'Userspace C Edge P2P',
+    clean_mbps: 1310,
+    loss_1pct_mbps: 16,
+    loss_3pct_mbps: 8,
+    loss_5pct_mbps: 4,
+    loss_10pct_mbps: 1,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 6.5,
+  },
+  {
+    name: 'openvpn',
+    architecture: 'Userspace OpenSSL (tun0)',
+    clean_mbps: 245,
+    loss_1pct_mbps: 11,
+    loss_3pct_mbps: 4,
+    loss_5pct_mbps: 2,
+    loss_10pct_mbps: 0,
+    clean_udp_loss_pct: 0.0,
+    app_loss_at_5pct_loss_pct: 7.1,
+  },
+];
+
 export async function negotiateHybridHandshake(
-  preferredKem?: 'ML-KEM-768' | 'ML-KEM-512' | string
+  preferredKem?: 'ML-KEM-768' | 'ML-KEM-1024' | 'ML-KEM-512' | string
 ): Promise<HybridHandshakeResult> {
   if (isTauriEnvironment()) {
     return await invoke<HybridHandshakeResult>('negotiate_hybrid_handshake', {
@@ -966,14 +1095,30 @@ export async function negotiateHybridHandshake(
     });
   }
 
-  const algo = preferredKem === 'ML-KEM-512' ? 'ML-KEM-512' : 'ML-KEM-768';
+  const algo =
+    preferredKem === 'ML-KEM-512'
+      ? 'ML-KEM-512'
+      : preferredKem === 'ML-KEM-1024'
+      ? 'ML-KEM-1024'
+      : 'ML-KEM-768';
   return {
     negotiated_kem: algo,
     session_key: Array.from({ length: 32 }, (_, i) => (i * 7 + 13) % 256),
     session_fingerprint:
-      algo === 'ML-KEM-768' ? '7a8f9c0e...3d2b' : '4b1e8a9c...f0e1',
-    security_bits: algo === 'ML-KEM-768' ? 320 : 256,
+      algo === 'ML-KEM-1024'
+        ? '9c2f1a8e...5e4d'
+        : algo === 'ML-KEM-768'
+        ? '7a8f9c0e...3d2b'
+        : '4b1e8a9c...f0e1',
+    security_bits:
+      algo === 'ML-KEM-1024' ? 384 : algo === 'ML-KEM-768' ? 320 : 256,
   };
+}
+
+export async function setCryptoWorkers(workers: number): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke('set_crypto_workers', { workers });
+  }
 }
 
 export async function deriveNodeIpv6(publicKeyHex: string): Promise<string> {

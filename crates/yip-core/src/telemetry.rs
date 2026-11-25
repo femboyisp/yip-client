@@ -177,6 +177,14 @@ pub struct TelemetrySnapshot {
     pub bypass_stats: BypassStats,
     #[serde(default)]
     pub daita_stats: DaitaStats,
+    #[serde(default = "default_clean_loss_pct")]
+    pub clean_loss_pct: f64,
+    #[serde(default)]
+    pub crypto_workers: usize,
+}
+
+fn default_clean_loss_pct() -> f64 {
+    0.0
 }
 
 fn default_active_kem() -> String {
@@ -205,6 +213,7 @@ pub struct TelemetryEngine {
     hybrid_security_bits: u32,
     bypass_stats: BypassStats,
     daita_stats: DaitaStats,
+    crypto_workers: usize,
 }
 
 impl TelemetryEngine {
@@ -222,7 +231,16 @@ impl TelemetryEngine {
             hybrid_security_bits: 320,
             bypass_stats: BypassStats::default(),
             daita_stats: DaitaStats::default(),
+            crypto_workers: 0,
         }
+    }
+
+    pub fn crypto_workers(&self) -> usize {
+        self.crypto_workers
+    }
+
+    pub fn set_crypto_workers(&mut self, workers: usize) {
+        self.crypto_workers = workers;
     }
 
     /// Maximum capacity of sparkline samples retained.
@@ -332,6 +350,8 @@ impl TelemetryEngine {
             hybrid_security_bits: self.hybrid_security_bits,
             bypass_stats: self.bypass_stats.clone(),
             daita_stats: self.daita_stats.clone(),
+            clean_loss_pct: 0.0,
+            crypto_workers: self.crypto_workers,
         }
     }
 

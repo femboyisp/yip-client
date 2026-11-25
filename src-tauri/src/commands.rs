@@ -245,6 +245,7 @@ impl AppState {
             overlay_ip: None,
             network_id: None,
             active_kem: None,
+            crypto_workers: 0,
         });
         let peers = self.list_peers_inner().await.unwrap_or_default();
         let telem = self.get_telemetry_inner()?;
@@ -369,6 +370,7 @@ impl AppState {
     ) -> Result<HybridHandshakeResult, String> {
         let kem = match preferred_kem {
             Some("ML-KEM-512") => KemAlgorithm::MlKem512,
+            Some("ML-KEM-1024") => KemAlgorithm::MlKem1024,
             _ => KemAlgorithm::MlKem768,
         };
 
@@ -945,6 +947,17 @@ impl AppState {
     pub fn get_ios_app_group_path_inner(&self) -> String {
         self.mobile_bridge.get_ios_app_group_path()
     }
+
+    pub async fn set_crypto_workers_inner(&self, workers: usize) -> Result<(), String> {
+        let is_mobile = self.mobile_bridge.is_mobile();
+        if !is_mobile {
+            let _ = self.client.set_crypto_workers(workers).await;
+        }
+        if let Ok(mut telem) = self.telemetry.lock() {
+            telem.set_crypto_workers(workers);
+        }
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -1328,6 +1341,11 @@ pub fn derive_node_ipv6(public_key_hex: String) -> Result<String, String> {
     let mut pk = [0u8; 32];
     pk.copy_from_slice(&bytes);
     Ok(yip_core::crypto::node_addr(&pk).to_string())
+}
+
+#[tauri::command]
+pub async fn set_crypto_workers(workers: usize, state: State<'_, AppState>) -> Result<(), String> {
+    state.set_crypto_workers_inner(workers).await
 }
 
 #[cfg(test)]

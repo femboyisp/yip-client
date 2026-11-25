@@ -272,7 +272,7 @@
             ? 'bg-neutral-800 border-neutral-600 text-neutral-200 font-semibold'
             : 'bg-black border-cardBorder text-neutral-400 hover:text-neutral-200'}"
         >
-          0% LOSS
+          0.00% LOSS (CLEAN)
         </button>
         <button
           type="button"

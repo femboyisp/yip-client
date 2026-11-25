@@ -4,12 +4,26 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RouteMode {
+    #[default]
     MeshOnly,
-    #[serde(alias = "ExitNode")]
-    FullExitNode,
+    #[serde(rename = "ExitNode", alias = "FullExitNode")]
+    ExitNode,
     SplitTunnel,
+}
+
+impl RouteMode {
+    #[allow(non_upper_case_globals)]
+    pub const FullExitNode: RouteMode = RouteMode::ExitNode;
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MeshOnly => "MeshOnly",
+            Self::ExitNode => "ExitNode",
+            Self::SplitTunnel => "SplitTunnel",
+        }
+    }
 }
 
 fn default_route_mode() -> RouteMode {
@@ -583,6 +597,8 @@ pub struct Profile {
     pub magic_dns: Option<crate::dns::MagicDnsConfig>,
     #[serde(default)]
     pub mnemonic_backup: Option<crate::mnemonic::MnemonicBackupStatus>,
+    #[serde(default)]
+    pub crypto_workers: usize,
     #[serde(default = "default_created_at")]
     pub created_at: String,
 }
@@ -608,8 +624,14 @@ impl Profile {
             ca_server: None,
             ca_root_pubkey: None,
             mnemonic_backup: None,
+            crypto_workers: 0,
             created_at: "2026-10-27T20:00:00Z".to_string(),
         }
+    }
+
+    pub fn with_crypto_workers(mut self, workers: usize) -> Self {
+        self.crypto_workers = workers;
+        self
     }
 }
 
@@ -830,6 +852,20 @@ impl ProfileStore {
     ) -> Result<Profile, YipError> {
         if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
             profile.mnemonic_backup = Some(status);
+            Ok(profile.clone())
+        } else {
+            Err(YipError::Profile(format!("Profile {profile_id} not found")))
+        }
+    }
+
+    /// Update or configure dedicated parallel crypto worker count for a specific profile.
+    pub fn update_crypto_workers(
+        &mut self,
+        profile_id: &str,
+        workers: usize,
+    ) -> Result<Profile, YipError> {
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.crypto_workers = workers;
             Ok(profile.clone())
         } else {
             Err(YipError::Profile(format!("Profile {profile_id} not found")))

@@ -149,6 +149,7 @@ fn test_mobile_config_serde() {
             "org.torproject.android".to_string(),
             "com.android.chrome".to_string(),
         ],
+        crypto_workers: 2,
     };
 
     let serialized = serde_json::to_string(&config).expect("serialization must succeed");
@@ -1294,14 +1295,14 @@ fn test_parse_mobile_ticket_permutations() {
         .encode(r#"{"name":"ExitNet","network_id":"net-exit","route_mode":"ExitNode"}"#.as_bytes());
     let res_exit = parse_mobile_ticket(&exit_b64).expect("parse URL_SAFE base64 exit node");
     let val_exit: serde_json::Value = serde_json::from_str(&res_exit).unwrap();
-    assert_eq!(val_exit["route_mode"], "FullExitNode");
+    assert_eq!(val_exit["route_mode"], "ExitNode");
 
     let full_b64 = STANDARD.encode(
         r#"{"name":"FullNet","network_id":"net-full","route_mode":"FullExitNode"}"#.as_bytes(),
     );
     let res_full = parse_mobile_ticket(&full_b64).expect("parse STANDARD base64 full exit");
     let val_full: serde_json::Value = serde_json::from_str(&res_full).unwrap();
-    assert_eq!(val_full["route_mode"], "FullExitNode");
+    assert_eq!(val_full["route_mode"], "ExitNode");
 }
 
 #[tokio::test]

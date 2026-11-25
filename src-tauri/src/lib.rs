@@ -117,6 +117,7 @@ pub fn run() {
             commands::get_mobile_provider_config,
             commands::get_ios_app_group_path,
             commands::derive_node_ipv6,
+            commands::set_crypto_workers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

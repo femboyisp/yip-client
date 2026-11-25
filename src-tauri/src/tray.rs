@@ -167,6 +167,7 @@ pub async fn update_tray_async<R: Runtime>(app: AppHandle<R>) {
             overlay_ip: None,
             network_id: None,
             active_kem: None,
+            crypto_workers: 0,
         });
 
     let (active_profile, profiles, prefs) = {

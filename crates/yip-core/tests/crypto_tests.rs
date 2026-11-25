@@ -1,8 +1,11 @@
 use yip_core::crypto::{
     combine_hybrid_secrets, derive_hybrid_session_key, generate_hybrid_identity,
-    generate_mlkem768_keypair, mlkem768_decapsulate, mlkem768_encapsulate, KemAlgorithm,
-    MlKem768Ciphertext, MlKem768EncapsKey, MLKEM768_CIPHERTEXT_LEN, MLKEM768_EK_LEN,
-    MLKEM_SHARED_SECRET_LEN,
+    generate_mlkem1024_keypair, generate_mlkem768_keypair, mlkem1024_decapsulate,
+    mlkem1024_encapsulate, mlkem768_decapsulate, mlkem768_encapsulate, KemAlgorithm,
+    MlKem1024Ciphertext, MlKem1024EncapsKey, MlKem768Ciphertext, MlKem768EncapsKey,
+    MLKEM1024_CIPHERTEXT_LEN, MLKEM1024_EK_LEN, MLKEM768_CIPHERTEXT_LEN, MLKEM768_EK_LEN,
+    MLKEM_SHARED_SECRET_LEN, PROTOCOL_NAME, PROTOCOL_NAME_MLKEM1024, PROTOCOL_NAME_MLKEM512,
+    PROTOCOL_NAME_MLKEM768,
 };
 use yip_core::crypto::{HandshakeResponseMessage, HybridHandshakeNegotiator};
 
@@ -217,6 +220,13 @@ fn test_kem_algorithm_metadata_and_serde() {
     assert_eq!(algo512.total_security_bits(), 256);
     assert!(algo512.security_category().contains("Level 1"));
 
+    let algo1024 = KemAlgorithm::MlKem1024;
+    assert_eq!(algo1024.as_str(), "ML-KEM-1024");
+    assert_eq!(algo1024.ek_len(), MLKEM1024_EK_LEN);
+    assert_eq!(algo1024.ct_len(), MLKEM1024_CIPHERTEXT_LEN);
+    assert_eq!(algo1024.total_security_bits(), 384);
+    assert!(algo1024.security_category().contains("Level 5"));
+
     // Serde roundtrip
     let json768 = serde_json::to_string(&algo768).expect("json serialize");
     assert_eq!(json768, "\"ML-KEM-768\"");
@@ -227,4 +237,99 @@ fn test_kem_algorithm_metadata_and_serde() {
     assert_eq!(json512, "\"ML-KEM-512\"");
     let de512: KemAlgorithm = serde_json::from_str(&json512).expect("json deserialize");
     assert_eq!(de512, algo512);
+
+    let json1024 = serde_json::to_string(&algo1024).expect("json serialize");
+    assert_eq!(json1024, "\"ML-KEM-1024\"");
+    let de1024: KemAlgorithm = serde_json::from_str(&json1024).expect("json deserialize");
+    assert_eq!(de1024, algo1024);
+
+    // Protocol names
+    assert_eq!(PROTOCOL_NAME, PROTOCOL_NAME_MLKEM768);
+    assert!(PROTOCOL_NAME_MLKEM1024.starts_with(b"PQNoise_IKpsk2_25519_MLKEM1024"));
+    assert!(PROTOCOL_NAME_MLKEM512.starts_with(b"PQNoise_IKpsk2_25519_MLKEM512"));
+}
+
+#[test]
+fn test_mlkem1024_keypair_generation_encapsulation_and_decapsulation() {
+    let (ek, dk) = generate_mlkem1024_keypair().expect("keypair generation");
+    assert_eq!(ek.as_bytes().len(), MLKEM1024_EK_LEN);
+    assert_eq!(ek.to_vec().len(), MLKEM1024_EK_LEN);
+
+    let (ct, encap_ss) = mlkem1024_encapsulate(&ek).expect("encapsulation");
+    assert_eq!(ct.as_bytes().len(), MLKEM1024_CIPHERTEXT_LEN);
+    assert_eq!(ct.to_vec().len(), MLKEM1024_CIPHERTEXT_LEN);
+    assert_eq!(encap_ss.len(), MLKEM_SHARED_SECRET_LEN);
+
+    let decap_ss = mlkem1024_decapsulate(&dk, &ct).expect("decapsulation");
+    assert_eq!(decap_ss, encap_ss);
+
+    // Verify debug formatting masks decapsulation key
+    let dk_debug = format!("{dk:?}");
+    assert!(dk_debug.contains("[REDACTED]"));
+
+    let ek_debug = format!("{ek:?}");
+    assert!(ek_debug.contains("MlKem1024EncapsKey"));
+
+    let ct_debug = format!("{ct:?}");
+    assert!(ct_debug.contains("MlKem1024Ciphertext"));
+}
+
+#[test]
+fn test_mlkem1024_tampered_ciphertext_implicit_rejection() {
+    let (ek, dk) = generate_mlkem1024_keypair().expect("keypair generation");
+    let (mut ct, genuine_ss) = mlkem1024_encapsulate(&ek).expect("encapsulation");
+
+    // Tamper with several bits of the ciphertext
+    ct.0[42] ^= 0x5a;
+    ct.0[100] ^= 0xff;
+
+    // FIPS 203 IND-CCA2 requires implicit rejection
+    let tampered_ss = mlkem1024_decapsulate(&dk, &ct).expect("implicit rejection output");
+    assert_ne!(tampered_ss, genuine_ss);
+}
+
+#[test]
+fn test_mlkem1024_length_validation_errors() {
+    let short_bytes = vec![0u8; 100];
+    let err_ek = MlKem1024EncapsKey::from_bytes(&short_bytes);
+    assert!(err_ek.is_err());
+    assert!(format!("{err_ek:?}").contains("Invalid ML-KEM-1024 encapsulation key length"));
+
+    let err_ct = MlKem1024Ciphertext::from_bytes(&short_bytes);
+    assert!(err_ct.is_err());
+    assert!(format!("{err_ct:?}").contains("Invalid ML-KEM-1024 ciphertext length"));
+}
+
+#[test]
+fn test_mlkem1024_fips203_modulus_validation() {
+    let (mut ek, _dk) = generate_mlkem1024_keypair().expect("keypair generation");
+
+    // FIPS 203 Section 7.2 ByteDecode_12: inject invalid coefficient >= 3329 (e.g. 3333 = 0x0D05)
+    ek.0[0] = 0x05;
+    ek.0[1] = 0x0d;
+
+    let err = mlkem1024_encapsulate(&ek);
+    assert!(err.is_err());
+    assert!(format!("{err:?}").contains("Invalid FIPS 203 ML-KEM-1024 coefficient modulus"));
+}
+
+#[test]
+fn test_hybrid_handshake_full_flow_mlkem1024() {
+    // 1. Client initiates proposing ML-KEM-1024
+    let (init, pending) =
+        HybridHandshakeNegotiator::initiate(KemAlgorithm::MlKem1024).expect("initiate");
+    assert_eq!(init.kem_algorithm, KemAlgorithm::MlKem1024);
+    assert_eq!(init.kem_encaps_key.len(), MLKEM1024_EK_LEN);
+
+    // 2. Peer responds
+    let (resp, peer_session_key) = HybridHandshakeNegotiator::respond(&init).expect("respond");
+    assert_eq!(resp.negotiated_kem, KemAlgorithm::MlKem1024);
+    assert_eq!(resp.kem_ciphertext.len(), MLKEM1024_CIPHERTEXT_LEN);
+
+    // 3. Client completes
+    let client_result =
+        HybridHandshakeNegotiator::complete(pending, &resp).expect("client complete");
+    assert_eq!(client_result.negotiated_kem, KemAlgorithm::MlKem1024);
+    assert_eq!(client_result.session_key, peer_session_key);
+    assert_eq!(client_result.security_bits, 384);
 }

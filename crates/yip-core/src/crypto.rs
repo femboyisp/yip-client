@@ -3,6 +3,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use getrandom::SysRng;
 use ml_kem::array::Array;
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
+use ml_kem::ml_kem_1024::{self, MlKem1024};
 use ml_kem::ml_kem_512::{self, MlKem512};
 use ml_kem::ml_kem_768::{self, MlKem768};
 use rand_core::UnwrapErr;
@@ -10,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv6Addr;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
-/// ML-KEM-512 encapsulation key length in bytes (FIPS 203).
+/// ML-KEM-512 encapsulation key length in bytes (FIPS 203 §7.1).
 pub const MLKEM512_EK_LEN: usize = 800;
-/// ML-KEM-512 ciphertext length in bytes (FIPS 203).
+/// ML-KEM-512 decapsulation key length in bytes (FIPS 203 §7.1).
+pub const MLKEM512_DK_LEN: usize = 1632;
+/// ML-KEM-512 ciphertext length in bytes (FIPS 203 §7.2).
 pub const MLKEM512_CIPHERTEXT_LEN: usize = 768;
 
 /// ML-KEM-768 encapsulation key length in bytes (FIPS 203 §7.1).
@@ -21,15 +24,32 @@ pub const MLKEM768_EK_LEN: usize = 1184;
 pub const MLKEM768_DK_LEN: usize = 2400;
 /// ML-KEM-768 ciphertext length in bytes (FIPS 203 §7.2).
 pub const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+
+/// ML-KEM-1024 encapsulation key length in bytes (FIPS 203 §7.1).
+pub const MLKEM1024_EK_LEN: usize = 1568;
+/// ML-KEM-1024 decapsulation key length in bytes (FIPS 203 §7.1).
+pub const MLKEM1024_DK_LEN: usize = 3168;
+/// ML-KEM-1024 ciphertext length in bytes (FIPS 203 §7.2).
+pub const MLKEM1024_CIPHERTEXT_LEN: usize = 1568;
+
 /// ML-KEM shared secret length in bytes (FIPS 203).
 pub const MLKEM_SHARED_SECRET_LEN: usize = 32;
+
+/// Default protocol identifier string (ML-KEM-768).
+pub const PROTOCOL_NAME: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3";
+/// Protocol identifier string for ML-KEM-768.
+pub const PROTOCOL_NAME_MLKEM768: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3";
+/// Protocol identifier string for ML-KEM-1024.
+pub const PROTOCOL_NAME_MLKEM1024: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM1024_ChaChaPoly_BLAKE3";
+/// Protocol identifier string for ML-KEM-512.
+pub const PROTOCOL_NAME_MLKEM512: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM512_ChaChaPoly_BLAKE3";
 
 /// Classical X25519 public key and shared secret length in bytes (RFC 7748).
 pub const X25519_KEY_LEN: usize = 32;
 /// Concatenated post-quantum + classical hybrid shared secret length in bytes.
 pub const HYBRID_SHARED_SECRET_LEN: usize = 64;
 
-/// Supported Post-Quantum Key Encapsulation Mechanism (KEM) algorithms.
+/// Supported Post-Quantum Key Encapsulation Mechanism (KEM) algorithms (FIPS 203).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum KemAlgorithm {
     #[serde(rename = "ML-KEM-512")]
@@ -37,6 +57,8 @@ pub enum KemAlgorithm {
     #[default]
     #[serde(rename = "ML-KEM-768")]
     MlKem768,
+    #[serde(rename = "ML-KEM-1024")]
+    MlKem1024,
 }
 
 impl KemAlgorithm {
@@ -44,6 +66,7 @@ impl KemAlgorithm {
         match self {
             KemAlgorithm::MlKem512 => "ML-KEM-512",
             KemAlgorithm::MlKem768 => "ML-KEM-768",
+            KemAlgorithm::MlKem1024 => "ML-KEM-1024",
         }
     }
 
@@ -51,6 +74,7 @@ impl KemAlgorithm {
         match self {
             KemAlgorithm::MlKem512 => MLKEM512_EK_LEN,
             KemAlgorithm::MlKem768 => MLKEM768_EK_LEN,
+            KemAlgorithm::MlKem1024 => MLKEM1024_EK_LEN,
         }
     }
 
@@ -58,6 +82,7 @@ impl KemAlgorithm {
         match self {
             KemAlgorithm::MlKem512 => MLKEM512_CIPHERTEXT_LEN,
             KemAlgorithm::MlKem768 => MLKEM768_CIPHERTEXT_LEN,
+            KemAlgorithm::MlKem1024 => MLKEM1024_CIPHERTEXT_LEN,
         }
     }
 
@@ -65,6 +90,7 @@ impl KemAlgorithm {
         match self {
             KemAlgorithm::MlKem512 => "NIST Level 1 (AES-128 equivalent)",
             KemAlgorithm::MlKem768 => "NIST Level 3 (AES-192 equivalent)",
+            KemAlgorithm::MlKem1024 => "NIST Level 5 (AES-256 equivalent)",
         }
     }
 
@@ -74,6 +100,8 @@ impl KemAlgorithm {
             KemAlgorithm::MlKem512 => 256,
             // Classical X25519 (128-bit) + PQC Level 3 (192-bit) = 320 bits hybrid security margin
             KemAlgorithm::MlKem768 => 320,
+            // Classical X25519 (128-bit) + PQC Level 5 (256-bit) = 384 bits hybrid security margin
+            KemAlgorithm::MlKem1024 => 384,
         }
     }
 }
@@ -224,6 +252,151 @@ pub fn mlkem768_decapsulate(
     Ok(ss_arr)
 }
 
+/// An ML-KEM-1024 public encapsulation key (1,568 bytes).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MlKem1024EncapsKey(pub [u8; MLKEM1024_EK_LEN]);
+
+impl std::fmt::Debug for MlKem1024EncapsKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MlKem1024EncapsKey([{:02x}{:02x}...{:02x}{:02x}])",
+            self.0[0],
+            self.0[1],
+            self.0[MLKEM1024_EK_LEN - 2],
+            self.0[MLKEM1024_EK_LEN - 1]
+        )
+    }
+}
+
+impl MlKem1024EncapsKey {
+    pub fn as_bytes(&self) -> &[u8; MLKEM1024_EK_LEN] {
+        &self.0
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, YipError> {
+        if bytes.len() != MLKEM1024_EK_LEN {
+            return Err(YipError::Crypto(format!(
+                "Invalid ML-KEM-1024 encapsulation key length: expected {}, got {}",
+                MLKEM1024_EK_LEN,
+                bytes.len()
+            )));
+        }
+        let mut arr = [0u8; MLKEM1024_EK_LEN];
+        arr.copy_from_slice(bytes);
+        Ok(Self(arr))
+    }
+}
+
+/// An ML-KEM-1024 private decapsulation key wrapped in zeroizing memory.
+pub struct MlKem1024DecapsKey(pub Box<ml_kem_1024::DecapsulationKey>);
+
+impl std::fmt::Debug for MlKem1024DecapsKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MlKem1024DecapsKey([REDACTED])")
+    }
+}
+
+/// An ML-KEM-1024 ciphertext (1,568 bytes).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MlKem1024Ciphertext(pub [u8; MLKEM1024_CIPHERTEXT_LEN]);
+
+impl std::fmt::Debug for MlKem1024Ciphertext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MlKem1024Ciphertext([{:02x}{:02x}...{:02x}{:02x}])",
+            self.0[0],
+            self.0[1],
+            self.0[MLKEM1024_CIPHERTEXT_LEN - 2],
+            self.0[MLKEM1024_CIPHERTEXT_LEN - 1]
+        )
+    }
+}
+
+impl MlKem1024Ciphertext {
+    pub fn as_bytes(&self) -> &[u8; MLKEM1024_CIPHERTEXT_LEN] {
+        &self.0
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, YipError> {
+        if bytes.len() != MLKEM1024_CIPHERTEXT_LEN {
+            return Err(YipError::Crypto(format!(
+                "Invalid ML-KEM-1024 ciphertext length: expected {}, got {}",
+                MLKEM1024_CIPHERTEXT_LEN,
+                bytes.len()
+            )));
+        }
+        let mut arr = [0u8; MLKEM1024_CIPHERTEXT_LEN];
+        arr.copy_from_slice(bytes);
+        Ok(Self(arr))
+    }
+}
+
+/// Generate a fresh ML-KEM-1024 keypair using the operating system entropy source.
+pub fn generate_mlkem1024_keypair() -> Result<(MlKem1024EncapsKey, MlKem1024DecapsKey), YipError> {
+    let mut rng = UnwrapErr(SysRng);
+    let (dk, ek) = MlKem1024::generate_keypair_from_rng(&mut rng);
+    let ek_bytes = ek.to_bytes();
+    let mut ek_arr = [0u8; MLKEM1024_EK_LEN];
+    ek_arr.copy_from_slice(ek_bytes.as_slice());
+    Ok((MlKem1024EncapsKey(ek_arr), MlKem1024DecapsKey(Box::new(dk))))
+}
+
+/// Encapsulate a 32-byte shared secret toward the given ML-KEM-1024 `ek`, returning `(ciphertext, shared_secret)`.
+///
+/// Validates FIPS 203 Section 7.2 ByteDecode_12 (all 12-bit coefficients < 3329) across
+/// the 1,536 polynomial coefficient bytes prior to encapsulation.
+pub fn mlkem1024_encapsulate(
+    ek: &MlKem1024EncapsKey,
+) -> Result<(MlKem1024Ciphertext, [u8; MLKEM_SHARED_SECRET_LEN]), YipError> {
+    for chunk in ek.0[..1536].as_chunks::<3>().0 {
+        let d0 = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0F) << 8);
+        let d1 = (u16::from(chunk[1]) >> 4) | (u16::from(chunk[2]) << 4);
+        if d0 >= 3329 || d1 >= 3329 {
+            return Err(YipError::Crypto(
+                "Invalid FIPS 203 ML-KEM-1024 coefficient modulus in encapsulation key".to_string(),
+            ));
+        }
+    }
+
+    let ek_arr = Array::from(ek.0);
+    let key = ml_kem_1024::EncapsulationKey::new(&ek_arr)
+        .map_err(|e| YipError::Crypto(format!("Failed to parse ML-KEM-1024 key: {e}")))?;
+    let (ct, ss) = key.encapsulate();
+
+    let mut ct_arr = [0u8; MLKEM1024_CIPHERTEXT_LEN];
+    ct_arr.copy_from_slice(ct.as_slice());
+
+    let mut ss_arr = [0u8; MLKEM_SHARED_SECRET_LEN];
+    ss_arr.copy_from_slice(ss.as_slice());
+
+    Ok((MlKem1024Ciphertext(ct_arr), ss_arr))
+}
+
+/// Decapsulate `ct` using `dk`, recovering the 32-byte shared secret.
+///
+/// Implements FIPS 203 implicit rejection: modified or bit-tampered ciphertexts
+/// deterministically return a pseudo-random secret without oracle leakage.
+pub fn mlkem1024_decapsulate(
+    dk: &MlKem1024DecapsKey,
+    ct: &MlKem1024Ciphertext,
+) -> Result<[u8; MLKEM_SHARED_SECRET_LEN], YipError> {
+    let ct_arr = Array::from(ct.0);
+    let ss = dk.0.decapsulate(&ct_arr);
+    let mut ss_arr = [0u8; MLKEM_SHARED_SECRET_LEN];
+    ss_arr.copy_from_slice(ss.as_slice());
+    Ok(ss_arr)
+}
+
 /// Combines a 32-byte post-quantum shared secret and 32-byte classical X25519 shared secret
 /// into a standard 64-byte hybrid secret (`ss_pqc ‖ ss_x25519`) following draft-kwiatkowski-tls-ecdhe-mlkem.
 pub fn combine_hybrid_secrets(
@@ -270,6 +443,7 @@ pub struct HandshakeInitiatorPending {
     pub client_secret: X25519Secret,
     pub kem_algorithm: KemAlgorithm,
     pub mlkem768_decap: Option<MlKem768DecapsKey>,
+    pub mlkem1024_decap: Option<MlKem1024DecapsKey>,
     pub mlkem512_decap: Option<ml_kem_512::DecapsulationKey>,
 }
 
@@ -306,6 +480,23 @@ impl HybridHandshakeNegotiator {
                     client_secret,
                     kem_algorithm: KemAlgorithm::MlKem768,
                     mlkem768_decap: Some(dk),
+                    mlkem1024_decap: None,
+                    mlkem512_decap: None,
+                };
+                Ok((init, pending))
+            }
+            KemAlgorithm::MlKem1024 => {
+                let (ek, dk) = generate_mlkem1024_keypair()?;
+                let init = HandshakeInitMessage {
+                    client_x25519_public,
+                    kem_algorithm: KemAlgorithm::MlKem1024,
+                    kem_encaps_key: ek.to_vec(),
+                };
+                let pending = HandshakeInitiatorPending {
+                    client_secret,
+                    kem_algorithm: KemAlgorithm::MlKem1024,
+                    mlkem768_decap: None,
+                    mlkem1024_decap: Some(dk),
                     mlkem512_decap: None,
                 };
                 Ok((init, pending))
@@ -321,6 +512,7 @@ impl HybridHandshakeNegotiator {
                     client_secret,
                     kem_algorithm: KemAlgorithm::MlKem512,
                     mlkem768_decap: None,
+                    mlkem1024_decap: None,
                     mlkem512_decap: Some(dk),
                 };
                 Ok((init, pending))
@@ -350,6 +542,18 @@ impl HybridHandshakeNegotiator {
                 let resp = HandshakeResponseMessage {
                     peer_x25519_public,
                     negotiated_kem: KemAlgorithm::MlKem768,
+                    kem_ciphertext: ct.to_vec(),
+                };
+                Ok((resp, session_key))
+            }
+            KemAlgorithm::MlKem1024 => {
+                let ek = MlKem1024EncapsKey::from_bytes(&init.kem_encaps_key)?;
+                let (ct, pqc_ss) = mlkem1024_encapsulate(&ek)?;
+                let session_key = derive_hybrid_session_key(&pqc_ss, &x25519_ss, "wire-handshake");
+
+                let resp = HandshakeResponseMessage {
+                    peer_x25519_public,
+                    negotiated_kem: KemAlgorithm::MlKem1024,
                     kem_ciphertext: ct.to_vec(),
                 };
                 Ok((resp, session_key))
@@ -401,6 +605,13 @@ impl HybridHandshakeNegotiator {
                 })?;
                 let ct = MlKem768Ciphertext::from_bytes(&resp.kem_ciphertext)?;
                 mlkem768_decapsulate(&dk, &ct)?
+            }
+            KemAlgorithm::MlKem1024 => {
+                let dk = pending.mlkem1024_decap.ok_or_else(|| {
+                    YipError::Crypto("Missing ML-KEM-1024 decapsulation key".to_string())
+                })?;
+                let ct = MlKem1024Ciphertext::from_bytes(&resp.kem_ciphertext)?;
+                mlkem1024_decapsulate(&dk, &ct)?
             }
             KemAlgorithm::MlKem512 => {
                 let dk = pending.mlkem512_decap.ok_or_else(|| {

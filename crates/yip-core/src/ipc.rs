@@ -15,6 +15,20 @@ pub struct DaemonStatus {
     pub network_id: Option<String>,
     #[serde(default = "default_status_kem")]
     pub active_kem: Option<String>,
+    #[serde(default)]
+    pub crypto_workers: usize,
+}
+
+impl Default for DaemonStatus {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            overlay_ip: None,
+            network_id: None,
+            active_kem: default_status_kem(),
+            crypto_workers: 0,
+        }
+    }
 }
 
 fn default_status_kem() -> Option<String> {
@@ -111,6 +125,8 @@ pub struct PeerCryptoStatus {
     pub replay_latest: Option<u64>,
     #[serde(default)]
     pub last_accepted_init_tai64n: Option<String>,
+    #[serde(default)]
+    pub crypto_workers: Option<usize>,
 }
 
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.
@@ -229,6 +245,11 @@ impl IpcClient {
             .get("network_id")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let crypto_workers = res
+            .get("crypto_workers")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(0);
         Ok(DaemonStatus {
             connected: is_connected,
             overlay_ip,
@@ -237,7 +258,18 @@ impl IpcClient {
                 .as_str()
                 .map(|s| s.to_string())
                 .or_else(default_status_kem),
+            crypto_workers,
         })
+    }
+
+    /// Configure parallel cryptographic worker threads on the daemon.
+    pub async fn set_crypto_workers(&self, workers: usize) -> Result<(), YipError> {
+        let _ = self
+            .send_query(
+                &serde_json::json!({ "cmd": "set_crypto_workers", "crypto_workers": workers }),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Request the daemon to connect to the network using the given profile ID.

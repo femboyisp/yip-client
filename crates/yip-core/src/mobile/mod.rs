@@ -35,6 +35,8 @@ pub struct MobileConfig {
     pub mtu: u16,
     pub keepalive_interval_secs: u64,
     pub excluded_apps: Vec<String>,
+    #[serde(default)]
+    pub crypto_workers: usize,
 }
 
 impl Default for MobileConfig {
@@ -45,6 +47,7 @@ impl Default for MobileConfig {
             mtu: 1420,
             keepalive_interval_secs: 25,
             excluded_apps: Vec::new(),
+            crypto_workers: 0,
         }
     }
 }
@@ -186,7 +189,7 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     }
 
     let route_mode = match ticket.route_mode.as_str() {
-        "FullExitNode" | "ExitNode" => crate::profile::RouteMode::FullExitNode,
+        "FullExitNode" | "ExitNode" => crate::profile::RouteMode::ExitNode,
         "SplitTunnel" => crate::profile::RouteMode::SplitTunnel,
         _ => crate::profile::RouteMode::MeshOnly,
     };

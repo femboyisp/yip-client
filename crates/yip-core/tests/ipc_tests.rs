@@ -179,6 +179,7 @@ fn test_ipc_types_serde_and_debug() {
         overlay_ip: Some("fd00::1".to_string()),
         network_id: Some("net-123".to_string()),
         active_kem: Some("ML-KEM-768 (FIPS 203)".to_string()),
+        crypto_workers: 4,
     };
     let json = serde_json::to_string(&status).unwrap();
     let deserialized: DaemonStatus = serde_json::from_str(&json).unwrap();
