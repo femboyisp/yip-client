@@ -35,7 +35,7 @@
     "active": true,
     "targets": "all",
     "shortDescription": "Foxy sleek post-quantum mesh VPN",
-    "longDescription": "A sleek, ultra-dense, post-quantum mesh VPN application. Built with Tauri v2, Svelte 5, and Rust, featuring hybrid ML-KEM-512 + Ed25519 cryptography, BLAKE3 self-certifying IPv6 overlay addressing, and high-precision telemetry.",
+    "longDescription": "A sleek, ultra-dense, post-quantum mesh VPN application. Built with Tauri v2, Svelte 5, and Rust, featuring hybrid ML-KEM-768/1024/512 + Ed25519 cryptography, BLAKE3 self-certifying IPv6 overlay addressing, and high-precision telemetry.",
     "category": "Utilities",
     "copyright": "2026 femboyisp",
     "linux": {

@@ -5,13 +5,13 @@
 [![Rust](https://img.shields.io/badge/rust-2021%20%7C%201.89+-ff6600.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
 
-A sleek, ultra-dense, post-quantum mesh VPN application. Built with Tauri v2, Svelte 5, and Rust, featuring hybrid ML-KEM-512 + Ed25519 cryptography, BLAKE3 self-certifying IPv6 overlay addressing, and high-precision telemetry.
+A sleek, ultra-dense, post-quantum mesh VPN application. Built with Tauri v2, Svelte 5, and Rust, featuring hybrid ML-KEM-768 (with ML-KEM-1024 and ML-KEM-512 support) + Ed25519 cryptography, BLAKE3 self-certifying IPv6 overlay addressing, and high-precision telemetry.
 
 ---
 
 ## Features
 
-- **Post-Quantum Hybrid Cryptography**: Implements FIPS 203 **ML-KEM-512** key encapsulation combined with **Ed25519** digital signatures, immune to "harvest-now, decrypt-later" quantum adversary attacks.
+- **Post-Quantum Hybrid Cryptography**: Implements FIPS 203 **ML-KEM-768** key encapsulation by default (with ML-KEM-1024 Level 5 and ML-KEM-512 Level 1 options) combined with **Ed25519** digital signatures, immune to "harvest-now, decrypt-later" quantum adversary attacks.
 - **Self-Certifying IPv6 Addressing**: Computes cryptographically verified overlay addresses using **BLAKE3** hash digests over the combined public keys with the standard `fd00:7969:70...` (`yip`) prefix.
 - **Foxy Sleek Visual System**: OLED pitch black (`#000000`), deep card surfaces (`#060606`), glowing neon orange accents (`#ff6600`), optimal green indicators (`#00ff88`), monospace telemetry, and strictly zero emojis.
 - **Live Peer Matrix**: Monospace telemetry board visualizing direct P2P connections vs relayed paths, round-trip latency, and cumulative bandwidth.
@@ -79,7 +79,7 @@ yip-client/
 ├── crates/
 │   └── yip-core/              # Core protocol library (#![forbid(unsafe_code)])
 │       ├── src/
-│       │   ├── crypto.rs      # ML-KEM-512 + Ed25519 + BLAKE3 IPv6
+│       │   ├── crypto.rs      # ML-KEM-768/1024/512 + Ed25519 + BLAKE3 IPv6
 │       │   ├── errors.rs      # Error handling definitions
 │       │   ├── ipc.rs         # UNIX socket IPC client
 │       │   ├── mock.rs        # In-process mock daemon fixture
