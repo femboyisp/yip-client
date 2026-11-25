@@ -816,3 +816,84 @@ async fn test_ipc_client_yipd_list_peers_schema() {
     assert_eq!(peers[0].state.as_deref(), Some("Established"));
     assert!(peers[0].direct);
 }
+
+#[tokio::test]
+async fn test_ipc_client_extended_coverage() {
+    let dir = tempdir().unwrap();
+    let sock_path = dir.path().join("yipd_extended.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await.is_ok() {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+                let resp = match cmd {
+                    "set_crypto_workers" => serde_json::json!({ "ok": true, "crypto_workers": 4 }),
+                    "get_crypto_status" => serde_json::json!({
+                        "ok": true,
+                        "sessions": [
+                            {
+                                "peer": "fd00:yip:4f9a::3",
+                                "node_addr": "fd00:yip:4f9a::3",
+                                "session_state": "Established",
+                                "cipher_suite": "PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3"
+                            }
+                        ]
+                    }),
+                    "trigger_rekey" => serde_json::json!({ "ok": true, "message": "Epoch rekey initiated" }),
+                    "list_peers" => serde_json::json!({
+                        "ok": true,
+                        "peers": [
+                            {
+                                "public_key": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31],
+                                "node_addr": "fd00:yip:4f9a::5",
+                                "relay": true,
+                                "rtt_ms": null
+                            }
+                        ]
+                    }),
+                    _ => serde_json::json!({ "ok": true }),
+                };
+                let mut payload = serde_json::to_vec(&resp).unwrap();
+                payload.push(b'\n');
+                let _ = stream.write_all(&payload).await;
+            }
+        }
+    });
+
+    let client = IpcClient::new(&sock_path);
+
+    // Test set_crypto_workers
+    assert!(client.set_crypto_workers(4).await.is_ok());
+
+    // Test get_crypto_status with peer filter
+    let status_res = client.get_crypto_status(Some("fd00:yip:4f9a::3")).await.unwrap();
+    assert_eq!(status_res.len(), 1);
+    assert_eq!(status_res[0].peer, "fd00:yip:4f9a::3");
+    assert_eq!(status_res[0].session_state, "Established");
+    assert_eq!(status_res[0].cipher_suite, "PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3");
+
+    // Test trigger_rekey
+    let rekey_msg = client.trigger_rekey("fd00:yip:4f9a::3").await.unwrap();
+    assert_eq!(rekey_msg, "Epoch rekey initiated");
+
+    // Test list_peers with array public_key and relay true
+    let peers = client.list_peers().await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].ip, "fd00:yip:4f9a::5");
+    assert!(!peers[0].direct);
+    assert_eq!(peers[0].rtt_ms, 0.0);
+
+    // Test Default structs
+    let default_daemon = DaemonStatus::default();
+    assert!(!default_daemon.connected);
+    assert_eq!(default_daemon.crypto_workers, 0);
+
+    let default_peer = PeerInfo::default();
+    assert_eq!(default_peer.name, "peer");
+    assert_eq!(default_peer.kem_algo, "ML-KEM-768");
+    assert!(default_peer.pqc_hybrid);
+}
