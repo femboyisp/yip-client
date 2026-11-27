@@ -68,6 +68,15 @@ const char *yip_mobile_tunnel_get_stats(YipMobileHandle *handle);
 void yip_mobile_tunnel_free_string(const char *ptr);
 
 /**
+ * Triggers rendezvous peer lookups for a JSON array of 32-char hex node IDs.
+ *
+ * @param handle Valid pointer returned by yip_mobile_tunnel_create.
+ * @param peer_ids_json Null-terminated JSON array of hex node IDs.
+ * @return Number of queued lookups, or negative error code on failure.
+ */
+int yip_mobile_tunnel_lookup_peers(YipMobileHandle *handle, const char *peer_ids_json);
+
+/**
  * Stops an active mobile tunnel.
  *
  * @param handle Pointer to tunnel handle. NULL is safely ignored.

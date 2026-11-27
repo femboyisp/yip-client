@@ -45,6 +45,7 @@ class YipVpnService : VpnService() {
     private external fun startTunnel(tunFd: Int, configJson: String, socketProtector: Any): Long
     private external fun stopTunnel(handle: Long)
     private external fun getStatsJson(handle: Long): String
+    private external fun lookupPeers(handle: Long, peerIdsJson: String): Int
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunnelHandle: Long = 0L
@@ -52,6 +53,9 @@ class YipVpnService : VpnService() {
     private var lastRxBytes: Long = 0L
     private var lastTxBytes: Long = 0L
     private var lastTimestampMs: Long = 0L
+    private var lastPeerDirectorySyncMs: Long = 0L
+    private var activeNetworkId: String = ""
+    private var activeOverlayIpv6: String = ""
 
     fun protectSocket(socketFd: Int): Boolean = protect(socketFd)
 
@@ -157,6 +161,8 @@ class YipVpnService : VpnService() {
             abortWithError("network_id is missing from config")
             return
         }
+        activeNetworkId = networkId
+        activeOverlayIpv6 = overlayIpv6
 
         val routeMode = parsedConfig.optString("route_mode", "mesh").lowercase(Locale.ROOT)
         val mtu = parsedConfig.optInt("mtu", 1380)
@@ -432,6 +438,12 @@ class YipVpnService : VpnService() {
                 )
             }
         }
+        val localNodeId = statsObj.optString("local_node_id", "")
+        if (localNodeId.isNotBlank() && activeNetworkId.isNotBlank() && now - lastPeerDirectorySyncMs >= 8000L) {
+            lastPeerDirectorySyncMs = now
+            syncPeerDirectory(handle, activeNetworkId, localNodeId, activeOverlayIpv6)
+        }
+
         com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
             downMbps = kotlin.math.round(rxMbps * 10.0) / 10.0,
             upMbps = kotlin.math.round(txMbps * 10.0) / 10.0,
@@ -440,6 +452,53 @@ class YipVpnService : VpnService() {
             unrecoverablePackets = replayDrops,
             peersList = peersList
         )
+    }
+
+    private fun syncPeerDirectory(
+        handle: Long,
+        networkId: String,
+        localNodeId: String,
+        overlayIpv6: String
+    ) {
+        try {
+            val url = java.net.URL("https://yipmesh.tech/api/mesh/peers/register")
+            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 4000
+                readTimeout = 4000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject().apply {
+                put("network_id", networkId)
+                put("node_id", localNodeId)
+                put("overlay_ipv6", overlayIpv6)
+            }.toString()
+            conn.outputStream.use { os ->
+                os.write(payload.toByteArray(Charsets.UTF_8))
+            }
+            if (conn.responseCode in 200..299) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val resp = JSONObject(body)
+                val peers = resp.optJSONArray("peers")
+                if (peers != null) {
+                    val peerIds = org.json.JSONArray()
+                    for (i in 0 until peers.length()) {
+                        val entry = peers.optJSONObject(i) ?: continue
+                        val peerNodeId = entry.optString("node_id", "")
+                        if (peerNodeId.isNotBlank() && peerNodeId != localNodeId) {
+                            peerIds.put(peerNodeId)
+                        }
+                    }
+                    if (peerIds.length() > 0) {
+                        lookupPeers(handle, peerIds.toString())
+                    }
+                }
+            }
+            conn.disconnect()
+        } catch (e: Exception) {
+            Log.d(TAG, "Peer directory sync skipped: ${e.message}")
+        }
     }
 
     private fun formatRate(bytesPerSec: Long): String {

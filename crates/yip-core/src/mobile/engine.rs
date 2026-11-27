@@ -45,6 +45,8 @@ pub struct MobileStats {
     pub replay_drops: u64,
     pub active_peers: usize,
     #[serde(default)]
+    pub local_node_id: String,
+    #[serde(default)]
     pub peers: Vec<MobilePeerSummary>,
 }
 
@@ -508,6 +510,7 @@ impl MobileTunnelEngine {
         let udp_socket = Arc::new(tokio_socket);
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (lookup_tx, mut lookup_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<NodeId>>();
         let stats = Arc::clone(&self.stats);
         let peers = Arc::clone(&self.peers);
         let mut channel = self.channel;
@@ -520,6 +523,7 @@ impl MobileTunnelEngine {
             let mut tun_buf = vec![0u8; (config.mtu as usize + 256).max(2048)];
             let mut udp_buf = vec![0u8; 65536];
             let mut rdv_counter: u64 = 1;
+            let mut known_peer_nodes: Vec<NodeId> = Vec::new();
 
             if let Some(rdv_addr) = rendezvous_addr {
                 let mut reg_buf = Vec::with_capacity(32);
@@ -550,6 +554,27 @@ impl MobileTunnelEngine {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
                             break;
+                        }
+                    }
+                    Some(new_nodes) = lookup_rx.recv() => {
+                        for node in new_nodes {
+                            if node == local_node_id {
+                                continue;
+                            }
+                            if !known_peer_nodes.contains(&node) {
+                                known_peer_nodes.push(node);
+                            }
+                            if let Some(rdv_addr) = rendezvous_addr {
+                                let mut lookup_buf = Vec::with_capacity(24);
+                                rendezvous::encode(
+                                    &RendezvousMessage::Lookup { node },
+                                    &mut lookup_buf,
+                                );
+                                if let Ok(sent) = udp_socket.send_to(&lookup_buf, rdv_addr).await {
+                                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                                }
+                            }
                         }
                     }
                     read_res = channel.read_packet(&mut tun_buf) => {
@@ -727,6 +752,17 @@ impl MobileTunnelEngine {
                                 stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                 stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                             }
+                            for &peer_node in &known_peer_nodes {
+                                let mut lookup_buf = Vec::with_capacity(24);
+                                rendezvous::encode(
+                                    &RendezvousMessage::Lookup { node: peer_node },
+                                    &mut lookup_buf,
+                                );
+                                if let Ok(sent) = udp_socket.send_to(&lookup_buf, rdv_addr).await {
+                                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                                }
+                            }
                         }
                         if config.keepalive_interval_secs > 0 {
                             let keepalive_frames = {
@@ -760,6 +796,8 @@ impl MobileTunnelEngine {
 
         MobileTunnelHandle {
             shutdown_tx,
+            lookup_tx,
+            local_node_id,
             stats: self.stats,
             peers: self.peers,
             local_addr,
@@ -772,13 +810,53 @@ impl MobileTunnelEngine {
 #[derive(Clone)]
 pub struct MobileTunnelHandle {
     shutdown_tx: tokio::sync::watch::Sender<bool>,
+    lookup_tx: tokio::sync::mpsc::UnboundedSender<Vec<NodeId>>,
+    local_node_id: NodeId,
     stats: Arc<MobileStatsInner>,
     peers: Arc<RwLock<Vec<MobilePeer>>>,
     local_addr: Option<SocketAddr>,
     join_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn decode_node_id_hex(hex_str: &str) -> Option<NodeId> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let idx = i * 2;
+        *slot = u8::from_str_radix(&trimmed[idx..idx + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 impl MobileTunnelHandle {
+    /// Queues rendezvous `Lookup` requests for the given peer node IDs.
+    pub fn lookup_peers(&self, node_ids: Vec<NodeId>) {
+        if !node_ids.is_empty() {
+            let _ = self.lookup_tx.send(node_ids);
+        }
+    }
+
+    /// Parses 32-character hex node IDs and queues rendezvous `Lookup` requests.
+    pub fn lookup_peers_hex(&self, hex_ids: &[String]) -> usize {
+        let parsed: Vec<NodeId> = hex_ids
+            .iter()
+            .filter_map(|s| decode_node_id_hex(s))
+            .collect();
+        let count = parsed.len();
+        self.lookup_peers(parsed);
+        count
+    }
     /// Signals the tunnel engine to shut down all async processing loops.
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -823,6 +901,7 @@ impl MobileTunnelHandle {
             tx_packets: self.stats.tx_packets.load(Ordering::Relaxed),
             replay_drops: self.stats.replay_drops.load(Ordering::Relaxed),
             active_peers: self.stats.active_peers.load(Ordering::Relaxed),
+            local_node_id: encode_hex(&self.local_node_id),
             peers: peers_summary,
         }
     }

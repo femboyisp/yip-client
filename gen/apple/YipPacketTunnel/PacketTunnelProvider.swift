@@ -296,6 +296,22 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             let response = "{\"status\":\"ok\",\"action\":\"rekey\"}"
             completionHandler?(response.data(using: .utf8))
 
+        case "lookup_peers":
+            if let handle = self.tunnelHandle,
+               let json = try? JSONSerialization.jsonObject(with: messageData, options: []) as? [String: Any],
+               let nodeIds = json["node_ids"] as? [String],
+               let idsData = try? JSONSerialization.data(withJSONObject: nodeIds, options: []),
+               let idsJson = String(data: idsData, encoding: .utf8) {
+                let queued = idsJson.withCString { cStr in
+                    yip_mobile_tunnel_lookup_peers(handle, cStr)
+                }
+                let response = "{\"status\":\"ok\",\"queued\":\(queued)}"
+                completionHandler?(response.data(using: .utf8))
+            } else {
+                let response = "{\"status\":\"ignored\",\"queued\":0}"
+                completionHandler?(response.data(using: .utf8))
+            }
+
         default:
             os_log("Unknown IPC app message command: %{public}@", log: log, type: .default, command)
             let errorResp = "{\"error\":\"unsupported_command\"}"

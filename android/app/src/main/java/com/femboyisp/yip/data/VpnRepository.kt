@@ -110,7 +110,7 @@ class VpnRepository(
             val configJson = JSONObject().apply {
                 put("overlay_ipv6", profile.overlayIp.substringBefore("/"))
                 put("network_id", profile.networkId)
-                put("route_mode", if (_settings.value.splitTunneling) "split" else "mesh")
+                put("route_mode", _settings.value.routeMode.wireValue)
                 put("mtu", 1380)
                 if (profile.endpoint.isNotBlank()) {
                     put("endpoint", profile.endpoint)
@@ -221,6 +221,10 @@ class VpnRepository(
             networkId = profile.networkId,
             overlayIp = profile.overlayIp
         )
+        _settings.value = _settings.value.copy(
+            routeMode = profile.routeMode,
+            splitTunneling = (profile.routeMode == RouteMode.SPLIT_TUNNEL)
+        )
         savePersistedProfiles()
     }
 
@@ -244,6 +248,7 @@ class VpnRepository(
                         put("networkId", p.networkId)
                         put("overlayIp", p.overlayIp)
                         put("endpoint", p.endpoint)
+                        put("routeMode", p.routeMode.wireValue)
                     }
                     array.put(obj)
                 }
@@ -272,7 +277,8 @@ class VpnRepository(
                         name = obj.getString("name"),
                         networkId = obj.getString("networkId"),
                         overlayIp = obj.getString("overlayIp"),
-                        endpoint = obj.optString("endpoint", "")
+                        endpoint = obj.optString("endpoint", ""),
+                        routeMode = RouteMode.from(obj.optString("routeMode", "MeshOnly"))
                     )
                 )
             }
@@ -285,6 +291,10 @@ class VpnRepository(
                 _vpnState.value = current.copy(
                     networkId = active.networkId,
                     overlayIp = active.overlayIp
+                )
+                _settings.value = _settings.value.copy(
+                    routeMode = active.routeMode,
+                    splitTunneling = (active.routeMode == RouteMode.SPLIT_TUNNEL)
                 )
             }
         } catch (e: Exception) {
@@ -310,7 +320,17 @@ class VpnRepository(
     }
 
     fun setSplitTunneling(enabled: Boolean) {
-        _settings.value = _settings.value.copy(splitTunneling = enabled)
+        _settings.value = _settings.value.copy(
+            splitTunneling = enabled,
+            routeMode = if (enabled) RouteMode.SPLIT_TUNNEL else RouteMode.MESH_ONLY
+        )
+    }
+
+    fun setRouteMode(mode: RouteMode) {
+        _settings.value = _settings.value.copy(
+            routeMode = mode,
+            splitTunneling = (mode == RouteMode.SPLIT_TUNNEL)
+        )
     }
 
     fun setDaitaMode(mode: DaitaMode) {

@@ -59,6 +59,7 @@ public final class VpnManager: ObservableObject {
     private var lastRxBytes: UInt64 = 0
     private var lastTxBytes: UInt64 = 0
     private var lastStatsTimestamp: TimeInterval = 0
+    private var lastPeerDirectorySync: TimeInterval = 0
 
     private var tunnelExtensionBundleId: String {
         if let baseId = Bundle.main.bundleIdentifier {
@@ -177,7 +178,7 @@ public final class VpnManager: ObservableObject {
                 "overlay_ipv6": cleanIp,
                 "overlayIp": profile.overlayIp,
                 "endpoint": profile.endpoint,
-                "route_mode": settings.splitTunneling ? "split" : "mesh",
+                "route_mode": settings.routeMode.wireValue,
                 "mtu": 1380,
                 "keepalive_interval_secs": 25,
                 "excluded_apps": []
@@ -295,7 +296,7 @@ public final class VpnManager: ObservableObject {
                 "overlay_ipv6": cleanIp,
                 "overlayIp": profile.overlayIp,
                 "endpoint": profile.endpoint,
-                "route_mode": settings.splitTunneling ? "split" : "mesh",
+                "route_mode": settings.routeMode.wireValue,
                 "mtu": 1380,
                 "keepalive_interval_secs": 25,
                 "excluded_apps": []
@@ -500,6 +501,18 @@ public final class VpnManager: ObservableObject {
             }
         }
 
+        if let localNodeId = dict["local_node_id"] as? String,
+           !localNodeId.isEmpty,
+           let profile = self.activeProfile,
+           now - lastPeerDirectorySync >= 8.0 {
+            self.lastPeerDirectorySync = now
+            syncPeerDirectory(
+                networkId: profile.networkId,
+                localNodeId: localNodeId,
+                overlayIpv6: profile.overlayIp
+            )
+        }
+
         self.telemetry.downHistory.append(self.downMbps)
         if self.telemetry.downHistory.count > 30 {
             self.telemetry.downHistory.removeFirst()
@@ -523,9 +536,60 @@ public final class VpnManager: ObservableObject {
         }
     }
 
+    private func syncPeerDirectory(networkId: String, localNodeId: String, overlayIpv6: String) {
+        guard let url = URL(string: "https://yipmesh.tech/api/mesh/peers/register") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "network_id": networkId,
+            "node_id": localNodeId,
+            "overlay_ipv6": overlayIpv6
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return }
+        req.httpBody = bodyData
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            guard let self = self,
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let peers = json["peers"] as? [[String: Any]] else { return }
+
+            let peerIds = peers.compactMap { $0["node_id"] as? String }
+                .filter { !$0.isEmpty && $0 != localNodeId }
+            guard !peerIds.isEmpty else { return }
+
+            Task { @MainActor in
+                if self.isUsingFallbackEngine {
+                    #if canImport(CYipCore)
+                    if let handle = self.fallbackTunnelHandle,
+                       let idsData = try? JSONSerialization.data(withJSONObject: peerIds),
+                       let idsJson = String(data: idsData, encoding: .utf8) {
+                        _ = idsJson.withCString { cStr in
+                            yip_mobile_tunnel_lookup_peers(handle, cStr)
+                        }
+                    }
+                    #endif
+                } else if let session = (self.providerManager?.connection as? NETunnelProviderSession),
+                          session.status == .connected,
+                          let msgData = try? JSONSerialization.data(withJSONObject: [
+                              "command": "lookup_peers",
+                              "node_ids": peerIds
+                          ]) {
+                    try? session.sendProviderMessage(msgData, responseHandler: nil)
+                }
+            }
+        }.resume()
+    }
+
     public func switchProfile(_ profile: Profile) {
         self.activeProfile = profile
         self.overlayIp = profile.overlayIp
+        self.settings.routeMode = profile.routeMode
+        self.settings.splitTunneling = (profile.routeMode == .splitTunnel)
         savePersistedProfiles()
     }
 
@@ -533,14 +597,16 @@ public final class VpnManager: ObservableObject {
         name: String,
         networkId: String,
         overlayIp: String = "fd00:7969:70::1/64",
-        endpoint: String = ""
+        endpoint: String = "",
+        routeMode: RouteMode = .meshOnly
     ) {
         let newProfile = Profile(
             id: "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
             name: name,
             networkId: networkId,
             overlayIp: overlayIp,
-            endpoint: endpoint
+            endpoint: endpoint,
+            routeMode: routeMode
         )
         self.profiles.removeAll { $0.id == newProfile.id }
         self.profiles.append(newProfile)
@@ -588,14 +654,24 @@ public final class VpnManager: ObservableObject {
         if let activeId = activeId, let match = loaded.first(where: { $0.id == activeId }) {
             self.activeProfile = match
             self.overlayIp = match.overlayIp
+            self.settings.routeMode = match.routeMode
+            self.settings.splitTunneling = (match.routeMode == .splitTunnel)
         } else if let first = loaded.first {
             self.activeProfile = first
             self.overlayIp = first.overlayIp
+            self.settings.routeMode = first.routeMode
+            self.settings.splitTunneling = (first.routeMode == .splitTunnel)
         }
     }
 
     public func setSplitTunneling(_ enabled: Bool) {
         self.settings.splitTunneling = enabled
+        self.settings.routeMode = enabled ? .splitTunnel : .meshOnly
+    }
+
+    public func setRouteMode(_ mode: RouteMode) {
+        self.settings.routeMode = mode
+        self.settings.splitTunneling = (mode == .splitTunnel)
     }
 
     public func setDaitaMode(_ mode: DaitaMode) {

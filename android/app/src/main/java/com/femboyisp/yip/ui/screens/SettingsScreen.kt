@@ -142,11 +142,11 @@ fun SettingsScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 2. Split Tunneling Card
+        // 2. Tunneling Mode Card
         SplitTunnelingCard(
-            splitTunneling = settings.splitTunneling,
+            routeMode = settings.routeMode,
             bypassSubnets = settings.bypassLanSubnets,
-            onToggle = { enabled -> repository.setSplitTunneling(enabled) }
+            onSelectMode = { mode -> repository.setRouteMode(mode) }
         )
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -405,9 +405,9 @@ private fun KeystoreDetailRow(
 
 @Composable
 private fun SplitTunnelingCard(
-    splitTunneling: Boolean,
+    routeMode: com.femboyisp.yip.data.RouteMode,
     bypassSubnets: String,
-    onToggle: (Boolean) -> Unit
+    onSelectMode: (com.femboyisp.yip.data.RouteMode) -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -423,68 +423,82 @@ private fun SplitTunnelingCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(SurfaceElevated)
+                        .border(1.dp, CardBorder, RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center
                 ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.AltRoute,
+                        contentDescription = "Tunneling Mode",
+                        tint = NeonOrange,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = "TUNNELING MODE",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextSecondary
+                    )
+                    Text(
+                        text = routeMode.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                com.femboyisp.yip.data.RouteMode.entries.forEach { mode ->
+                    val isSelected = routeMode == mode
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(SurfaceElevated)
-                            .border(1.dp, CardBorder, RoundedCornerShape(6.dp)),
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isSelected) NeonOrange else SurfaceElevated)
+                            .border(
+                                1.dp,
+                                if (isSelected) NeonOrange else CardBorder,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable { onSelectMode(mode) }
+                            .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.AltRoute,
-                            contentDescription = "Split Tunneling",
-                            tint = NeonOrange,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
                         Text(
-                            text = "SPLIT TUNNELING",
-                            fontFamily = FontFamily.Monospace,
+                            text = mode.label,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextSecondary
-                        )
-                        Text(
-                            text = "Bypass Local LAN Traffic",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextPrimary
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isSelected) OledBlack else TextPrimary
                         )
                     }
                 }
-
-                Switch(
-                    checked = splitTunneling,
-                    onCheckedChange = onToggle,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = OledBlack,
-                        checkedTrackColor = NeonOrange,
-                        uncheckedThumbColor = TextSecondary,
-                        uncheckedTrackColor = SurfaceElevated,
-                        uncheckedBorderColor = CardBorder
-                    )
-                )
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = "Route private local area network subnets directly via Wi-Fi/Ethernet interface instead of encrypting over mesh tunnel.",
+                text = routeMode.description,
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
                 fontSize = 11.sp
             )
 
-            if (splitTunneling) {
+            if (routeMode == com.femboyisp.yip.data.RouteMode.SPLIT_TUNNEL) {
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Box(

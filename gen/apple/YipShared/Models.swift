@@ -6,25 +6,82 @@ public enum ConnectionStatus: String, CaseIterable {
     case connected = "CONNECTED"
 }
 
+public enum RouteMode: String, CaseIterable, Identifiable, Codable, Hashable {
+    case meshOnly = "MeshOnly"
+    case splitTunnel = "SplitTunnel"
+    case exitNode = "ExitNode"
+
+    public var id: String { rawValue }
+
+    public var wireValue: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .meshOnly: return "Mesh Only"
+        case .splitTunnel: return "Split Tunnel"
+        case .exitNode: return "Full Tunnel"
+        }
+    }
+
+    public var description: String {
+        switch self {
+        case .meshOnly:
+            return "Only route fd00::/8 mesh overlay traffic through the tunnel."
+        case .splitTunnel:
+            return "Route mesh and internet traffic while bypassing private LAN subnets."
+        case .exitNode:
+            return "Route all IPv4 and IPv6 traffic through the mesh exit node."
+        }
+    }
+
+    public static func from(_ raw: String) -> RouteMode {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "splittunnel", "split", "split_tunnel", "split-tunnel":
+            return .splitTunnel
+        case "exitnode", "exit", "vpn", "fullexitnode", "full", "exit_node", "exit-node":
+            return .exitNode
+        default:
+            return .meshOnly
+        }
+    }
+}
+
 public struct Profile: Identifiable, Hashable, Codable {
     public let id: String
     public var name: String
     public var networkId: String
     public var overlayIp: String
     public var endpoint: String
+    public var routeMode: RouteMode
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, networkId, overlayIp, endpoint, routeMode
+    }
 
     public init(
         id: String,
         name: String,
         networkId: String,
         overlayIp: String,
-        endpoint: String = ""
+        endpoint: String = "",
+        routeMode: RouteMode = .meshOnly
     ) {
         self.id = id
         self.name = name
         self.networkId = networkId
         self.overlayIp = overlayIp
         self.endpoint = endpoint
+        self.routeMode = routeMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        networkId = try container.decode(String.self, forKey: .networkId)
+        overlayIp = try container.decode(String.self, forKey: .overlayIp)
+        endpoint = try container.decodeIfPresent(String.self, forKey: .endpoint) ?? ""
+        routeMode = try container.decodeIfPresent(RouteMode.self, forKey: .routeMode) ?? .meshOnly
     }
 }
 
@@ -154,15 +211,18 @@ public struct TelemetrySnapshot: Hashable {
 
 public struct NetworkSettings: Hashable {
     public var splitTunneling: Bool
+    public var routeMode: RouteMode
     public var bypassLanSubnets: String
     public var daitaMode: DaitaMode
 
     public init(
         splitTunneling: Bool = true,
+        routeMode: RouteMode = .splitTunnel,
         bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
         daitaMode: DaitaMode = .conservative
     ) {
         self.splitTunneling = splitTunneling
+        self.routeMode = routeMode
         self.bypassLanSubnets = bypassLanSubnets
         self.daitaMode = daitaMode
     }
