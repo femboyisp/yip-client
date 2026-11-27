@@ -235,6 +235,38 @@ class VpnRepository(
         switchProfile(profile)
     }
 
+    fun updateProfile(profile: Profile) {
+        val current = _profiles.value
+        val updated = if (current.any { it.id == profile.id }) {
+            current.map { if (it.id == profile.id) profile else it }
+        } else {
+            current + profile
+        }
+        _profiles.value = updated
+        if (_activeProfile.value?.id == profile.id) {
+            switchProfile(profile)
+        } else {
+            savePersistedProfiles()
+        }
+    }
+
+    fun removeProfile(id: String) {
+        val updated = _profiles.value.filter { it.id != id }
+        _profiles.value = updated
+        if (_activeProfile.value?.id == id) {
+            val next = updated.firstOrNull()
+            if (next != null) {
+                switchProfile(next)
+            } else {
+                _activeProfile.value = null
+                _vpnState.value = _vpnState.value.copy(networkId = null, overlayIp = null)
+                savePersistedProfiles()
+            }
+        } else {
+            savePersistedProfiles()
+        }
+    }
+
     private fun savePersistedProfiles() {
         val ctx = appContext ?: return
         val currentProfiles = _profiles.value

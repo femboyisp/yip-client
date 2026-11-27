@@ -22,22 +22,31 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -86,6 +95,8 @@ fun TunnelScreen(
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     var showProfileSheet by remember { mutableStateOf(false) }
+    var showProfileEditor by remember { mutableStateOf(false) }
+    var editingProfile by remember { mutableStateOf<Profile?>(null) }
     val sheetState = rememberModalBottomSheetState()
 
     val scrollState = rememberScrollState()
@@ -330,6 +341,14 @@ fun TunnelScreen(
                         onClick = {
                             repository.switchProfile(profile)
                             showProfileSheet = false
+                        },
+                        onEdit = {
+                            editingProfile = profile
+                            showProfileSheet = false
+                            showProfileEditor = true
+                        },
+                        onDelete = {
+                            repository.removeProfile(profile.id)
                         }
                     )
                     Spacer(modifier = Modifier.height(8.dp))
@@ -337,34 +356,80 @@ fun TunnelScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                OutlinedButton(
-                    onClick = {
-                        showProfileSheet = false
-                        onScanQrClick()
-                    },
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = TextPrimary
-                    ),
-                    border = BorderStroke(1.dp, CardBorder)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.QrCodeScanner,
-                        contentDescription = "Scan QR Ticket",
-                        tint = NeonOrange,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Scan QR Ticket",
-                        style = MaterialTheme.typography.labelMedium
-                    )
+                    OutlinedButton(
+                        onClick = {
+                            editingProfile = null
+                            showProfileSheet = false
+                            showProfileEditor = true
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = TextPrimary
+                        ),
+                        border = BorderStroke(1.dp, CardBorder)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "Add Profile",
+                            tint = NeonOrange,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Add Profile",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            showProfileSheet = false
+                            onScanQrClick()
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = TextPrimary
+                        ),
+                        border = BorderStroke(1.dp, CardBorder)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.QrCodeScanner,
+                            contentDescription = "Scan QR Ticket",
+                            tint = NeonOrange,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Scan QR",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(24.dp))
             }
         }
+    }
+
+    if (showProfileEditor) {
+        ProfileEditorDialog(
+            existing = editingProfile,
+            onDismiss = { showProfileEditor = false },
+            onSave = { saved ->
+                if (editingProfile != null) {
+                    repository.updateProfile(saved)
+                } else {
+                    repository.enrollProfile(saved)
+                }
+                showProfileEditor = false
+            }
+        )
     }
 }
 
@@ -372,7 +437,9 @@ fun TunnelScreen(
 private fun ProfileItemRow(
     profile: Profile,
     isSelected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -405,23 +472,172 @@ private fun ProfileItemRow(
             )
         }
 
-        if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .background(NeonOrange),
-                contentAlignment = Alignment.Center
-            ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (isSelected) {
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(NeonOrange),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = "Selected",
+                        tint = OledBlack,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+            IconButton(onClick = onEdit) {
                 Icon(
-                    imageVector = Icons.Filled.Check,
-                    contentDescription = "Selected",
-                    tint = OledBlack,
-                    modifier = Modifier.size(16.dp)
+                    imageVector = Icons.Filled.Edit,
+                    contentDescription = "Edit Profile",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = "Remove Profile",
+                    tint = Color(0xFFEF4444),
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
     }
+}
+
+@Composable
+private fun ProfileEditorDialog(
+    existing: Profile?,
+    onDismiss: () -> Unit,
+    onSave: (Profile) -> Unit
+) {
+    var name by remember { mutableStateOf(existing?.name ?: "") }
+    var networkId by remember { mutableStateOf(existing?.networkId ?: "sandbox-mesh") }
+    var overlayIp by remember { mutableStateOf(existing?.overlayIp ?: "fd00:7969:70::42/64") }
+    var endpoint by remember { mutableStateOf(existing?.endpoint ?: "94.156.238.77:4444") }
+    var routeMode by remember { mutableStateOf(existing?.routeMode ?: com.femboyisp.yip.data.RouteMode.MESH_ONLY) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = SurfaceElevated,
+        unfocusedContainerColor = SurfaceElevated,
+        focusedBorderColor = NeonOrange,
+        unfocusedBorderColor = CardBorder,
+        cursorColor = NeonOrange
+    )
+    val monoStyle = androidx.compose.ui.text.TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontSize = 12.sp,
+        color = TextPrimary
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceCard,
+        title = {
+            Text(
+                text = if (existing == null) "Add Network Profile" else "Edit Network Profile",
+                color = TextPrimary,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name", color = TextSecondary, fontSize = 11.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = TextPrimary),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = networkId,
+                    onValueChange = { networkId = it },
+                    label = { Text("Network ID", color = TextSecondary, fontSize = 11.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    textStyle = monoStyle,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = overlayIp,
+                    onValueChange = { overlayIp = it },
+                    label = { Text("Overlay IPv6", color = TextSecondary, fontSize = 11.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    textStyle = monoStyle,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = endpoint,
+                    onValueChange = { endpoint = it },
+                    label = { Text("Endpoint", color = TextSecondary, fontSize = 11.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    textStyle = monoStyle,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    com.femboyisp.yip.data.RouteMode.entries.forEach { mode ->
+                        val selected = routeMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (selected) NeonOrange else SurfaceElevated)
+                                .border(1.dp, if (selected) NeonOrange else CardBorder, RoundedCornerShape(6.dp))
+                                .clickable { routeMode = mode }
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (selected) OledBlack else TextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val cleanNet = networkId.trim()
+                    val cleanIp = overlayIp.trim()
+                    if (cleanNet.isNotEmpty() && cleanIp.isNotEmpty()) {
+                        onSave(
+                            Profile(
+                                id = existing?.id ?: "prof-${System.currentTimeMillis()}",
+                                name = name.trim().ifEmpty { cleanNet },
+                                networkId = cleanNet,
+                                overlayIp = cleanIp,
+                                endpoint = endpoint.trim(),
+                                routeMode = routeMode
+                            )
+                        )
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = NeonOrange, contentColor = OledBlack)
+            ) {
+                Text("Save", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        }
+    )
 }
 
 @Composable

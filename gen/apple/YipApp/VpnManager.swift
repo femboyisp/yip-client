@@ -615,6 +615,34 @@ public final class VpnManager: ObservableObject {
         self.switchProfile(newProfile)
     }
 
+    public func updateProfile(_ profile: Profile) {
+        if let idx = self.profiles.firstIndex(where: { $0.id == profile.id }) {
+            self.profiles[idx] = profile
+        } else {
+            self.profiles.append(profile)
+        }
+        if self.activeProfile?.id == profile.id {
+            self.switchProfile(profile)
+        } else {
+            savePersistedProfiles()
+        }
+    }
+
+    public func removeProfile(id: String) {
+        self.profiles.removeAll { $0.id == id }
+        if self.activeProfile?.id == id {
+            if let next = self.profiles.first {
+                self.switchProfile(next)
+            } else {
+                self.activeProfile = nil
+                self.overlayIp = "Not Enrolled"
+                savePersistedProfiles()
+            }
+        } else {
+            savePersistedProfiles()
+        }
+    }
+
     private func savePersistedProfiles() {
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(self.profiles) else { return }
