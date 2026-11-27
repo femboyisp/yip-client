@@ -295,6 +295,29 @@ public struct SettingsView: View {
                     RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1)
                 )
             }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("DNS SERVERS (COMMA-SEPARATED)")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.textSecondary)
+                TextField("1.1.1.1, 8.8.8.8", text: Binding(
+                    get: { vpn.settings.dnsServers },
+                    set: { vpn.setDnsServers($0) }
+                ))
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundColor(.textPrimary)
+                #if os(iOS)
+                .keyboardType(.numbersAndPunctuation)
+                .autocapitalization(.none)
+                #endif
+                .disableAutocorrection(true)
+                .padding(10)
+                .background(Color.surfaceElevated)
+                .cornerRadius(8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1)
+                )
+            }
         }
         .padding(16)
         .background(Color.surfaceCard)

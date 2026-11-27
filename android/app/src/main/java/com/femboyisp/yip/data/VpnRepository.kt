@@ -111,6 +111,7 @@ class VpnRepository(
                 put("overlay_ipv6", profile.overlayIp.substringBefore("/"))
                 put("network_id", profile.networkId)
                 put("route_mode", _settings.value.routeMode.wireValue)
+                put("dns_servers", org.json.JSONArray(_settings.value.parsedDnsServers()))
                 put("mtu", 1380)
                 if (profile.endpoint.isNotBlank()) {
                     put("endpoint", profile.endpoint)
@@ -264,6 +265,10 @@ class VpnRepository(
 
     private fun loadPersistedProfiles() {
         val ctx = appContext ?: return
+        val savedDns = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "dns_servers")
+        if (!savedDns.isNullOrBlank()) {
+            _settings.value = _settings.value.copy(dnsServers = savedDns)
+        }
         val profilesJson = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "enrolled_profiles") ?: return
         val activeId = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "active_profile_id")
         try {
@@ -331,6 +336,18 @@ class VpnRepository(
             routeMode = mode,
             splitTunneling = (mode == RouteMode.SPLIT_TUNNEL)
         )
+    }
+
+    fun setDnsServers(raw: String) {
+        _settings.value = _settings.value.copy(dnsServers = raw)
+        val ctx = appContext ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "dns_servers", raw)
+            } catch (e: Exception) {
+                Log.w("VpnRepository", "Failed to persist DNS servers: ${e.message}")
+            }
+        }
     }
 
     fun setDaitaMode(mode: DaitaMode) {

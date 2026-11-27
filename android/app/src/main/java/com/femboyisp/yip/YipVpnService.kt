@@ -178,28 +178,43 @@ class YipVpnService : VpnService() {
             return
         }
 
+        val dnsServers = mutableListOf<String>()
+        val dnsArray = parsedConfig.optJSONArray("dns_servers")
+        if (dnsArray != null) {
+            for (i in 0 until dnsArray.length()) {
+                val s = dnsArray.optString(i).trim()
+                if (s.isNotEmpty()) dnsServers.add(s)
+            }
+        }
+        if (dnsServers.isEmpty()) {
+            dnsServers.add("1.1.1.1")
+            dnsServers.add("8.8.8.8")
+        }
+
         when (routeMode) {
             "exitnode", "exit", "vpn", "fullexitnode" -> {
                 Log.i(TAG, "Configuring Full ExitNode routing")
                 builder.addAddress("192.0.2.1", 32)
                 builder.addRoute("::", 0)
                 builder.addRoute("0.0.0.0", 0)
-                builder.addDnsServer("1.1.1.1")
-                builder.addDnsServer("8.8.8.8")
             }
             "splittunnel", "split" -> {
                 Log.i(TAG, "Configuring SplitTunnel routing")
                 builder.allowBypass()
                 builder.addRoute("fd00::", 8)
-                builder.addDnsServer("1.1.1.1")
-                builder.addDnsServer("8.8.8.8")
             }
             else -> {
                 Log.i(TAG, "Configuring MeshOnly routing")
                 builder.allowBypass()
                 builder.addRoute("fd00::", 8)
-                builder.addDnsServer("1.1.1.1")
-                builder.addDnsServer("8.8.8.8")
+            }
+        }
+
+        for (dns in dnsServers) {
+            try {
+                builder.addDnsServer(dns)
+            } catch (e: Exception) {
+                Log.w(TAG, "Ignoring invalid DNS server '$dns': ${e.message}")
             }
         }
 

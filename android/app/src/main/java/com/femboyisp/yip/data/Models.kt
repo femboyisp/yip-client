@@ -115,5 +115,14 @@ data class NetworkSettings(
     val splitTunneling: Boolean = true,
     val routeMode: RouteMode = RouteMode.SPLIT_TUNNEL,
     val bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
+    val dnsServers: String = "1.1.1.1, 8.8.8.8",
     val daitaMode: DaitaMode = DaitaMode.CONSERVATIVE
-)
+) {
+    fun parsedDnsServers(): List<String> {
+        val items = dnsServers
+            .split(',', ' ', '\n', '\t')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return if (items.isEmpty()) listOf("1.1.1.1", "8.8.8.8") else items
+    }
+}

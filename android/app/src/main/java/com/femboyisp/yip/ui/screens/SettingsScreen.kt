@@ -36,6 +36,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -146,7 +148,9 @@ fun SettingsScreen(
         SplitTunnelingCard(
             routeMode = settings.routeMode,
             bypassSubnets = settings.bypassLanSubnets,
-            onSelectMode = { mode -> repository.setRouteMode(mode) }
+            dnsServers = settings.dnsServers,
+            onSelectMode = { mode -> repository.setRouteMode(mode) },
+            onDnsChange = { raw -> repository.setDnsServers(raw) }
         )
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -407,7 +411,9 @@ private fun KeystoreDetailRow(
 private fun SplitTunnelingCard(
     routeMode: com.femboyisp.yip.data.RouteMode,
     bypassSubnets: String,
-    onSelectMode: (com.femboyisp.yip.data.RouteMode) -> Unit
+    dnsServers: String,
+    onSelectMode: (com.femboyisp.yip.data.RouteMode) -> Unit,
+    onDnsChange: (String) -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -527,6 +533,37 @@ private fun SplitTunnelingCard(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "DNS SERVERS (COMMA-SEPARATED)",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextSecondary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            OutlinedTextField(
+                value = dnsServers,
+                onValueChange = onDnsChange,
+                singleLine = true,
+                placeholder = { Text("1.1.1.1, 8.8.8.8", color = TextSecondary, fontSize = 12.sp) },
+                textStyle = androidx.compose.ui.text.TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = TextPrimary
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = SurfaceElevated,
+                    unfocusedContainerColor = SurfaceElevated,
+                    focusedBorderColor = NeonOrange,
+                    unfocusedBorderColor = CardBorder,
+                    cursorColor = NeonOrange
+                ),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }

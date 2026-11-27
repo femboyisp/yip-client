@@ -213,17 +213,28 @@ public struct NetworkSettings: Hashable {
     public var splitTunneling: Bool
     public var routeMode: RouteMode
     public var bypassLanSubnets: String
+    public var dnsServers: String
     public var daitaMode: DaitaMode
 
     public init(
         splitTunneling: Bool = true,
         routeMode: RouteMode = .splitTunnel,
         bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
+        dnsServers: String = "1.1.1.1, 8.8.8.8",
         daitaMode: DaitaMode = .conservative
     ) {
         self.splitTunneling = splitTunneling
         self.routeMode = routeMode
         self.bypassLanSubnets = bypassLanSubnets
+        self.dnsServers = dnsServers
         self.daitaMode = daitaMode
+    }
+
+    public var parsedDnsServers: [String] {
+        let items = dnsServers
+            .split { $0 == "," || $0.isWhitespace }
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return items.isEmpty ? ["1.1.1.1", "8.8.8.8"] : items
     }
 }

@@ -179,6 +179,7 @@ public final class VpnManager: ObservableObject {
                 "overlayIp": profile.overlayIp,
                 "endpoint": profile.endpoint,
                 "route_mode": settings.routeMode.wireValue,
+                "dns_servers": settings.parsedDnsServers,
                 "mtu": 1380,
                 "keepalive_interval_secs": 25,
                 "excluded_apps": []
@@ -297,6 +298,7 @@ public final class VpnManager: ObservableObject {
                 "overlayIp": profile.overlayIp,
                 "endpoint": profile.endpoint,
                 "route_mode": settings.routeMode.wireValue,
+                "dns_servers": settings.parsedDnsServers,
                 "mtu": 1380,
                 "keepalive_interval_secs": 25,
                 "excluded_apps": []
@@ -633,6 +635,9 @@ public final class VpnManager: ObservableObject {
 
     private func loadPersistedProfiles() {
         let userDefaults = UserDefaults(suiteName: appGroup) ?? UserDefaults.standard
+        if let savedDns = userDefaults.string(forKey: "dns_servers"), !savedDns.isEmpty {
+            self.settings.dnsServers = savedDns
+        }
         var data = userDefaults.data(forKey: "enrolled_profiles")
         var activeId = userDefaults.string(forKey: "active_profile_id")
 
@@ -672,6 +677,12 @@ public final class VpnManager: ObservableObject {
     public func setRouteMode(_ mode: RouteMode) {
         self.settings.routeMode = mode
         self.settings.splitTunneling = (mode == .splitTunnel)
+    }
+
+    public func setDnsServers(_ raw: String) {
+        self.settings.dnsServers = raw
+        let userDefaults = UserDefaults(suiteName: appGroup) ?? UserDefaults.standard
+        userDefaults.set(raw, forKey: "dns_servers")
     }
 
     public func setDaitaMode(_ mode: DaitaMode) {
