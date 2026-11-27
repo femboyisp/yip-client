@@ -605,6 +605,17 @@ public final class VpnManager: ObservableObject {
     @objc private nonisolated func vpnStatusDidChange(_ notification: Notification) {
         guard let connection = notification.object as? NEVPNConnection else { return }
         let currentStatus = connection.status
+        if currentStatus == .disconnected || currentStatus == .invalid {
+            if #available(iOS 16.0, *) {
+                connection.fetchLastDisconnectError { [weak self] err in
+                    if let err = err {
+                        Task { @MainActor in
+                            self?.lastError = "VPN error: \(err.localizedDescription)"
+                        }
+                    }
+                }
+            }
+        }
         Task { @MainActor in
             if !self.isUsingFallbackEngine {
                 self.updateStatus(currentStatus)
