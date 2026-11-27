@@ -250,7 +250,7 @@ impl AppState {
         let peers = self.list_peers_inner().await.unwrap_or_default();
         let telem = self.get_telemetry_inner()?;
         let bundle = serde_json::json!({
-            "client_version": "0.1.0",
+            "client_version": "0.2.0",
             "app": "yip",
             "timestamp": "2026-10-28T18:00:00Z",
             "os": std::env::consts::OS,

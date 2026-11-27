@@ -275,7 +275,7 @@
         </span>
       </div>
       <span class="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded border border-cardBorder bg-black text-neutral-500">
-        v0.1.0
+        v0.2.0
       </span>
     </div>
 
