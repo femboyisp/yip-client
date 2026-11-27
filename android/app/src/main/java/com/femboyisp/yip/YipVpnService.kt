@@ -181,8 +181,11 @@ class YipVpnService : VpnService() {
         when (routeMode) {
             "exitnode", "exit", "vpn", "fullexitnode" -> {
                 Log.i(TAG, "Configuring Full ExitNode routing")
+                builder.addAddress("192.0.2.1", 32)
                 builder.addRoute("::", 0)
                 builder.addRoute("0.0.0.0", 0)
+                builder.addDnsServer("1.1.1.1")
+                builder.addDnsServer("8.8.8.8")
             }
             "splittunnel", "split" -> {
                 Log.i(TAG, "Configuring SplitTunnel routing")
