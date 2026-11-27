@@ -105,7 +105,8 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.ipv6Settings = ipv6
         }
 
-        let dnsSettings = NEDNSSettings(servers: ["fd00:7969:70::53"])
+        let dnsServers = isExitNode ? ["1.1.1.1", "8.8.8.8"] : ["fd00:7969:70::53"]
+        let dnsSettings = NEDNSSettings(servers: dnsServers)
         dnsSettings.searchDomains = ["yip", "femboy"]
         dnsSettings.matchDomains = isExitNode ? [""] : ["yip", "femboy"]
         settings.dnsSettings = dnsSettings

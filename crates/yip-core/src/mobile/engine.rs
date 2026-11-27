@@ -379,6 +379,52 @@ fn resolve_rendezvous_endpoint(endpoint: &str) -> Option<SocketAddr> {
     })
 }
 
+fn is_exit_node_mode(route_mode: &str) -> bool {
+    matches!(
+        route_mode.trim().to_ascii_lowercase().as_str(),
+        "exitnode" | "exit" | "vpn" | "fullexitnode" | "full" | "exit_node" | "exit-node"
+    )
+}
+
+fn resolve_exit_gateway_addr(
+    rendezvous_addr: Option<SocketAddr>,
+    route_mode: &str,
+) -> Option<SocketAddr> {
+    if !is_exit_node_mode(route_mode) {
+        return None;
+    }
+    rendezvous_addr.map(|addr| SocketAddr::new(addr.ip(), 4445))
+}
+
+fn encode_control_register(
+    key: &[u8; 32],
+    epoch: u64,
+    nonce: u64,
+    sender_id: [u8; 8],
+    network_id: &str,
+) -> Vec<u8> {
+    let payload = network_id.as_bytes();
+    let header = PacketHeader {
+        packet_type: PACKET_TYPE_CONTROL,
+        flags: 0x01,
+        epoch,
+        nonce,
+        sender_id,
+        payload_len: payload.len() as u16,
+    };
+    let header_bytes = header.to_bytes();
+    let tag = compute_auth_tag(key, &header_bytes, payload);
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len() + AUTH_TAG_LEN);
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&tag);
+    out
+}
+
+fn is_mesh_overlay_packet(pkt: &[u8]) -> bool {
+    !pkt.is_empty() && (pkt[0] >> 4) == 6 && pkt.len() >= 40 && pkt[24] == 0xfd
+}
+
 /// Mobile tunnel engine coordinating packet channels, cryptographic loops, and socket protection.
 pub struct MobileTunnelEngine {
     channel: Box<dyn PacketChannel>,
@@ -524,6 +570,11 @@ impl MobileTunnelEngine {
             let mut udp_buf = vec![0u8; 65536];
             let mut rdv_counter: u64 = 1;
             let mut known_peer_nodes: Vec<NodeId> = Vec::new();
+            let exit_addr = resolve_exit_gateway_addr(rendezvous_addr, &config.route_mode);
+            let exit_secret =
+                blake3::derive_key("yip-v2-mobile-mesh-secret", config.network_id.as_bytes());
+            let mut exit_peer =
+                exit_addr.map(|addr| MobilePeer::new(local_sender_id, addr, exit_secret));
 
             if let Some(rdv_addr) = rendezvous_addr {
                 let mut reg_buf = Vec::with_capacity(32);
@@ -535,6 +586,20 @@ impl MobileTunnelEngine {
                     &mut reg_buf,
                 );
                 if let Ok(sent) = udp_socket.send_to(&reg_buf, rdv_addr).await {
+                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                    stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                }
+            }
+            if let Some(ref mut ep) = exit_peer {
+                ep.send_counter += 1;
+                let ctrl = encode_control_register(
+                    &ep.traffic_secret,
+                    ep.epoch,
+                    ep.send_counter,
+                    local_sender_id,
+                    &config.network_id,
+                );
+                if let Ok(sent) = udp_socket.send_to(&ctrl, ep.endpoint).await {
                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                     stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                 }
@@ -584,7 +649,18 @@ impl MobileTunnelEngine {
                             }
                             Ok(n) => {
                                 let plaintext = &tun_buf[..n];
-                                let target = {
+                                let target = if !is_mesh_overlay_packet(plaintext) {
+                                    if let Some(ref mut ep) = exit_peer {
+                                        ep.send_counter += 1;
+                                        let nonce = ep.send_counter;
+                                        Some((ep.endpoint, ep.traffic_secret, ep.epoch, nonce, ep.peer_id))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                                .or_else(|| {
                                     let mut p_guard = peers.write().expect("peers lock");
                                     if p_guard.is_empty() {
                                         None
@@ -594,7 +670,7 @@ impl MobileTunnelEngine {
                                         let nonce = peer.send_counter;
                                         Some((peer.endpoint, peer.traffic_secret, peer.epoch, nonce, peer.peer_id))
                                     }
-                                };
+                                });
 
                                 if let Some((endpoint, secret, epoch, nonce, peer_id)) = target {
                                     let sender_id = if local_sender_id != [0u8; 8] {
@@ -680,6 +756,37 @@ impl MobileTunnelEngine {
                                 let mut auth_tag = [0u8; AUTH_TAG_LEN];
                                 auth_tag.copy_from_slice(&udp_buf[(HEADER_LEN + header.payload_len as usize)..expected_len]);
 
+                                if exit_addr == Some(src_addr) {
+                                    if let Some(ref mut ep) = exit_peer {
+                                        if header.packet_type == PACKET_TYPE_CONTROL {
+                                            stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+                                            stats.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                        if !ep.check_nonce(header.nonce) {
+                                            stats.replay_drops.fetch_add(1, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                        if !verify_auth_tag(&ep.traffic_secret, &header_bytes, ciphertext, &auth_tag) {
+                                            continue;
+                                        }
+                                        ep.commit_nonce(header.nonce);
+                                        let plaintext = decrypt_payload(
+                                            &ep.traffic_secret,
+                                            header.epoch,
+                                            header.nonce,
+                                            &header.sender_id,
+                                            ciphertext,
+                                        );
+                                        if header.packet_type == PACKET_TYPE_DATA && !plaintext.is_empty() {
+                                            let _ = channel.write_packet(&plaintext).await;
+                                        }
+                                        stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+                                        stats.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                                    }
+                                    continue;
+                                }
+
                                 let processing_res = {
                                     let mut p_guard = peers.write().expect("peers lock");
                                     let peer_idx_opt = p_guard
@@ -762,6 +869,20 @@ impl MobileTunnelEngine {
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                 }
+                            }
+                        }
+                        if let Some(ref mut ep) = exit_peer {
+                            ep.send_counter += 1;
+                            let ctrl = encode_control_register(
+                                &ep.traffic_secret,
+                                ep.epoch,
+                                ep.send_counter,
+                                local_sender_id,
+                                &config.network_id,
+                            );
+                            if let Ok(sent) = udp_socket.send_to(&ctrl, ep.endpoint).await {
+                                stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                             }
                         }
                         if config.keepalive_interval_secs > 0 {
