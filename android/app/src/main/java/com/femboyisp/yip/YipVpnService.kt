@@ -180,12 +180,20 @@ class YipVpnService : VpnService() {
             }
             "splittunnel", "split" -> {
                 Log.i(TAG, "Configuring SplitTunnel routing")
+                builder.allowBypass()
                 builder.addRoute("fd00::", 8)
             }
             else -> {
                 Log.i(TAG, "Configuring MeshOnly routing")
+                builder.allowBypass()
                 builder.addRoute("fd00::", 8)
             }
+        }
+
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (e: PackageManager.NameNotFoundException) {
+            Log.w(TAG, "Failed to exclude self package $packageName: ${e.message}")
         }
 
         val excludedApps = parsedConfig.optJSONArray("excluded_apps")
