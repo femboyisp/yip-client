@@ -150,6 +150,7 @@ fn test_mobile_config_serde() {
             "com.android.chrome".to_string(),
         ],
         crypto_workers: 2,
+        ..MobileConfig::default()
     };
 
     let serialized = serde_json::to_string(&config).expect("serialization must succeed");

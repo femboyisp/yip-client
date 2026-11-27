@@ -5,8 +5,9 @@
 
 use crate::errors::YipError;
 use crate::mobile::channel::{EgressProtector, PacketChannel};
+use crate::mobile::rendezvous::{self, NodeId, RendezvousMessage};
 use crate::mobile::MobileConfig;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -359,6 +360,23 @@ pub fn decode_packet(key: &[u8; 32], raw: &[u8]) -> Result<(PacketHeader, Vec<u8
     Ok((header, plaintext))
 }
 
+fn resolve_rendezvous_endpoint(endpoint: &str) -> Option<SocketAddr> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    trimmed.to_socket_addrs().ok().and_then(|mut addrs| {
+        let all: Vec<SocketAddr> = addrs.by_ref().collect();
+        all.iter()
+            .copied()
+            .find(|a| a.is_ipv4())
+            .or_else(|| all.into_iter().next())
+    })
+}
+
 /// Mobile tunnel engine coordinating packet channels, cryptographic loops, and socket protection.
 pub struct MobileTunnelEngine {
     channel: Box<dyn PacketChannel>,
@@ -368,6 +386,8 @@ pub struct MobileTunnelEngine {
     socket: std::net::UdpSocket,
     stats: Arc<MobileStatsInner>,
     local_sender_id: [u8; 8],
+    rendezvous_addr: Option<SocketAddr>,
+    local_node_id: NodeId,
 }
 
 impl MobileTunnelEngine {
@@ -391,16 +411,38 @@ impl MobileTunnelEngine {
         channel: Box<dyn PacketChannel>,
         protector: EgressProtector,
         config: MobileConfig,
-        peers: Vec<MobilePeer>,
+        mut peers: Vec<MobilePeer>,
         bind_addr: &str,
     ) -> Result<Self, YipError> {
-        let std_socket = match std::net::UdpSocket::bind(bind_addr) {
-            Ok(s) => s,
-            Err(_) if bind_addr == "[::]:0" => {
-                std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| {
-                    YipError::Io(format!("Failed to bind mobile transport socket: {e}"))
-                })?
+        let rendezvous_addr = resolve_rendezvous_endpoint(&config.endpoint);
+        let (_, local_node_id) =
+            rendezvous::derive_mobile_identity(&config.network_id, &config.overlay_ipv6);
+
+        if peers.is_empty() {
+            if let Some(rdv_addr) = rendezvous_addr {
+                let mut rdv_peer_id = [0u8; 8];
+                rdv_peer_id.copy_from_slice(&local_node_id[..8]);
+                let mesh_secret =
+                    blake3::derive_key("yip-v2-mobile-mesh-secret", config.network_id.as_bytes());
+                peers.push(MobilePeer::new(rdv_peer_id, rdv_addr, mesh_secret));
             }
+        }
+
+        let effective_bind = if bind_addr == "[::]:0"
+            && rendezvous_addr.is_some_and(|addr| addr.is_ipv4())
+            && !peers.iter().any(|p| p.endpoint.is_ipv6())
+        {
+            "0.0.0.0:0"
+        } else {
+            bind_addr
+        };
+
+        let std_socket = match std::net::UdpSocket::bind(effective_bind) {
+            Ok(s) => s,
+            Err(_) if effective_bind == "[::]:0" => std::net::UdpSocket::bind("0.0.0.0:0")
+                .map_err(|e| {
+                    YipError::Io(format!("Failed to bind mobile transport socket: {e}"))
+                })?,
             Err(e) => {
                 return Err(YipError::Io(format!(
                     "Failed to bind mobile transport socket: {e}"
@@ -429,8 +471,7 @@ impl MobileTunnelEngine {
         if let Some(first) = peers.first() {
             local_sender_id = first.peer_id;
         } else {
-            let hash = blake3::hash(config.overlay_ipv6.as_bytes());
-            local_sender_id.copy_from_slice(&hash.as_bytes()[..8]);
+            local_sender_id.copy_from_slice(&local_node_id[..8]);
         }
 
         Ok(Self {
@@ -441,6 +482,8 @@ impl MobileTunnelEngine {
             socket: std_socket,
             stats,
             local_sender_id,
+            rendezvous_addr,
+            local_node_id,
         })
     }
 
@@ -470,10 +513,28 @@ impl MobileTunnelEngine {
         let mut channel = self.channel;
         let config = self.config;
         let local_sender_id = self.local_sender_id;
+        let rendezvous_addr = self.rendezvous_addr;
+        let local_node_id = self.local_node_id;
 
         let join_handle = tokio::spawn(async move {
             let mut tun_buf = vec![0u8; (config.mtu as usize + 256).max(2048)];
             let mut udp_buf = vec![0u8; 65536];
+            let mut rdv_counter: u64 = 1;
+
+            if let Some(rdv_addr) = rendezvous_addr {
+                let mut reg_buf = Vec::with_capacity(32);
+                rendezvous::encode(
+                    &RendezvousMessage::Register {
+                        node: local_node_id,
+                        counter: rdv_counter,
+                    },
+                    &mut reg_buf,
+                );
+                if let Ok(sent) = udp_socket.send_to(&reg_buf, rdv_addr).await {
+                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                    stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                }
+            }
 
             let mut keepalive_interval = if config.keepalive_interval_secs > 0 {
                 tokio::time::interval(tokio::time::Duration::from_secs(
@@ -539,6 +600,45 @@ impl MobileTunnelEngine {
                     recv_res = udp_socket.recv_from(&mut udp_buf) => {
                         match recv_res {
                             Ok((len, src_addr)) => {
+                                if rendezvous_addr == Some(src_addr) {
+                                    if let Some(rdv_msg) = rendezvous::decode(&udp_buf[..len]) {
+                                        stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+                                        stats.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                                        match rdv_msg {
+                                            RendezvousMessage::PeerInfo { node, reflexive }
+                                            | RendezvousMessage::PunchHint { node, reflexive } => {
+                                                let mut peer_id = [0u8; 8];
+                                                peer_id.copy_from_slice(&node[..8]);
+                                                let mut p_guard =
+                                                    peers.write().expect("peers lock");
+                                                if let Some(existing) =
+                                                    p_guard.iter_mut().find(|p| p.peer_id == peer_id)
+                                                {
+                                                    existing.endpoint = reflexive;
+                                                } else {
+                                                    let mesh_secret = blake3::derive_key(
+                                                        "yip-v2-mobile-mesh-secret",
+                                                        config.network_id.as_bytes(),
+                                                    );
+                                                    p_guard.push(MobilePeer::new(
+                                                        peer_id,
+                                                        reflexive,
+                                                        mesh_secret,
+                                                    ));
+                                                    stats
+                                                        .active_peers
+                                                        .store(p_guard.len(), Ordering::Relaxed);
+                                                }
+                                            }
+                                            RendezvousMessage::RelayDeliver { .. }
+                                            | RendezvousMessage::NotFound { .. }
+                                            | RendezvousMessage::Register { .. }
+                                            | RendezvousMessage::Lookup { .. }
+                                            | RendezvousMessage::RelaySend { .. } => {}
+                                        }
+                                        continue;
+                                    }
+                                }
                                 if len < MIN_PACKET_LEN {
                                     continue;
                                 }
@@ -613,6 +713,21 @@ impl MobileTunnelEngine {
                         }
                     }
                     _ = keepalive_interval.tick() => {
+                        if let Some(rdv_addr) = rendezvous_addr {
+                            rdv_counter = rdv_counter.wrapping_add(1);
+                            let mut reg_buf = Vec::with_capacity(32);
+                            rendezvous::encode(
+                                &RendezvousMessage::Register {
+                                    node: local_node_id,
+                                    counter: rdv_counter,
+                                },
+                                &mut reg_buf,
+                            );
+                            if let Ok(sent) = udp_socket.send_to(&reg_buf, rdv_addr).await {
+                                stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                            }
+                        }
                         if config.keepalive_interval_secs > 0 {
                             let keepalive_frames = {
                                 let mut frames = Vec::new();

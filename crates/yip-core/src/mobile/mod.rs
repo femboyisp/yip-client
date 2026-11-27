@@ -7,6 +7,7 @@ pub mod engine;
 pub mod ffi_c;
 pub mod ffi_jni;
 pub mod proxy;
+pub mod rendezvous;
 
 pub use channel::{
     BufferPacketChannel, BufferPacketController, EgressProtector, FdPacketChannel,
@@ -37,6 +38,10 @@ pub struct MobileConfig {
     pub excluded_apps: Vec<String>,
     #[serde(default)]
     pub crypto_workers: usize,
+    #[serde(default)]
+    pub network_id: String,
+    #[serde(default)]
+    pub endpoint: String,
 }
 
 impl Default for MobileConfig {
@@ -48,6 +53,8 @@ impl Default for MobileConfig {
             keepalive_interval_secs: 25,
             excluded_apps: Vec::new(),
             crypto_workers: 0,
+            network_id: String::new(),
+            endpoint: String::new(),
         }
     }
 }
