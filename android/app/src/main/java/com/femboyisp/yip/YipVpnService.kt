@@ -182,11 +182,15 @@ class YipVpnService : VpnService() {
                 Log.i(TAG, "Configuring SplitTunnel routing")
                 builder.allowBypass()
                 builder.addRoute("fd00::", 8)
+                builder.addDnsServer("1.1.1.1")
+                builder.addDnsServer("8.8.8.8")
             }
             else -> {
                 Log.i(TAG, "Configuring MeshOnly routing")
                 builder.allowBypass()
                 builder.addRoute("fd00::", 8)
+                builder.addDnsServer("1.1.1.1")
+                builder.addDnsServer("8.8.8.8")
             }
         }
 

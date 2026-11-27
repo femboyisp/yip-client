@@ -1,6 +1,7 @@
 import Foundation
 @preconcurrency import NetworkExtension
 import Combine
+import os.log
 import YipShared
 #if canImport(CYipCore)
 import CYipCore
@@ -43,6 +44,7 @@ public final class VpnManager: ObservableObject {
     @Published public var overlayIp: String = "Not Enrolled"
 
     private var providerManager: NETunnelProviderManager?
+    private let log = OSLog(subsystem: "com.femboyisp.yip", category: "VpnManager")
     private var appGroup: String {
         let candidates = ["group.XTL-FXANBGJ5G4.com.femboyisp.yip", "group.com.femboyisp.yip"]
         for group in candidates {
@@ -99,9 +101,10 @@ public final class VpnManager: ObservableObject {
                 }
 
                 let targetBundleId = self.tunnelExtensionBundleId
+                os_log("YIP refreshManager targetBundleId=%{public}@ count=%{public}d", log: self.log, type: .info, targetBundleId, managers?.count ?? 0)
                 if let existing = managers?.first(where: {
                     ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == targetBundleId
-                }) ?? managers?.first {
+                }) {
                     self.providerManager = existing
                     if !self.isUsingFallbackEngine {
                         self.updateStatus(existing.connection.status)
@@ -129,7 +132,9 @@ public final class VpnManager: ObservableObject {
                 guard let self = self else { return }
                 if let error = error {
                     let msg = "saveToPreferences failed: \(error.localizedDescription)"
+                    os_log("YIP %{public}@", log: self.log, type: .error, msg)
                     print("YIP: \(msg)")
+                    self.lastError = msg
                     completion?(false)
                 } else {
                     manager.loadFromPreferences { _ in
@@ -231,8 +236,15 @@ public final class VpnManager: ObservableObject {
                     Task { @MainActor in
                         if let error = error {
                             let msg = "Failed to enable VPN: \(error.localizedDescription)"
-                            print("YIP: \(msg) - falling back to in-app user-space tunnel engine")
-                            self.startFallbackTunnel(configJson: configJson, completion: completion)
+                            os_log("YIP %{public}@", log: self.log, type: .error, msg)
+                            print("YIP: \(msg)")
+                            if self.connectionMode == .systemVpn {
+                                self.lastError = msg
+                                self.updateStatus(.disconnected)
+                                completion?(error)
+                            } else {
+                                self.startFallbackTunnel(configJson: configJson, completion: completion)
+                            }
                             return
                         }
 
@@ -242,6 +254,7 @@ public final class VpnManager: ObservableObject {
                         }
 
                         do {
+                            os_log("YIP calling startVPNTunnel with bundleId=%{public}@", log: self.log, type: .info, self.tunnelExtensionBundleId)
                             try manager.connection.startVPNTunnel(options: options)
                             self.lastError = nil
                             self.isUsingFallbackEngine = false
@@ -249,8 +262,15 @@ public final class VpnManager: ObservableObject {
                             completion?(nil)
                         } catch {
                             let msg = "Failed to start VPNTunnel: \(error.localizedDescription)"
-                            print("YIP: \(msg) - falling back to in-app user-space tunnel engine")
-                            self.startFallbackTunnel(configJson: configJson, completion: completion)
+                            os_log("YIP %{public}@", log: self.log, type: .error, msg)
+                            print("YIP: \(msg)")
+                            if self.connectionMode == .systemVpn {
+                                self.lastError = msg
+                                self.updateStatus(.disconnected)
+                                completion?(error)
+                            } else {
+                                self.startFallbackTunnel(configJson: configJson, completion: completion)
+                            }
                         }
                     }
                 }
