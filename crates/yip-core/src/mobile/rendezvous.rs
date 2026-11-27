@@ -245,4 +245,48 @@ mod tests {
         encode(&relay, &mut rbuf);
         assert_eq!(decode(&rbuf), Some(relay));
     }
+
+    #[test]
+    fn test_all_variants_ipv6_and_invalid_decode() {
+        let node = [0xabu8; 16];
+        let src = [0x11u8; 16];
+        let dst = [0x22u8; 16];
+        let addr_v6: SocketAddr = "[2001:db8::1]:4444".parse().unwrap();
+
+        let messages = vec![
+            RendezvousMessage::Lookup { node },
+            RendezvousMessage::NotFound { node },
+            RendezvousMessage::PunchHint {
+                node,
+                reflexive: addr_v6,
+            },
+            RendezvousMessage::PeerInfo {
+                node,
+                reflexive: addr_v6,
+            },
+            RendezvousMessage::RelaySend {
+                src,
+                dst,
+                payload: vec![9, 8, 7],
+            },
+        ];
+
+        for msg in messages {
+            let mut buf = Vec::new();
+            encode(&msg, &mut buf);
+            assert_eq!(decode(&buf), Some(msg));
+        }
+
+        // Invalid / truncated inputs
+        assert_eq!(decode(&[]), None);
+        assert_eq!(decode(&[99]), None);
+        assert_eq!(decode(&[0, 1, 2]), None); // truncated Register
+        assert_eq!(decode(&[1, 1, 2]), None); // truncated Lookup
+        assert_eq!(decode(&[3, 1, 2]), None); // truncated NotFound
+        assert_eq!(decode(&[2, 0, 0]), None); // truncated PeerInfo
+        assert_eq!(decode(&[4, 0, 0]), None); // truncated PunchHint
+        assert_eq!(decode(&[5, 0, 0]), None); // truncated RelaySend
+        assert_eq!(decode(&[6, 0, 0]), None); // truncated RelayDeliver
+        assert_eq!(take_addr(&[99, 0, 0, 0, 0, 0, 0]), None); // invalid address family
+    }
 }

@@ -1423,3 +1423,68 @@ fn test_c_abi_proxy_lifecycle() {
 
     unsafe { yip_mobile_tunnel_destroy(handle) };
 }
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_rendezvous_register_and_peer_info() {
+    use yip_core::mobile::rendezvous::{decode, encode, RendezvousMessage};
+
+    let rdv_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = rdv_sock.local_addr().unwrap();
+
+    let (channel, _controller) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        overlay_ipv6: "fd00:7969:70::55".to_string(),
+        network_id: "rdv-test-mesh".to_string(),
+        endpoint: rdv_addr.to_string(),
+        keepalive_interval_secs: 1,
+        ..MobileConfig::default()
+    };
+
+    let engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        EgressProtector::default(),
+        config,
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("engine with rendezvous should bind");
+
+    let handle = engine.start();
+
+    let mut recv_buf = [0u8; 256];
+    let (n, client_addr) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rdv_sock.recv_from(&mut recv_buf),
+    )
+    .await
+    .expect("timeout waiting for Register")
+    .expect("recv_from failed");
+
+    let msg = decode(&recv_buf[..n]).expect("valid Register message");
+    assert!(matches!(
+        msg,
+        RendezvousMessage::Register { counter: 1, .. }
+    ));
+
+    // Send a PeerInfo discovery response back to the mobile engine
+    let discovered_node = [0x99u8; 16];
+    let peer_addr: std::net::SocketAddr = "127.0.0.1:55555".parse().unwrap();
+    let mut resp_buf = Vec::new();
+    encode(
+        &RendezvousMessage::PeerInfo {
+            node: discovered_node,
+            reflexive: peer_addr,
+        },
+        &mut resp_buf,
+    );
+    rdv_sock.send_to(&resp_buf, client_addr).await.unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let stats = handle.stats();
+    assert!(stats.tx_packets >= 1);
+    assert!(stats.rx_packets >= 1);
+    assert!(stats.active_peers >= 2);
+    assert!(stats.peers.iter().any(|p| p.endpoint == "127.0.0.1:55555"));
+
+    handle.stop();
+}
