@@ -706,7 +706,11 @@ impl MobileTunnelEngine {
                                         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
                                         stats.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
                                         match rdv_msg {
-                                            RendezvousMessage::PeerInfo { node, reflexive }
+                                            RendezvousMessage::PeerInfo {
+                                                node,
+                                                reflexive,
+                                                ..
+                                            }
                                             | RendezvousMessage::PunchHint { node, reflexive } => {
                                                 let mut peer_id = [0u8; 8];
                                                 peer_id.copy_from_slice(&node[..8]);
@@ -731,11 +735,7 @@ impl MobileTunnelEngine {
                                                         .store(p_guard.len(), Ordering::Relaxed);
                                                 }
                                             }
-                                            RendezvousMessage::RelayDeliver { .. }
-                                            | RendezvousMessage::NotFound { .. }
-                                            | RendezvousMessage::Register { .. }
-                                            | RendezvousMessage::Lookup { .. }
-                                            | RendezvousMessage::RelaySend { .. } => {}
+                                            _ => {}
                                         }
                                         continue;
                                     }

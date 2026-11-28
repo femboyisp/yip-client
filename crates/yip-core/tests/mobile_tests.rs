@@ -1476,6 +1476,7 @@ async fn test_mobile_tunnel_engine_rendezvous_register_and_peer_info() {
         &RendezvousMessage::PeerInfo {
             node: discovered_node,
             reflexive: peer_addr,
+            record: None,
         },
         &mut resp_buf,
     );
