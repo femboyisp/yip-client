@@ -5,7 +5,7 @@
 [![CI](https://github.com/femboyisp/yip-client/actions/workflows/ci.yml/badge.svg)](https://github.com/femboyisp/yip-client/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/badge/coverage-97.09%25-00ff88.svg)](https://github.com/femboyisp/yip-client)
 [![Rust](https://img.shields.io/badge/rust-2021%20%7C%201.89+-ff6600.svg)](https://www.rust-lang.org)
-[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
 A sleek, ultra-dense, post-quantum mesh VPN application for desktop and mobile. Built with Tauri v2, Svelte 5, and Rust, featuring default hybrid ML-KEM-768 (with ML-KEM-1024 and ML-KEM-512 options) + Ed25519 cryptography, Cauchy Reed-Solomon forward error correction (FEC) loss suppression, BLAKE3 self-certifying IPv6 overlay addressing (`fd00:7969:70...`), and high-precision telemetry connected to the [yipmesh.tech](https://yipmesh.tech) cloud control plane.
 
@@ -235,8 +235,4 @@ print("Zero-emoji compliance verified.")
 
 ## License
 
-Licensed under either of:
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
-
-at your option.
+Licensed under the GNU Affero General Public License v3.0 or later ([LICENSE](LICENSE)).
