@@ -1,12 +1,11 @@
 # yip-client
 
 [![Core Protocol](https://img.shields.io/badge/yip%20protocol-v0.2.0-ff6600.svg)](https://github.com/femboyisp/yip)
-[![Web](https://img.shields.io/badge/web-yipmesh.tech-00ff88.svg)](https://yipmesh.tech)
 [![CI](https://github.com/femboyisp/yip-client/actions/workflows/ci.yml/badge.svg)](https://github.com/femboyisp/yip-client/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-2021%20%7C%201.89+-ff6600.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
-Official **desktop and mobile client applications** for the **[yip](https://github.com/femboyisp/yip)** post-quantum mesh VPN (`yipd` daemon and [yipmesh.tech](https://yipmesh.tech) cloud control plane).
+Official **desktop and mobile client applications** for the **[yip](https://github.com/femboyisp/yip)** post-quantum mesh VPN 
 
 - **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Connects to the `yipd` background service over UNIX domain sockets (`/run/yipd/yip.sock`) or Windows Named Pipes (`\\.\pipe\yipd`) to manage profiles, peers, crypto workers, DNS, and live telemetry.
 - **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment from [yipmesh.tech/cloud](https://yipmesh.tech/cloud), `yip-rendezvous` peer discovery, `MeshOnly` / `SplitTunnel` / `ExitNode` routing, and configurable DNS.
@@ -118,6 +117,5 @@ cd android && ./gradlew testDebugUnitTest
 - [User & CLI Client Guide](docs/client-guide.md)
 - [Architecture & Protocol Specification](docs/architecture.md)
 - [Developer & Testing Guide](docs/development.md)
-- [Official Web Platform & Control Plane](https://yipmesh.tech)
 
 Licensed under the GNU Affero General Public License v3.0 or later ([LICENSE](LICENSE)).
