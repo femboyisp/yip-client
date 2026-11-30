@@ -95,3 +95,18 @@ jobs:
 
       - name: Run Swift Unit Tests
         run: cd gen/apple/YipShared && swift test
+
+  windows-check:
+    name: Windows (Wintun & Service Compilation)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Check yip-core on Windows
+        run: cargo check -p yip-core --all-targets

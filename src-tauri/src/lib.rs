@@ -78,6 +78,7 @@ pub fn run() {
             commands::get_telemetry,
             commands::export_diagnostics,
             commands::check_certificate,
+            commands::get_windows_service_status,
             commands::renew_certificate,
             commands::revoke_certificate,
             commands::negotiate_hybrid_handshake,

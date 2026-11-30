@@ -2,7 +2,9 @@ use crate::errors::YipError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
@@ -18,6 +20,16 @@ pub struct MockYipd {
 
 impl MockYipd {
     /// Bind the mock daemon to the specified UNIX domain socket path.
+    #[cfg(not(unix))]
+    pub async fn bind(path: &Path) -> Result<Self, YipError> {
+        let _ = path;
+        Err(YipError::Ipc(
+            "MockYipd UNIX socket binding is only supported on Unix platforms".to_string(),
+        ))
+    }
+
+    /// Bind the mock daemon to the specified UNIX domain socket path.
+    #[cfg(unix)]
     pub async fn bind(path: &Path) -> Result<Self, YipError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {

@@ -1348,6 +1348,14 @@ pub async fn set_crypto_workers(workers: usize, state: State<'_, AppState>) -> R
     state.set_crypto_workers_inner(workers).await
 }
 
+#[tauri::command]
+pub fn get_windows_service_status() -> yip_core::windows::WindowsServiceStatus {
+    let mgr = yip_core::windows::WindowsServiceManager::new(
+        yip_core::windows::YipWindowsServiceConfig::default(),
+    );
+    mgr.query_status()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

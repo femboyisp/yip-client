@@ -13,5 +13,6 @@ pub mod nat;
 pub mod profile;
 pub mod storage;
 pub mod telemetry;
+pub mod windows;
 
 pub use crypto::{derive_overlay_ipv6, node_addr, verify_addr};
