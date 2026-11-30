@@ -8,7 +8,7 @@
 Official **desktop and mobile client applications** for the **[yip](https://github.com/femboyisp/yip)** post-quantum mesh VPN 
 
 - **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Connects to the `yipd` background service over UNIX domain sockets (`/run/yipd/yip.sock`) or Windows Named Pipes (`\\.\pipe\yipd`) to manage profiles, peers, crypto workers, DNS, and live telemetry.
-- **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment from [yipmesh.tech/cloud](https://yipmesh.tech/cloud), `yip-rendezvous` peer discovery, `MeshOnly` / `SplitTunnel` / `ExitNode` routing, and configurable DNS.
+- **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment, `yip-rendezvous` peer discovery, `MeshOnly` / `SplitTunnel` / `ExitNode` routing, and configurable DNS.
 
 For the underlying VPN daemon (`yipd`), FEC engine, AF_XDP datapath, and benchmarks, see **[femboyisp/yip](https://github.com/femboyisp/yip)**.
 
