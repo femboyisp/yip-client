@@ -1,6 +1,6 @@
 # yip-client
 
-[![Core Protocol](https://img.shields.io/badge/yip%20protocol-v0.2.0-ff6600.svg)](https://github.com/femboyisp/yip)
+[![Core Protocol](https://img.shields.io/badge/yip%20protocol-v0.2.1-ff6600.svg)](https://github.com/femboyisp/yip)
 [![CI](https://github.com/femboyisp/yip-client/actions/workflows/ci.yml/badge.svg)](https://github.com/femboyisp/yip-client/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-2021%20%7C%201.89+-ff6600.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
@@ -50,7 +50,7 @@ cargo run -p yip-core --example mock_yipd
 npm --prefix ui run tauri dev
 ```
 
-#### With Live `yipd` (`femboyisp/yip` v0.2.0)
+#### With Live `yipd` (`femboyisp/yip` v0.2.1)
 ```bash
 sudo systemctl start yipd
 cargo run -p yip-app
