@@ -241,29 +241,44 @@ public struct SettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("SPLIT TUNNELING")
+                        Text("TUNNELING MODE")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
-                        Text("Bypass Local LAN Traffic")
+                        Text(vpn.settings.routeMode.label)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(.textPrimary)
                     }
                 }
                 Spacer()
-
-                Toggle("", isOn: Binding(
-                    get: { vpn.settings.splitTunneling },
-                    set: { vpn.setSplitTunneling($0) }
-                ))
-                .labelsHidden()
-                .tint(Color.neonOrange)
             }
 
-            Text("Route private local area network subnets directly via Wi-Fi/Ethernet interface instead of encrypting over mesh tunnel.")
+            HStack(spacing: 8) {
+                ForEach(RouteMode.allCases) { mode in
+                    let isSelected = vpn.settings.routeMode == mode
+                    Button {
+                        vpn.setRouteMode(mode)
+                    } label: {
+                        Text(mode.label)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(isSelected ? Color.oledBlack : Color.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(isSelected ? Color.neonOrange : Color.surfaceElevated)
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(isSelected ? Color.neonOrange : Color.cardBorder, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text(vpn.settings.routeMode.description)
                 .font(.system(size: 11))
                 .foregroundColor(.textSecondary)
 
-            if vpn.settings.splitTunneling {
+            if vpn.settings.routeMode == .splitTunnel {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("EXCLUDED LOCAL SUBNETS")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -273,6 +288,29 @@ public struct SettingsView: View {
                         .foregroundColor(.connectedGreen)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Color.surfaceElevated)
+                .cornerRadius(8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1)
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("DNS SERVERS (COMMA-SEPARATED)")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.textSecondary)
+                TextField("1.1.1.1, 8.8.8.8", text: Binding(
+                    get: { vpn.settings.dnsServers },
+                    set: { vpn.setDnsServers($0) }
+                ))
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundColor(.textPrimary)
+                #if os(iOS)
+                .keyboardType(.numbersAndPunctuation)
+                .autocapitalization(.none)
+                #endif
+                .disableAutocorrection(true)
                 .padding(10)
                 .background(Color.surfaceElevated)
                 .cornerRadius(8)

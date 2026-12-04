@@ -185,6 +185,8 @@ impl MobileVpnBridge {
                 .map(|st| st.apps.clone())
                 .unwrap_or_default(),
             crypto_workers: profile.crypto_workers,
+            network_id: profile.network_id.clone(),
+            endpoint: profile.endpoint.clone().unwrap_or_default(),
         };
 
         let provider_config = IosProviderConfig {
@@ -216,6 +218,8 @@ impl MobileVpnBridge {
                 .map(|st| st.apps.clone())
                 .unwrap_or_default(),
             crypto_workers: profile.crypto_workers,
+            network_id: profile.network_id.clone(),
+            endpoint: profile.endpoint.clone().unwrap_or_default(),
         };
 
         let (channel, controller) = MockPacketChannel::pair(128);

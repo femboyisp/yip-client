@@ -150,6 +150,7 @@ fn test_mobile_config_serde() {
             "com.android.chrome".to_string(),
         ],
         crypto_workers: 2,
+        ..MobileConfig::default()
     };
 
     let serialized = serde_json::to_string(&config).expect("serialization must succeed");
@@ -514,6 +515,7 @@ fn test_mobile_stats_and_peer_serde() {
         tx_packets: 20,
         replay_drops: 2,
         active_peers: 1,
+        local_node_id: String::new(),
         peers: vec![],
     };
     let json = serde_json::to_string(&stats).expect("serialize stats");
@@ -650,6 +652,7 @@ fn test_jni_serialize_stats_json() {
         tx_packets: 8192,
         replay_drops: 12,
         active_peers: 3,
+        local_node_id: String::new(),
         peers: vec![],
     };
     let json = serialize_stats_json(&stats).expect("serialize stats json");
@@ -1419,6 +1422,359 @@ fn test_c_abi_proxy_lifecycle() {
     // Stop proxy
     unsafe { yip_mobile_stop_proxy(handle) };
     assert_eq!(unsafe { yip_mobile_is_proxy_running(handle) }, 0);
+
+    unsafe { yip_mobile_tunnel_destroy(handle) };
+}
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_rendezvous_register_and_peer_info() {
+    use yip_core::mobile::rendezvous::{decode, encode, RendezvousMessage};
+
+    let rdv_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = rdv_sock.local_addr().unwrap();
+
+    let (channel, _controller) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        overlay_ipv6: "fd00:7969:70::55".to_string(),
+        network_id: "rdv-test-mesh".to_string(),
+        endpoint: rdv_addr.to_string(),
+        keepalive_interval_secs: 1,
+        ..MobileConfig::default()
+    };
+
+    let engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        EgressProtector::default(),
+        config,
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("engine with rendezvous should bind");
+
+    let handle = engine.start();
+
+    let mut recv_buf = [0u8; 256];
+    let (n, client_addr) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rdv_sock.recv_from(&mut recv_buf),
+    )
+    .await
+    .expect("timeout waiting for Register")
+    .expect("recv_from failed");
+
+    let msg = decode(&recv_buf[..n]).expect("valid Register message");
+    assert!(matches!(
+        msg,
+        RendezvousMessage::Register { counter: 1, .. }
+    ));
+
+    // Send a PeerInfo discovery response back to the mobile engine
+    let discovered_node = [0x99u8; 16];
+    let peer_addr: std::net::SocketAddr = "127.0.0.1:55555".parse().unwrap();
+    let mut resp_buf = Vec::new();
+    encode(
+        &RendezvousMessage::PeerInfo {
+            node: discovered_node,
+            reflexive: peer_addr,
+            record: None,
+        },
+        &mut resp_buf,
+    );
+    rdv_sock.send_to(&resp_buf, client_addr).await.unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let stats = handle.stats();
+    assert!(stats.tx_packets >= 1);
+    assert!(stats.rx_packets >= 1);
+    assert!(stats.active_peers >= 2);
+    assert!(stats.peers.iter().any(|p| p.endpoint == "127.0.0.1:55555"));
+
+    handle.stop();
+}
+
+async fn recv_rdv(
+    sock: &tokio::net::UdpSocket,
+) -> Option<(
+    yip_core::mobile::rendezvous::RendezvousMessage,
+    std::net::SocketAddr,
+)> {
+    let mut buf = [0u8; 512];
+    let (n, from) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+    yip_core::mobile::rendezvous::decode(&buf[..n]).map(|m| (m, from))
+}
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_rendezvous_lookup_punch_hint_and_reregister() {
+    use yip_core::mobile::rendezvous::{encode, RendezvousMessage};
+
+    let rdv_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = rdv_sock.local_addr().unwrap();
+    let (channel, _controller) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        overlay_ipv6: "fd00:7969:70::56".to_string(),
+        network_id: "rdv-lookup-mesh".to_string(),
+        endpoint: rdv_addr.to_string(),
+        route_mode: "mesh".to_string(),
+        keepalive_interval_secs: 1,
+        ..MobileConfig::default()
+    };
+    let handle = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        EgressProtector::default(),
+        config,
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("engine binds")
+    .start();
+
+    let (first, client_addr) = recv_rdv(&rdv_sock).await.expect("initial Register");
+    let own_node = match first {
+        RendezvousMessage::Register { node, counter } => {
+            assert_eq!(counter, 1);
+            node
+        }
+        other => panic!("expected Register, got {other:?}"),
+    };
+    let stats = handle.stats();
+    assert_eq!(stats.local_node_id.len(), 32);
+    assert_eq!(
+        stats.local_node_id,
+        own_node
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+
+    // Our own node and malformed IDs are not looked up; an empty list sends nothing.
+    handle.lookup_peers(Vec::new());
+    handle.lookup_peers(vec![own_node]);
+    let peer_node = [0x22u8; 16];
+    let queued = handle.lookup_peers_hex(&["22".repeat(16), "not-hex".to_string()]);
+    assert_eq!(queued, 1);
+    let (msg, _) = recv_rdv(&rdv_sock).await.expect("Lookup for peer");
+    assert_eq!(msg, RendezvousMessage::Lookup { node: peer_node });
+
+    // PeerInfo adds the peer, PunchHint moves it, other relay messages are ignored.
+    let first_addr: std::net::SocketAddr = "127.0.0.1:40001".parse().unwrap();
+    let moved_addr: std::net::SocketAddr = "127.0.0.1:40002".parse().unwrap();
+    for msg in [
+        RendezvousMessage::PeerInfo {
+            node: peer_node,
+            reflexive: first_addr,
+            record: None,
+        },
+        RendezvousMessage::NotFound { node: [0x33; 16] },
+        RendezvousMessage::PunchHint {
+            node: peer_node,
+            reflexive: moved_addr,
+        },
+    ] {
+        let mut buf = Vec::new();
+        encode(&msg, &mut buf);
+        rdv_sock.send_to(&buf, client_addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let peer_id: [u8; 8] = peer_node[..8].try_into().unwrap();
+    assert_eq!(handle.peer_endpoint(&peer_id), Some(moved_addr));
+
+    // The keepalive tick re-registers with a higher counter and repeats known lookups.
+    let mut saw_reregister = false;
+    let mut saw_relookup = false;
+    for _ in 0..8 {
+        match recv_rdv(&rdv_sock).await {
+            Some((RendezvousMessage::Register { node, counter }, _)) => {
+                assert_eq!(node, own_node);
+                assert!(counter >= 2);
+                saw_reregister = true;
+            }
+            Some((RendezvousMessage::Lookup { node }, _)) => {
+                assert_eq!(node, peer_node);
+                saw_relookup = true;
+            }
+            Some(_) => {}
+            None => break,
+        }
+        if saw_reregister && saw_relookup {
+            break;
+        }
+    }
+    assert!(saw_reregister, "keepalive should re-register");
+    assert!(
+        saw_relookup,
+        "keepalive should repeat lookups for known peers"
+    );
+
+    handle.stop();
+}
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_exit_gateway_path() {
+    use yip_core::mobile::PACKET_TYPE_CONTROL;
+
+    // The exit gateway lives on port 4445 of the rendezvous host.
+    let Ok(gateway) = tokio::net::UdpSocket::bind("127.0.0.1:4445").await else {
+        eprintln!("skipping: 127.0.0.1:4445 is in use");
+        return;
+    };
+    let rdv_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let network_id = "exit-test-mesh";
+    let secret = blake3::derive_key("yip-v2-mobile-mesh-secret", network_id.as_bytes());
+
+    let (channel, mut controller) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        overlay_ipv6: "fd00:7969:70::57".to_string(),
+        network_id: network_id.to_string(),
+        endpoint: rdv_sock.local_addr().unwrap().to_string(),
+        route_mode: "exit".to_string(),
+        keepalive_interval_secs: 0,
+        ..MobileConfig::default()
+    };
+    let handle = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        EgressProtector::default(),
+        config,
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("engine binds")
+    .start();
+
+    let mut buf = [0u8; 2048];
+    async fn recv_gw(gw: &tokio::net::UdpSocket, buf: &mut [u8]) -> (usize, std::net::SocketAddr) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), gw.recv_from(buf))
+            .await
+            .expect("gateway timed out")
+            .expect("gateway recv")
+    }
+
+    // 1. The engine announces itself to the gateway with a CONTROL register.
+    // Other tests' engines default to exit mode too, so match on our network ID.
+    let client_addr = loop {
+        let (n, from) = recv_gw(&gateway, &mut buf).await;
+        if buf[0] == PACKET_TYPE_CONTROL && &buf[HEADER_LEN_TEST..n - 16] == network_id.as_bytes() {
+            let mut hb = [0u8; HEADER_LEN_TEST];
+            hb.copy_from_slice(&buf[..HEADER_LEN_TEST]);
+            assert_eq!(PacketHeader::from_bytes(&hb).flags, 0x01);
+            break from;
+        }
+    };
+
+    // 2. Non-mesh (IPv4) traffic goes to the gateway, encrypted with the mesh secret.
+    let mut ipv4 = vec![0u8; 28];
+    ipv4[0] = 0x45;
+    ipv4[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    controller.send_inbound(&ipv4).await.unwrap();
+    let n = loop {
+        let (n, from) = recv_gw(&gateway, &mut buf).await;
+        if from == client_addr && buf[0] == PACKET_TYPE_DATA {
+            break n;
+        }
+    };
+    let (data_header, plaintext) = decode_packet(&secret, &buf[..n]).expect("gateway decodes");
+    assert_eq!(data_header.packet_type, PACKET_TYPE_DATA);
+    assert_eq!(plaintext, ipv4);
+
+    // 3. Gateway replies reach the TUN channel; replays, forgeries and CONTROL do not.
+    let reply = vec![0x45u8; 32];
+    let reply_header = PacketHeader {
+        packet_type: PACKET_TYPE_DATA,
+        flags: 0,
+        epoch: 1,
+        nonce: 1,
+        sender_id: [9; 8],
+        payload_len: reply.len() as u16,
+    };
+    let frame = encode_packet(&secret, &reply_header, &reply);
+    gateway.send_to(&frame, client_addr).await.unwrap();
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        controller.recv_outbound(),
+    )
+    .await
+    .expect("reply timed out")
+    .unwrap();
+    assert_eq!(got, reply);
+
+    gateway.send_to(&frame, client_addr).await.unwrap();
+    let mut forged = encode_packet(
+        &secret,
+        &PacketHeader {
+            nonce: 2,
+            ..reply_header.clone()
+        },
+        &reply,
+    );
+    let last = forged.len() - 1;
+    forged[last] ^= 0xff;
+    gateway.send_to(&forged, client_addr).await.unwrap();
+    let control = encode_packet(
+        &secret,
+        &PacketHeader {
+            packet_type: PACKET_TYPE_CONTROL,
+            nonce: 3,
+            payload_len: 0,
+            ..reply_header.clone()
+        },
+        &[],
+    );
+    gateway.send_to(&control, client_addr).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    assert!(handle.stats().replay_drops >= 1);
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            controller.recv_outbound()
+        )
+        .await
+        .is_err(),
+        "nothing else should reach the TUN channel"
+    );
+
+    handle.stop();
+}
+
+const HEADER_LEN_TEST: usize = 28;
+
+#[test]
+#[allow(unsafe_code)]
+fn test_c_abi_lookup_peers() {
+    use yip_core::mobile::ffi_c::yip_mobile_tunnel_lookup_peers;
+
+    let ids = std::ffi::CString::new(format!(r#"["{}"]"#, "ab".repeat(16))).unwrap();
+    assert_eq!(
+        unsafe { yip_mobile_tunnel_lookup_peers(std::ptr::null_mut(), ids.as_ptr()) },
+        -1
+    );
+
+    let rdv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let config = format!(
+        r#"{{"overlay_ipv6":"fd00:7969:70::58","route_mode":"mesh","mtu":1380,"network_id":"ffi-mesh","endpoint":"{}"}}"#,
+        rdv.local_addr().unwrap()
+    );
+    let c_config = std::ffi::CString::new(config).unwrap();
+    let handle = unsafe { yip_mobile_tunnel_create(c_config.as_ptr()) };
+    assert!(!handle.is_null());
+
+    assert_eq!(
+        unsafe { yip_mobile_tunnel_lookup_peers(handle, std::ptr::null()) },
+        -1
+    );
+    let bad_json = std::ffi::CString::new("{not json").unwrap();
+    assert_eq!(
+        unsafe { yip_mobile_tunnel_lookup_peers(handle, bad_json.as_ptr()) },
+        -1
+    );
+    let ret = unsafe { yip_mobile_tunnel_lookup_peers(handle, ids.as_ptr()) };
+    assert!(
+        ret == 1 || ret == 0,
+        "lookup returns the queued count: {ret}"
+    );
 
     unsafe { yip_mobile_tunnel_destroy(handle) };
 }

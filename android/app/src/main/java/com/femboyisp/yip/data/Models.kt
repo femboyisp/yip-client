@@ -25,12 +25,45 @@ data class PeerInfo(
     val alias: String? = null
 )
 
+enum class RouteMode(
+    val wireValue: String,
+    val label: String,
+    val description: String
+) {
+    MESH_ONLY(
+        wireValue = "MeshOnly",
+        label = "Mesh Only",
+        description = "Only route fd00::/8 mesh overlay traffic through the tunnel."
+    ),
+    SPLIT_TUNNEL(
+        wireValue = "SplitTunnel",
+        label = "Split Tunnel",
+        description = "Route mesh and internet traffic while bypassing private LAN subnets."
+    ),
+    EXIT_NODE(
+        wireValue = "ExitNode",
+        label = "Full Tunnel",
+        description = "Route all IPv4 and IPv6 traffic through the mesh exit node."
+    );
+
+    companion object {
+        fun from(raw: String): RouteMode {
+            return when (raw.trim().lowercase()) {
+                "splittunnel", "split", "split_tunnel", "split-tunnel" -> SPLIT_TUNNEL
+                "exitnode", "exit", "vpn", "fullexitnode", "full", "exit_node", "exit-node" -> EXIT_NODE
+                else -> MESH_ONLY
+            }
+        }
+    }
+}
+
 data class Profile(
     val id: String,
     val name: String,
     val networkId: String,
     val overlayIp: String,
-    val endpoint: String = ""
+    val endpoint: String = "",
+    val routeMode: RouteMode = RouteMode.MESH_ONLY
 )
 
 enum class DaitaMode(val label: String, val description: String) {
@@ -80,6 +113,16 @@ data class TelemetrySnapshot(
 
 data class NetworkSettings(
     val splitTunneling: Boolean = true,
+    val routeMode: RouteMode = RouteMode.SPLIT_TUNNEL,
     val bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
+    val dnsServers: String = "1.1.1.1, 8.8.8.8",
     val daitaMode: DaitaMode = DaitaMode.CONSERVATIVE
-)
+) {
+    fun parsedDnsServers(): List<String> {
+        val items = dnsServers
+            .split(',', ' ', '\n', '\t')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return if (items.isEmpty()) listOf("1.1.1.1", "8.8.8.8") else items
+    }
+}

@@ -306,6 +306,38 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_getStatsJson(
     })
 }
 
+/// JNI entrypoint to trigger rendezvous peer lookups for a JSON array of hex node IDs.
+///
+/// # Safety
+/// If non-zero, `handle` must point to a valid `MobileTunnelHandle`.
+#[no_mangle]
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_lookupPeers(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    handle: jni::sys::jlong,
+    peer_ids_json: jni::objects::JString,
+) -> jni::sys::jint {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle == 0 || peer_ids_json.as_raw().is_null() {
+            return -1;
+        }
+        let json_str: String = match env.get_string(&peer_ids_json) {
+            Ok(s) => s.into(),
+            Err(_) => return -1,
+        };
+        let ids: Vec<String> = match serde_json::from_str(&json_str) {
+            Ok(v) => v,
+            Err(_) => return -1,
+        };
+        let handle_ref = &*(handle as *const MobileTunnelHandle);
+        handle_ref.lookup_peers_hex(&ids) as jni::sys::jint
+    }));
+
+    result.unwrap_or(-1)
+}
+
 /// JNI entrypoint to parse and validate an invitation QR ticket string.
 ///
 /// # Safety

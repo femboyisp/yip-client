@@ -145,6 +145,18 @@ impl YipMobileTunnelWrapper {
         MobileStats::default()
     }
 
+    /// Parses a JSON array of hex node IDs and triggers rendezvous lookups.
+    pub fn lookup_peers_json(&self, peer_ids_json: &str) -> Result<usize, YipError> {
+        let ids: Vec<String> = serde_json::from_str(peer_ids_json)
+            .map_err(|e| YipError::Io(format!("Invalid peer IDs JSON: {e}")))?;
+        if let Ok(guard) = self.tunnel_handle.lock() {
+            if let Some(ref h) = *guard {
+                return Ok(h.lookup_peers_hex(&ids));
+            }
+        }
+        Ok(0)
+    }
+
     /// Returns the local bound UDP address of the tunnel, if active.
     pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
         if let Ok(guard) = self.tunnel_handle.lock() {
@@ -341,6 +353,32 @@ pub unsafe extern "C" fn yip_mobile_tunnel_free_string(ptr: *const std::os::raw:
             let _ = std::ffi::CString::from_raw(ptr as *mut std::os::raw::c_char);
         }
     });
+}
+
+/// Triggers rendezvous peer lookups for a JSON array of 32-char hex node IDs.
+///
+/// # Safety
+/// If non-null, `handle` must point to a valid `YipMobileHandle` and `peer_ids_json` must be a valid C string.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_lookup_peers(
+    handle: *mut YipMobileHandle,
+    peer_ids_json: *const std::os::raw::c_char,
+) -> std::os::raw::c_int {
+    std::panic::catch_unwind(|| {
+        if handle.is_null() || peer_ids_json.is_null() {
+            return -1;
+        }
+        let Ok(json_str) = std::ffi::CStr::from_ptr(peer_ids_json).to_str() else {
+            return -1;
+        };
+        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        match wrapper.lookup_peers_json(json_str) {
+            Ok(n) => n as std::os::raw::c_int,
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
 }
 
 /// Stops an active mobile tunnel session.

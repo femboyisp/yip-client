@@ -45,6 +45,7 @@ class YipVpnService : VpnService() {
     private external fun startTunnel(tunFd: Int, configJson: String, socketProtector: Any): Long
     private external fun stopTunnel(handle: Long)
     private external fun getStatsJson(handle: Long): String
+    private external fun lookupPeers(handle: Long, peerIdsJson: String): Int
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunnelHandle: Long = 0L
@@ -52,6 +53,9 @@ class YipVpnService : VpnService() {
     private var lastRxBytes: Long = 0L
     private var lastTxBytes: Long = 0L
     private var lastTimestampMs: Long = 0L
+    private var lastPeerDirectorySyncMs: Long = 0L
+    private var activeNetworkId: String = ""
+    private var activeOverlayIpv6: String = ""
 
     fun protectSocket(socketFd: Int): Boolean = protect(socketFd)
 
@@ -157,6 +161,8 @@ class YipVpnService : VpnService() {
             abortWithError("network_id is missing from config")
             return
         }
+        activeNetworkId = networkId
+        activeOverlayIpv6 = overlayIpv6
 
         val routeMode = parsedConfig.optString("route_mode", "mesh").lowercase(Locale.ROOT)
         val mtu = parsedConfig.optInt("mtu", 1380)
@@ -172,20 +178,50 @@ class YipVpnService : VpnService() {
             return
         }
 
+        val dnsServers = mutableListOf<String>()
+        val dnsArray = parsedConfig.optJSONArray("dns_servers")
+        if (dnsArray != null) {
+            for (i in 0 until dnsArray.length()) {
+                val s = dnsArray.optString(i).trim()
+                if (s.isNotEmpty()) dnsServers.add(s)
+            }
+        }
+        if (dnsServers.isEmpty()) {
+            dnsServers.add("1.1.1.1")
+            dnsServers.add("8.8.8.8")
+        }
+
         when (routeMode) {
             "exitnode", "exit", "vpn", "fullexitnode" -> {
                 Log.i(TAG, "Configuring Full ExitNode routing")
+                builder.addAddress("192.0.2.1", 32)
                 builder.addRoute("::", 0)
                 builder.addRoute("0.0.0.0", 0)
             }
             "splittunnel", "split" -> {
                 Log.i(TAG, "Configuring SplitTunnel routing")
+                builder.allowBypass()
                 builder.addRoute("fd00::", 8)
             }
             else -> {
                 Log.i(TAG, "Configuring MeshOnly routing")
+                builder.allowBypass()
                 builder.addRoute("fd00::", 8)
             }
+        }
+
+        for (dns in dnsServers) {
+            try {
+                builder.addDnsServer(dns)
+            } catch (e: Exception) {
+                Log.w(TAG, "Ignoring invalid DNS server '$dns': ${e.message}")
+            }
+        }
+
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (e: PackageManager.NameNotFoundException) {
+            Log.w(TAG, "Failed to exclude self package $packageName: ${e.message}")
         }
 
         val excludedApps = parsedConfig.optJSONArray("excluded_apps")
@@ -420,6 +456,12 @@ class YipVpnService : VpnService() {
                 )
             }
         }
+        val localNodeId = statsObj.optString("local_node_id", "")
+        if (localNodeId.isNotBlank() && activeNetworkId.isNotBlank() && now - lastPeerDirectorySyncMs >= 8000L) {
+            lastPeerDirectorySyncMs = now
+            syncPeerDirectory(handle, activeNetworkId, localNodeId, activeOverlayIpv6)
+        }
+
         com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
             downMbps = kotlin.math.round(rxMbps * 10.0) / 10.0,
             upMbps = kotlin.math.round(txMbps * 10.0) / 10.0,
@@ -428,6 +470,53 @@ class YipVpnService : VpnService() {
             unrecoverablePackets = replayDrops,
             peersList = peersList
         )
+    }
+
+    private fun syncPeerDirectory(
+        handle: Long,
+        networkId: String,
+        localNodeId: String,
+        overlayIpv6: String
+    ) {
+        try {
+            val url = java.net.URL("https://yipmesh.tech/api/mesh/peers/register")
+            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 4000
+                readTimeout = 4000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject().apply {
+                put("network_id", networkId)
+                put("node_id", localNodeId)
+                put("overlay_ipv6", overlayIpv6)
+            }.toString()
+            conn.outputStream.use { os ->
+                os.write(payload.toByteArray(Charsets.UTF_8))
+            }
+            if (conn.responseCode in 200..299) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val resp = JSONObject(body)
+                val peers = resp.optJSONArray("peers")
+                if (peers != null) {
+                    val peerIds = org.json.JSONArray()
+                    for (i in 0 until peers.length()) {
+                        val entry = peers.optJSONObject(i) ?: continue
+                        val peerNodeId = entry.optString("node_id", "")
+                        if (peerNodeId.isNotBlank() && peerNodeId != localNodeId) {
+                            peerIds.put(peerNodeId)
+                        }
+                    }
+                    if (peerIds.length() > 0) {
+                        lookupPeers(handle, peerIds.toString())
+                    }
+                }
+            }
+            conn.disconnect()
+        } catch (e: Exception) {
+            Log.d(TAG, "Peer directory sync skipped: ${e.message}")
+        }
     }
 
     private fun formatRate(bytesPerSec: Long): String {
