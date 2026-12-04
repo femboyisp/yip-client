@@ -105,7 +105,13 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.ipv6Settings = ipv6
         }
 
-        let dnsSettings = NEDNSSettings(servers: ["fd00:7969:70::53"])
+        let configuredDns = (parsedConfig["dns_servers"] as? [String])?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty } ?? []
+        let dnsServers = !configuredDns.isEmpty
+            ? configuredDns
+            : (isExitNode ? ["1.1.1.1", "8.8.8.8"] : ["fd00:7969:70::53"])
+        let dnsSettings = NEDNSSettings(servers: dnsServers)
         dnsSettings.searchDomains = ["yip", "femboy"]
         dnsSettings.matchDomains = isExitNode ? [""] : ["yip", "femboy"]
         settings.dnsSettings = dnsSettings
@@ -295,6 +301,22 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             os_log("App requested forward-secrecy rekey trigger", log: log, type: .info)
             let response = "{\"status\":\"ok\",\"action\":\"rekey\"}"
             completionHandler?(response.data(using: .utf8))
+
+        case "lookup_peers":
+            if let handle = self.tunnelHandle,
+               let json = try? JSONSerialization.jsonObject(with: messageData, options: []) as? [String: Any],
+               let nodeIds = json["node_ids"] as? [String],
+               let idsData = try? JSONSerialization.data(withJSONObject: nodeIds, options: []),
+               let idsJson = String(data: idsData, encoding: .utf8) {
+                let queued = idsJson.withCString { cStr in
+                    yip_mobile_tunnel_lookup_peers(handle, cStr)
+                }
+                let response = "{\"status\":\"ok\",\"queued\":\(queued)}"
+                completionHandler?(response.data(using: .utf8))
+            } else {
+                let response = "{\"status\":\"ignored\",\"queued\":0}"
+                completionHandler?(response.data(using: .utf8))
+            }
 
         default:
             os_log("Unknown IPC app message command: %{public}@", log: log, type: .default, command)

@@ -110,7 +110,8 @@ class VpnRepository(
             val configJson = JSONObject().apply {
                 put("overlay_ipv6", profile.overlayIp.substringBefore("/"))
                 put("network_id", profile.networkId)
-                put("route_mode", if (_settings.value.splitTunneling) "split" else "mesh")
+                put("route_mode", _settings.value.routeMode.wireValue)
+                put("dns_servers", org.json.JSONArray(_settings.value.parsedDnsServers()))
                 put("mtu", 1380)
                 if (profile.endpoint.isNotBlank()) {
                     put("endpoint", profile.endpoint)
@@ -221,6 +222,10 @@ class VpnRepository(
             networkId = profile.networkId,
             overlayIp = profile.overlayIp
         )
+        _settings.value = _settings.value.copy(
+            routeMode = profile.routeMode,
+            splitTunneling = (profile.routeMode == RouteMode.SPLIT_TUNNEL)
+        )
         savePersistedProfiles()
     }
 
@@ -228,6 +233,38 @@ class VpnRepository(
         val updated = _profiles.value.filter { it.id != profile.id } + profile
         _profiles.value = updated
         switchProfile(profile)
+    }
+
+    fun updateProfile(profile: Profile) {
+        val current = _profiles.value
+        val updated = if (current.any { it.id == profile.id }) {
+            current.map { if (it.id == profile.id) profile else it }
+        } else {
+            current + profile
+        }
+        _profiles.value = updated
+        if (_activeProfile.value?.id == profile.id) {
+            switchProfile(profile)
+        } else {
+            savePersistedProfiles()
+        }
+    }
+
+    fun removeProfile(id: String) {
+        val updated = _profiles.value.filter { it.id != id }
+        _profiles.value = updated
+        if (_activeProfile.value?.id == id) {
+            val next = updated.firstOrNull()
+            if (next != null) {
+                switchProfile(next)
+            } else {
+                _activeProfile.value = null
+                _vpnState.value = _vpnState.value.copy(networkId = null, overlayIp = null)
+                savePersistedProfiles()
+            }
+        } else {
+            savePersistedProfiles()
+        }
     }
 
     private fun savePersistedProfiles() {
@@ -244,6 +281,7 @@ class VpnRepository(
                         put("networkId", p.networkId)
                         put("overlayIp", p.overlayIp)
                         put("endpoint", p.endpoint)
+                        put("routeMode", p.routeMode.wireValue)
                     }
                     array.put(obj)
                 }
@@ -259,6 +297,10 @@ class VpnRepository(
 
     private fun loadPersistedProfiles() {
         val ctx = appContext ?: return
+        val savedDns = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "dns_servers")
+        if (!savedDns.isNullOrBlank()) {
+            _settings.value = _settings.value.copy(dnsServers = savedDns)
+        }
         val profilesJson = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "enrolled_profiles") ?: return
         val activeId = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "active_profile_id")
         try {
@@ -272,7 +314,8 @@ class VpnRepository(
                         name = obj.getString("name"),
                         networkId = obj.getString("networkId"),
                         overlayIp = obj.getString("overlayIp"),
-                        endpoint = obj.optString("endpoint", "")
+                        endpoint = obj.optString("endpoint", ""),
+                        routeMode = RouteMode.from(obj.optString("routeMode", "MeshOnly"))
                     )
                 )
             }
@@ -285,6 +328,10 @@ class VpnRepository(
                 _vpnState.value = current.copy(
                     networkId = active.networkId,
                     overlayIp = active.overlayIp
+                )
+                _settings.value = _settings.value.copy(
+                    routeMode = active.routeMode,
+                    splitTunneling = (active.routeMode == RouteMode.SPLIT_TUNNEL)
                 )
             }
         } catch (e: Exception) {
@@ -310,7 +357,29 @@ class VpnRepository(
     }
 
     fun setSplitTunneling(enabled: Boolean) {
-        _settings.value = _settings.value.copy(splitTunneling = enabled)
+        _settings.value = _settings.value.copy(
+            splitTunneling = enabled,
+            routeMode = if (enabled) RouteMode.SPLIT_TUNNEL else RouteMode.MESH_ONLY
+        )
+    }
+
+    fun setRouteMode(mode: RouteMode) {
+        _settings.value = _settings.value.copy(
+            routeMode = mode,
+            splitTunneling = (mode == RouteMode.SPLIT_TUNNEL)
+        )
+    }
+
+    fun setDnsServers(raw: String) {
+        _settings.value = _settings.value.copy(dnsServers = raw)
+        val ctx = appContext ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "dns_servers", raw)
+            } catch (e: Exception) {
+                Log.w("VpnRepository", "Failed to persist DNS servers: ${e.message}")
+            }
+        }
     }
 
     fun setDaitaMode(mode: DaitaMode) {

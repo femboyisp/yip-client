@@ -3,6 +3,7 @@ package com.femboyisp.yip.qr
 import android.net.Uri
 import android.util.Base64
 import com.femboyisp.yip.data.Profile
+import com.femboyisp.yip.data.RouteMode
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 
@@ -20,7 +21,8 @@ data class ParsedTicket(
             name = name.ifBlank { "Enrolled Mesh" },
             networkId = networkId,
             overlayIp = overlayIp,
-            endpoint = endpoint
+            endpoint = endpoint,
+            routeMode = RouteMode.from(routeMode)
         )
     }
 }
