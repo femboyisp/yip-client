@@ -2,6 +2,7 @@
   "name": "yip",
   "version": "0.2.1",
   "private": true,
+  "license": "AGPL-3.0-or-later",
   "description": "Foxy sleek post-quantum mesh VPN desktop & mobile client",
   "scripts": {
     "dev": "npm --prefix ui run dev",
