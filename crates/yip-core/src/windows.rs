@@ -502,3 +502,145 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn route_mode_parse_accepts_aliases() {
+        for raw in ["SplitTunnel", "split", " split_tunnel ", "split-tunnel"] {
+            assert_eq!(WindowsRouteMode::parse(raw), WindowsRouteMode::SplitTunnel);
+        }
+        for raw in [
+            "ExitNode",
+            "exit",
+            "VPN",
+            "fullexitnode",
+            "full",
+            "exit_node",
+            "exit-node",
+        ] {
+            assert_eq!(WindowsRouteMode::parse(raw), WindowsRouteMode::ExitNode);
+        }
+        for raw in ["", "mesh", "MeshOnly", "nonsense"] {
+            assert_eq!(WindowsRouteMode::parse(raw), WindowsRouteMode::MeshOnly);
+        }
+    }
+
+    #[test]
+    fn adapter_config_rejects_bad_name_mtu_ring_and_overlay() {
+        let ok = WintunAdapterConfig::default();
+        let cases = [
+            WintunAdapterConfig {
+                adapter_name: "  ".to_string(),
+                ..ok.clone()
+            },
+            WintunAdapterConfig {
+                adapter_name: "x".repeat(128),
+                ..ok.clone()
+            },
+            WintunAdapterConfig {
+                mtu: 575,
+                ..ok.clone()
+            },
+            WintunAdapterConfig {
+                mtu: 9001,
+                ..ok.clone()
+            },
+            WintunAdapterConfig {
+                ring_capacity: 0x3_0000,
+                ..ok.clone()
+            },
+            WintunAdapterConfig {
+                ring_capacity: 0x1_0000,
+                ..ok.clone()
+            },
+            WintunAdapterConfig {
+                ring_capacity: 0x800_0000,
+                ..ok.clone()
+            },
+            WintunAdapterConfig {
+                overlay_ipv6: " ".to_string(),
+                ..ok.clone()
+            },
+        ];
+        for cfg in cases {
+            assert!(cfg.validate().is_err(), "{cfg:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn netsh_sets_ipv6_dns_when_primary_server_is_ipv6() {
+        let cfg = WintunAdapterConfig {
+            dns_servers: vec!["fd00::53".to_string()],
+            ..WintunAdapterConfig::default()
+        };
+        let cmds = cfg.netsh_configure_commands();
+        let dns = cmds
+            .iter()
+            .find(|c| c.iter().any(|a| a == "dnsservers"))
+            .expect("dns command");
+        assert_eq!(dns[1], "ipv6");
+        assert!(dns.contains(&"fd00::53".to_string()));
+
+        let no_dns = WintunAdapterConfig {
+            dns_servers: Vec::new(),
+            ..WintunAdapterConfig::default()
+        };
+        assert!(!no_dns
+            .netsh_configure_commands()
+            .iter()
+            .any(|c| c.iter().any(|a| a == "dnsservers")));
+    }
+
+    #[test]
+    fn mock_driver_tracks_config_and_refuses_session_before_open() {
+        let driver = MockWintunDriver::new();
+        assert_eq!(driver.active_config(), None);
+        assert!(driver.start_session().is_err());
+        let cfg = WintunAdapterConfig::default();
+        driver.open_adapter(&cfg).unwrap();
+        assert_eq!(driver.active_config(), Some(cfg));
+        assert_eq!(driver.state(), WintunAdapterState::Created);
+        driver.start_session().unwrap();
+        assert_eq!(driver.state(), WintunAdapterState::SessionActive);
+    }
+
+    #[test]
+    fn service_manager_lifecycle_on_non_windows_hosts() {
+        let config = YipWindowsServiceConfig::default();
+        let args = config.sc_create_args();
+        assert_eq!(args[0], "create");
+        assert_eq!(args[1], config.service_name);
+        assert!(args.iter().any(|a| a.starts_with("binPath= \"")));
+        assert!(args.iter().any(|a| a.starts_with("DisplayName= \"")));
+        assert_eq!(args.last().map(String::as_str), Some("start= auto"));
+
+        let mgr = WindowsServiceManager::new(config.clone());
+        assert_eq!(mgr.config(), &config);
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(mgr.install_service().is_err());
+            assert_eq!(
+                mgr.query_status().service_state,
+                WindowsServiceState::Stopped
+            );
+            mgr.start_service(&WintunAdapterConfig::default()).unwrap();
+            assert_eq!(
+                mgr.query_status().service_state,
+                WindowsServiceState::Running
+            );
+            mgr.stop_service().unwrap();
+            assert_eq!(
+                mgr.query_status().service_state,
+                WindowsServiceState::Stopped
+            );
+        }
+        let bad = WintunAdapterConfig {
+            mtu: 1,
+            ..WintunAdapterConfig::default()
+        };
+        assert!(mgr.start_service(&bad).is_err());
+    }
+}
