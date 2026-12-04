@@ -1052,3 +1052,110 @@ impl MobileTunnelHandle {
             .map(|p| p.endpoint)
     }
 }
+
+#[cfg(test)]
+mod rendezvous_helper_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_rendezvous_endpoint_handles_literals_names_and_garbage() {
+        assert_eq!(resolve_rendezvous_endpoint(""), None);
+        assert_eq!(resolve_rendezvous_endpoint("   "), None);
+        assert_eq!(
+            resolve_rendezvous_endpoint(" 203.0.113.7:4444 "),
+            Some("203.0.113.7:4444".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_rendezvous_endpoint("[fd00::1]:4444"),
+            Some("[fd00::1]:4444".parse().unwrap())
+        );
+        let local = resolve_rendezvous_endpoint("localhost:4444").expect("localhost resolves");
+        assert_eq!(local.port(), 4444);
+        assert!(local.ip().is_loopback());
+        assert_eq!(resolve_rendezvous_endpoint("no port here"), None);
+    }
+
+    #[test]
+    fn exit_node_mode_accepts_aliases_only() {
+        for mode in [
+            "ExitNode",
+            "exit",
+            "VPN",
+            "fullexitnode",
+            "full",
+            "exit_node",
+            " exit-node ",
+        ] {
+            assert!(is_exit_node_mode(mode), "{mode} should be exit mode");
+        }
+        for mode in ["mesh", "MeshOnly", "SplitTunnel", ""] {
+            assert!(!is_exit_node_mode(mode), "{mode} should not be exit mode");
+        }
+    }
+
+    #[test]
+    fn exit_gateway_sits_on_port_4445_of_the_rendezvous_host() {
+        let rdv: SocketAddr = "198.51.100.9:4444".parse().unwrap();
+        assert_eq!(
+            resolve_exit_gateway_addr(Some(rdv), "exit"),
+            Some("198.51.100.9:4445".parse().unwrap())
+        );
+        assert_eq!(resolve_exit_gateway_addr(Some(rdv), "mesh"), None);
+        assert_eq!(resolve_exit_gateway_addr(None, "exit"), None);
+    }
+
+    #[test]
+    fn control_register_carries_network_id_and_a_valid_tag() {
+        let key = [7u8; 32];
+        let sender = [1, 2, 3, 4, 5, 6, 7, 8];
+        let pkt = encode_control_register(&key, 3, 42, sender, "net-a");
+        assert_eq!(pkt.len(), HEADER_LEN + 5 + AUTH_TAG_LEN);
+        let mut hb = [0u8; HEADER_LEN];
+        hb.copy_from_slice(&pkt[..HEADER_LEN]);
+        let header = PacketHeader::from_bytes(&hb);
+        assert_eq!(header.packet_type, PACKET_TYPE_CONTROL);
+        assert_eq!(header.flags, 0x01);
+        assert_eq!(header.epoch, 3);
+        assert_eq!(header.nonce, 42);
+        assert_eq!(header.sender_id, sender);
+        assert_eq!(header.payload_len, 5);
+        let payload = &pkt[HEADER_LEN..HEADER_LEN + 5];
+        assert_eq!(payload, b"net-a");
+        let mut tag = [0u8; AUTH_TAG_LEN];
+        tag.copy_from_slice(&pkt[HEADER_LEN + 5..]);
+        assert!(verify_auth_tag(&key, &hb, payload, &tag));
+        assert!(!verify_auth_tag(&[8u8; 32], &hb, payload, &tag));
+    }
+
+    #[test]
+    fn mesh_overlay_detection_needs_ipv6_to_fd_prefix() {
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        v6[24] = 0xfd;
+        assert!(is_mesh_overlay_packet(&v6));
+        v6[24] = 0x20;
+        assert!(!is_mesh_overlay_packet(&v6));
+        assert!(!is_mesh_overlay_packet(&[]));
+        assert!(!is_mesh_overlay_packet(&[0x60; 39]));
+        let mut v4 = vec![0u8; 40];
+        v4[0] = 0x45;
+        v4[24] = 0xfd;
+        assert!(!is_mesh_overlay_packet(&v4));
+    }
+
+    #[test]
+    fn node_id_hex_round_trips_and_rejects_bad_input() {
+        let id: NodeId = [
+            0x00, 0x01, 0x0a, 0xff, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0,
+            0xb0, 0xc0,
+        ];
+        let hex = encode_hex(&id);
+        assert_eq!(hex, "00010aff102030405060708090a0b0c0");
+        assert_eq!(decode_node_id_hex(&hex), Some(id));
+        assert_eq!(decode_node_id_hex(&format!("  {hex}\n")), Some(id));
+        assert_eq!(decode_node_id_hex(&hex.to_uppercase()), Some(id));
+        assert_eq!(decode_node_id_hex(&hex[..30]), None);
+        assert_eq!(decode_node_id_hex("zz010aff102030405060708090a0b0c0"), None);
+        assert_eq!(encode_hex(&[]), "");
+    }
+}
