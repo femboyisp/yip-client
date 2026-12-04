@@ -4,8 +4,11 @@
 
 #[cfg(unix)]
 use crate::mobile::channel::FdPacketChannel;
+#[cfg(unix)]
 use crate::mobile::channel::{EgressProtector, PacketChannel};
-use crate::mobile::engine::{MobileStats, MobileTunnelEngine, MobileTunnelHandle};
+#[cfg(unix)]
+use crate::mobile::engine::MobileTunnelEngine;
+use crate::mobile::engine::{MobileStats, MobileTunnelHandle};
 use crate::mobile::MobileConfig;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};

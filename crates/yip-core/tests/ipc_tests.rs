@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;

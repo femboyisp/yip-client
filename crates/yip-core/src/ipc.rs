@@ -1,11 +1,15 @@
 use crate::errors::YipError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ClientOptions;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 pub const DEFAULT_RUN_SOCKET: &str = "/run/yipd/yip.sock";
 pub const DEFAULT_TMP_SOCKET: &str = "/tmp/yipd.sock";
+pub const DEFAULT_WINDOWS_PIPE: &str = r"\\.\pipe\yipd";
 
 /// Daemon connection and network status.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -184,10 +188,47 @@ impl IpcClient {
 
     /// Send a JSON command payload and await the single-line JSON response.
     pub async fn send_query(&self, cmd: &serde_json::Value) -> Result<serde_json::Value, YipError> {
-        let stream = UnixStream::connect(&self.socket_path)
-            .await
-            .map_err(|e| YipError::Ipc(format!("Failed to connect to yipd: {e}")))?;
-        let (reader, mut writer) = stream.into_split();
+        #[cfg(unix)]
+        {
+            let stream = UnixStream::connect(&self.socket_path)
+                .await
+                .map_err(|e| YipError::Ipc(format!("Failed to connect to yipd: {e}")))?;
+            let (reader, writer) = stream.into_split();
+            Self::send_query_io(reader, writer, cmd).await
+        }
+        #[cfg(windows)]
+        {
+            const ERROR_PIPE_BUSY: i32 = 231;
+            let mut attempts = 0u8;
+            let pipe = loop {
+                match ClientOptions::new().open(&self.socket_path) {
+                    Ok(client) => break client,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(e) => {
+                        return Err(YipError::Ipc(format!(
+                            "Failed to connect to yipd named pipe {}: {e}",
+                            self.socket_path.display()
+                        )));
+                    }
+                }
+            };
+            let (reader, writer) = tokio::io::split(pipe);
+            Self::send_query_io(reader, writer, cmd).await
+        }
+    }
+
+    async fn send_query_io<R, W>(
+        reader: R,
+        mut writer: W,
+        cmd: &serde_json::Value,
+    ) -> Result<serde_json::Value, YipError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         let payload = format!("{}\n", cmd);
         writer
             .write_all(payload.as_bytes())
