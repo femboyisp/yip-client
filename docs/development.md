@@ -1,4 +1,4 @@
-# Development & Verification Guide: yip (v0.2.0)
+# Development & Verification Guide: yip (v0.2.1)
 
 This guide covers building, running, and verifying the `yip` desktop, mobile, and core components locally.
 
@@ -139,7 +139,7 @@ print("Zero-emoji compliance verified.")
 
 ---
 
-## 4. Desktop Packaging & Bundling (v0.2.0)
+## 4. Desktop Packaging & Bundling (v0.2.1)
 
 Build official Linux desktop packages directly from the repository:
 
@@ -148,17 +148,17 @@ Build official Linux desktop packages directly from the repository:
 npm run package:deb
 ```
 Outputs installable `.deb` bundle at:
-`target/release/bundle/deb/yip_0.2.0_amd64.deb` with automatic desktop launcher entry (`/usr/share/applications/yip.desktop`) and hicolor icon sets.
+`target/release/bundle/deb/yip_0.2.1_amd64.deb` with automatic desktop launcher entry (`/usr/share/applications/yip.desktop`) and hicolor icon sets.
 
 ### 4.2 Portable AppImage (`.AppImage`)
 ```bash
 npm run package:appimage
 ```
 Outputs standalone single-file binary at:
-`target/release/bundle/appimage/yip_0.2.0_amd64.AppImage`.
+`target/release/bundle/appimage/yip_0.2.1_amd64.AppImage`.
 
 ### 4.3 Automated GitHub Releases
-Cutting a version tag (e.g., `git tag v0.2.0 && git push origin v0.2.0`) automatically triggers `.github/workflows/release.yml`, executing full test and coverage gates before building and publishing `.deb`, `.AppImage`, and `.tar.gz` release artifacts with automated SHA-256 checksums to GitHub Releases.
+Cutting a version tag (e.g., `git tag v0.2.1 && git push origin v0.2.1`) automatically triggers `.github/workflows/release.yml`, executing full test and coverage gates before building and publishing `.deb`, `.AppImage`, and `.tar.gz` release artifacts with automated SHA-256 checksums to GitHub Releases.
 
 ---
 

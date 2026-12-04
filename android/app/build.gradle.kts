@@ -12,8 +12,8 @@ android {
         applicationId = "com.femboyisp.yip"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2000
-        versionName = "0.2.0"
+        versionCode = 2001
+        versionName = "0.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")

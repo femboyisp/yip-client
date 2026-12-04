@@ -1,4 +1,4 @@
-# Architecture & Design Specification: yip (v0.2.0)
+# Architecture & Design Specification: yip (v0.2.1)
 
 This document outlines the architecture, cryptographic foundations, FEC datapath, IPC protocol, and component relationships of the `yip` application and client ecosystem.
 

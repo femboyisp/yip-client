@@ -1,5 +1,5 @@
 // swift-tools-version: 5.9
-// yip v0.2.0
+// yip v0.2.1
 import PackageDescription
 import Foundation
 

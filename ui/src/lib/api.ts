@@ -852,7 +852,7 @@ export async function exportDiagnostics(): Promise<string> {
   const telemetry = await getTelemetry();
 
   const bundle = {
-    client_version: '0.2.0',
+    client_version: '0.2.1',
     app: 'yip',
     timestamp: new Date().toISOString(),
     os: typeof navigator !== 'undefined' ? navigator.platform : 'linux',
