@@ -1,4 +1,4 @@
-# yip Client User & CLI Guide (v0.2.0)
+# yip Client User & CLI Guide (v0.2.1)
 
 A comprehensive guide for configuring, running, and managing the `yip-client` desktop application, mobile clients, and command-line interfaces within the [yipmesh.tech](https://yipmesh.tech) ecosystem.
 
@@ -10,7 +10,7 @@ A comprehensive guide for configuring, running, and managing the `yip-client` de
 
 The client application operates across desktop (Linux, macOS, Windows via Tauri v2 and Svelte 5) and mobile (Android VpnService, iOS NetworkExtension via `CYipCore` and JNI bindings) platforms, communicating with the local `yipd` network daemon over an asynchronous UNIX domain socket IPC interface.
 
-### Key Capabilities in v0.2.0
+### Key Capabilities in v0.2.1
 
 - **Post-Quantum Hybrid Key Exchange**: Default **ML-KEM-768** (FIPS 203 Level 3, AES-192 equivalent) key encapsulation combined with classical **X25519** ECDH and **Ed25519** authentication. Also supports **ML-KEM-1024** (Level 5, AES-256 equivalent) and **ML-KEM-512** (Level 1, AES-128 equivalent).
 - **Proactive Cauchy Reed-Solomon FEC**: In-flight packet reconstruction in Galois Field $GF(2^8)$ in under 117 nanoseconds. Eliminates TCP window collapse on lossy links, sustaining multi-gigabit throughput where traditional VPNs stall.
@@ -48,7 +48,7 @@ Every session handshake combines:
 
 ### Supported KEM Parameter Sets
 
-| Parameter Set | Security Category | Encapsulation Key | Decapsulation Key | Ciphertext Size | Default in v0.2.0 |
+| Parameter Set | Security Category | Encapsulation Key | Decapsulation Key | Ciphertext Size | Default in v0.2.1 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **ML-KEM-768** | NIST Level 3 (AES-192) | 1,184 bytes | 2,400 bytes | 1,088 bytes | **Yes (Recommended)** |
 | **ML-KEM-1024** | NIST Level 5 (AES-256) | 1,568 bytes | 3,168 bytes | 1,568 bytes | No (Maximum security) |
@@ -106,13 +106,13 @@ Pre-built Debian packages and AppImages are compiled for each release:
 
 ```bash
 # Debian / Ubuntu (.deb)
-sudo dpkg -i target/release/bundle/deb/yip_0.2.0_amd64.deb
+sudo dpkg -i target/release/bundle/deb/yip_0.2.1_amd64.deb
 # Or install via apt:
-sudo apt-get install ./target/release/bundle/deb/yip_0.2.0_amd64.deb
+sudo apt-get install ./target/release/bundle/deb/yip_0.2.1_amd64.deb
 
 # Standalone Portable AppImage
-chmod +x target/release/bundle/appimage/yip_0.2.0_amd64.AppImage
-./target/release/bundle/appimage/yip_0.2.0_amd64.AppImage
+chmod +x target/release/bundle/appimage/yip_0.2.1_amd64.AppImage
+./target/release/bundle/appimage/yip_0.2.1_amd64.AppImage
 ```
 
 ### 5.2 Building from Source
