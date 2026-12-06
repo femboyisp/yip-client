@@ -14,10 +14,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
-x25519-dalek = { version = "3.0", features = ["static_secrets"] }
-ml-kem = { version = "0.3", features = ["getrandom"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
-rand_core = "0.10"
 blake3 = "1.5"
 keyring = "3.6"
 bip39 = { version = "3.0.0", features = ["serde"] }
@@ -26,7 +23,11 @@ jni = { version = "0.21", default-features = false }
 libc = "0.2"
 base64 = "0.21"
 url = "2.5"
-yip-rendezvous = "0.2.0"
+yip-crypto = "0.2.1"
+yip-proto = "0.2.1"
+yip-rendezvous = "0.2.1"
+yip-transport = "0.2.1"
+yip-wire = "0.2.1"
 
 [dev-dependencies]
 tempfile = "3.17"

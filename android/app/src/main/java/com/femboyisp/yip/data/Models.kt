@@ -63,7 +63,13 @@ data class Profile(
     val networkId: String,
     val overlayIp: String,
     val endpoint: String = "",
-    val routeMode: RouteMode = RouteMode.MESH_ONLY
+    val routeMode: RouteMode = RouteMode.MESH_ONLY,
+    val caPublic: String = "",
+    val memberCertHex: String = "",
+    val rootsHex: String = "",
+    val localPrivateHex: String = "",
+    val memberSignPrivateHex: String = "",
+    val obfPskHex: String = ""
 )
 
 enum class DaitaMode(val label: String, val description: String) {

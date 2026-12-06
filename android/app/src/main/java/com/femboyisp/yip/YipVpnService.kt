@@ -46,6 +46,19 @@ class YipVpnService : VpnService() {
     private external fun stopTunnel(handle: Long)
     private external fun getStatsJson(handle: Long): String
     private external fun lookupPeers(handle: Long, peerIdsJson: String): Int
+    private external fun buildSignedPeerRegisterBody(
+        networkId: String,
+        nodeId: String,
+        overlayIpv6: String,
+        cert: String,
+        timestampMs: Long,
+        memberSignPrivate: String
+    ): String
+    private external fun signPeerListQuery(
+        networkId: String,
+        timestampMs: Long,
+        memberSignPrivate: String
+    ): String
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunnelHandle: Long = 0L
@@ -56,6 +69,8 @@ class YipVpnService : VpnService() {
     private var lastPeerDirectorySyncMs: Long = 0L
     private var activeNetworkId: String = ""
     private var activeOverlayIpv6: String = ""
+    private var activeCertHex: String = ""
+    private var activeMemberSignPrivateHex: String = ""
 
     fun protectSocket(socketFd: Int): Boolean = protect(socketFd)
 
@@ -104,6 +119,10 @@ class YipVpnService : VpnService() {
             Log.w(TAG, "Error closing VPN interface: ${e.message}", e)
         }
         vpnInterface = null
+        activeNetworkId = ""
+        activeOverlayIpv6 = ""
+        activeCertHex = ""
+        activeMemberSignPrivateHex = ""
         com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
     }
 
@@ -163,6 +182,8 @@ class YipVpnService : VpnService() {
         }
         activeNetworkId = networkId
         activeOverlayIpv6 = overlayIpv6
+        activeCertHex = parsedConfig.optString("cert", "").takeIf { it != "null" }?.trim().orEmpty()
+        activeMemberSignPrivateHex = parsedConfig.optString("member_sign_private", "").takeIf { it != "null" }?.trim().orEmpty()
 
         val routeMode = parsedConfig.optString("route_mode", "mesh").lowercase(Locale.ROOT)
         val mtu = parsedConfig.optInt("mtu", 1380)
@@ -478,7 +499,28 @@ class YipVpnService : VpnService() {
         localNodeId: String,
         overlayIpv6: String
     ) {
+        val certHex = activeCertHex
+        val memberSignPrivateHex = activeMemberSignPrivateHex
+        if (certHex.isBlank() || memberSignPrivateHex.isBlank()) {
+            Log.d(TAG, "Peer directory sync skipped: missing v2 ticket cert or signing key")
+            return
+        }
+
         try {
+            val timestampMs = System.currentTimeMillis()
+            val payload = buildSignedPeerRegisterBody(
+                networkId,
+                localNodeId,
+                overlayIpv6,
+                certHex,
+                timestampMs,
+                memberSignPrivateHex
+            )
+            if (payload.isBlank()) {
+                Log.w(TAG, "Peer directory sync skipped: failed to sign register payload")
+                return
+            }
+
             val url = java.net.URL("https://yipmesh.tech/api/mesh/peers/register")
             val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -487,15 +529,11 @@ class YipVpnService : VpnService() {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
             }
-            val payload = JSONObject().apply {
-                put("network_id", networkId)
-                put("node_id", localNodeId)
-                put("overlay_ipv6", overlayIpv6)
-            }.toString()
             conn.outputStream.use { os ->
                 os.write(payload.toByteArray(Charsets.UTF_8))
             }
-            if (conn.responseCode in 200..299) {
+            val code = conn.responseCode
+            if (code in 200..299) {
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val resp = JSONObject(body)
                 val peers = resp.optJSONArray("peers")
@@ -512,6 +550,8 @@ class YipVpnService : VpnService() {
                         lookupPeers(handle, peerIds.toString())
                     }
                 }
+            } else {
+                Log.w(TAG, "Peer directory sync rejected with HTTP $code")
             }
             conn.disconnect()
         } catch (e: Exception) {

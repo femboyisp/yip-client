@@ -1306,6 +1306,35 @@ fn test_parse_mobile_ticket_permutations() {
     let res_full = parse_mobile_ticket(&full_b64).expect("parse STANDARD base64 full exit");
     let val_full: serde_json::Value = serde_json::from_str(&res_full).unwrap();
     assert_eq!(val_full["route_mode"], "ExitNode");
+
+    // v2 signed cloud ticket preserves all cryptographic enrollment fields
+    let v2_ticket = serde_json::json!({
+        "v": 2,
+        "name": "CloudMesh",
+        "network_id": "0123456789abcdef0123456789abcdef",
+        "route_mode": "MeshOnly",
+        "endpoint": "rendezvous.yipmesh.tech:4444",
+        "overlay_ipv6": "fd00:7969:70::42/64",
+        "ca_public": "aa".repeat(32),
+        "cert": "bb".repeat(64),
+        "roots": "cc".repeat(32),
+        "local_private": "dd".repeat(32),
+        "member_sign_private": "ee".repeat(32),
+        "obf_psk": "ff".repeat(32),
+    });
+    let v2_b64 = URL_SAFE_NO_PAD.encode(v2_ticket.to_string().as_bytes());
+    let v2_uri = format!("yip://join?ticket={v2_b64}");
+    let res_v2 = parse_mobile_ticket(&v2_uri).expect("parse v2 ticket URI");
+    let val_v2: serde_json::Value = serde_json::from_str(&res_v2).unwrap();
+    assert_eq!(val_v2["name"], "CloudMesh");
+    assert_eq!(val_v2["network_id"], "0123456789abcdef0123456789abcdef");
+    assert_eq!(val_v2["assigned_ip"], "fd00:7969:70::42/64");
+    assert_eq!(val_v2["ca_root_pubkey"], "aa".repeat(32));
+    assert_eq!(val_v2["member_cert_hex"], "bb".repeat(64));
+    assert_eq!(val_v2["roots_hex"], "cc".repeat(32));
+    assert_eq!(val_v2["local_private_hex"], "dd".repeat(32));
+    assert_eq!(val_v2["member_sign_private_hex"], "ee".repeat(32));
+    assert_eq!(val_v2["obf_psk_hex"], "ff".repeat(32));
 }
 
 #[tokio::test]
