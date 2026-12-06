@@ -1,6 +1,7 @@
 import SwiftUI
 import YipShared
 import AVFoundation
+import CoreImage
 import PhotosUI
 #if os(iOS) && canImport(VisionKit)
 import VisionKit
@@ -227,6 +228,7 @@ public struct QrScannerSheet: View {
         )
     }
 
+    #if os(iOS)
     private var avCaptureFallbackView: some View {
         AVCaptureView(
             onScan: { payload in
@@ -237,6 +239,7 @@ public struct QrScannerSheet: View {
             }
         )
     }
+    #endif
 
     // MARK: - Action Buttons Row
 

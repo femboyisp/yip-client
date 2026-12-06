@@ -127,10 +127,14 @@ jobs:
         run: ./scripts/build-apple-xcframework.sh
 
       - name: Build YipApp & YipPacketTunnel for iOS
-        run: xcodebuild build -scheme YipApp -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+        run: |
+          xcodebuild build -scheme YipApp -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+          xcodebuild build -scheme YipPacketTunnel -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
 
-      - name: Build YipApp for macOS
-        run: xcodebuild build -scheme YipApp -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO
+      - name: Build YipApp & YipPacketTunnel for macOS
+        run: |
+          xcodebuild build -scheme YipApp -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO
+          xcodebuild build -scheme YipPacketTunnel -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO
 
   macos-tests:
     name: macOS (Rust Workspace Tests)
