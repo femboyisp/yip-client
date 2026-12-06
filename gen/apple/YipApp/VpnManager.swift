@@ -501,6 +501,8 @@ public final class VpnManager: ObservableObject {
                 let alias = p["alias"] as? String ?? "peer-\(id.prefix(6))"
                 return PeerInfo(id: id, endpoint: endpoint, rttMs: rtt, handshakeSecsAgo: handshake, pqKyberState: kyber, alias: alias)
             }
+        } else {
+            self.peers = []
         }
         let activeRtts = self.peers.map(\.rttMs).filter { $0 > 0.0 }
         if !activeRtts.isEmpty {
@@ -535,8 +537,8 @@ public final class VpnManager: ObservableObject {
             self.telemetry.latencyHistory.removeFirst()
         }
 
-        let recovered = Int(rxPackets)
-        let unrecoverable = Int(replayDrops)
+        let recovered = Int(clamping: rxPackets)
+        let unrecoverable = Int(clamping: replayDrops)
         let total = recovered + unrecoverable
         self.telemetry.fecStats.recoveredPackets = recovered
         self.telemetry.fecStats.unrecoverablePackets = unrecoverable

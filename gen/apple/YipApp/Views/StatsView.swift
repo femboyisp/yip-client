@@ -402,7 +402,7 @@ public struct StatsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("REED-SOLOMON FEC PROTECTION")
+                        Text("PACKET INTEGRITY & ANTI-REPLAY")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
                         Text("10/14 Systematic Erasure Coding")
@@ -453,8 +453,8 @@ public struct StatsView: View {
 
                 // Packet Count Breakdown
                 VStack(alignment: .leading, spacing: 8) {
-                    fecPacketRow(label: "Recovered", count: "\(fec.recoveredPackets)", color: .connectedGreen)
-                    fecPacketRow(label: "Unrecoverable", count: "\(fec.unrecoverablePackets)", color: .disconnectedRed)
+                    fecPacketRow(label = "Verified Packets", count: "\(fec.recoveredPackets)", color: .connectedGreen)
+                    fecPacketRow(label = "Replay Drops", count: "\(fec.unrecoverablePackets)", color: .disconnectedRed)
                     fecPacketRow(label: "Total FEC", count: "\(fec.totalPackets)", color: .textPrimary)
                 }
                 .padding(.trailing, 8)

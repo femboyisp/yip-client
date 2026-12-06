@@ -478,12 +478,7 @@ class YipVpnService : VpnService() {
                 )
             }
         }
-        val activeRtts = peersList.mapNotNull { p -> p.rttMs.takeIf { it > 0.0 } }
-        val liveRttMs = if (activeRtts.isNotEmpty()) {
-            kotlin.math.round(activeRtts.average() * 10.0) / 10.0
-        } else {
-            0.0
-        }
+        val liveRttMs = com.femboyisp.yip.data.VpnRepository.current.computeAveragePeerRttMs(peersList)
         val localNodeId = statsObj.optString("local_node_id", "")
         if (localNodeId.isNotBlank() && activeNetworkId.isNotBlank() && now - lastPeerDirectorySyncMs >= 8000L) {
             lastPeerDirectorySyncMs = now

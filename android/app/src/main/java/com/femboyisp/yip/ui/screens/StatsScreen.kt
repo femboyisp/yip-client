@@ -536,7 +536,7 @@ private fun FecRecoveryCard(fecStats: com.femboyisp.yip.data.FecStats) {
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = "REED-SOLOMON FEC PROTECTION",
+                            text = "PACKET INTEGRITY & ANTI-REPLAY",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -631,17 +631,17 @@ private fun FecRecoveryCard(fecStats: com.femboyisp.yip.data.FecStats) {
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     FecPacketStatRow(
-                        label = "Recovered",
+                        label = "Verified Packets",
                         count = String.format(Locale.US, "%,d", fecStats.recoveredPackets),
                         color = ConnectedGreen
                     )
                     FecPacketStatRow(
-                        label = "Unrecoverable",
+                        label = "Replay Drops",
                         count = String.format(Locale.US, "%,d", fecStats.unrecoverablePackets),
                         color = DisconnectedRed
                     )
                     FecPacketStatRow(
-                        label = "Total FEC",
+                        label = "Total Packets",
                         count = String.format(Locale.US, "%,d", fecStats.totalPackets),
                         color = TextPrimary
                     )

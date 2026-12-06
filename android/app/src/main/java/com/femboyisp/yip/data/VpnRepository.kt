@@ -178,6 +178,15 @@ class VpnRepository(
         )
     }
 
+    fun computeAveragePeerRttMs(peersList: List<PeerInfo>): Double {
+        val activeRtts = peersList.mapNotNull { p -> p.rttMs.takeIf { it > 0.0 } }
+        return if (activeRtts.isNotEmpty()) {
+            kotlin.math.round(activeRtts.average() * 10.0) / 10.0
+        } else {
+            0.0
+        }
+    }
+
     fun updateTelemetryFromStats(
         downMbps: Double,
         upMbps: Double,
