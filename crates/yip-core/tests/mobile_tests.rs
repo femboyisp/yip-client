@@ -1953,3 +1953,126 @@ async fn test_mobile_tunnel_engine_register_signed_and_peer_record_verification(
 
     handle.stop();
 }
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_wire_session_and_blind_relay() {
+    use yip_core::mobile::rendezvous::{decode, encode, RendezvousMessage};
+    use yip_core::mobile::session::{PqNoiseResponderKeys, YipWireSession};
+    use yip_crypto::{generate_keypair, generate_pq_keypair_for_algo, PqKemAlgorithm};
+
+    let init_kp = generate_keypair();
+    let resp_kp = generate_keypair();
+    let (pq_ek, pq_dk) = generate_pq_keypair_for_algo(PqKemAlgorithm::MlKem768);
+    let psk = [0x33u8; 32];
+
+    let (initiator_ws, mut responder_ws) = YipWireSession::establish_pqnoise_pair(
+        PqKemAlgorithm::MlKem768,
+        &init_kp.private,
+        PqNoiseResponderKeys {
+            static_priv: &resp_kp.private,
+            static_pub: &resp_kp.public,
+            pq_ek: pq_ek.as_bytes(),
+            pq_dk: &pq_dk.to_bytes(),
+        },
+        &psk,
+        0xCAFE_BABE_1234_5678,
+    )
+    .expect("establish PQNoise wire session");
+
+    let fake_rdv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = fake_rdv.local_addr().unwrap();
+
+    let (channel, mut controller) = MockPacketChannel::pair(32);
+    let config = MobileConfig {
+        overlay_ipv6: "fd00:7969:70::77".to_string(),
+        route_mode: "mesh".to_string(),
+        network_id: "relay-mesh".to_string(),
+        endpoint: rdv_addr.to_string(),
+        ..Default::default()
+    };
+
+    let engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        EgressProtector::default(),
+        config,
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .unwrap();
+    let handle = engine.start();
+
+    let mut buf = [0u8; 2048];
+    let (n, client_addr) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fake_rdv.recv_from(&mut buf),
+    )
+    .await
+    .expect("timed out waiting for Register")
+    .unwrap();
+    assert!(matches!(
+        decode(&buf[..n]),
+        Some(RendezvousMessage::Register { .. })
+    ));
+
+    // Simulate an inbound RelayDeliver from a remote peer whose direct endpoint is unknown (0.0.0.0:0)
+    let remote_node: [u8; 16] = [0x88u8; 16];
+    let mut remote_prefix = [0u8; 8];
+    remote_prefix.copy_from_slice(&remote_node[..8]);
+    handle.attach_wire_session(remote_prefix, initiator_ws);
+
+    let sealed_inbound = responder_ws
+        .seal_frame(b"\x60\x00\x00\x00relay-hello")
+        .unwrap();
+    let mut deliver_buf = Vec::new();
+    encode(
+        &RendezvousMessage::RelayDeliver {
+            src: remote_node,
+            payload: sealed_inbound,
+        },
+        &mut deliver_buf,
+    );
+    fake_rdv.send_to(&deliver_buf, client_addr).await.unwrap();
+
+    let mut tun_out = [0u8; 256];
+    let tun_n = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        controller.recv_outbound(),
+    )
+    .await
+    .expect("timed out waiting for relayed inbound packet")
+    .unwrap();
+    assert_eq!(tun_n, b"\x60\x00\x00\x00relay-hello");
+
+    // Verify stats reflect PQNoise_IKpsk2 + ML-KEM-768 state
+    let stats = handle.stats();
+    let peer_summary = stats
+        .peers
+        .iter()
+        .find(|p| p.id == "8888888888888888")
+        .expect("relayed peer in stats");
+    assert_eq!(peer_summary.pq_kyber_state, "PQNoise_IKpsk2 + ML-KEM-768");
+
+    // Send an outbound packet through TUN -> should be sealed with YipWireSession and sent via RelaySend
+    controller
+        .send_inbound(b"\x60\x00\x00\x00relay-reply")
+        .await
+        .unwrap();
+    let (rn, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fake_rdv.recv_from(&mut buf),
+    )
+    .await
+    .expect("timed out waiting for RelaySend")
+    .unwrap();
+    match decode(&buf[..rn]).expect("decode RelaySend") {
+        RendezvousMessage::RelaySend { dst, payload, .. } => {
+            assert_eq!(dst, remote_node);
+            let decrypted = responder_ws.open_frame(&payload).unwrap();
+            assert_eq!(decrypted, b"\x60\x00\x00\x00relay-reply");
+        }
+        other => panic!("expected RelaySend, got {other:?}"),
+    }
+    let _ = &mut tun_out;
+
+    handle.stop();
+}
