@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.femboyisp.yip.yipd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/yipd</string>
+		<string>--tun</string>
+		<string>utun</string>
+		<string>--socket</string>
+		<string>/var/run/yip/yipd.sock</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/var/log/yip/yipd.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/yip/yipd.err.log</string>
+	<key>WorkingDirectory</key>
+	<string>/var/lib/yip</string>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>
