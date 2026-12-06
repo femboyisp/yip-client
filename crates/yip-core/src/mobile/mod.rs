@@ -42,6 +42,18 @@ pub struct MobileConfig {
     pub network_id: String,
     #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
+    pub ca_public: String,
+    #[serde(default)]
+    pub cert: String,
+    #[serde(default)]
+    pub roots: String,
+    #[serde(default)]
+    pub local_private: String,
+    #[serde(default)]
+    pub member_sign_private: String,
+    #[serde(default)]
+    pub obf_psk: String,
 }
 
 impl Default for MobileConfig {
@@ -55,6 +67,12 @@ impl Default for MobileConfig {
             crypto_workers: 0,
             network_id: String::new(),
             endpoint: String::new(),
+            ca_public: String::new(),
+            cert: String::new(),
+            roots: String::new(),
+            local_private: String::new(),
+            member_sign_private: String::new(),
+            obf_psk: String::new(),
         }
     }
 }

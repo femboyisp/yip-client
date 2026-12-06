@@ -3,11 +3,99 @@
 //! Mobile rendezvous client bindings backed by the published `yip-rendezvous` crate.
 
 use ed25519_dalek::{Signer, SigningKey};
+use std::net::SocketAddr;
+use yip_membership::record::{record_signing_body, sign as sign_record};
+use yip_membership::{Cert, Record};
 
 pub use yip_rendezvous::{
     decode, derive_node_id, encode, Message as RendezvousMessage, NodeId,
     RENDEZVOUS_NODE_ID_CONTEXT_V2,
 };
+
+/// Verified v2 device identity and CA trust anchors for signed rendezvous registration.
+#[derive(Debug, Clone)]
+pub struct SignedRendezvousIdentity {
+    pub node_id: NodeId,
+    pub cert: Cert,
+    pub member_sign_private: [u8; 32],
+    pub ca_pubkeys: Vec<[u8; 32]>,
+}
+
+fn decode_hex_vec(hex_str: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex_str.trim();
+    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
+        return Err(format!("Invalid hex string length: {}", trimmed.len()));
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|_| "Invalid UTF-8 in hex string")?;
+        let byte = u8::from_str_radix(pair, 16)
+            .map_err(|e| format!("Invalid hex byte at offset {}: {e}", i * 2))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Parse a v2 ticket's member certificate, record-signing private key, and optional CA public key.
+pub fn parse_signed_identity(
+    cert_hex: &str,
+    member_sign_private_hex: &str,
+    ca_public_hex: &str,
+) -> Result<SignedRendezvousIdentity, String> {
+    let cert_bytes = decode_hex_vec(cert_hex)?;
+    let cert =
+        Cert::decode(&cert_bytes).ok_or_else(|| "Invalid member cert encoding".to_string())?;
+    let member_sign_private: [u8; 32] = decode_hex_bytes(member_sign_private_hex)?;
+
+    let signing_key = SigningKey::from_bytes(&member_sign_private);
+    if signing_key.verifying_key().to_bytes() != cert.member_sign_pubkey {
+        return Err("member_sign_private does not match cert.member_sign_pubkey".to_string());
+    }
+
+    let mut ca_pubkeys = Vec::new();
+    if !ca_public_hex.trim().is_empty() {
+        ca_pubkeys.push(decode_hex_bytes::<32>(ca_public_hex)?);
+    }
+
+    let node_id = derive_node_id(&cert.member_pubkey);
+    Ok(SignedRendezvousIdentity {
+        node_id,
+        cert,
+        member_sign_private,
+        ca_pubkeys,
+    })
+}
+
+/// Build a signed `RendezvousMessage::RegisterSigned` record with the given sequence number.
+pub fn build_register_signed(
+    identity: &SignedRendezvousIdentity,
+    endpoints: Vec<SocketAddr>,
+    seq: u64,
+) -> RendezvousMessage {
+    let mut record = Record {
+        node_id: identity.node_id,
+        cert: identity.cert.clone(),
+        endpoints,
+        seq,
+        sig: [0u8; 64],
+    };
+    let body = record_signing_body(&record);
+    record.sig = sign_record(&body, &identity.member_sign_private);
+    RendezvousMessage::RegisterSigned { record }
+}
+
+/// Verify a peer's `Record` against the trusted CA public keys and network ID.
+pub fn verify_peer_record(
+    record: &Record,
+    ca_pubkeys: &[[u8; 32]],
+    network_id: &[u8; 16],
+    now_secs: u64,
+) -> bool {
+    if ca_pubkeys.is_empty() {
+        return false;
+    }
+    record.verify(ca_pubkeys, network_id, now_secs, 300).is_ok()
+}
 
 fn decode_hex_bytes<const N: usize>(hex_str: &str) -> Result<[u8; N], String> {
     let trimmed = hex_str.trim();
@@ -189,5 +277,88 @@ mod tests {
         // Error cases
         assert!(build_cloud_peer_register_body("net", "node", "ip", "", 1, &priv_hex).is_err());
         assert!(sign_cloud_peer_list("net", 1, "abcd").is_err());
+    }
+
+    #[test]
+    fn test_signed_rendezvous_identity_and_register_signed() {
+        use yip_membership::cert::cert_signing_body;
+
+        let ca_priv = [0x11u8; 32];
+        let ca_pub = SigningKey::from_bytes(&ca_priv).verifying_key().to_bytes();
+        let member_pub = [0x22u8; 32];
+        let member_sign_priv = [0x33u8; 32];
+        let member_sign_pub = SigningKey::from_bytes(&member_sign_priv)
+            .verifying_key()
+            .to_bytes();
+        let network_id = [0x44u8; 16];
+        let now_secs = 1_700_000_000u64;
+
+        let mut cert = Cert {
+            version: 1,
+            member_pubkey: member_pub,
+            member_sign_pubkey: member_sign_pub,
+            network_id,
+            not_before: now_secs - 60,
+            not_after: now_secs + 3600,
+            tags: Vec::new(),
+            ca_sig: [0u8; 64],
+        };
+        let cert_body = cert_signing_body(&cert);
+        cert.ca_sig = SigningKey::from_bytes(&ca_priv).sign(&cert_body).to_bytes();
+
+        let mut cert_bytes = Vec::new();
+        cert.encode(&mut cert_bytes);
+        let cert_hex = encode_hex_lower(&cert_bytes);
+        let sign_priv_hex = encode_hex_lower(&member_sign_priv);
+        let ca_pub_hex = encode_hex_lower(&ca_pub);
+
+        let identity = parse_signed_identity(&cert_hex, &sign_priv_hex, &ca_pub_hex)
+            .expect("parse signed identity");
+        assert_eq!(identity.node_id, derive_node_id(&member_pub));
+
+        // Mismatched signing key must be rejected
+        let wrong_priv_hex = encode_hex_lower(&[0x99u8; 32]);
+        assert!(parse_signed_identity(&cert_hex, &wrong_priv_hex, &ca_pub_hex).is_err());
+
+        let msg = build_register_signed(
+            &identity,
+            vec!["127.0.0.1:4444".parse().unwrap()],
+            1_700_000_000_000,
+        );
+        let mut wire = Vec::new();
+        encode(&msg, &mut wire);
+        let decoded = decode(&wire).expect("decode RegisterSigned");
+        match decoded {
+            RendezvousMessage::RegisterSigned { mut record } => {
+                assert!(verify_peer_record(
+                    &record,
+                    &identity.ca_pubkeys,
+                    &network_id,
+                    now_secs
+                ));
+                // Wrong CA key, wrong network, empty roots, or tampered seq must fail
+                assert!(!verify_peer_record(
+                    &record,
+                    &[[0x55u8; 32]],
+                    &network_id,
+                    now_secs
+                ));
+                assert!(!verify_peer_record(
+                    &record,
+                    &identity.ca_pubkeys,
+                    &[0x66u8; 16],
+                    now_secs
+                ));
+                assert!(!verify_peer_record(&record, &[], &network_id, now_secs));
+                record.seq += 1;
+                assert!(!verify_peer_record(
+                    &record,
+                    &identity.ca_pubkeys,
+                    &network_id,
+                    now_secs
+                ));
+            }
+            other => panic!("expected RegisterSigned, got {other:?}"),
+        }
     }
 }

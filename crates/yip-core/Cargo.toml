@@ -23,6 +23,7 @@ jni = { version = "0.21", default-features = false }
 base64 = "0.21"
 url = "2.5"
 yip-crypto = "0.2.1"
+yip-membership = "0.2.1"
 yip-proto = "0.2.1"
 yip-rendezvous = "0.2.1"
 yip-transport = "0.2.1"
