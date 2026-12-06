@@ -23,10 +23,12 @@ keyring = "3.6"
 bip39 = { version = "3.0.0", features = ["serde"] }
 async-trait = "0.1"
 jni = { version = "0.21", default-features = false }
-libc = "0.2"
 base64 = "0.21"
 url = "2.5"
 yip-rendezvous = "0.2.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.17"

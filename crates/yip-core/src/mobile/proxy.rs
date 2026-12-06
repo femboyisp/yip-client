@@ -301,6 +301,7 @@ impl UserSpaceProxy {
                     ])
                     .await
                     .map_err(|e| YipError::Io(format!("SOCKS5 addr unsupported write: {e}")))?;
+                let _ = client.shutdown().await;
                 return Err(YipError::Io(format!(
                     "Unsupported address type: 0x{:02x}",
                     atyp
