@@ -87,17 +87,50 @@ jobs:
         run: cd android && ./gradlew testDebugUnitTest
 
   swift-unit-tests:
-    name: Swift (iOS Core & Unit Tests)
+    name: Swift & iOS Simulator (YipShared & iOS Rust Target)
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Swift Unit Tests
+      - name: Setup Rust toolchain (iOS Simulator target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+
+      - name: Check yip-core for iOS Simulator
+        run: cargo check -p yip-core --target aarch64-apple-ios-sim
+
+      - name: Run Swift Unit Tests (macOS)
         run: cd gen/apple/YipShared && swift test
 
+      - name: Run Swift Tests on iOS Simulator
+        run: |
+          cd gen/apple/YipShared
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import sys, json; d = json.load(sys.stdin)['devices']; print(next(x['udid'] for k, v in sorted(d.items(), reverse=True) for x in v if x.get('isAvailable') and 'iPhone' in x['name']))")
+          echo "Using iOS Simulator UDID: $SIM_ID"
+          xcodebuild test -scheme YipShared -destination "id=$SIM_ID"
+
+  macos-tests:
+    name: macOS (Rust Workspace Tests)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy Linter (macOS)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Workspace Tests (macOS)
+        run: cargo test --workspace
+
   windows-check:
-    name: Windows (Wintun & Service Compilation)
+    name: Windows (Wintun & Workspace Tests)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -108,5 +141,61 @@ jobs:
         with:
           components: clippy
 
-      - name: Check yip-core on Windows
-        run: cargo check -p yip-core --all-targets
+      - name: Clippy Linter (Windows)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Workspace Tests (Windows)
+        run: cargo test --workspace
+
+  android-emulator-tests:
+    name: Android Emulator (Instrumented Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Rust toolchain (Android x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: false
+
+      - name: Build libyip_core.so for Android x86_64 Emulator
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: cargo ndk -t x86_64 -o android/app/src/main/jniLibs build -p yip-core --release
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Enable KVM for Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Android Instrumented Tests on Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: cd android && ./gradlew connectedDebugAndroidTest
