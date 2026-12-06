@@ -187,6 +187,12 @@ impl MobileVpnBridge {
             crypto_workers: profile.crypto_workers,
             network_id: profile.network_id.clone(),
             endpoint: profile.endpoint.clone().unwrap_or_default(),
+            ca_public: profile.ca_root_pubkey.clone().unwrap_or_default(),
+            cert: profile.member_cert_hex.clone().unwrap_or_default(),
+            roots: profile.roots_hex.clone().unwrap_or_default(),
+            local_private: profile.local_private_hex.clone().unwrap_or_default(),
+            member_sign_private: profile.member_sign_private_hex.clone().unwrap_or_default(),
+            obf_psk: profile.obf_psk_hex.clone().unwrap_or_default(),
         };
 
         let provider_config = IosProviderConfig {
@@ -220,6 +226,12 @@ impl MobileVpnBridge {
             crypto_workers: profile.crypto_workers,
             network_id: profile.network_id.clone(),
             endpoint: profile.endpoint.clone().unwrap_or_default(),
+            ca_public: profile.ca_root_pubkey.clone().unwrap_or_default(),
+            cert: profile.member_cert_hex.clone().unwrap_or_default(),
+            roots: profile.roots_hex.clone().unwrap_or_default(),
+            local_private: profile.local_private_hex.clone().unwrap_or_default(),
+            member_sign_private: profile.member_sign_private_hex.clone().unwrap_or_default(),
+            obf_psk: profile.obf_psk_hex.clone().unwrap_or_default(),
         };
 
         let (channel, controller) = MockPacketChannel::pair(128);

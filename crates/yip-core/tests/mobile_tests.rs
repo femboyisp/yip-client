@@ -1807,3 +1807,149 @@ fn test_c_abi_lookup_peers() {
 
     unsafe { yip_mobile_tunnel_destroy(handle) };
 }
+
+#[tokio::test]
+async fn test_mobile_tunnel_engine_register_signed_and_peer_record_verification() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_core::mobile::rendezvous::{
+        build_register_signed, decode, derive_node_id, encode, parse_signed_identity,
+        RendezvousMessage,
+    };
+    use yip_membership::cert::cert_signing_body;
+    use yip_membership::Cert;
+
+    let encode_hex =
+        |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let ca_priv = [0x12u8; 32];
+    let ca_pub = SigningKey::from_bytes(&ca_priv).verifying_key().to_bytes();
+    let network_id = [0xAAu8; 16];
+
+    let make_cert = |member_pub: [u8; 32], sign_priv: [u8; 32]| -> String {
+        let sign_pub = SigningKey::from_bytes(&sign_priv)
+            .verifying_key()
+            .to_bytes();
+        let mut cert = Cert {
+            version: 1,
+            member_pubkey: member_pub,
+            member_sign_pubkey: sign_pub,
+            network_id,
+            not_before: now_secs - 60,
+            not_after: now_secs + 3600,
+            tags: Vec::new(),
+            ca_sig: [0u8; 64],
+        };
+        let body = cert_signing_body(&cert);
+        cert.ca_sig = SigningKey::from_bytes(&ca_priv).sign(&body).to_bytes();
+        let mut out = Vec::new();
+        cert.encode(&mut out);
+        encode_hex(&out)
+    };
+
+    let local_pub = [0x21u8; 32];
+    let local_sign_priv = [0x31u8; 32];
+    let local_cert_hex = make_cert(local_pub, local_sign_priv);
+
+    let peer_pub = [0x41u8; 32];
+    let peer_sign_priv = [0x51u8; 32];
+    let peer_cert_hex = make_cert(peer_pub, peer_sign_priv);
+    let peer_identity = parse_signed_identity(
+        &peer_cert_hex,
+        &encode_hex(&peer_sign_priv),
+        &encode_hex(&ca_pub),
+    )
+    .unwrap();
+
+    let fake_rdv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = fake_rdv.local_addr().unwrap();
+
+    let (channel, _controller) = MockPacketChannel::pair(32);
+    let config = MobileConfig {
+        overlay_ipv6: "fd00:7969:70::42".to_string(),
+        route_mode: "mesh".to_string(),
+        network_id: encode_hex(&network_id),
+        endpoint: rdv_addr.to_string(),
+        ca_public: encode_hex(&ca_pub),
+        cert: local_cert_hex,
+        member_sign_private: encode_hex(&local_sign_priv),
+        ..Default::default()
+    };
+
+    let engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(channel),
+        EgressProtector::default(),
+        config,
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .unwrap();
+    let handle = engine.start();
+
+    let mut buf = [0u8; 2048];
+    let (n, client_addr) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fake_rdv.recv_from(&mut buf),
+    )
+    .await
+    .expect("timed out waiting for RegisterSigned")
+    .unwrap();
+    let reg = decode(&buf[..n]).expect("decode initial registration");
+    match reg {
+        RendezvousMessage::RegisterSigned { record } => {
+            assert_eq!(record.node_id, derive_node_id(&local_pub));
+            assert!(record.seq > 0);
+        }
+        other => panic!("expected RegisterSigned, got {other:?}"),
+    }
+
+    // Unsigned PeerInfo (record: None) must be rejected when ca_public is configured
+    let rogue_addr: std::net::SocketAddr = "203.0.113.99:5555".parse().unwrap();
+    let mut unsigned_info = Vec::new();
+    encode(
+        &RendezvousMessage::PeerInfo {
+            node: peer_identity.node_id,
+            reflexive: rogue_addr,
+            record: None,
+        },
+        &mut unsigned_info,
+    );
+    fake_rdv.send_to(&unsigned_info, client_addr).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let mut peer_prefix = [0u8; 8];
+    peer_prefix.copy_from_slice(&peer_identity.node_id[..8]);
+    assert!(handle.peer_endpoint(&peer_prefix).is_none());
+
+    // Valid signed PeerInfo must be accepted
+    let valid_addr: std::net::SocketAddr = "198.51.100.77:4444".parse().unwrap();
+    let peer_reg = build_register_signed(&peer_identity, vec![valid_addr], now_secs * 1000);
+    let peer_record = match peer_reg {
+        RendezvousMessage::RegisterSigned { record } => record,
+        _ => unreachable!(),
+    };
+    let mut signed_info = Vec::new();
+    encode(
+        &RendezvousMessage::PeerInfo {
+            node: peer_identity.node_id,
+            reflexive: valid_addr,
+            record: Some(peer_record),
+        },
+        &mut signed_info,
+    );
+    fake_rdv.send_to(&signed_info, client_addr).await.unwrap();
+
+    let mut discovered = None;
+    for _ in 0..20 {
+        if let Some(ep) = handle.peer_endpoint(&peer_prefix) {
+            discovered = Some(ep);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(discovered, Some(valid_addr));
+
+    handle.stop();
+}
