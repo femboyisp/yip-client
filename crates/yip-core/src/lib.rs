@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod certificate;
 pub mod crypto;
+pub mod device;
 pub mod dns;
 pub mod errors;
 pub mod ipc;
@@ -13,6 +14,7 @@ pub mod nat;
 pub mod profile;
 pub mod storage;
 pub mod telemetry;
+pub mod tunnel;
 pub mod windows;
 
 pub use crypto::{derive_overlay_ipv6, node_addr, verify_addr};

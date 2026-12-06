@@ -7,6 +7,7 @@ use crate::errors::YipError;
 use crate::mobile::channel::{EgressProtector, PacketChannel};
 use crate::mobile::rendezvous::{self, NodeId, RendezvousMessage};
 use crate::mobile::MobileConfig;
+use crate::tunnel::{StateCallback, TunnelState, TunnelStateMachine};
 use std::net::{SocketAddr, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -456,6 +457,7 @@ pub struct MobileTunnelEngine {
     rendezvous_addr: Option<SocketAddr>,
     local_node_id: NodeId,
     signed_identity: Option<rendezvous::SignedRendezvousIdentity>,
+    state_machine: TunnelStateMachine,
 }
 
 impl MobileTunnelEngine {
@@ -567,6 +569,7 @@ impl MobileTunnelEngine {
             rendezvous_addr,
             local_node_id,
             signed_identity,
+            state_machine: TunnelStateMachine::new(),
         })
     }
 
@@ -600,12 +603,16 @@ impl MobileTunnelEngine {
         let rendezvous_addr = self.rendezvous_addr;
         let local_node_id = self.local_node_id;
         let signed_identity = self.signed_identity;
+        let state_machine = self.state_machine.clone();
+        state_machine.begin_connect();
         let local_endpoint = udp_socket
             .local_addr()
             .ok()
             .filter(|a| !a.ip().is_unspecified());
 
+        let loop_state_machine = state_machine.clone();
         let join_handle = tokio::spawn(async move {
+            loop_state_machine.mark_connected();
             let mut tun_buf = vec![0u8; (config.mtu as usize + 256).max(2048)];
             let mut udp_buf = vec![0u8; 65536];
             let mut rdv_seq: u64 = 0;
@@ -984,6 +991,7 @@ impl MobileTunnelEngine {
             stats: self.stats,
             peers: self.peers,
             local_addr,
+            state_machine,
             join_handle: Arc::new(Mutex::new(Some(join_handle))),
         }
     }
@@ -998,6 +1006,7 @@ pub struct MobileTunnelHandle {
     stats: Arc<MobileStatsInner>,
     peers: Arc<RwLock<Vec<MobilePeer>>>,
     local_addr: Option<SocketAddr>,
+    state_machine: TunnelStateMachine,
     join_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -1043,11 +1052,22 @@ impl MobileTunnelHandle {
     /// Signals the tunnel engine to shut down all async processing loops.
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.state_machine.disconnect();
         if let Ok(guard) = self.join_handle.lock() {
             if let Some(ref handle) = *guard {
                 handle.abort();
             }
         }
+    }
+
+    /// Returns the current shared tunnel lifecycle state.
+    pub fn state(&self) -> TunnelState {
+        self.state_machine.state()
+    }
+
+    /// Subscribes a callback to shared tunnel state transitions.
+    pub fn subscribe_state(&self, cb: StateCallback) {
+        self.state_machine.subscribe(cb);
     }
 
     /// Queries current tunnel performance and security metrics snapshot.

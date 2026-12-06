@@ -8,6 +8,7 @@ pub mod ffi_c;
 pub mod ffi_jni;
 pub mod proxy;
 pub mod rendezvous;
+pub mod session;
 
 pub use channel::{
     BufferPacketChannel, BufferPacketController, EgressProtector, FdPacketChannel,
