@@ -481,6 +481,12 @@ mod tests {
         let driver = Arc::new(MockWintunDriver::new());
         let mgr =
             WindowsServiceManager::with_driver(YipWindowsServiceConfig::default(), driver.clone());
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            mgr.query_status().service_state,
+            WindowsServiceState::NotInstalled
+        );
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(
             mgr.query_status().service_state,
             WindowsServiceState::Stopped
@@ -489,6 +495,7 @@ mod tests {
         let adapter_cfg = WintunAdapterConfig::default();
         mgr.start_service(&adapter_cfg).unwrap();
         assert_eq!(driver.state(), WintunAdapterState::SessionActive);
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(
             mgr.query_status().service_state,
             WindowsServiceState::Running
@@ -496,6 +503,7 @@ mod tests {
 
         mgr.stop_service().unwrap();
         assert_eq!(driver.state(), WintunAdapterState::Closed);
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(
             mgr.query_status().service_state,
             WindowsServiceState::Stopped

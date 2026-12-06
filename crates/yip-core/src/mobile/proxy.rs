@@ -233,6 +233,7 @@ impl UserSpaceProxy {
                 ])
                 .await
                 .map_err(|e| YipError::Io(format!("SOCKS5 cmd unsupported write: {e}")))?;
+            let _ = client.shutdown().await;
             return Err(YipError::Io(format!(
                 "Unsupported SOCKS5 command: 0x{:02x}",
                 req_header[1]
