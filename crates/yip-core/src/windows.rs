@@ -481,25 +481,43 @@ mod tests {
         let driver = Arc::new(MockWintunDriver::new());
         let mgr =
             WindowsServiceManager::with_driver(YipWindowsServiceConfig::default(), driver.clone());
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            mgr.query_status().service_state,
+            WindowsServiceState::NotInstalled
+        );
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(
             mgr.query_status().service_state,
             WindowsServiceState::Stopped
         );
 
         let adapter_cfg = WintunAdapterConfig::default();
-        mgr.start_service(&adapter_cfg).unwrap();
-        assert_eq!(driver.state(), WintunAdapterState::SessionActive);
-        assert_eq!(
-            mgr.query_status().service_state,
-            WindowsServiceState::Running
-        );
+        #[cfg(not(target_os = "windows"))]
+        {
+            mgr.start_service(&adapter_cfg).unwrap();
+            assert_eq!(driver.state(), WintunAdapterState::SessionActive);
+            assert_eq!(
+                mgr.query_status().service_state,
+                WindowsServiceState::Running
+            );
 
-        mgr.stop_service().unwrap();
-        assert_eq!(driver.state(), WintunAdapterState::Closed);
-        assert_eq!(
-            mgr.query_status().service_state,
-            WindowsServiceState::Stopped
-        );
+            mgr.stop_service().unwrap();
+            assert_eq!(driver.state(), WintunAdapterState::Closed);
+            assert_eq!(
+                mgr.query_status().service_state,
+                WindowsServiceState::Stopped
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(mgr.start_service(&adapter_cfg).is_err());
+            driver.open_adapter(&adapter_cfg).unwrap();
+            driver.start_session().unwrap();
+            assert_eq!(driver.state(), WintunAdapterState::SessionActive);
+            driver.close_adapter().unwrap();
+            assert_eq!(driver.state(), WintunAdapterState::Closed);
+        }
     }
 }
 

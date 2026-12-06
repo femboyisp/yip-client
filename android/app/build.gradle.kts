@@ -17,6 +17,9 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")
+            if (project.hasProperty("includeX86_64")) {
+                abiFilters += "x86_64"
+            }
         }
     }
     buildFeatures {
