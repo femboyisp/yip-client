@@ -459,6 +459,7 @@ class YipVpnService : VpnService() {
 
         val rxMbps = (rxRate * 8.0) / 1_000_000.0
         val txMbps = (txRate * 8.0) / 1_000_000.0
+        val rxPackets = statsObj.optLong("rx_packets", 0L)
         val replayDrops = statsObj.optLong("replay_drops", 0L)
         val peersArray = statsObj.optJSONArray("peers")
         val peersList = mutableListOf<com.femboyisp.yip.data.PeerInfo>()
@@ -477,6 +478,7 @@ class YipVpnService : VpnService() {
                 )
             }
         }
+        val liveRttMs = com.femboyisp.yip.data.VpnRepository.current.computeAveragePeerRttMs(peersList)
         val localNodeId = statsObj.optString("local_node_id", "")
         if (localNodeId.isNotBlank() && activeNetworkId.isNotBlank() && now - lastPeerDirectorySyncMs >= 8000L) {
             lastPeerDirectorySyncMs = now
@@ -486,8 +488,8 @@ class YipVpnService : VpnService() {
         com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
             downMbps = kotlin.math.round(rxMbps * 10.0) / 10.0,
             upMbps = kotlin.math.round(txMbps * 10.0) / 10.0,
-            rttMs = 0.0,
-            recoveredPackets = 0L,
+            rttMs = liveRttMs,
+            recoveredPackets = rxPackets,
             unrecoverablePackets = replayDrops,
             peersList = peersList
         )

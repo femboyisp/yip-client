@@ -464,6 +464,7 @@ public final class VpnManager: ObservableObject {
         guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let rxBytes = (dict["rx_bytes"] as? NSNumber)?.uint64Value ?? 0
         let txBytes = (dict["tx_bytes"] as? NSNumber)?.uint64Value ?? 0
+        let rxPackets = (dict["rx_packets"] as? NSNumber)?.uint64Value ?? 0
         let replayDrops = (dict["replay_drops"] as? NSNumber)?.uint64Value ?? 0
 
         let now = Date().timeIntervalSince1970
@@ -489,7 +490,6 @@ public final class VpnManager: ObservableObject {
         self.lastRxBytes = rxBytes
         self.lastTxBytes = txBytes
         self.lastStatsTimestamp = now
-        self.rttMs = 0.0
 
         if let peersArray = dict["peers"] as? [[String: Any]] {
             self.peers = peersArray.compactMap { p in
@@ -501,6 +501,15 @@ public final class VpnManager: ObservableObject {
                 let alias = p["alias"] as? String ?? "peer-\(id.prefix(6))"
                 return PeerInfo(id: id, endpoint: endpoint, rttMs: rtt, handshakeSecsAgo: handshake, pqKyberState: kyber, alias: alias)
             }
+        } else {
+            self.peers = []
+        }
+        let activeRtts = self.peers.map(\.rttMs).filter { $0 > 0.0 }
+        if !activeRtts.isEmpty {
+            let avgRtt = activeRtts.reduce(0.0, +) / Double(activeRtts.count)
+            self.rttMs = (avgRtt * 10.0).rounded() / 10.0
+        } else {
+            self.rttMs = 0.0
         }
 
         if let localNodeId = dict["local_node_id"] as? String,
@@ -528,13 +537,16 @@ public final class VpnManager: ObservableObject {
             self.telemetry.latencyHistory.removeFirst()
         }
 
-        if replayDrops > 0 {
-            self.telemetry.fecStats.unrecoverablePackets += Int(replayDrops)
-            let total = self.telemetry.fecStats.recoveredPackets + self.telemetry.fecStats.unrecoverablePackets
-            if total > 0 {
-                self.telemetry.fecStats.totalPackets = total
-                self.telemetry.fecStats.recoveryRate = (Double(self.telemetry.fecStats.recoveredPackets) / Double(total) * 1000.0).rounded() / 10.0
-            }
+        let recovered = Int(clamping: rxPackets)
+        let unrecoverable = Int(clamping: replayDrops)
+        let total = recovered + unrecoverable
+        self.telemetry.fecStats.recoveredPackets = recovered
+        self.telemetry.fecStats.unrecoverablePackets = unrecoverable
+        self.telemetry.fecStats.totalPackets = total
+        if total > 0 {
+            self.telemetry.fecStats.recoveryRate = (Double(recovered) / Double(total) * 1000.0).rounded() / 10.0
+        } else {
+            self.telemetry.fecStats.recoveryRate = 0.0
         }
     }
 
