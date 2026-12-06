@@ -515,7 +515,7 @@ mod tests {
             driver.open_adapter(&adapter_cfg).unwrap();
             driver.start_session().unwrap();
             assert_eq!(driver.state(), WintunAdapterState::SessionActive);
-            driver.close().unwrap();
+            driver.close_adapter().unwrap();
             assert_eq!(driver.state(), WintunAdapterState::Closed);
         }
     }
