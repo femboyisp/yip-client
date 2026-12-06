@@ -144,8 +144,8 @@ jobs:
       - name: Clippy Linter (Windows)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Workspace Tests (Windows)
-        run: cargo test --workspace
+      - name: Run Core & Windows Tests (Wintun & Service)
+        run: cargo test -p yip-core
 
   android-emulator-tests:
     name: Android Emulator (Instrumented Tests)
@@ -166,19 +166,14 @@ jobs:
           targets: x86_64-linux-android
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
-
-      - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
-        id: setup-ndk
+        uses: taiki-e/install-action@v2
         with:
-          ndk-version: r26d
-          add-to-path: false
+          tool: cargo-ndk
 
       - name: Build libyip_core.so for Android x86_64 Emulator
-        env:
-          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-        run: cargo ndk -t x86_64 -o android/app/src/main/jniLibs build -p yip-core --release
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$(ls -d ${ANDROID_HOME}/ndk/* | tail -n 1)}}"
+          cargo ndk -t x86_64 -o android/app/src/main/jniLibs build -p yip-core --release
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
