@@ -121,3 +121,54 @@ jobs:
             dist-release/*.AppImage
             dist-release/*.tar.gz
             dist-release/SHA256SUMS.txt
+
+  build-macos-dmg:
+    name: Build, Sign & Notarise macOS DMG + Sparkle Appcast
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (Apple XCFramework targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Import Developer ID Certificate (if configured)
+        if: ${{ secrets.APPLE_DEVELOPER_ID_P12 != '' }}
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
+          security create-keychain -p "temp-keychain" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "temp-keychain" "${KEYCHAIN_PATH}"
+          printf '%s' "${APPLE_DEVELOPER_ID_P12}" | base64 --decode > "${RUNNER_TEMP}/dev-id.p12"
+          security import "${RUNNER_TEMP}/dev-id.p12" -P "${APPLE_DEVELOPER_ID_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security list-keychain -d user -s "${KEYCHAIN_PATH}"
+
+      - name: Package, Sign & Notarise macOS DMG
+        env:
+          APPLE_DEVELOPER_ID_SIGNING_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          SPARKLE_PUBLIC_ED_KEY: ${{ secrets.SPARKLE_PUBLIC_ED_KEY }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION:-0.2.1}"
+          if [[ -n "${{ secrets.APPLE_NOTARY_KEY_BASE64 }}" ]]; then
+            printf '%s' "${{ secrets.APPLE_NOTARY_KEY_BASE64 }}" | base64 --decode > "${RUNNER_TEMP}/AuthKey.p8"
+            export APPLE_NOTARY_KEY_PATH="${RUNNER_TEMP}/AuthKey.p8"
+          fi
+          ./scripts/package-macos-dmg.sh "${VERSION}" dist-macos
+
+      - name: Upload macOS DMG & Appcast to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: ${{ inputs.draft || false }}
+          files: |
+            dist-macos/*.dmg
+            dist-macos/appcast.xml
