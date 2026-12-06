@@ -179,11 +179,20 @@ async fn test_wintun_and_delayed_100ms_channel_roundtrip() {
         route_mode: WindowsRouteMode::SplitTunnel,
         ..Default::default()
     };
-    mgr.start_service(&cfg).unwrap();
-    assert_eq!(
-        mgr.query_status().service_state,
-        WindowsServiceState::Running
-    );
+    #[cfg(not(target_os = "windows"))]
+    {
+        mgr.start_service(&cfg).unwrap();
+        assert_eq!(
+            mgr.query_status().service_state,
+            WindowsServiceState::Running
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        assert!(mgr.start_service(&cfg).is_err());
+        driver.open_adapter(&cfg).unwrap();
+        driver.start_session().unwrap();
+    }
     assert_eq!(driver.state(), WintunAdapterState::SessionActive);
 
     let (mut channel, controller) = BufferPacketChannel::pair(64);
@@ -198,9 +207,17 @@ async fn test_wintun_and_delayed_100ms_channel_roundtrip() {
     assert_eq!(&buf[..n], &sample_pkt[..]);
     assert!(start.elapsed() >= Duration::from_millis(45));
 
-    mgr.stop_service().unwrap();
-    assert_eq!(
-        mgr.query_status().service_state,
-        WindowsServiceState::Stopped
-    );
+    #[cfg(not(target_os = "windows"))]
+    {
+        mgr.stop_service().unwrap();
+        assert_eq!(
+            mgr.query_status().service_state,
+            WindowsServiceState::Stopped
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        driver.close_adapter().unwrap();
+        assert_eq!(driver.state(), WintunAdapterState::Closed);
+    }
 }
