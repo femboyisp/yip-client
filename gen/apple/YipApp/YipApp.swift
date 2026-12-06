@@ -18,7 +18,7 @@ public struct YipApp: App {
         #if os(macOS)
         MenuBarExtra(
             "YIP",
-            systemImage: vpnManager.vpnState.connected ? "shield.checkered" : "shield"
+            systemImage: vpnManager.status == .connected ? "shield.checkered" : "shield"
         ) {
             ContentView()
                 .environmentObject(vpnManager)
