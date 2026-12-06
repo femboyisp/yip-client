@@ -15,6 +15,17 @@ public struct YipApp: App {
                     handleOpenURL(url)
                 }
         }
+        #if os(macOS)
+        MenuBarExtra(
+            "YIP",
+            systemImage: vpnManager.status == .connected ? "shield.checkered" : "shield"
+        ) {
+            ContentView()
+                .environmentObject(vpnManager)
+                .frame(width: 390, height: 580)
+        }
+        .menuBarExtraStyle(.window)
+        #endif
     }
 
     private func handleOpenURL(_ url: URL) {

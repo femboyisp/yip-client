@@ -111,6 +111,31 @@ jobs:
           echo "Using iOS Simulator UDID: $SIM_ID"
           xcodebuild test -scheme YipShared -destination "id=$SIM_ID"
 
+  apple-xcframework:
+    name: Apple (XCFramework & iOS/macOS SwiftUI Build)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (Apple XCFramework targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build YipCore.xcframework
+        run: ./scripts/build-apple-xcframework.sh
+
+      - name: Build YipApp & YipPacketTunnel for iOS
+        run: |
+          xcodebuild build -scheme YipApp -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+          xcodebuild build -scheme YipPacketTunnel -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+
+      - name: Build YipApp & YipPacketTunnel for macOS
+        run: |
+          xcodebuild build -scheme YipApp -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO
+          xcodebuild build -scheme YipPacketTunnel -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO
+
   macos-tests:
     name: macOS (Rust Workspace Tests)
     runs-on: macos-latest

@@ -95,7 +95,9 @@ public struct PeersView: View {
             TextField("Filter peers by alias, IP, or fingerprint...", text: $searchQuery)
                 .font(.system(size: 13))
                 .foregroundColor(.textPrimary)
+                #if os(iOS)
                 .autocapitalization(.none)
+                #endif
                 .disableAutocorrection(true)
 
             if !searchQuery.isEmpty {

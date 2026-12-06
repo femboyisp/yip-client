@@ -1,5 +1,5 @@
 import SwiftUI
-#if canImport(VisionKit)
+#if os(iOS) && canImport(VisionKit)
 import VisionKit
 
 @available(iOS 16.0, *)
