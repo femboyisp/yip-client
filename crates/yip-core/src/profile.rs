@@ -592,6 +592,16 @@ pub struct Profile {
     #[serde(default)]
     pub ca_root_pubkey: Option<String>,
     #[serde(default)]
+    pub member_cert_hex: Option<String>,
+    #[serde(default)]
+    pub roots_hex: Option<String>,
+    #[serde(default)]
+    pub local_private_hex: Option<String>,
+    #[serde(default)]
+    pub member_sign_private_hex: Option<String>,
+    #[serde(default)]
+    pub obf_psk_hex: Option<String>,
+    #[serde(default)]
     pub fec_config: Option<FecConfig>,
     #[serde(default)]
     pub magic_dns: Option<crate::dns::MagicDnsConfig>,
@@ -623,6 +633,11 @@ impl Profile {
             certificate: None,
             ca_server: None,
             ca_root_pubkey: None,
+            member_cert_hex: None,
+            roots_hex: None,
+            local_private_hex: None,
+            member_sign_private_hex: None,
+            obf_psk_hex: None,
             mnemonic_backup: None,
             crypto_workers: 0,
             created_at: "2026-10-27T20:00:00Z".to_string(),

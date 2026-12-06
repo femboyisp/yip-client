@@ -417,3 +417,120 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_security_KeystoreVault_generateM
         std::ptr::null_mut()
     })
 }
+
+/// JNI entrypoint to build a signed JSON request body for `POST /api/mesh/peers/register`.
+///
+/// # Safety
+/// The caller must provide a valid `JNIEnv` pointer and valid Java string references.
+#[no_mangle]
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_buildSignedPeerRegisterBody(
+    mut env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+    network_id_jstr: jni::objects::JString,
+    node_id_jstr: jni::objects::JString,
+    overlay_ipv6_jstr: jni::objects::JString,
+    cert_jstr: jni::objects::JString,
+    timestamp_ms: jni::sys::jlong,
+    member_sign_private_jstr: jni::objects::JString,
+) -> jni::sys::jstring {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let read_str = |env: &mut jni::JNIEnv, s: &jni::objects::JString| -> Option<String> {
+            if s.as_raw().is_null() {
+                return None;
+            }
+            env.get_string(s).ok().map(Into::into)
+        };
+
+        let (Some(net), Some(nid), Some(ip), Some(cert), Some(priv_hex)) = (
+            read_str(&mut env, &network_id_jstr),
+            read_str(&mut env, &node_id_jstr),
+            read_str(&mut env, &overlay_ipv6_jstr),
+            read_str(&mut env, &cert_jstr),
+            read_str(&mut env, &member_sign_private_jstr),
+        ) else {
+            return env
+                .new_string("")
+                .map(|j| j.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        };
+
+        let ts = if timestamp_ms >= 0 {
+            timestamp_ms as u64
+        } else {
+            0
+        };
+        let body = crate::mobile::rendezvous::build_cloud_peer_register_body(
+            &net, &nid, &ip, &cert, ts, &priv_hex,
+        )
+        .unwrap_or_default();
+
+        env.new_string(body)
+            .map(|j| j.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }));
+
+    result.unwrap_or_else(|_| {
+        throw_jni_exception(
+            &mut env,
+            "Panic occurred in buildSignedPeerRegisterBody native method",
+        );
+        std::ptr::null_mut()
+    })
+}
+
+/// JNI entrypoint to sign a `GET /api/mesh/peers` request.
+///
+/// # Safety
+/// The caller must provide a valid `JNIEnv` pointer and valid Java string references.
+#[no_mangle]
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_signPeerListQuery(
+    mut env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+    network_id_jstr: jni::objects::JString,
+    timestamp_ms: jni::sys::jlong,
+    member_sign_private_jstr: jni::objects::JString,
+) -> jni::sys::jstring {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if network_id_jstr.as_raw().is_null() || member_sign_private_jstr.as_raw().is_null() {
+            return env
+                .new_string("")
+                .map(|j| j.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+        let Ok(net) = env.get_string(&network_id_jstr).map(String::from) else {
+            return env
+                .new_string("")
+                .map(|j| j.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        };
+        let Ok(priv_hex) = env.get_string(&member_sign_private_jstr).map(String::from) else {
+            return env
+                .new_string("")
+                .map(|j| j.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        };
+        let ts = if timestamp_ms >= 0 {
+            timestamp_ms as u64
+        } else {
+            0
+        };
+        let sig = crate::mobile::rendezvous::sign_cloud_peer_list(&net, ts, &priv_hex)
+            .unwrap_or_default();
+
+        env.new_string(sig)
+            .map(|j| j.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }));
+
+    result.unwrap_or_else(|_| {
+        throw_jni_exception(
+            &mut env,
+            "Panic occurred in signPeerListQuery native method",
+        );
+        std::ptr::null_mut()
+    })
+}

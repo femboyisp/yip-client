@@ -76,6 +76,18 @@ pub struct NetworkTicket {
     pub created_at: Option<String>,
     #[serde(default)]
     pub overlay_ipv6: Option<String>,
+    #[serde(default)]
+    pub ca_public: Option<String>,
+    #[serde(default)]
+    pub cert: Option<String>,
+    #[serde(default)]
+    pub roots: Option<String>,
+    #[serde(default)]
+    pub local_private: Option<String>,
+    #[serde(default)]
+    pub member_sign_private: Option<String>,
+    #[serde(default)]
+    pub obf_psk: Option<String>,
 }
 
 fn default_ticket_version() -> u32 {
@@ -157,6 +169,12 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     seeds: None,
                     created_at: None,
                     overlay_ipv6: ip_param,
+                    ca_public: None,
+                    cert: None,
+                    roots: None,
+                    local_private: None,
+                    member_sign_private: None,
+                    obf_psk: None,
                 };
                 serde_json::to_string(&ticket)
                     .map_err(|e| format!("Failed to serialize parsed ticket: {e}"))?
@@ -212,6 +230,15 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
             profile.assigned_ip = Some(ip.trim().to_string());
         }
     }
+    let trim_opt = |opt: Option<String>| -> Option<String> {
+        opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    profile.ca_root_pubkey = trim_opt(ticket.ca_public);
+    profile.member_cert_hex = trim_opt(ticket.cert);
+    profile.roots_hex = trim_opt(ticket.roots);
+    profile.local_private_hex = trim_opt(ticket.local_private);
+    profile.member_sign_private_hex = trim_opt(ticket.member_sign_private);
+    profile.obf_psk_hex = trim_opt(ticket.obf_psk);
 
     serde_json::to_string(&profile).map_err(|e| format!("Failed to serialize profile: {e}"))
 }

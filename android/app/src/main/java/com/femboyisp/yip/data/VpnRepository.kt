@@ -116,6 +116,24 @@ class VpnRepository(
                 if (profile.endpoint.isNotBlank()) {
                     put("endpoint", profile.endpoint)
                 }
+                if (profile.caPublic.isNotBlank()) {
+                    put("ca_public", profile.caPublic)
+                }
+                if (profile.memberCertHex.isNotBlank()) {
+                    put("cert", profile.memberCertHex)
+                }
+                if (profile.rootsHex.isNotBlank()) {
+                    put("roots", profile.rootsHex)
+                }
+                if (profile.localPrivateHex.isNotBlank()) {
+                    put("local_private", profile.localPrivateHex)
+                }
+                if (profile.memberSignPrivateHex.isNotBlank()) {
+                    put("member_sign_private", profile.memberSignPrivateHex)
+                }
+                if (profile.obfPskHex.isNotBlank()) {
+                    put("obf_psk", profile.obfPskHex)
+                }
             }.toString()
 
             val intent = Intent(ctx, YipVpnService::class.java).apply {
@@ -282,6 +300,12 @@ class VpnRepository(
                         put("overlayIp", p.overlayIp)
                         put("endpoint", p.endpoint)
                         put("routeMode", p.routeMode.wireValue)
+                        if (p.caPublic.isNotBlank()) put("caPublic", p.caPublic)
+                        if (p.memberCertHex.isNotBlank()) put("memberCertHex", p.memberCertHex)
+                        if (p.rootsHex.isNotBlank()) put("rootsHex", p.rootsHex)
+                        if (p.localPrivateHex.isNotBlank()) put("localPrivateHex", p.localPrivateHex)
+                        if (p.memberSignPrivateHex.isNotBlank()) put("memberSignPrivateHex", p.memberSignPrivateHex)
+                        if (p.obfPskHex.isNotBlank()) put("obfPskHex", p.obfPskHex)
                     }
                     array.put(obj)
                 }
@@ -315,7 +339,13 @@ class VpnRepository(
                         networkId = obj.getString("networkId"),
                         overlayIp = obj.getString("overlayIp"),
                         endpoint = obj.optString("endpoint", ""),
-                        routeMode = RouteMode.from(obj.optString("routeMode", "MeshOnly"))
+                        routeMode = RouteMode.from(obj.optString("routeMode", "MeshOnly")),
+                        caPublic = obj.optString("caPublic", ""),
+                        memberCertHex = obj.optString("memberCertHex", ""),
+                        rootsHex = obj.optString("rootsHex", ""),
+                        localPrivateHex = obj.optString("localPrivateHex", ""),
+                        memberSignPrivateHex = obj.optString("memberSignPrivateHex", ""),
+                        obfPskHex = obj.optString("obfPskHex", "")
                     )
                 )
             }

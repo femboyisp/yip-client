@@ -2,13 +2,28 @@ import { renderSVG } from 'uqr';
 import jsQR from 'jsqr';
 
 export interface NetworkTicket {
-  v: 1;
+  v: 1 | 2;
   name: string;
   network_id: string;
   route_mode: 'MeshOnly' | 'ExitNode' | 'SplitTunnel';
   endpoint?: string;
   seeds?: string[];
   created_at: string;
+  overlay_ipv6?: string;
+  ca_public?: string;
+  cert?: string;
+  roots?: string;
+  local_private?: string;
+  member_sign_private?: string;
+  obf_psk?: string;
+}
+
+function decodeBase64Payload(b64: string): string {
+  const normalized = b64.trim().replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+  return typeof atob === 'function'
+    ? decodeURIComponent(escape(atob(padded)))
+    : Buffer.from(padded, 'base64').toString('utf-8');
 }
 
 export interface TicketPayloadInput {
@@ -59,10 +74,7 @@ export function decodeTicket(raw: string): NetworkTicket {
       const url = new URL(cleaned);
       const ticketParam = url.searchParams.get('ticket');
       if (ticketParam) {
-        jsonStr =
-          typeof atob === 'function'
-            ? decodeURIComponent(escape(atob(ticketParam)))
-            : Buffer.from(ticketParam, 'base64').toString('utf-8');
+        jsonStr = decodeBase64Payload(ticketParam);
       } else {
         // Fallback to query params: name, net, mode
         const name = url.searchParams.get('name') || '';
@@ -84,10 +96,7 @@ export function decodeTicket(raw: string): NetworkTicket {
   } else {
     // Assume raw base64 string
     try {
-      jsonStr =
-        typeof atob === 'function'
-          ? decodeURIComponent(escape(atob(cleaned)))
-          : Buffer.from(cleaned, 'base64').toString('utf-8');
+      jsonStr = decodeBase64Payload(cleaned);
     } catch {
       throw new Error('Invalid Base64 ticket string');
     }
@@ -119,13 +128,20 @@ export function decodeTicket(raw: string): NetworkTicket {
   }
 
   return {
-    v: 1,
+    v: p.v === 2 ? 2 : 1,
     name,
     network_id,
     route_mode,
     endpoint: typeof p.endpoint === 'string' ? p.endpoint : undefined,
     seeds: Array.isArray(p.seeds) ? p.seeds.filter((s): s is string => typeof s === 'string') : undefined,
     created_at: typeof p.created_at === 'string' ? p.created_at : new Date().toISOString(),
+    overlay_ipv6: typeof p.overlay_ipv6 === 'string' ? p.overlay_ipv6 : undefined,
+    ca_public: typeof p.ca_public === 'string' ? p.ca_public : undefined,
+    cert: typeof p.cert === 'string' ? p.cert : undefined,
+    roots: typeof p.roots === 'string' ? p.roots : undefined,
+    local_private: typeof p.local_private === 'string' ? p.local_private : undefined,
+    member_sign_private: typeof p.member_sign_private === 'string' ? p.member_sign_private : undefined,
+    obf_psk: typeof p.obf_psk === 'string' ? p.obf_psk : undefined,
   };
 }
 

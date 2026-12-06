@@ -13,7 +13,13 @@ data class ParsedTicket(
     val networkId: String,
     val routeMode: String = "MeshOnly",
     val endpoint: String = "",
-    val overlayIp: String
+    val overlayIp: String,
+    val caPublic: String = "",
+    val memberCertHex: String = "",
+    val rootsHex: String = "",
+    val localPrivateHex: String = "",
+    val memberSignPrivateHex: String = "",
+    val obfPskHex: String = ""
 ) {
     fun toProfile(): Profile {
         return Profile(
@@ -22,7 +28,13 @@ data class ParsedTicket(
             networkId = networkId,
             overlayIp = overlayIp,
             endpoint = endpoint,
-            routeMode = RouteMode.from(routeMode)
+            routeMode = RouteMode.from(routeMode),
+            caPublic = caPublic,
+            memberCertHex = memberCertHex,
+            rootsHex = rootsHex,
+            localPrivateHex = localPrivateHex,
+            memberSignPrivateHex = memberSignPrivateHex,
+            obfPskHex = obfPskHex
         )
     }
 }
@@ -88,7 +100,8 @@ class QrParser {
 
                     if (!net.isNullOrBlank()) {
                         return QrTicketResult.Success(
-                            ParsedTicket(
+                            parsedTicketFromJson(
+                                obj = obj,
                                 id = id,
                                 name = name,
                                 networkId = net,
@@ -206,7 +219,8 @@ class QrParser {
             val id = obj.optString("id", "prof-${System.currentTimeMillis()}")
 
             QrTicketResult.Success(
-                ParsedTicket(
+                parsedTicketFromJson(
+                    obj = obj,
                     id = id,
                     name = name,
                     networkId = net,
@@ -265,5 +279,42 @@ class QrParser {
         }
 
         return null
+    }
+
+    private fun optNonEmpty(obj: JSONObject, vararg keys: String): String {
+        for (key in keys) {
+            if (!obj.isNull(key)) {
+                val value = obj.optString(key, "").trim()
+                if (value.isNotEmpty() && value != "null") {
+                    return value
+                }
+            }
+        }
+        return ""
+    }
+
+    private fun parsedTicketFromJson(
+        obj: JSONObject,
+        id: String,
+        name: String,
+        networkId: String,
+        routeMode: String,
+        endpoint: String,
+        overlayIp: String
+    ): ParsedTicket {
+        return ParsedTicket(
+            id = id,
+            name = name,
+            networkId = networkId,
+            routeMode = routeMode,
+            endpoint = endpoint,
+            overlayIp = overlayIp,
+            caPublic = optNonEmpty(obj, "ca_public", "ca_root_pubkey"),
+            memberCertHex = optNonEmpty(obj, "cert", "member_cert_hex"),
+            rootsHex = optNonEmpty(obj, "roots", "roots_hex"),
+            localPrivateHex = optNonEmpty(obj, "local_private", "local_private_hex"),
+            memberSignPrivateHex = optNonEmpty(obj, "member_sign_private", "member_sign_private_hex"),
+            obfPskHex = optNonEmpty(obj, "obf_psk", "obf_psk_hex")
+        )
     }
 }
