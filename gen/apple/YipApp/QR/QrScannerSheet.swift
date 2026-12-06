@@ -2,11 +2,13 @@ import SwiftUI
 import YipShared
 import AVFoundation
 import PhotosUI
-#if canImport(VisionKit)
+#if os(iOS) && canImport(VisionKit)
 import VisionKit
 #endif
 #if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
 #endif
 
 public struct QrScannerSheet: View {
@@ -22,7 +24,7 @@ public struct QrScannerSheet: View {
     public init() {}
 
     private var shouldUseVisionKit: Bool {
-        #if canImport(VisionKit)
+        #if os(iOS) && canImport(VisionKit)
         if #available(iOS 16.0, *) {
             return DataScannerView.isScannerAvailable
         }
@@ -73,9 +75,9 @@ public struct QrScannerSheet: View {
             guard let newItem = newItem else { return }
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self),
-                   let image = UIImage(data: data) {
+                   let ciImage = CIImage(data: data) {
                     await MainActor.run {
-                        decodeImageQr(image)
+                        decodeImageQr(ciImage)
                         selectedPhotoItem = nil
                     }
                 } else {
@@ -161,7 +163,7 @@ public struct QrScannerSheet: View {
     private var cameraCard: some View {
         ZStack {
             // Camera Feed inside 300pt Card
-            #if canImport(VisionKit)
+            #if os(iOS) && canImport(VisionKit)
             if shouldUseVisionKit {
                 if #available(iOS 16.0, *) {
                     DataScannerView(
@@ -178,8 +180,19 @@ public struct QrScannerSheet: View {
             } else {
                 avCaptureFallbackView
             }
-            #else
+            #elseif os(iOS)
             avCaptureFallbackView
+            #else
+            VStack(spacing: 10) {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.system(size: 40))
+                    .foregroundColor(.neonOrange)
+                Text("Select a QR photo or paste a ticket below")
+                    .font(.system(size: 12))
+                    .foregroundColor(.textSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.oledBlack)
             #endif
 
             // Viewfinder Reticle Overlay with Neon Orange Corner Brackets
@@ -284,12 +297,18 @@ public struct QrScannerSheet: View {
                 TextField("yip://ticket?... or JSON payload", text: $manualInputText)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundColor(.textPrimary)
+                    #if os(iOS)
                     .autocapitalization(.none)
+                    #endif
                     .disableAutocorrection(true)
 
                 Button(action: {
                     #if canImport(UIKit)
                     if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                        manualInputText = clip
+                    }
+                    #elseif canImport(AppKit)
+                    if let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty {
                         manualInputText = clip
                     }
                     #endif
@@ -450,11 +469,7 @@ public struct QrScannerSheet: View {
         dismiss()
     }
 
-    private func decodeImageQr(_ image: UIImage) {
-        guard let ciImage = CIImage(image: image) else {
-            errorMessage = "Failed to process photo"
-            return
-        }
+    private func decodeImageQr(_ ciImage: CIImage) {
 
         let detector = CIDetector(
             ofType: CIDetectorTypeQRCode,

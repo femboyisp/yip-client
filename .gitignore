@@ -2,6 +2,7 @@
 /target/
 **/*.rs.bk
 Cargo.lock
+gen/apple/YipCore.xcframework/
 
 # Node / Svelte / UI
 /ui/node_modules/
