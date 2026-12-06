@@ -189,6 +189,10 @@ async fn test_wintun_and_delayed_100ms_channel_roundtrip() {
     }
     #[cfg(target_os = "windows")]
     {
+        assert_eq!(
+            mgr.query_status().service_state,
+            WindowsServiceState::NotInstalled
+        );
         assert!(mgr.start_service(&cfg).is_err());
         driver.open_adapter(&cfg).unwrap();
         driver.start_session().unwrap();
