@@ -537,17 +537,8 @@ public final class VpnManager: ObservableObject {
             self.telemetry.latencyHistory.removeFirst()
         }
 
-        let recovered = Int(clamping: rxPackets)
-        let unrecoverable = Int(clamping: replayDrops)
-        let total = recovered + unrecoverable
-        self.telemetry.fecStats.recoveredPackets = recovered
-        self.telemetry.fecStats.unrecoverablePackets = unrecoverable
-        self.telemetry.fecStats.totalPackets = total
-        if total > 0 {
-            self.telemetry.fecStats.recoveryRate = (Double(recovered) / Double(total) * 1000.0).rounded() / 10.0
-        } else {
-            self.telemetry.fecStats.recoveryRate = 0.0
-        }
+        self.telemetry.packetStats.rxPackets = Int(clamping: rxPackets)
+        self.telemetry.packetStats.replayDrops = Int(clamping: replayDrops)
     }
 
     private func syncPeerDirectory(networkId: String, localNodeId: String, overlayIpv6: String) {

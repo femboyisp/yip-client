@@ -152,22 +152,15 @@ public enum DaitaMode: String, CaseIterable, Identifiable {
     }
 }
 
-public struct FecStats: Hashable {
-    public var recoveredPackets: Int
-    public var unrecoverablePackets: Int
-    public var totalPackets: Int
-    public var recoveryRate: Double
+/// Packet counters the tunnel actually reports. This client has no FEC yet, so
+/// there are no FEC recovery counters to show.
+public struct PacketStats: Hashable {
+    public var rxPackets: Int
+    public var replayDrops: Int
 
-    public init(
-        recoveredPackets: Int = 0,
-        unrecoverablePackets: Int = 0,
-        totalPackets: Int = 0,
-        recoveryRate: Double = 0.0
-    ) {
-        self.recoveredPackets = recoveredPackets
-        self.unrecoverablePackets = unrecoverablePackets
-        self.totalPackets = totalPackets
-        self.recoveryRate = recoveryRate
+    public init(rxPackets: Int = 0, replayDrops: Int = 0) {
+        self.rxPackets = rxPackets
+        self.replayDrops = replayDrops
     }
 }
 
@@ -212,20 +205,20 @@ public struct TelemetrySnapshot: Hashable {
     public var downHistory: [Double]
     public var upHistory: [Double]
     public var latencyHistory: [Double]
-    public var fecStats: FecStats
+    public var packetStats: PacketStats
     public var natProbe: NatProbeInfo
 
     public init(
         downHistory: [Double] = [],
         upHistory: [Double] = [],
         latencyHistory: [Double] = [],
-        fecStats: FecStats = FecStats(),
+        packetStats: PacketStats = PacketStats(),
         natProbe: NatProbeInfo = NatProbeInfo()
     ) {
         self.downHistory = downHistory
         self.upHistory = upHistory
         self.latencyHistory = latencyHistory
-        self.fecStats = fecStats
+        self.packetStats = packetStats
         self.natProbe = natProbe
     }
 }

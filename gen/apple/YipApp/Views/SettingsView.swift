@@ -362,7 +362,7 @@ public struct SettingsView: View {
                 }
             }
 
-            Text("DAITA injects decoy chaff and normalizes frame sizes to prevent AI-based packet flow classification.")
+            Text("Not active yet: this setting is saved, but the tunnel does not pad or shape traffic.")
                 .font(.system(size: 11))
                 .foregroundColor(.textSecondary)
 

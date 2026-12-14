@@ -103,11 +103,13 @@ enum class DaitaMode(val label: String, val description: String) {
     )
 }
 
-data class FecStats(
-    val recoveredPackets: Long = 0L,
-    val unrecoverablePackets: Long = 0L,
-    val totalPackets: Long = 0L,
-    val recoveryRate: Double = 0.0
+/**
+ * Packet counters the tunnel actually reports. This client has no FEC yet, so
+ * there are no FEC recovery counters to show.
+ */
+data class PacketStats(
+    val rxPackets: Long = 0L,
+    val replayDrops: Long = 0L
 )
 
 enum class StunNatType(val label: String) {
@@ -129,7 +131,7 @@ data class TelemetrySnapshot(
     val downHistory: List<Float> = emptyList(),
     val upHistory: List<Float> = emptyList(),
     val latencyHistory: List<Float> = emptyList(),
-    val fecStats: FecStats = FecStats(),
+    val packetStats: PacketStats = PacketStats(),
     val natProbe: NatProbeInfo = NatProbeInfo()
 )
 

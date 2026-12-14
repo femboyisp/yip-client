@@ -67,7 +67,7 @@ class VpnRepository(
             downHistory = emptyList(),
             upHistory = emptyList(),
             latencyHistory = emptyList(),
-            fecStats = FecStats(),
+            packetStats = PacketStats(),
             natProbe = NatProbeInfo()
         )
     )
@@ -191,8 +191,8 @@ class VpnRepository(
         downMbps: Double,
         upMbps: Double,
         rttMs: Double,
-        recoveredPackets: Long,
-        unrecoverablePackets: Long,
+        rxPackets: Long,
+        replayDrops: Long,
         peersList: List<PeerInfo>
     ) {
         _vpnState.value = _vpnState.value.copy(
@@ -204,18 +204,14 @@ class VpnRepository(
         val newDown = (current.downHistory + downMbps.toFloat()).takeLast(30)
         val newUp = (current.upHistory + upMbps.toFloat()).takeLast(30)
         val newLat = (current.latencyHistory + rttMs.toFloat()).takeLast(30)
-        val total = recoveredPackets + unrecoverablePackets
-        val rate = if (total > 0L) (recoveredPackets.toDouble() / total.toDouble() * 100.0) else 0.0
 
         _telemetry.value = current.copy(
             downHistory = newDown,
             upHistory = newUp,
             latencyHistory = newLat,
-            fecStats = FecStats(
-                recoveredPackets = recoveredPackets,
-                unrecoverablePackets = unrecoverablePackets,
-                totalPackets = total,
-                recoveryRate = kotlin.math.round(rate * 10.0) / 10.0
+            packetStats = PacketStats(
+                rxPackets = rxPackets,
+                replayDrops = replayDrops
             )
         )
         _peers.value = peersList

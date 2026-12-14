@@ -14,7 +14,8 @@ import javax.crypto.SecretKeyFactory
 enum class SecurityEnclaveType {
     STRONGBOX,
     TEE,
-    SOFTWARE
+    SOFTWARE,
+    UNKNOWN
 }
 
 data class KeystoreStatus(
@@ -23,8 +24,48 @@ data class KeystoreStatus(
     val algorithm: String,
     val keyAlias: String,
     val isHardwareBacked: Boolean,
-    val keymasterVersion: String
+    val securityLevel: String
 )
+
+/**
+ * Classifies where the Keystore holds a key, from [KeyInfo]: the security level on
+ * API 31+ (`securityLevel`), else `isInsideSecureHardware`. Null inputs mean the key
+ * could not be inspected.
+ */
+internal fun classifyKeySecurity(securityLevel: Int?, insideSecureHardware: Boolean?): SecurityEnclaveType {
+    if (securityLevel != null) {
+        return when (securityLevel) {
+            KeyProperties.SECURITY_LEVEL_STRONGBOX -> SecurityEnclaveType.STRONGBOX
+            KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> SecurityEnclaveType.TEE
+            KeyProperties.SECURITY_LEVEL_SOFTWARE -> SecurityEnclaveType.SOFTWARE
+            // UNKNOWN_SECURE: secure hardware, but the platform cannot say which.
+            KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> SecurityEnclaveType.TEE
+            else -> SecurityEnclaveType.UNKNOWN
+        }
+    }
+    return when (insideSecureHardware) {
+        true -> SecurityEnclaveType.TEE
+        false -> SecurityEnclaveType.SOFTWARE
+        null -> SecurityEnclaveType.UNKNOWN
+    }
+}
+
+internal fun keystoreStatusFor(enclave: SecurityEnclaveType, keyAlias: String): KeystoreStatus {
+    val (description, level) = when (enclave) {
+        SecurityEnclaveType.STRONGBOX -> "StrongBox hardware protected" to "StrongBox"
+        SecurityEnclaveType.TEE -> "TEE hardware protected" to "Trusted execution environment"
+        SecurityEnclaveType.SOFTWARE -> "Software keystore (not hardware backed)" to "Software"
+        SecurityEnclaveType.UNKNOWN -> "Keystore state unknown" to "Unknown"
+    }
+    return KeystoreStatus(
+        enclaveType = enclave,
+        description = description,
+        algorithm = "AES-256-GCM",
+        keyAlias = keyAlias,
+        isHardwareBacked = enclave == SecurityEnclaveType.STRONGBOX || enclave == SecurityEnclaveType.TEE,
+        securityLevel = level
+    )
+}
 
 object KeystoreVault {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -45,33 +86,33 @@ object KeystoreVault {
 
     private external fun generateMnemonic(): String
 
+    /**
+     * Reports where the vault key actually lives, from the Keystore's [KeyInfo].
+     * Does Keystore I/O: call it off the main thread.
+     */
+    @Synchronized
     fun getStatus(context: Context): KeystoreStatus {
-        val hasStrongBox = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
-        } else {
-            false
+        val enclave = try {
+            ensureHardwareKey(context)
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val key = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            if (key == null) {
+                SecurityEnclaveType.UNKNOWN
+            } else {
+                val factory = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+                val info = factory.getKeySpec(key, KeyInfo::class.java) as KeyInfo
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    classifyKeySecurity(info.securityLevel, null)
+                } else {
+                    @Suppress("DEPRECATION")
+                    classifyKeySecurity(null, info.isInsideSecureHardware)
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("KeystoreVault", "Could not inspect keystore key: ${e.message}")
+            SecurityEnclaveType.UNKNOWN
         }
-
-        val enclave = if (hasStrongBox) {
-            SecurityEnclaveType.STRONGBOX
-        } else {
-            SecurityEnclaveType.TEE
-        }
-
-        val description = if (hasStrongBox) {
-            "StrongBox / TEE Hardware Protected"
-        } else {
-            "TEE Hardware Protected"
-        }
-
-        return KeystoreStatus(
-            enclaveType = enclave,
-            description = description,
-            algorithm = "AES-256-GCM / ML-KEM-768 Enclave",
-            keyAlias = KEY_ALIAS,
-            isHardwareBacked = true,
-            keymasterVersion = if (hasStrongBox) "StrongBox Keymint 3.0" else "Hardware Keystore 2.0 TEE"
-        )
+        return keystoreStatusFor(enclave, KEY_ALIAS)
     }
 
     @Synchronized

@@ -492,8 +492,8 @@ class YipVpnService : VpnService() {
             downMbps = kotlin.math.round(rxMbps * 10.0) / 10.0,
             upMbps = kotlin.math.round(txMbps * 10.0) / 10.0,
             rttMs = liveRttMs,
-            recoveredPackets = rxPackets,
-            unrecoverablePackets = replayDrops,
+            rxPackets = rxPackets,
+            replayDrops = replayDrops,
             peersList = peersList
         )
     }

@@ -8,6 +8,7 @@ import com.femboyisp.yip.data.VpnRepository
 import com.femboyisp.yip.qr.QrParser
 import com.femboyisp.yip.qr.QrTicketResult
 import com.femboyisp.yip.security.KeystoreVault
+import com.femboyisp.yip.security.SecurityEnclaveType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -41,9 +42,13 @@ class YipEndToEndInstrumentedTest {
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
         val status = KeystoreVault.getStatus(appContext)
         assertNotNull(status)
-        assertEquals("AES-256-GCM / ML-KEM-768 Enclave", status.algorithm)
+        assertEquals("AES-256-GCM", status.algorithm)
         assertEquals("yip_mesh_pq_root_key", status.keyAlias)
-        assertTrue("Keystore must report hardware backed", status.isHardwareBacked)
+        // An emulator may honestly report a software keystore; the flag must match the level.
+        assertEquals(
+            status.enclaveType == SecurityEnclaveType.STRONGBOX || status.enclaveType == SecurityEnclaveType.TEE,
+            status.isHardwareBacked
+        )
 
         // Generate or retrieve BIP-39 mnemonic backed by hardware enclave
         val mnemonic = KeystoreVault.getOrGenerateMnemonic(appContext)
@@ -106,8 +111,8 @@ class YipEndToEndInstrumentedTest {
             downMbps = 142.5,
             upMbps = 89.2,
             rttMs = 12.4,
-            recoveredPackets = 42L,
-            unrecoverablePackets = 1L,
+            rxPackets = 42L,
+            replayDrops = 1L,
             peersList = emptyList()
         )
 
@@ -117,9 +122,7 @@ class YipEndToEndInstrumentedTest {
         assertEquals(12.4, vpnState.rttMs, 0.001)
 
         val telemetry = repository.telemetry.value
-        assertEquals(42L, telemetry.fecStats.recoveredPackets)
-        assertEquals(1L, telemetry.fecStats.unrecoverablePackets)
-        assertEquals(43L, telemetry.fecStats.totalPackets)
-        assertTrue(telemetry.fecStats.recoveryRate > 95.0)
+        assertEquals(42L, telemetry.packetStats.rxPackets)
+        assertEquals(1L, telemetry.packetStats.replayDrops)
     }
 }

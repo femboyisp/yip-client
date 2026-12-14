@@ -52,12 +52,10 @@ final class ModelsTests: XCTestCase {
         XCTAssertFalse(DaitaMode.conservative.description.isEmpty)
     }
 
-    func testFecStatsDefaultInitialization() {
-        let fec = FecStats()
-        XCTAssertEqual(fec.recoveredPackets, 0)
-        XCTAssertEqual(fec.unrecoverablePackets, 0)
-        XCTAssertEqual(fec.totalPackets, 0)
-        XCTAssertEqual(fec.recoveryRate, 0.0)
+    func testPacketStatsDefaultInitialization() {
+        let stats = PacketStats()
+        XCTAssertEqual(stats.rxPackets, 0)
+        XCTAssertEqual(stats.replayDrops, 0)
     }
 
     func testNatProbeInfoDefaultInitialization() {
@@ -74,7 +72,7 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(snapshot.downHistory.count, 0)
         XCTAssertEqual(snapshot.upHistory.count, 0)
         XCTAssertEqual(snapshot.latencyHistory.count, 0)
-        XCTAssertEqual(snapshot.fecStats.recoveredPackets, 0)
+        XCTAssertEqual(snapshot.packetStats.rxPackets, 0)
         XCTAssertEqual(snapshot.natProbe.stunRttMs, 0.0)
     }
 
