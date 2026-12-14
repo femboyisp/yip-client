@@ -38,6 +38,21 @@ jobs:
       - name: Run Coverage Gate (>= 90%)
         run: cargo llvm-cov -p yip-core --fail-under-lines 90
 
+  supply-chain:
+    name: Supply Chain (cargo audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock (vulnerabilities and yanked crates)
+        run: cargo audit --deny yanked
+
   frontend-and-e2e:
     name: Frontend (Check, Build & Playwright E2E)
     runs-on: ubuntu-latest
