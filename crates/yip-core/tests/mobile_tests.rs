@@ -1521,6 +1521,20 @@ async fn test_mobile_tunnel_engine_rendezvous_register_and_peer_info() {
     assert!(stats.rx_packets >= 1);
     assert!(stats.active_peers >= 2);
     assert!(stats.peers.iter().any(|p| p.endpoint == "127.0.0.1:55555"));
+    // A peer known only from the rendezvous uses the shared network key, not ML-KEM.
+    let discovered = stats
+        .peers
+        .iter()
+        .find(|p| p.endpoint == "127.0.0.1:55555")
+        .unwrap();
+    assert_eq!(
+        discovered.pq_kyber_state,
+        yip_core::mobile::engine::PQ_STATE_NONE
+    );
+    assert!(stats
+        .peers
+        .iter()
+        .all(|p| !p.pq_kyber_state.contains("ML-KEM") || p.pq_kyber_state.starts_with("PQNoise")));
 
     handle.stop();
 }

@@ -303,7 +303,7 @@ class YipVpnService : VpnService() {
         com.femboyisp.yip.data.VpnRepository.current.onTunnelConnected(overlayIpv6, networkId)
 
         createNotificationChannel()
-        val initialNotification = buildNotification("Throughput: 0 B/s", "Security: ML-KEM-768 Hybrid")
+        val initialNotification = buildNotification("Throughput: 0 B/s", "Mesh tunnel active")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -453,7 +453,8 @@ class YipVpnService : VpnService() {
         lastTimestampMs = now
 
         val throughputText = "Rx: ${formatRate(rxRate)} | Tx: ${formatRate(txRate)}"
-        val pqcStatusText = "Security: ML-KEM-768 Hybrid"
+        val peerCount = statsObj.optJSONArray("peers")?.length() ?: 0
+        val pqcStatusText = "Mesh peers: $peerCount"
 
         val updatedNotification = buildNotification(throughputText, pqcStatusText)
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -474,7 +475,7 @@ class YipVpnService : VpnService() {
                         endpoint = p.optString("endpoint"),
                         rttMs = p.optDouble("rtt_ms", 0.0),
                         handshakeSecsAgo = p.optLong("handshake_secs_ago", 0L),
-                        pqKyberState = p.optString("pq_kyber_state", "ML-KEM-768"),
+                        pqKyberState = p.optString("pq_kyber_state", "unknown"),
                         alias = p.optString("alias")
                     )
                 )

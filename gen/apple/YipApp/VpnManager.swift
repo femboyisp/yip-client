@@ -497,7 +497,7 @@ public final class VpnManager: ObservableObject {
                       let endpoint = p["endpoint"] as? String else { return nil }
                 let rtt = (p["rtt_ms"] as? NSNumber)?.doubleValue ?? 0.0
                 let handshake = (p["handshake_secs_ago"] as? NSNumber)?.intValue ?? 0
-                let kyber = p["pq_kyber_state"] as? String ?? "ML-KEM-768"
+                let kyber = p["pq_kyber_state"] as? String ?? "unknown"
                 let alias = p["alias"] as? String ?? "peer-\(id.prefix(6))"
                 return PeerInfo(id: id, endpoint: endpoint, rttMs: rtt, handshakeSecsAgo: handshake, pqKyberState: kyber, alias: alias)
             }

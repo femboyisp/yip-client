@@ -75,6 +75,15 @@ fun PeersScreen(
         }
     }
 
+    // Report the peers' real session state instead of assuming ML-KEM.
+    val kemSummary = remember(peers) {
+        val states = peers.map { it.pqKyberState }.distinct()
+        when {
+            states.isEmpty() -> "-"
+            states.size == 1 -> states.first()
+            else -> "mixed"
+        }
+    }
     val avgRtt = remember(peers) {
         if (peers.isNotEmpty()) {
             peers.map { it.rttMs }.average()
@@ -106,7 +115,7 @@ fun PeersScreen(
                     letterSpacing = 1.sp
                 )
                 Text(
-                    text = "Post-Quantum ML-KEM Mesh Topology",
+                    text = "Mesh Topology",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -200,9 +209,9 @@ fun PeersScreen(
                 modifier = Modifier.weight(1f)
             )
             SummaryTag(
-                label = "KEM ALGORITHM",
-                value = "ML-KEM-768",
-                color = ConnectedGreen,
+                label = "PEER SESSIONS",
+                value = kemSummary,
+                color = if (kemSummary.startsWith("PQNoise")) ConnectedGreen else NeonOrange,
                 modifier = Modifier.weight(1f)
             )
         }

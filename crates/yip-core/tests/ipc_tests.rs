@@ -644,7 +644,8 @@ fn test_ipc_types_serde_defaults() {
     let minimal_status_json = r#"{"connected": true}"#;
     let status: yip_core::ipc::DaemonStatus =
         serde_json::from_str(minimal_status_json).expect("deserialize status");
-    assert_eq!(status.active_kem.as_deref(), Some("ML-KEM-768 (FIPS 203)"));
+    // A KEM yipd did not report is not claimed.
+    assert_eq!(status.active_kem, None);
 
     let minimal_peer_json = r#"{
         "name": "peer-node",
@@ -657,8 +658,8 @@ fn test_ipc_types_serde_defaults() {
     let peer: yip_core::ipc::PeerInfo =
         serde_json::from_str(minimal_peer_json).expect("deserialize peer with null rtt_ms");
     assert_eq!(peer.rtt_ms, 0.0);
-    assert_eq!(peer.kem_algo, "ML-KEM-768");
-    assert!(peer.pqc_hybrid);
+    assert_eq!(peer.kem_algo, "unknown");
+    assert!(!peer.pqc_hybrid);
 
     let crypto_status_json = r#"{
         "peer": "peer-1",
@@ -907,6 +908,7 @@ async fn test_ipc_client_extended_coverage() {
 
     let default_peer = PeerInfo::default();
     assert_eq!(default_peer.name, "peer");
-    assert_eq!(default_peer.kem_algo, "ML-KEM-768");
-    assert!(default_peer.pqc_hybrid);
+    assert_eq!(default_peer.kem_algo, "unknown");
+    assert!(!default_peer.pqc_hybrid);
+    assert_eq!(default_daemon.active_kem, None);
 }

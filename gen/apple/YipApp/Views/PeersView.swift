@@ -19,6 +19,13 @@ public struct PeersView: View {
         }
     }
 
+    /// The peers' real session state, instead of assuming ML-KEM.
+    private var kemSummary: String {
+        let states = Array(Set(vpn.peers.map { $0.pqKyberState }))
+        if states.isEmpty { return "-" }
+        return states.count == 1 ? states[0] : "mixed"
+    }
+
     private var avgLatency: Double {
         guard !vpn.peers.isEmpty else { return 0.0 }
         let sum = vpn.peers.reduce(0.0) { $0 + $1.rttMs }
@@ -59,7 +66,7 @@ public struct PeersView: View {
                 Text("ACTIVE PEERS")
                     .font(.system(size: 20, weight: .bold, design: .monospaced))
                     .foregroundColor(.textPrimary)
-                Text("Post-Quantum ML-KEM Mesh Topology")
+                Text("Mesh Topology")
                     .font(.system(size: 13, weight: .regular))
                     .foregroundColor(.textSecondary)
             }
@@ -127,9 +134,9 @@ public struct PeersView: View {
             )
 
             summaryTag(
-                label: "KEM ALGORITHM",
-                value: "ML-KEM-768",
-                color: .connectedGreen
+                label: "PEER SESSIONS",
+                value: kemSummary,
+                color: kemSummary.hasPrefix("PQNoise") ? .connectedGreen : .neonOrange
             )
         }
     }

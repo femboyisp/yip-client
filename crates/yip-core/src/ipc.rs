@@ -35,8 +35,9 @@ impl Default for DaemonStatus {
     }
 }
 
+/// yipd did not report a KEM: do not claim one.
 fn default_status_kem() -> Option<String> {
-    Some("ML-KEM-768 (FIPS 203)".to_string())
+    None
 }
 
 fn deserialize_null_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
@@ -64,7 +65,7 @@ pub struct PeerInfo {
     pub direct: bool,
     #[serde(default = "default_kem_algo")]
     pub kem_algo: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub pqc_hybrid: bool,
     #[serde(default)]
     pub endpoint: Option<String>,
@@ -82,7 +83,7 @@ impl Default for PeerInfo {
             tx_bytes: 0,
             direct: true,
             kem_algo: default_kem_algo(),
-            pqc_hybrid: true,
+            pqc_hybrid: false,
             endpoint: None,
             state: None,
         }
@@ -93,12 +94,17 @@ fn default_peer_name() -> String {
     "peer".to_string()
 }
 
+/// yipd did not report the peer's KEM: show it as unknown, not as ML-KEM.
 fn default_kem_algo() -> String {
-    "ML-KEM-768".to_string()
+    "unknown".to_string()
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_false() -> bool {
+    false
 }
 
 /// Detailed forward-secrecy epoch and anti-replay status for a peer session.
@@ -295,10 +301,7 @@ impl IpcClient {
             connected: is_connected,
             overlay_ip,
             network_id,
-            active_kem: res["active_kem"]
-                .as_str()
-                .map(|s| s.to_string())
-                .or_else(default_status_kem),
+            active_kem: res["active_kem"].as_str().map(|s| s.to_string()),
             crypto_workers,
         })
     }
