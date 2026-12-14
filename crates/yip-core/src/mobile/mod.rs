@@ -61,7 +61,9 @@ impl Default for MobileConfig {
     fn default() -> Self {
         Self {
             overlay_ipv6: "fd00:7969:70::1".to_string(),
-            route_mode: "vpn".to_string(),
+            // Mesh-only: a config without `route_mode` must never send all
+            // traffic to an exit gateway (none exists yet, see femboyisp/yip#298).
+            route_mode: "MeshOnly".to_string(),
             mtu: 1420,
             keepalive_interval_secs: 25,
             excluded_apps: Vec::new(),
@@ -75,6 +77,19 @@ impl Default for MobileConfig {
             member_sign_private: String::new(),
             obf_psk: String::new(),
         }
+    }
+}
+
+impl MobileConfig {
+    /// Exit (full tunnel) routing is not available: no exit gateway exists yet
+    /// (femboyisp/yip#298), and sending all traffic towards one would
+    /// blackhole it. Any exit alias (`vpn`, `ExitNode`, `exit`, ...) becomes
+    /// `MeshOnly`.
+    pub fn without_exit_mode(mut self) -> Self {
+        if engine::is_exit_node_mode(&self.route_mode) {
+            self.route_mode = "MeshOnly".to_string();
+        }
+        self
     }
 }
 

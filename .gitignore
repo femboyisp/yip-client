@@ -1,7 +1,6 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
 gen/apple/YipCore.xcframework/
 
 # Node / Svelte / UI
@@ -16,8 +15,9 @@ yarn-error.log*
 
 # Tauri
 /src-tauri/target/
+# android/ is the only Android app: keep the Tauri-generated Android trees out.
+/src-tauri/gen/android/
 /gen/*
-!/gen/android/
 !/gen/apple/
 
 # Superpowers / Brainstorming

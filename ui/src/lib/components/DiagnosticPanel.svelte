@@ -213,8 +213,8 @@
           <span class="text-[11px] font-semibold text-neutral-300 uppercase tracking-wider">
             FEC LOSS RECOVERY COUNTERS
           </span>
-          <span class="text-[10px] uppercase px-1.5 py-0.5 rounded border border-optimalGreen/30 bg-optimalGreen/10 text-optimalGreen font-bold">
-            REED-SOLOMON RS(10, 4) {connected ? '• ACTIVE' : '• STANDBY'}
+          <span class="text-[10px] uppercase px-1.5 py-0.5 rounded border border-neutral-700 bg-neutral-900 text-neutral-500 font-bold" title="The desktop app does not receive FEC counters from yipd yet">
+            NOT REPORTED BY YIPD YET
           </span>
         </div>
 
@@ -287,7 +287,7 @@
       <div class="flex items-center gap-2">
         <span class="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
         <span class="text-[11px] font-semibold text-neutral-200 uppercase tracking-wider">
-          POST-QUANTUM HYBRID KEY EXCHANGE (ML-KEM-768 / X25519)
+          POST-QUANTUM HYBRID KEY EXCHANGE (ML-KEM-768 / X25519) - LOCAL SIMULATION
         </span>
         <span class="text-[9px] px-1.5 py-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-300 font-bold uppercase">
           {selectedKem === 'ML-KEM-1024' ? 'FIPS 203 LEVEL 5' : selectedKem === 'ML-KEM-512' ? 'FIPS 203 LEVEL 1' : 'FIPS 203 LEVEL 3'}

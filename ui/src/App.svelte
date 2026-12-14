@@ -10,7 +10,6 @@
     saveProfile,
     checkCertificate,
     renewCertificate,
-    revokeCertificate,
     updateSplitTunnelConfig,
     updateDaitaConfig,
     type DaemonStatus,
@@ -50,7 +49,6 @@
   const activeProfile = $derived(
     profiles.find((p) => p.id === activeProfileId) ?? profiles[0]
   );
-  const activeProfileName = $derived(activeProfile?.name ?? 'femboy-mesh');
 
   let telemetry = $state<TelemetrySnapshot>({
     down_mbps: 24.8,
@@ -65,12 +63,11 @@
 
   async function refreshData() {
     try {
-      const currentProfileId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
       const [newStatus, newPeers, newTelemetry, newCert] = await Promise.all([
         getStatus(),
         listPeers(),
         getTelemetry(),
-        checkCertificate(currentProfileId),
+        checkCertificate(),
       ]);
       status = newStatus;
       peers = newPeers;
@@ -87,16 +84,10 @@
     }
   }
 
-  async function handleRenewCertificate() {
-    const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-    await renewCertificate(targetId);
+  async function handleRenewCertificate(): Promise<string> {
+    const result = await renewCertificate();
     await refreshData();
-  }
-
-  async function handleRevokeCertificate(reason: string) {
-    const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-    await revokeCertificate(targetId, reason);
-    await refreshData();
+    return result.message;
   }
 
   async function handleUpdateSplitTunnel(config: SplitTunnelConfig) {
@@ -211,10 +202,6 @@
             {status.connected ? 'MESH SYNCHRONIZED' : 'OFFLINE'}
           </span>
         </div>
-        <span class="text-neutral-700">|</span>
-        <div class="text-neutral-400 font-mono">
-          FROST / PQC-KEM
-        </div>
       </div>
     </header>
 
@@ -229,13 +216,8 @@
         activeKem={telemetry.active_kem}
       />
 
-      <!-- 2. Decentralized Threshold CA (yip-ca) Status & 70% TTL Auto-Renewal Card -->
-      <CertificateStatusCard
-        {certInfo}
-        {activeProfileName}
-        onrenew={handleRenewCertificate}
-        onrevoke={handleRevokeCertificate}
-      />
+      <!-- 2. Node certificate as reported by yipd -->
+      <CertificateStatusCard {certInfo} onrenew={handleRenewCertificate} />
 
       <!-- 3. Equalizer Sparkline & Telemetry -->
       <EqualizerSparkline
@@ -312,9 +294,9 @@
         <span>ZERO-FRICTION PQC MESH OVERLAY</span>
       </div>
       <div class="flex items-center gap-3">
-        <span>SECURITY: {telemetry.active_kem ? telemetry.active_kem.split(' ')[0] : 'ML-KEM-768'} + ED25519</span>
+        <span>KEM: {telemetry.active_kem && telemetry.active_kem !== 'unknown' ? telemetry.active_kem.split(' ')[0] : 'unknown'}</span>
         <span class="text-neutral-700">•</span>
-        <span>HARDWARE VAULT: OS KEYRING</span>
+        <span>KEY STORE: OS KEYRING</span>
       </div>
     </footer>
   </main>

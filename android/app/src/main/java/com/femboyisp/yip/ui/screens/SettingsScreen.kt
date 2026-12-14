@@ -46,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -88,7 +89,10 @@ fun SettingsScreen(
     val clipboardManager = LocalClipboardManager.current
     val settings by repository.settings.collectAsStateWithLifecycle()
 
-    val keystoreStatus = remember(context) { KeystoreVault.getStatus(context) }
+    // Keystore I/O: query the real key state off the main thread.
+    val keystoreStatus by produceState<com.femboyisp.yip.security.KeystoreStatus?>(null, context) {
+        value = withContext(Dispatchers.IO) { KeystoreVault.getStatus(context) }
+    }
     var showMnemonicSheet by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState()
 
@@ -136,10 +140,11 @@ fun SettingsScreen(
 
         // 1. Hardware Keystore Card
         HardwareKeystoreCard(
-            description = keystoreStatus.description,
-            algorithm = keystoreStatus.algorithm,
-            keyAlias = keystoreStatus.keyAlias,
-            keymasterVersion = keystoreStatus.keymasterVersion
+            description = keystoreStatus?.description ?: "Checking keystore...",
+            algorithm = keystoreStatus?.algorithm ?: "-",
+            keyAlias = keystoreStatus?.keyAlias ?: "-",
+            securityLevel = keystoreStatus?.securityLevel ?: "-",
+            isHardwareBacked = keystoreStatus?.isHardwareBacked == true
         )
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -216,7 +221,7 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Do not share this 24-word phrase with anyone. It can regenerate your ML-KEM-768 mesh identity keypair.",
+                    text = "Do not share this 24-word phrase with anyone. It is not used for your mesh identity yet: that still comes from the network ticket.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -283,7 +288,8 @@ private fun HardwareKeystoreCard(
     description: String,
     algorithm: String,
     keyAlias: String,
-    keymasterVersion: String
+    securityLevel: String,
+    isHardwareBacked: Boolean
 ) {
     Card(
         modifier = Modifier
@@ -344,11 +350,11 @@ private fun HardwareKeystoreCard(
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = "ENFORCED",
+                        text = if (isHardwareBacked) "HARDWARE" else "NOT HARDWARE",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        color = ConnectedGreen
+                        color = if (isHardwareBacked) ConnectedGreen else NeonOrange
                     )
                 }
             }
@@ -365,14 +371,18 @@ private fun HardwareKeystoreCard(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 KeystoreDetailRow("ALGORITHM", algorithm)
-                KeystoreDetailRow("SECURITY LEVEL", keymasterVersion)
+                KeystoreDetailRow("SECURITY LEVEL", securityLevel)
                 KeystoreDetailRow("KEY ALIAS", keyAlias)
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = "Cryptographic private keys are bound to isolated secure hardware and cannot be extracted from this device.",
+                text = if (isHardwareBacked) {
+                    "The vault key is held in secure hardware and cannot be extracted from this device."
+                } else {
+                    "The vault key is not held in secure hardware on this device."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
                 fontSize = 11.sp
@@ -456,7 +466,7 @@ private fun SplitTunnelingCard(
                         color = TextSecondary
                     )
                     Text(
-                        text = routeMode.label,
+                        text = routeMode.effective().label,
                         style = MaterialTheme.typography.bodySmall,
                         color = TextPrimary
                     )
@@ -469,8 +479,8 @@ private fun SplitTunnelingCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                com.femboyisp.yip.data.RouteMode.entries.forEach { mode ->
-                    val isSelected = routeMode == mode
+                com.femboyisp.yip.data.RouteMode.selectable.forEach { mode ->
+                    val isSelected = routeMode.effective() == mode
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -498,11 +508,21 @@ private fun SplitTunnelingCard(
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = routeMode.description,
+                text = routeMode.effective().description,
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
                 fontSize = 11.sp
             )
+
+            if (!routeMode.available) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = com.femboyisp.yip.data.RouteMode.UNAVAILABLE_NOTE,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NeonOrange,
+                    fontSize = 11.sp
+                )
+            }
 
             if (routeMode == com.femboyisp.yip.data.RouteMode.SPLIT_TUNNEL) {
                 Spacer(modifier = Modifier.height(10.dp))
@@ -624,7 +644,7 @@ private fun DaitaTrafficShapingCard(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "DAITA injects decoy chaff and normalizes frame sizes to prevent AI-based packet flow classification.",
+                text = "Not active yet: this setting is saved, but the tunnel does not pad or shape traffic.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
                 fontSize = 11.sp

@@ -87,7 +87,9 @@ pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, Strin
 /// Resolves route mode string for mobile configuration.
 pub fn resolve_route_mode(route_mode: &RouteMode) -> String {
     match route_mode {
-        RouteMode::ExitNode => "vpn".to_string(),
+        // No exit gateway exists yet (femboyisp/yip#298): exit profiles
+        // connect mesh-only instead of sending all traffic into the tunnel.
+        RouteMode::ExitNode => "mesh".to_string(),
         RouteMode::SplitTunnel => "split".to_string(),
         RouteMode::MeshOnly => "mesh".to_string(),
     }
@@ -319,7 +321,7 @@ impl MobileVpnBridge {
                 connected: true,
                 overlay_ip,
                 network_id: Some(prof.network_id.clone()),
-                active_kem: Some("ML-KEM-768 (FIPS 203)".to_string()),
+                active_kem: None,
                 crypto_workers: prof.crypto_workers,
             })
         } else {
@@ -327,7 +329,7 @@ impl MobileVpnBridge {
                 connected: false,
                 overlay_ip: None,
                 network_id: None,
-                active_kem: Some("ML-KEM-768 (FIPS 203)".to_string()),
+                active_kem: None,
                 crypto_workers: 0,
             })
         }

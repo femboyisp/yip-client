@@ -96,18 +96,18 @@ public struct SettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("HARDWARE KEYCHAIN")
+                        Text("KEY STORE")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
-                        Text("Apple Secure Enclave (CryptoKit)")
+                        Text("Apple Keychain (App Group)")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.textPrimary)
                     }
                 }
                 Spacer()
-                Text("ENFORCED")
+                Text("NO SECURE ENCLAVE")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.connectedGreen)
+                    .foregroundColor(.neonOrange)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color.surfaceElevated)
@@ -118,8 +118,8 @@ public struct SettingsView: View {
             }
 
             VStack(spacing: 8) {
-                keystoreDetailRow(label: "ALGORITHM", value: "ML-KEM-768 / Kyber + Ed25519")
-                keystoreDetailRow(label: "SECURITY LEVEL", value: "Apple Secure Enclave Processor (SEP)")
+                keystoreDetailRow(label: "STORAGE", value: "Apple Keychain (App Group)")
+                keystoreDetailRow(label: "SECURE ENCLAVE", value: "Not used")
                 keystoreDetailRow(label: "KEY ALIAS", value: "com.femboyisp.yip.identity")
             }
             .padding(12)
@@ -129,7 +129,7 @@ public struct SettingsView: View {
                 RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1)
             )
 
-            Text("Cryptographic private keys are bound to isolated secure hardware and cannot be extracted from this device.")
+            Text("Secrets are kept in the Keychain shared with the tunnel extension. The Secure Enclave is not used.")
                 .font(.system(size: 11))
                 .foregroundColor(.textSecondary)
         }
@@ -246,7 +246,7 @@ public struct SettingsView: View {
                         Text("TUNNELING MODE")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
-                        Text(vpn.settings.routeMode.label)
+                        Text(vpn.settings.routeMode.effective.label)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(.textPrimary)
                     }
@@ -255,8 +255,8 @@ public struct SettingsView: View {
             }
 
             HStack(spacing: 8) {
-                ForEach(RouteMode.allCases) { mode in
-                    let isSelected = vpn.settings.routeMode == mode
+                ForEach(RouteMode.selectableCases) { mode in
+                    let isSelected = vpn.settings.routeMode.effective == mode
                     Button {
                         vpn.setRouteMode(mode)
                     } label: {
@@ -276,9 +276,15 @@ public struct SettingsView: View {
                 }
             }
 
-            Text(vpn.settings.routeMode.description)
+            Text(vpn.settings.routeMode.effective.description)
                 .font(.system(size: 11))
                 .foregroundColor(.textSecondary)
+
+            if !vpn.settings.routeMode.isAvailable {
+                Text(RouteMode.unavailableNote)
+                    .font(.system(size: 11))
+                    .foregroundColor(.neonOrange)
+            }
 
             if vpn.settings.routeMode == .splitTunnel {
                 VStack(alignment: .leading, spacing: 4) {
@@ -356,7 +362,7 @@ public struct SettingsView: View {
                 }
             }
 
-            Text("DAITA injects decoy chaff and normalizes frame sizes to prevent AI-based packet flow classification.")
+            Text("Not active yet: this setting is saved, but the tunnel does not pad or shape traffic.")
                 .font(.system(size: 11))
                 .foregroundColor(.textSecondary)
 
@@ -523,7 +529,7 @@ public struct SettingsView: View {
                         .foregroundColor(.textPrimary)
                 }
 
-                Text("Do not share this 24-word phrase with anyone. It can regenerate your ML-KEM-768 mesh identity keypair.")
+                Text("Do not share this 24-word phrase with anyone. It is not used for your mesh identity yet: that still comes from the network ticket.")
                     .font(.system(size: 12))
                     .foregroundColor(.textSecondary)
 

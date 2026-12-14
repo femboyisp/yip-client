@@ -74,7 +74,10 @@
   // Manual Form State
   let newName = $state('');
   let newNetworkId = $state('');
-  let newRouteMode = $state<'MeshOnly' | 'ExitNode' | 'SplitTunnel'>('MeshOnly');
+  // Full Tunnel (ExitNode) is not offered: no exit gateway exists yet (femboyisp/yip#298).
+  let newRouteMode = $state<'MeshOnly' | 'SplitTunnel'>('MeshOnly');
+  const EXIT_UNAVAILABLE_NOTE =
+    'Full Tunnel is not available yet: no exit gateway exists. This network connects mesh-only.';
 
   // Import Ticket State
   let rawTicketInput = $state('');
@@ -313,9 +316,18 @@
 
               <div class="flex items-center justify-between text-[10px] text-neutral-500">
                 <span class="truncate max-w-[85px]">{profile.network_id}</span>
-                <span class="uppercase tracking-wider px-1 rounded bg-black border border-cardBorder text-[9px] text-neutral-400">
-                  {profile.route_mode === 'MeshOnly' ? 'MESH' : profile.route_mode === 'ExitNode' ? 'EXIT' : 'SPLIT'}
-                </span>
+                {#if profile.route_mode === 'ExitNode'}
+                  <span
+                    class="uppercase tracking-wider px-1 rounded bg-black border border-neonOrange/50 text-[9px] text-neonOrange"
+                    title={EXIT_UNAVAILABLE_NOTE}
+                  >
+                    MESH (EXIT N/A)
+                  </span>
+                {:else}
+                  <span class="uppercase tracking-wider px-1 rounded bg-black border border-cardBorder text-[9px] text-neutral-400">
+                    {profile.route_mode === 'MeshOnly' ? 'MESH' : 'SPLIT'}
+                  </span>
+                {/if}
               </div>
             </button>
 
@@ -490,7 +502,6 @@
             >
               <option value="MeshOnly">Mesh Only (P2P Overlay)</option>
               <option value="SplitTunnel">Split Tunnel</option>
-              <option value="ExitNode">Exit Node Gateway</option>
             </select>
           </div>
 
@@ -611,6 +622,9 @@
               <div class="text-neutral-300">Name: <span class="font-bold text-white">{decodedTicket.name}</span></div>
               <div class="text-neutral-300 truncate">Network: <span class="text-neonOrange">{decodedTicket.network_id}</span></div>
               <div class="text-neutral-300">Mode: <span class="uppercase font-semibold">{decodedTicket.route_mode}</span></div>
+              {#if decodedTicket.route_mode === 'ExitNode'}
+                <div class="text-neonOrange">{EXIT_UNAVAILABLE_NOTE}</div>
+              {/if}
             </div>
           {/if}
 

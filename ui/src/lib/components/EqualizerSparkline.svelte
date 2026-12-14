@@ -43,8 +43,8 @@
       <span class="text-neutral-700">|</span>
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">FEC:</span>
-        <span class="text-neutral-300">
-          {telemetry.fec_recovery_rate.toFixed(0)}% / 0 loss
+        <span class="text-neutral-500" title="The desktop app does not receive FEC counters from yipd yet">
+          not reported
         </span>
       </div>
     </div>
@@ -81,8 +81,8 @@
         <span>REED-SOLOMON 10/4</span>
       </div>
       <div class="flex items-center gap-1.5">
-        <span class="w-1.5 h-1.5 rounded-full {connected ? 'bg-optimalGreen' : 'bg-neutral-600'}"></span>
-        <span class="text-neutral-400">DAITA DEFENSE: {connected ? 'ACTIVE' : 'STANDBY'}</span>
+        <span class="w-1.5 h-1.5 rounded-full bg-neutral-600"></span>
+        <span class="text-neutral-400" title="DAITA settings are saved to the profile but not applied by yipd yet">DAITA: NOT APPLIED</span>
       </div>
     </div>
   </div>

@@ -135,8 +135,8 @@ fun StatsScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 3. Reed-Solomon FEC Recovery Rate Gauge Card
-        FecRecoveryCard(fecStats = telemetry.fecStats)
+        // 3. Packet counters (rx packets and replay drops; no FEC yet)
+        PacketCountersCard(packetStats = telemetry.packetStats)
 
         Spacer(modifier = Modifier.height(16.dp))
 
@@ -499,7 +499,7 @@ private fun LatencyStatItem(
 }
 
 @Composable
-private fun FecRecoveryCard(fecStats: com.femboyisp.yip.data.FecStats) {
+private fun PacketCountersCard(packetStats: com.femboyisp.yip.data.PacketStats) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -512,140 +512,52 @@ private fun FecRecoveryCard(fecStats: com.femboyisp.yip.data.FecStats) {
                 .fillMaxWidth()
                 .padding(16.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(SurfaceElevated)
-                            .border(1.dp, CardBorder, RoundedCornerShape(6.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Security,
-                            contentDescription = "FEC Protection",
-                            tint = ConnectedGreen,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = "PACKET INTEGRITY & ANTI-REPLAY",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextSecondary
-                        )
-                        Text(
-                            text = "10/14 Systematic Erasure Coding",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextPrimary
-                        )
-                    }
-                }
-
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
+                        .size(28.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(SurfaceElevated)
-                        .border(1.dp, CardBorder, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .border(1.dp, CardBorder, RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center
                 ) {
+                    Icon(
+                        imageVector = Icons.Filled.Security,
+                        contentDescription = "Packet counters",
+                        tint = ConnectedGreen,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
                     Text(
-                        text = "ACTIVE",
+                        text = "PACKET COUNTERS",
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        color = ConnectedGreen
+                        color = TextSecondary
+                    )
+                    Text(
+                        text = "No FEC in this client yet",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Circular Recovery Rate Gauge
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceAround
-            ) {
-                // Arc Gauge
-                Box(
-                    modifier = Modifier.size(120.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val stroke = 12.dp.toPx()
-                        val padding = stroke / 2f
-                        val arcSize = size.width - stroke
-
-                        // Background track
-                        drawArc(
-                            color = CardBorder,
-                            startAngle = 135f,
-                            sweepAngle = 270f,
-                            useCenter = false,
-                            topLeft = androidx.compose.ui.geometry.Offset(padding, padding),
-                            size = androidx.compose.ui.geometry.Size(arcSize, arcSize),
-                            style = Stroke(width = stroke, cap = StrokeCap.Round)
-                        )
-
-                        // Progress arc
-                        val progressSweep = (fecStats.recoveryRate.toFloat() / 100f) * 270f
-                        drawArc(
-                            color = ConnectedGreen,
-                            startAngle = 135f,
-                            sweepAngle = progressSweep,
-                            useCenter = false,
-                            topLeft = androidx.compose.ui.geometry.Offset(padding, padding),
-                            size = androidx.compose.ui.geometry.Size(arcSize, arcSize),
-                            style = Stroke(width = stroke, cap = StrokeCap.Round)
-                        )
-                    }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = String.format(Locale.US, "%.1f%%", fecStats.recoveryRate),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = ConnectedGreen
-                        )
-                        Text(
-                            text = "RECOVERED",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp,
-                            color = TextSecondary
-                        )
-                    }
-                }
-
-                // Packet Count Breakdown
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    FecPacketStatRow(
-                        label = "Verified Packets",
-                        count = String.format(Locale.US, "%,d", fecStats.recoveredPackets),
-                        color = ConnectedGreen
-                    )
-                    FecPacketStatRow(
-                        label = "Replay Drops",
-                        count = String.format(Locale.US, "%,d", fecStats.unrecoverablePackets),
-                        color = DisconnectedRed
-                    )
-                    FecPacketStatRow(
-                        label = "Total Packets",
-                        count = String.format(Locale.US, "%,d", fecStats.totalPackets),
-                        color = TextPrimary
-                    )
-                }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                FecPacketStatRow(
+                    label = "Received Packets",
+                    count = String.format(Locale.US, "%,d", packetStats.rxPackets),
+                    color = ConnectedGreen
+                )
+                FecPacketStatRow(
+                    label = "Replay Drops",
+                    count = String.format(Locale.US, "%,d", packetStats.replayDrops),
+                    color = DisconnectedRed
+                )
             }
         }
     }

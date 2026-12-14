@@ -80,7 +80,7 @@
               <td class="py-2.5 px-3 whitespace-nowrap">
                 <span class="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-300 flex items-center gap-1 w-fit">
                   <span class="w-1 h-1 rounded-full bg-indigo-400"></span>
-                  {peer.kem_algo ?? 'ML-KEM-768'}
+                  {peer.kem_algo ?? 'unknown'}
                 </span>
               </td>
 

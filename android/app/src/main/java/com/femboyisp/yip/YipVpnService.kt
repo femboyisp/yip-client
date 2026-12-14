@@ -213,11 +213,13 @@ class YipVpnService : VpnService() {
         }
 
         when (routeMode) {
-            "exitnode", "exit", "vpn", "fullexitnode" -> {
-                Log.i(TAG, "Configuring Full ExitNode routing")
-                builder.addAddress("192.0.2.1", 32)
-                builder.addRoute("::", 0)
-                builder.addRoute("0.0.0.0", 0)
+            "exitnode", "exit", "vpn", "fullexitnode", "full", "exit_node", "exit-node" -> {
+                // No exit gateway exists yet (femboyisp/yip#298): routing 0/0 and ::/0
+                // into the tunnel would blackhole all traffic. Connect mesh-only.
+                Log.w(TAG, "Full Tunnel requested but no exit gateway exists; using MeshOnly routing")
+                parsedConfig.put("route_mode", "MeshOnly")
+                builder.allowBypass()
+                builder.addRoute("fd00::", 8)
             }
             "splittunnel", "split" -> {
                 Log.i(TAG, "Configuring SplitTunnel routing")
@@ -277,7 +279,7 @@ class YipVpnService : VpnService() {
         val rawFd = pfd.detachFd()
 
         val handle = try {
-            startTunnel(rawFd, configJson, this)
+            startTunnel(rawFd, parsedConfig.toString(), this)
         } catch (e: Exception) {
             Log.e(TAG, "Native startTunnel threw exception: ${e.message}", e)
             0L
@@ -301,7 +303,7 @@ class YipVpnService : VpnService() {
         com.femboyisp.yip.data.VpnRepository.current.onTunnelConnected(overlayIpv6, networkId)
 
         createNotificationChannel()
-        val initialNotification = buildNotification("Throughput: 0 B/s", "Security: ML-KEM-768 Hybrid")
+        val initialNotification = buildNotification("Throughput: 0 B/s", "Mesh tunnel active")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -451,7 +453,8 @@ class YipVpnService : VpnService() {
         lastTimestampMs = now
 
         val throughputText = "Rx: ${formatRate(rxRate)} | Tx: ${formatRate(txRate)}"
-        val pqcStatusText = "Security: ML-KEM-768 Hybrid"
+        val peerCount = statsObj.optJSONArray("peers")?.length() ?: 0
+        val pqcStatusText = "Mesh peers: $peerCount"
 
         val updatedNotification = buildNotification(throughputText, pqcStatusText)
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -472,7 +475,7 @@ class YipVpnService : VpnService() {
                         endpoint = p.optString("endpoint"),
                         rttMs = p.optDouble("rtt_ms", 0.0),
                         handshakeSecsAgo = p.optLong("handshake_secs_ago", 0L),
-                        pqKyberState = p.optString("pq_kyber_state", "ML-KEM-768"),
+                        pqKyberState = p.optString("pq_kyber_state", "unknown"),
                         alias = p.optString("alias")
                     )
                 )
@@ -489,8 +492,8 @@ class YipVpnService : VpnService() {
             downMbps = kotlin.math.round(rxMbps * 10.0) / 10.0,
             upMbps = kotlin.math.round(txMbps * 10.0) / 10.0,
             rttMs = liveRttMs,
-            recoveredPackets = rxPackets,
-            unrecoverablePackets = replayDrops,
+            rxPackets = rxPackets,
+            replayDrops = replayDrops,
             peersList = peersList
         )
     }

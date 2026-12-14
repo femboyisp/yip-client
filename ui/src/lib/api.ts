@@ -45,20 +45,37 @@ export interface MeshCertificate {
   revocation_reason?: string;
 }
 
-export type CertificateStatus =
-  | 'Valid'
-  | 'DueForRenewal'
-  | 'Expired'
-  | { Revoked: { reason: string } }
-  | 'InvalidSignature';
-
-export interface CertificateInfo {
-  certificate: MeshCertificate | null;
-  status: CertificateStatus;
-  renewal_progress: number;
+/** The node certificate as yipd reports it (`cert_status`). */
+export interface DaemonCertStatus {
+  not_before: number;
+  not_after: number;
   ttl_remaining_secs: number;
+  renewal_threshold_secs: number;
+  is_threshold_ca: boolean;
+  renewal_in_progress: boolean;
+  renewals: number;
+  last_renewal_error: string | null;
+  cert_save_error: string | null;
+}
+
+/**
+ * Certificate state from yipd. The app has no CA of its own: when yipd cannot
+ * be asked, `available` is false and `error` says why.
+ */
+export interface CertificateInfo {
+  available: boolean;
+  error: string | null;
+  status: DaemonCertStatus | null;
+  renewal_progress: number;
   is_due_for_renewal: boolean;
-  root_pubkey: string;
+  is_expired: boolean;
+}
+
+/** yipd's answer to `cert_renew`; the renewal runs in the background. */
+export interface CertRenewResult {
+  renewed: boolean;
+  message: string;
+  new_not_after: number | null;
 }
 
 export type SplitMode = 'Exclude' | 'Include';
@@ -864,101 +881,39 @@ export async function exportDiagnostics(): Promise<string> {
   return JSON.stringify(bundle, null, 2);
 }
 
-export async function checkCertificate(profileId: string): Promise<CertificateInfo> {
+export async function checkCertificate(): Promise<CertificateInfo> {
   if (isTauriEnvironment()) {
-    return await invoke<CertificateInfo>('check_certificate', { profileId });
+    return await invoke<CertificateInfo>('check_certificate');
   }
 
-  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
+  // Browser preview (no Tauri, no yipd): demo values only.
   const now = Math.floor(Date.now() / 1000);
-
-  const cert = prof?.certificate ?? {
-    version: 1,
-    member_pubkey: '1111111111111111111111111111111111111111111111111111111111111111',
-    member_sign_pubkey: '2222222222222222222222222222222222222222222222222222222222222222',
-    network_id: 'e4f892a0b1c2d3e40000000000000000',
+  const status: DaemonCertStatus = {
     not_before: now - 3600,
     not_after: now + 82800,
-    tags: [],
-    ca_sig: 'f1a2b3c4d5e6f7081928374655647382910abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab',
-    is_revoked: false,
+    ttl_remaining_secs: 82800,
+    renewal_threshold_secs: Math.floor(86400 * 0.7),
+    is_threshold_ca: false,
+    renewal_in_progress: false,
+    renewals: 0,
+    last_renewal_error: null,
+    cert_save_error: null,
   };
-
-  const total_ttl = cert.not_after - cert.not_before;
-  const elapsed = now - cert.not_before;
-  const is_due = total_ttl > 0 && elapsed * 10 >= total_ttl * 7;
-  const renewal_progress = total_ttl > 0 ? Math.min(100, Math.max(0, (elapsed / total_ttl) * 100)) : 100;
-  const ttl_remaining_secs = Math.max(0, cert.not_after - now);
-
-  let status: CertificateStatus = 'Valid';
-  if (cert.is_revoked) {
-    status = { Revoked: { reason: cert.revocation_reason ?? 'Revoked by CA authority' } };
-  } else if (now > cert.not_after) {
-    status = 'Expired';
-  } else if (is_due) {
-    status = 'DueForRenewal';
-  }
-
   return {
-    certificate: cert,
+    available: true,
+    error: null,
     status,
-    renewal_progress,
-    ttl_remaining_secs,
-    is_due_for_renewal: is_due,
-    root_pubkey: 'ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00ca00',
+    renewal_progress: (3600 / 86400) * 100,
+    is_due_for_renewal: false,
+    is_expired: false,
   };
 }
 
-export async function renewCertificate(profileId: string): Promise<MeshCertificate> {
+export async function renewCertificate(): Promise<CertRenewResult> {
   if (isTauriEnvironment()) {
-    return await invoke<MeshCertificate>('renew_certificate', { profileId });
+    return await invoke<CertRenewResult>('renew_certificate');
   }
-
-  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
-  const now = Math.floor(Date.now() / 1000);
-  const newCert: MeshCertificate = {
-    version: 1,
-    member_pubkey: '1111111111111111111111111111111111111111111111111111111111111111',
-    member_sign_pubkey: '2222222222222222222222222222222222222222222222222222222222222222',
-    network_id: 'e4f892a0b1c2d3e40000000000000000',
-    not_before: now,
-    not_after: now + 86400,
-    tags: [],
-    ca_sig: 'a1b2c3d4e5f607182938475610293847561029384756102938475610293847561029384756102938475610293847561029384756102938475610293847561029',
-    is_revoked: false,
-  };
-
-  if (prof) {
-    prof.certificate = newCert;
-  }
-  return newCert;
-}
-
-export async function revokeCertificate(profileId: string, reason: string): Promise<boolean> {
-  if (isTauriEnvironment()) {
-    return await invoke<boolean>('revoke_certificate', { profileId, reason });
-  }
-
-  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
-  if (prof) {
-    if (!prof.certificate) {
-      prof.certificate = {
-        version: 1,
-        member_pubkey: '1111111111111111111111111111111111111111111111111111111111111111',
-        member_sign_pubkey: '2222222222222222222222222222222222222222222222222222222222222222',
-        network_id: 'e4f892a0b1c2d3e40000000000000000',
-        not_before: Math.floor(Date.now() / 1000) - 3600,
-        not_after: Math.floor(Date.now() / 1000) + 82800,
-        tags: [],
-        ca_sig: 'f1a2b3c4d5e6f7081928374655647382910abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab',
-        is_revoked: false,
-      };
-    }
-    prof.certificate.is_revoked = true;
-    prof.certificate.revocation_reason = reason;
-    return true;
-  }
-  return false;
+  return { renewed: false, message: 'certificate renewal started', new_not_after: null };
 }
 
 export interface BenchmarkContender {
@@ -2013,19 +1968,6 @@ export async function exportAuditLogs(
   return header + rows.join('');
 }
 
-export async function exportSessionKeylog(): Promise<string> {
-  if (isTauriEnvironment()) {
-    return await invoke<string>('export_session_keylog');
-  }
-
-  return [
-    '# YIP SSLKEYLOGFILE Session Secret Export',
-    '# Compatible with Wireshark TLS / Forward-Secrecy Session Decryption',
-    'CLIENT_TRAFFIC_SECRET_0 5959595959595959595959595959595959595959595959595959595959595959 7171717171717171717171717171717171717171717171717171717171717171',
-    'CLIENT_TRAFFIC_SECRET_0 6262626262626262626262626262626262626262626262626262626262626262 8383838383838383838383838383838383838383838383838383838383838383'
-  ].join('\r\n') + '\r\n';
-}
-
 export async function exportWiresharkDissector(ports?: number[]): Promise<string> {
   if (isTauriEnvironment()) {
     return await invoke<string>('export_wireshark_dissector', { ports: ports ?? null });
@@ -2086,39 +2028,6 @@ if udp_table then
 ${portRegistrations}
 end
 `;
-}
-
-export async function exportPcapngCapture(packetCount?: number): Promise<Uint8Array> {
-  if (isTauriEnvironment()) {
-    const raw = await invoke<number[]>('export_pcapng_capture', {
-      packetCount: packetCount ?? null,
-    });
-    return new Uint8Array(raw);
-  }
-
-  // Pure binary mock Section Header Block (0x0A0D0D0A) + IDB + EPB
-  const count = packetCount ?? 20;
-  const buffer = new Uint8Array(64 + count * 48);
-  // SHB magic: 0x0A0D0D0A
-  buffer[0] = 0x0a;
-  buffer[1] = 0x0d;
-  buffer[2] = 0x0d;
-  buffer[3] = 0x0a;
-  // Length: 28
-  buffer[4] = 28;
-  // Byte order: 0x1A2E3B4C
-  buffer[8] = 0x4c;
-  buffer[9] = 0x3b;
-  buffer[10] = 0x2e;
-  buffer[11] = 0x1a;
-  // Versions
-  buffer[12] = 1;
-  buffer[14] = 0;
-  // Section length: -1
-  for (let i = 16; i < 24; i++) buffer[i] = 0xff;
-  buffer[24] = 28; // trailer length
-
-  return buffer;
 }
 
 export async function getCryptoSessions(): Promise<PeerCryptoStatus[]> {

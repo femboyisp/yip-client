@@ -164,7 +164,7 @@ fn test_mobile_config_serde() {
 fn test_mobile_config_default() {
     let default_config = MobileConfig::default();
     assert_eq!(default_config.overlay_ipv6, "fd00:7969:70::1");
-    assert_eq!(default_config.route_mode, "vpn");
+    assert_eq!(default_config.route_mode, "MeshOnly");
     assert_eq!(default_config.mtu, 1420);
     assert_eq!(default_config.keepalive_interval_secs, 25);
     assert!(default_config.excluded_apps.is_empty());
@@ -618,7 +618,8 @@ fn test_jni_parse_config_json() {
     }"#;
     let config = parse_config_json(valid_full_json).expect("parse valid full config");
     assert_eq!(config.overlay_ipv6, "fd00:7969:70::2");
-    assert_eq!(config.route_mode, "vpn");
+    // Exit aliases are coerced to mesh-only: no exit gateway exists yet.
+    assert_eq!(config.route_mode, "MeshOnly");
     assert_eq!(config.mtu, 1380);
     assert_eq!(config.keepalive_interval_secs, 20);
     assert_eq!(
@@ -631,7 +632,11 @@ fn test_jni_parse_config_json() {
     }"#;
     let partial_config = parse_config_json(partial_json).expect("parse partial config");
     assert_eq!(partial_config.overlay_ipv6, "fd00:7969:70::3");
-    assert_eq!(partial_config.route_mode, "vpn");
+    assert_eq!(partial_config.route_mode, "MeshOnly");
+
+    // An empty config must not select exit (full tunnel) routing.
+    let empty_config = parse_config_json("{}").expect("parse empty config");
+    assert_eq!(empty_config.route_mode, "MeshOnly");
     assert_eq!(partial_config.mtu, 1420);
     assert_eq!(partial_config.keepalive_interval_secs, 25);
     assert!(partial_config.excluded_apps.is_empty());
@@ -1517,6 +1522,20 @@ async fn test_mobile_tunnel_engine_rendezvous_register_and_peer_info() {
     assert!(stats.rx_packets >= 1);
     assert!(stats.active_peers >= 2);
     assert!(stats.peers.iter().any(|p| p.endpoint == "127.0.0.1:55555"));
+    // A peer known only from the rendezvous uses the shared network key, not ML-KEM.
+    let discovered = stats
+        .peers
+        .iter()
+        .find(|p| p.endpoint == "127.0.0.1:55555")
+        .unwrap();
+    assert_eq!(
+        discovered.pq_kyber_state,
+        yip_core::mobile::engine::PQ_STATE_NONE
+    );
+    assert!(stats
+        .peers
+        .iter()
+        .all(|p| !p.pq_kyber_state.contains("ML-KEM") || p.pq_kyber_state.starts_with("PQNoise")));
 
     handle.stop();
 }
@@ -1643,21 +1662,31 @@ async fn test_mobile_tunnel_engine_rendezvous_lookup_punch_hint_and_reregister()
 
 #[tokio::test]
 async fn test_mobile_tunnel_engine_exit_gateway_path() {
-    use yip_core::mobile::PACKET_TYPE_CONTROL;
-
-    // The exit gateway lives on port 4445 of the rendezvous host.
+    // No exit gateway exists yet (femboyisp/yip#298): an exit route mode is
+    // coerced to mesh-only, so nothing is ever sent to rendezvous:4445.
     let Ok(gateway) = tokio::net::UdpSocket::bind("127.0.0.1:4445").await else {
         eprintln!("skipping: 127.0.0.1:4445 is in use");
         return;
     };
     let rdv_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let network_id = "exit-test-mesh";
-    let secret = blake3::derive_key("yip-v2-mobile-mesh-secret", network_id.as_bytes());
 
-    let (channel, mut controller) = MockPacketChannel::pair(16);
+    for alias in ["exit", "vpn", "ExitNode", "fullexitnode"] {
+        assert_eq!(
+            MobileConfig {
+                route_mode: alias.to_string(),
+                ..MobileConfig::default()
+            }
+            .without_exit_mode()
+            .route_mode,
+            "MeshOnly",
+            "{alias} must be coerced to mesh-only"
+        );
+    }
+
+    let (channel, controller) = MockPacketChannel::pair(16);
     let config = MobileConfig {
         overlay_ipv6: "fd00:7969:70::57".to_string(),
-        network_id: network_id.to_string(),
+        network_id: "exit-test-mesh".to_string(),
         endpoint: rdv_sock.local_addr().unwrap().to_string(),
         route_mode: "exit".to_string(),
         keepalive_interval_secs: 0,
@@ -1673,102 +1702,25 @@ async fn test_mobile_tunnel_engine_exit_gateway_path() {
     .expect("engine binds")
     .start();
 
-    let mut buf = [0u8; 2048];
-    async fn recv_gw(gw: &tokio::net::UdpSocket, buf: &mut [u8]) -> (usize, std::net::SocketAddr) {
-        tokio::time::timeout(std::time::Duration::from_secs(3), gw.recv_from(buf))
-            .await
-            .expect("gateway timed out")
-            .expect("gateway recv")
-    }
-
-    // 1. The engine announces itself to the gateway with a CONTROL register.
-    // Other tests' engines default to exit mode too, so match on our network ID.
-    let client_addr = loop {
-        let (n, from) = recv_gw(&gateway, &mut buf).await;
-        if buf[0] == PACKET_TYPE_CONTROL && &buf[HEADER_LEN_TEST..n - 16] == network_id.as_bytes() {
-            let mut hb = [0u8; HEADER_LEN_TEST];
-            hb.copy_from_slice(&buf[..HEADER_LEN_TEST]);
-            assert_eq!(PacketHeader::from_bytes(&hb).flags, 0x01);
-            break from;
-        }
-    };
-
-    // 2. Non-mesh (IPv4) traffic goes to the gateway, encrypted with the mesh secret.
+    // Non-mesh (IPv4) traffic is not forwarded to a gateway.
     let mut ipv4 = vec![0u8; 28];
     ipv4[0] = 0x45;
     ipv4[16..20].copy_from_slice(&[1, 1, 1, 1]);
     controller.send_inbound(&ipv4).await.unwrap();
-    let n = loop {
-        let (n, from) = recv_gw(&gateway, &mut buf).await;
-        if from == client_addr && buf[0] == PACKET_TYPE_DATA {
-            break n;
-        }
-    };
-    let (data_header, plaintext) = decode_packet(&secret, &buf[..n]).expect("gateway decodes");
-    assert_eq!(data_header.packet_type, PACKET_TYPE_DATA);
-    assert_eq!(plaintext, ipv4);
 
-    // 3. Gateway replies reach the TUN channel; replays, forgeries and CONTROL do not.
-    let reply = vec![0x45u8; 32];
-    let reply_header = PacketHeader {
-        packet_type: PACKET_TYPE_DATA,
-        flags: 0,
-        epoch: 1,
-        nonce: 1,
-        sender_id: [9; 8],
-        payload_len: reply.len() as u16,
-    };
-    let frame = encode_packet(&secret, &reply_header, &reply);
-    gateway.send_to(&frame, client_addr).await.unwrap();
-    let got = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        controller.recv_outbound(),
-    )
-    .await
-    .expect("reply timed out")
-    .unwrap();
-    assert_eq!(got, reply);
-
-    gateway.send_to(&frame, client_addr).await.unwrap();
-    let mut forged = encode_packet(
-        &secret,
-        &PacketHeader {
-            nonce: 2,
-            ..reply_header.clone()
-        },
-        &reply,
-    );
-    let last = forged.len() - 1;
-    forged[last] ^= 0xff;
-    gateway.send_to(&forged, client_addr).await.unwrap();
-    let control = encode_packet(
-        &secret,
-        &PacketHeader {
-            packet_type: PACKET_TYPE_CONTROL,
-            nonce: 3,
-            payload_len: 0,
-            ..reply_header.clone()
-        },
-        &[],
-    );
-    gateway.send_to(&control, client_addr).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-
-    assert!(handle.stats().replay_drops >= 1);
+    let mut buf = [0u8; 2048];
     assert!(
         tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            controller.recv_outbound()
+            std::time::Duration::from_millis(500),
+            gateway.recv_from(&mut buf)
         )
         .await
         .is_err(),
-        "nothing else should reach the TUN channel"
+        "nothing may reach the exit gateway port"
     );
 
     handle.stop();
 }
-
-const HEADER_LEN_TEST: usize = 28;
 
 #[test]
 #[allow(unsafe_code)]

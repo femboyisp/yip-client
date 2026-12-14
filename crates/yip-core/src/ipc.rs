@@ -35,8 +35,9 @@ impl Default for DaemonStatus {
     }
 }
 
+/// yipd did not report a KEM: do not claim one.
 fn default_status_kem() -> Option<String> {
-    Some("ML-KEM-768 (FIPS 203)".to_string())
+    None
 }
 
 fn deserialize_null_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
@@ -64,7 +65,7 @@ pub struct PeerInfo {
     pub direct: bool,
     #[serde(default = "default_kem_algo")]
     pub kem_algo: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub pqc_hybrid: bool,
     #[serde(default)]
     pub endpoint: Option<String>,
@@ -82,7 +83,7 @@ impl Default for PeerInfo {
             tx_bytes: 0,
             direct: true,
             kem_algo: default_kem_algo(),
-            pqc_hybrid: true,
+            pqc_hybrid: false,
             endpoint: None,
             state: None,
         }
@@ -93,12 +94,17 @@ fn default_peer_name() -> String {
     "peer".to_string()
 }
 
+/// yipd did not report the peer's KEM: show it as unknown, not as ML-KEM.
 fn default_kem_algo() -> String {
-    "ML-KEM-768".to_string()
+    "unknown".to_string()
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_false() -> bool {
+    false
 }
 
 /// Detailed forward-secrecy epoch and anti-replay status for a peer session.
@@ -131,6 +137,37 @@ pub struct PeerCryptoStatus {
     pub last_accepted_init_tai64n: Option<String>,
     #[serde(default)]
     pub crypto_workers: Option<usize>,
+}
+
+/// The node certificate as yipd reports it (`cert_status`).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct DaemonCertStatus {
+    pub not_before: u64,
+    pub not_after: u64,
+    pub ttl_remaining_secs: u64,
+    pub renewal_threshold_secs: u64,
+    #[serde(default)]
+    pub is_threshold_ca: bool,
+    #[serde(default)]
+    pub renewal_in_progress: bool,
+    #[serde(default)]
+    pub renewals: u64,
+    #[serde(default)]
+    pub last_renewal_error: Option<String>,
+    #[serde(default)]
+    pub cert_save_error: Option<String>,
+}
+
+/// yipd's answer to `cert_renew`: the renewal runs in the background and is
+/// followed through `cert_status`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct DaemonCertRenew {
+    #[serde(default)]
+    pub renewed: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub new_not_after: Option<u64>,
 }
 
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.
@@ -295,12 +332,28 @@ impl IpcClient {
             connected: is_connected,
             overlay_ip,
             network_id,
-            active_kem: res["active_kem"]
-                .as_str()
-                .map(|s| s.to_string())
-                .or_else(default_status_kem),
+            active_kem: res["active_kem"].as_str().map(|s| s.to_string()),
             crypto_workers,
         })
+    }
+
+    /// Ask yipd for the node certificate's validity and renewal state.
+    pub async fn cert_status(&self) -> Result<DaemonCertStatus, YipError> {
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "cert_status" }))
+            .await?;
+        serde_json::from_value(res)
+            .map_err(|e| YipError::Ipc(format!("Invalid cert_status response: {e}")))
+    }
+
+    /// Ask yipd to renew the node certificate with its CA. yipd may refuse
+    /// (e.g. the caller lacks the admin grant); the error says why.
+    pub async fn cert_renew(&self) -> Result<DaemonCertRenew, YipError> {
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "cert_renew" }))
+            .await?;
+        serde_json::from_value(res)
+            .map_err(|e| YipError::Ipc(format!("Invalid cert_renew response: {e}")))
     }
 
     /// Configure parallel cryptographic worker threads on the daemon.

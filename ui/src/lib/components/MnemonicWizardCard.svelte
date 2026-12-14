@@ -192,7 +192,7 @@
         <span class="text-[10px] text-neutral-400">256-BIT ENTROPY</span>
       </div>
       <p class="text-[11px] text-neutral-400">
-        ED25519 IDENTITY + ML-KEM-768 SEED PHRASE PAPER BACKUP & ZERO-LOSS DISASTER RECOVERY
+        ED25519 IDENTITY SEED PHRASE PAPER BACKUP
       </p>
     </div>
 

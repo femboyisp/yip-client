@@ -187,8 +187,9 @@ fn default_clean_loss_pct() -> f64 {
     0.0
 }
 
+/// No KEM has been reported: do not claim one.
 fn default_active_kem() -> String {
-    "ML-KEM-768 (FIPS 203)".to_string()
+    "unknown".to_string()
 }
 
 fn default_pqc_handshakes() -> u64 {
@@ -502,7 +503,7 @@ pub fn build_mesh_topology(
         is_self: true,
         is_relay: false,
         rtt_ms: 0.0,
-        kem_algo: "ML-KEM-768".to_string(),
+        kem_algo: "unknown".to_string(),
         rx_bytes: 0,
         tx_bytes: 0,
     };

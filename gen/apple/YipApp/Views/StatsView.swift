@@ -83,7 +83,7 @@ public struct StatsView: View {
                     latencyCard
 
                     // 3. Reed-Solomon FEC Recovery Stats Card
-                    fecRecoveryCard
+                    packetCountersCard
 
                     // 4. NAT Traversal Probe Card
                     natProbeCard
@@ -381,83 +381,39 @@ public struct StatsView: View {
         )
     }
 
-    // MARK: - 3. Reed-Solomon FEC Recovery Stats
+    // MARK: - 3. Packet counters (rx packets and replay drops; no FEC yet)
 
-    private var fecRecoveryCard: some View {
-        let fec = vpn.telemetry.fecStats
+    private var packetCountersCard: some View {
+        let stats = vpn.telemetry.packetStats
 
         return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.surfaceElevated)
-                            .frame(width: 28, height: 28)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6).stroke(Color.cardBorder, lineWidth: 1)
-                            )
-                        Image(systemName: "shield.checkerboard")
-                            .font(.system(size: 14))
-                            .foregroundColor(.connectedGreen)
-                    }
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.surfaceElevated)
+                        .frame(width: 28, height: 28)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6).stroke(Color.cardBorder, lineWidth: 1)
+                        )
+                    Image(systemName: "shield.checkerboard")
+                        .font(.system(size: 14))
+                        .foregroundColor(.connectedGreen)
+                }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("PACKET INTEGRITY & ANTI-REPLAY")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(.textSecondary)
-                        Text("10/14 Systematic Erasure Coding")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.textPrimary)
-                    }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("PACKET COUNTERS")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.textSecondary)
+                    Text("No FEC in this client yet")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.textPrimary)
                 }
                 Spacer()
-                Text("ACTIVE")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.connectedGreen)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.surfaceElevated)
-                    .cornerRadius(6)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6).stroke(Color.cardBorder, lineWidth: 1)
-                    )
             }
 
-            HStack(spacing: 20) {
-                // Arc Gauge
-                ZStack {
-                    Circle()
-                        .trim(from: 0.15, to: 0.85)
-                        .stroke(Color.cardBorder, style: StrokeStyle(lineWidth: 10, lineCap: .round))
-                        .rotationEffect(.degrees(90))
-                        .frame(width: 105, height: 105)
-
-                    Circle()
-                        .trim(from: 0.15, to: 0.15 + 0.70 * (fec.recoveryRate / 100.0))
-                        .stroke(Color.connectedGreen, style: StrokeStyle(lineWidth: 10, lineCap: .round))
-                        .rotationEffect(.degrees(90))
-                        .frame(width: 105, height: 105)
-
-                    VStack(spacing: 2) {
-                        Text(String(format: "%.1f%%", fec.recoveryRate))
-                            .font(.system(size: 18, weight: .bold, design: .monospaced))
-                            .foregroundColor(.connectedGreen)
-                        Text("RECOVERED")
-                            .font(.system(size: 8, weight: .bold, design: .monospaced))
-                            .foregroundColor(.textSecondary)
-                    }
-                }
-                .padding(.leading, 8)
-
-                Spacer()
-
-                // Packet Count Breakdown
-                VStack(alignment: .leading, spacing: 8) {
-                    fecPacketRow(label: "Verified Packets", count: "\(fec.recoveredPackets)", color: .connectedGreen)
-                    fecPacketRow(label: "Replay Drops", count: "\(fec.unrecoverablePackets)", color: .disconnectedRed)
-                    fecPacketRow(label: "Total FEC", count: "\(fec.totalPackets)", color: .textPrimary)
-                }
-                .padding(.trailing, 8)
+            VStack(alignment: .leading, spacing: 8) {
+                fecPacketRow(label: "Received Packets", count: "\(stats.rxPackets)", color: .connectedGreen)
+                fecPacketRow(label: "Replay Drops", count: "\(stats.replayDrops)", color: .disconnectedRed)
             }
         }
         .padding(16)

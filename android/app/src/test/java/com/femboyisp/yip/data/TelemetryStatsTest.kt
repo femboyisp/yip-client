@@ -7,7 +7,7 @@ import org.junit.Test
 class TelemetryStatsTest {
 
     @Test
-    fun updateTelemetryFromStatsRecordsRollingHistoryAndFecRate() {
+    fun updateTelemetryFromStatsRecordsRollingHistoryAndPacketCounters() {
         val repo = VpnRepository.current
         val peer = PeerInfo(
             id = "aabbccdd11223344",
@@ -23,8 +23,8 @@ class TelemetryStatsTest {
                 downMbps = 10.0 + i,
                 upMbps = 5.0 + i,
                 rttMs = 24.5,
-                recoveredPackets = 990L,
-                unrecoverablePackets = 10L,
+                rxPackets = 990L,
+                replayDrops = 10L,
                 peersList = listOf(peer)
             )
         }
@@ -37,26 +37,24 @@ class TelemetryStatsTest {
         assertEquals(39.0f, tele.upHistory.last(), 0.01f)
         assertEquals(24.5f, tele.latencyHistory.last(), 0.01f)
 
-        assertEquals(990L, tele.fecStats.recoveredPackets)
-        assertEquals(10L, tele.fecStats.unrecoverablePackets)
-        assertEquals(1000L, tele.fecStats.totalPackets)
-        assertEquals(99.0, tele.fecStats.recoveryRate, 0.01)
+        assertEquals(990L, tele.packetStats.rxPackets)
+        assertEquals(10L, tele.packetStats.replayDrops)
 
         val state = repo.vpnState.value
         assertEquals(24.5, state.rttMs, 0.01)
         assertTrue(repo.peers.value.any { it.id == peer.id && it.rttMs == 24.5 })
 
-        // Zero-packet edge case must not divide by zero
+        // Counters reset with the stats they come from
         repo.updateTelemetryFromStats(
             downMbps = 0.0,
             upMbps = 0.0,
             rttMs = 0.0,
-            recoveredPackets = 0L,
-            unrecoverablePackets = 0L,
+            rxPackets = 0L,
+            replayDrops = 0L,
             peersList = emptyList()
         )
-        assertEquals(0.0, repo.telemetry.value.fecStats.recoveryRate, 0.01)
-        assertEquals(0L, repo.telemetry.value.fecStats.totalPackets)
+        assertEquals(0L, repo.telemetry.value.packetStats.rxPackets)
+        assertEquals(0L, repo.telemetry.value.packetStats.replayDrops)
     }
 
     @Test

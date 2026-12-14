@@ -547,7 +547,15 @@ fun QrScannerSheet(
                     ) {
                         ParameterRow(label = "Network", value = ticket.name, valueColor = NeonOrange)
                         ParameterRow(label = "Network ID", value = ticket.networkId, valueColor = ConnectedGreen, isMonospace = true)
-                        ParameterRow(label = "Route Mode", value = ticket.routeMode)
+                        val ticketMode = com.femboyisp.yip.data.RouteMode.from(ticket.routeMode)
+                        ParameterRow(
+                            label = "Route Mode",
+                            value = if (ticketMode.available) {
+                                ticket.routeMode
+                            } else {
+                                "${ticket.routeMode} (not available yet, connects mesh-only)"
+                            }
+                        )
                         ParameterRow(
                             label = "Endpoint",
                             value = ticket.endpoint.ifBlank { "Dynamic Peer Exchange" },

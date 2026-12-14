@@ -36,6 +36,12 @@ struct PeerRuntimeState {
     pq_state: String,
 }
 
+/// PQ state of a peer reached only through the 28-byte mesh format: its key is
+/// derived from the network ID, with no handshake and no post-quantum KEM.
+pub const PQ_STATE_NONE: &str = "none (shared network key)";
+/// PQ state of a peer whose session state is not known.
+pub const PQ_STATE_UNKNOWN: &str = "unknown";
+
 fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -408,7 +414,7 @@ fn upsert_rendezvous_peer(
     entry.full_node_id = Some(node);
     entry.last_handshake_secs.get_or_insert_with(now_epoch_secs);
     if entry.pq_state.is_empty() {
-        entry.pq_state = "ML-KEM-768".to_string();
+        entry.pq_state = PQ_STATE_NONE.to_string();
     }
 }
 
@@ -507,7 +513,7 @@ fn process_inbound_peer_datagram(
             let entry = rt_guard.entry(matched_peer_id).or_default();
             entry.last_handshake_secs = Some(now_epoch_secs());
             if entry.pq_state.is_empty() {
-                entry.pq_state = "ML-KEM-768".to_string();
+                entry.pq_state = PQ_STATE_NONE.to_string();
             }
         }
         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
@@ -538,7 +544,7 @@ fn resolve_rendezvous_endpoint(endpoint: &str) -> Option<SocketAddr> {
     })
 }
 
-fn is_exit_node_mode(route_mode: &str) -> bool {
+pub(crate) fn is_exit_node_mode(route_mode: &str) -> bool {
     matches!(
         route_mode.trim().to_ascii_lowercase().as_str(),
         "exitnode" | "exit" | "vpn" | "fullexitnode" | "full" | "exit_node" | "exit-node"
@@ -624,6 +630,8 @@ impl MobileTunnelEngine {
         mut peers: Vec<MobilePeer>,
         bind_addr: &str,
     ) -> Result<Self, YipError> {
+        // No caller can start the exit-gateway path until a gateway exists.
+        let config = config.without_exit_mode();
         let rendezvous_addr = resolve_rendezvous_endpoint(&config.endpoint);
         let signed_identity =
             if !config.cert.trim().is_empty() && !config.member_sign_private.trim().is_empty() {
@@ -759,6 +767,8 @@ impl MobileTunnelEngine {
             let mut udp_buf = vec![0u8; 65536];
             let mut rdv_seq: u64 = 0;
             let mut known_peer_nodes: Vec<NodeId> = Vec::new();
+            // Always None while exit mode is coerced to mesh-only (see
+            // `MobileConfig::without_exit_mode`); kept for the future gateway.
             let exit_addr = resolve_exit_gateway_addr(rendezvous_addr, &config.route_mode);
             let exit_secret =
                 blake3::derive_key("yip-v2-mobile-mesh-secret", config.network_id.as_bytes());
@@ -1305,7 +1315,7 @@ impl MobileTunnelHandle {
                         let pq_kyber_state = rt
                             .map(|r| r.pq_state.clone())
                             .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "ML-KEM-768".to_string());
+                            .unwrap_or_else(|| PQ_STATE_UNKNOWN.to_string());
                         MobilePeerSummary {
                             id: id_hex.clone(),
                             endpoint: p.endpoint.to_string(),

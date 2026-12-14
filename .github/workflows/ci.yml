@@ -30,13 +30,28 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy Linter
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run Workspace Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Run Coverage Gate (>= 90%)
-        run: cargo llvm-cov -p yip-core --fail-under-lines 90
+        run: cargo llvm-cov -p yip-core --locked --fail-under-lines 90
+
+  supply-chain:
+    name: Supply Chain (cargo audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock (vulnerabilities and yanked crates)
+        run: cargo audit --deny yanked
 
   frontend-and-e2e:
     name: Frontend (Check, Build & Playwright E2E)
@@ -99,7 +114,7 @@ jobs:
           targets: aarch64-apple-ios-sim
 
       - name: Check yip-core for iOS Simulator
-        run: cargo check -p yip-core --target aarch64-apple-ios-sim
+        run: cargo check -p yip-core --locked --target aarch64-apple-ios-sim
 
       - name: Run Swift Unit Tests (macOS)
         run: cd gen/apple/YipShared && swift test
@@ -149,10 +164,10 @@ jobs:
           components: clippy
 
       - name: Clippy Linter (macOS)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run Workspace Tests (macOS)
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   windows-check:
     name: Windows (Wintun & Workspace Tests)
@@ -167,10 +182,10 @@ jobs:
           components: clippy
 
       - name: Clippy Linter (Windows)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run Core & Windows Tests (Wintun & Service)
-        run: cargo test -p yip-core
+        run: cargo test -p yip-core --locked
 
   android-emulator-tests:
     name: Android Emulator (Instrumented Tests)
@@ -198,7 +213,7 @@ jobs:
       - name: Build libyip_core.so for Android x86_64 Emulator
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$(ls -d ${ANDROID_HOME}/ndk/* | tail -n 1)}}"
-          cargo ndk -t x86_64 -o android/app/src/main/jniLibs build -p yip-core --release
+          cargo ndk -t x86_64 -o android/app/src/main/jniLibs build -p yip-core --release --locked
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3

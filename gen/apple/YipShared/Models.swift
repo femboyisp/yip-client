@@ -28,11 +28,32 @@ public enum RouteMode: String, CaseIterable, Identifiable, Codable, Hashable {
         case .meshOnly:
             return "Only route fd00::/8 mesh overlay traffic through the tunnel."
         case .splitTunnel:
-            return "Route mesh and internet traffic while bypassing private LAN subnets."
+            return "Same routes as Mesh Only for now (fd00::/8); per-subnet split tunneling is not implemented yet."
         case .exitNode:
             return "Route all IPv4 and IPv6 traffic through the mesh exit node."
         }
     }
+
+    /// False for modes the app cannot deliver yet; they are hidden from pickers.
+    /// No exit gateway exists yet (femboyisp/yip#298), so Full Tunnel would
+    /// blackhole all traffic: it connects mesh-only instead.
+    public var isAvailable: Bool {
+        self != .exitNode
+    }
+
+    /// The mode actually applied to the tunnel.
+    public var effective: RouteMode {
+        isAvailable ? self : .meshOnly
+    }
+
+    /// Modes the user can pick.
+    public static var selectableCases: [RouteMode] {
+        allCases.filter { $0.isAvailable }
+    }
+
+    /// Shown wherever a saved profile asks for a mode that is not available yet.
+    public static let unavailableNote =
+        "Full Tunnel is not available yet: no exit gateway exists. This network connects mesh-only."
 
     public static func from(_ raw: String) -> RouteMode {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -131,22 +152,15 @@ public enum DaitaMode: String, CaseIterable, Identifiable {
     }
 }
 
-public struct FecStats: Hashable {
-    public var recoveredPackets: Int
-    public var unrecoverablePackets: Int
-    public var totalPackets: Int
-    public var recoveryRate: Double
+/// Packet counters the tunnel actually reports. This client has no FEC yet, so
+/// there are no FEC recovery counters to show.
+public struct PacketStats: Hashable {
+    public var rxPackets: Int
+    public var replayDrops: Int
 
-    public init(
-        recoveredPackets: Int = 0,
-        unrecoverablePackets: Int = 0,
-        totalPackets: Int = 0,
-        recoveryRate: Double = 0.0
-    ) {
-        self.recoveredPackets = recoveredPackets
-        self.unrecoverablePackets = unrecoverablePackets
-        self.totalPackets = totalPackets
-        self.recoveryRate = recoveryRate
+    public init(rxPackets: Int = 0, replayDrops: Int = 0) {
+        self.rxPackets = rxPackets
+        self.replayDrops = replayDrops
     }
 }
 
@@ -191,20 +205,20 @@ public struct TelemetrySnapshot: Hashable {
     public var downHistory: [Double]
     public var upHistory: [Double]
     public var latencyHistory: [Double]
-    public var fecStats: FecStats
+    public var packetStats: PacketStats
     public var natProbe: NatProbeInfo
 
     public init(
         downHistory: [Double] = [],
         upHistory: [Double] = [],
         latencyHistory: [Double] = [],
-        fecStats: FecStats = FecStats(),
+        packetStats: PacketStats = PacketStats(),
         natProbe: NatProbeInfo = NatProbeInfo()
     ) {
         self.downHistory = downHistory
         self.upHistory = upHistory
         self.latencyHistory = latencyHistory
-        self.fecStats = fecStats
+        self.packetStats = packetStats
         self.natProbe = natProbe
     }
 }
@@ -217,8 +231,8 @@ public struct NetworkSettings: Hashable {
     public var daitaMode: DaitaMode
 
     public init(
-        splitTunneling: Bool = true,
-        routeMode: RouteMode = .splitTunnel,
+        splitTunneling: Bool = false,
+        routeMode: RouteMode = .meshOnly,
         bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
         dnsServers: String = "1.1.1.1, 8.8.8.8",
         daitaMode: DaitaMode = .conservative

@@ -7,7 +7,9 @@
     activeKem?: string;
   }
 
-  let { connected, overlayIp, networkId, ontoggle, activeKem }: Props = $props();
+  let { connected, overlayIp, networkId, ontoggle, activeKem: rawKem }: Props = $props();
+  // yipd may not report a KEM; show "unknown" rather than assuming one.
+  const activeKem = $derived(rawKem && rawKem !== 'unknown' ? rawKem : undefined);
 
   let copied = $state(false);
 
@@ -38,7 +40,7 @@
 
         <span class="text-[10px] tracking-wider uppercase font-mono px-2 py-0.5 rounded border border-neutral-800 bg-black/60 text-neutral-400 flex items-center gap-1.5">
           <span class="w-1.5 h-1.5 rounded-full {connected ? 'bg-optimalGreen glow-green' : 'bg-neutral-600'}"></span>
-          <span>{activeKem ?? 'ML-KEM-768 (FIPS 203)'}</span>
+          <span>{activeKem ?? 'unknown'}</span>
         </span>
       </div>
 
@@ -73,12 +75,7 @@
         <div class="flex items-center gap-1.5">
           <span class="text-neutral-600">//</span>
           <span>HYBRID:</span>
-          <span class="text-neutral-300">X25519 + {activeKem ? activeKem.split(' ')[0] : 'ML-KEM-768'}</span>
-        </div>
-        <div class="flex items-center gap-1.5">
-          <span class="text-neutral-600">//</span>
-          <span>CA:</span>
-          <span class="text-neutral-300">FROST (3-OF-5)</span>
+          <span class="text-neutral-300">{activeKem ? `X25519 + ${activeKem.split(' ')[0]}` : 'unknown'}</span>
         </div>
       </div>
     </div>

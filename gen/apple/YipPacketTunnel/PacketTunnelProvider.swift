@@ -81,7 +81,7 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        let routeMode = ((parsedConfig["route_mode"] as? String) ?? "mesh").lowercased()
+        let requestedRouteMode = ((parsedConfig["route_mode"] as? String) ?? "mesh").lowercased()
         let mtu = (parsedConfig["mtu"] as? Int) ?? 1380
         let effectiveMtu = (mtu > 0) ? mtu : 1380
 
@@ -89,31 +89,32 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         settings.mtu = NSNumber(value: effectiveMtu)
 
-        let isExitNode = (routeMode == "exitnode" || routeMode == "exit" || routeMode == "vpn" || routeMode == "fullexitnode")
-
-        if isExitNode {
-            let ipv4 = NEIPv4Settings(addresses: ["192.0.2.1"], subnetMasks: ["255.255.255.255"])
-            ipv4.includedRoutes = [NEIPv4Route.default()]
-            settings.ipv4Settings = ipv4
-
-            let ipv6 = NEIPv6Settings(addresses: [overlayIpv6], networkPrefixLengths: [128])
-            ipv6.includedRoutes = [NEIPv6Route.default()]
-            settings.ipv6Settings = ipv6
-        } else {
-            let ipv6 = NEIPv6Settings(addresses: [overlayIpv6], networkPrefixLengths: [128])
-            ipv6.includedRoutes = [NEIPv6Route(destinationAddress: "fd00::", networkPrefixLength: 8)]
-            settings.ipv6Settings = ipv6
+        // No exit gateway exists yet (femboyisp/yip#298). A stored config that
+        // still asks for Full Tunnel would send all traffic into the tunnel
+        // and blackhole it, so it connects mesh-only.
+        let exitAliases: Set<String> = ["exitnode", "exit", "vpn", "fullexitnode", "full", "exit_node", "exit-node"]
+        if exitAliases.contains(requestedRouteMode) {
+            NSLog("YipPacketTunnel: Full Tunnel requested but no exit gateway exists; using MeshOnly routing")
+            parsedConfig["route_mode"] = "MeshOnly"
+            if let data = try? JSONSerialization.data(withJSONObject: parsedConfig, options: []),
+               let rewritten = String(data: data, encoding: .utf8) {
+                configJsonString = rewritten
+            }
         }
+
+        let ipv6 = NEIPv6Settings(addresses: [overlayIpv6], networkPrefixLengths: [128])
+        ipv6.includedRoutes = [NEIPv6Route(destinationAddress: "fd00::", networkPrefixLength: 8)]
+        settings.ipv6Settings = ipv6
 
         let configuredDns = (parsedConfig["dns_servers"] as? [String])?
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty } ?? []
         let dnsServers = !configuredDns.isEmpty
             ? configuredDns
-            : (isExitNode ? ["1.1.1.1", "8.8.8.8"] : ["fd00:7969:70::53"])
+            : ["fd00:7969:70::53"]
         let dnsSettings = NEDNSSettings(servers: dnsServers)
         dnsSettings.searchDomains = ["yip", "femboy"]
-        dnsSettings.matchDomains = isExitNode ? [""] : ["yip", "femboy"]
+        dnsSettings.matchDomains = ["yip", "femboy"]
         settings.dnsSettings = dnsSettings
 
         // 4. Apply Network Settings and launch native tunnel
