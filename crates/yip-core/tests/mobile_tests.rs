@@ -164,7 +164,7 @@ fn test_mobile_config_serde() {
 fn test_mobile_config_default() {
     let default_config = MobileConfig::default();
     assert_eq!(default_config.overlay_ipv6, "fd00:7969:70::1");
-    assert_eq!(default_config.route_mode, "vpn");
+    assert_eq!(default_config.route_mode, "MeshOnly");
     assert_eq!(default_config.mtu, 1420);
     assert_eq!(default_config.keepalive_interval_secs, 25);
     assert!(default_config.excluded_apps.is_empty());
@@ -631,7 +631,11 @@ fn test_jni_parse_config_json() {
     }"#;
     let partial_config = parse_config_json(partial_json).expect("parse partial config");
     assert_eq!(partial_config.overlay_ipv6, "fd00:7969:70::3");
-    assert_eq!(partial_config.route_mode, "vpn");
+    assert_eq!(partial_config.route_mode, "MeshOnly");
+
+    // An empty config must not select exit (full tunnel) routing.
+    let empty_config = parse_config_json("{}").expect("parse empty config");
+    assert_eq!(empty_config.route_mode, "MeshOnly");
     assert_eq!(partial_config.mtu, 1420);
     assert_eq!(partial_config.keepalive_interval_secs, 25);
     assert!(partial_config.excluded_apps.is_empty());
@@ -1682,7 +1686,7 @@ async fn test_mobile_tunnel_engine_exit_gateway_path() {
     }
 
     // 1. The engine announces itself to the gateway with a CONTROL register.
-    // Other tests' engines default to exit mode too, so match on our network ID.
+    // Other tests' engines may run in exit mode too, so match on our network ID.
     let client_addr = loop {
         let (n, from) = recv_gw(&gateway, &mut buf).await;
         if buf[0] == PACKET_TYPE_CONTROL && &buf[HEADER_LEN_TEST..n - 16] == network_id.as_bytes() {

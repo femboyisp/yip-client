@@ -519,7 +519,9 @@ private fun ProfileEditorDialog(
     var networkId by remember { mutableStateOf(existing?.networkId ?: "sandbox-mesh") }
     var overlayIp by remember { mutableStateOf(existing?.overlayIp ?: "fd00:7969:70::42/64") }
     var endpoint by remember { mutableStateOf(existing?.endpoint ?: "94.156.238.77:4444") }
-    var routeMode by remember { mutableStateOf(existing?.routeMode ?: com.femboyisp.yip.data.RouteMode.MESH_ONLY) }
+    var routeMode by remember {
+        mutableStateOf(existing?.routeMode?.effective() ?: com.femboyisp.yip.data.RouteMode.MESH_ONLY)
+    }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedContainerColor = SurfaceElevated,
@@ -586,7 +588,7 @@ private fun ProfileEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    com.femboyisp.yip.data.RouteMode.entries.forEach { mode ->
+                    com.femboyisp.yip.data.RouteMode.selectable.forEach { mode ->
                         val selected = routeMode == mode
                         Box(
                             modifier = Modifier

@@ -110,7 +110,7 @@ class VpnRepository(
             val configJson = JSONObject().apply {
                 put("overlay_ipv6", profile.overlayIp.substringBefore("/"))
                 put("network_id", profile.networkId)
-                put("route_mode", _settings.value.routeMode.wireValue)
+                put("route_mode", _settings.value.routeMode.effective().wireValue)
                 put("dns_servers", org.json.JSONArray(_settings.value.parsedDnsServers()))
                 put("mtu", 1380)
                 if (profile.endpoint.isNotBlank()) {

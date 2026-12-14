@@ -8,7 +8,7 @@
 Official **desktop and mobile client applications** for the **[yip](https://github.com/femboyisp/yip)** post-quantum mesh VPN 
 
 - **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Connects to the `yipd` background service over UNIX domain sockets (`/run/yipd/yip.sock`) or Windows Named Pipes (`\\.\pipe\yipd`) to manage profiles, peers, crypto workers, DNS, and live telemetry.
-- **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment, `yip-rendezvous` peer discovery, `MeshOnly` / `SplitTunnel` / `ExitNode` routing, and configurable DNS.
+- **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment, `yip-rendezvous` peer discovery, `MeshOnly` / `SplitTunnel` routing, and configurable DNS.
 
 For the underlying VPN daemon (`yipd`), FEC engine, AF_XDP datapath, and benchmarks, see **[femboyisp/yip](https://github.com/femboyisp/yip)**.
 
@@ -21,7 +21,7 @@ For the underlying VPN daemon (`yipd`), FEC engine, AF_XDP datapath, and benchma
   - **iOS**: `YipApp` + `YipPacketTunnel` (`NEPacketTunnelProvider`) with `libyip_core.a` static FFI and App Group Keychain vault.
   - **Android**: Jetpack Compose app + `YipVpnService` with `libyip_core.so` JNI bridge and Android Keystore persistence.
 - **QR Code & Manual Profile Management**: Scan `yip://join?ticket=...` QR tickets from `yipmesh.tech/cloud`, or add, edit, switch, and remove profiles directly in the app.
-- **Tunneling Modes & Custom DNS**: Switch between `MeshOnly` (`fd00::/8`), `SplitTunnel`, and `ExitNode` (`0.0.0.0/0` + `::/0`), with configurable DNS servers.
+- **Tunneling Modes & Custom DNS**: `MeshOnly` (`fd00::/8`, the default) and `SplitTunnel`, with configurable DNS servers. `ExitNode` (Full Tunnel) is hidden until an exit gateway exists (femboyisp/yip#298); saved profiles that ask for it connect mesh-only.
 - **Hardware-Backed Key Storage**: Stores identity material in the OS Keychain / Keystore / Keyring.
 - **Strict OLED Design System**: Pitch black (`#000000`), elevated card surfaces (`#060606`), neon orange accents (`#ff6600`), monospace telemetry, and zero emojis.
 

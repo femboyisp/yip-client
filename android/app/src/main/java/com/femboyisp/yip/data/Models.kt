@@ -28,7 +28,9 @@ data class PeerInfo(
 enum class RouteMode(
     val wireValue: String,
     val label: String,
-    val description: String
+    val description: String,
+    /** False for modes the app cannot deliver yet; they are hidden from pickers. */
+    val available: Boolean = true
 ) {
     MESH_ONLY(
         wireValue = "MeshOnly",
@@ -43,10 +45,24 @@ enum class RouteMode(
     EXIT_NODE(
         wireValue = "ExitNode",
         label = "Full Tunnel",
-        description = "Route all IPv4 and IPv6 traffic through the mesh exit node."
+        description = "Route all IPv4 and IPv6 traffic through the mesh exit node.",
+        // No exit gateway exists yet (femboyisp/yip#298). Routing all traffic
+        // into the tunnel would blackhole it, so this mode connects mesh-only.
+        available = false
     );
 
+    /** The mode actually applied to the tunnel: unavailable modes fall back to mesh-only. */
+    fun effective(): RouteMode = if (available) this else MESH_ONLY
+
     companion object {
+        /** Shown wherever a saved profile asks for a mode that is not available yet. */
+        const val UNAVAILABLE_NOTE =
+            "Full Tunnel is not available yet: no exit gateway exists. This network connects mesh-only."
+
+        /** Modes the user can pick. */
+        val selectable: List<RouteMode>
+            get() = entries.filter { it.available }
+
         fun from(raw: String): RouteMode {
             return when (raw.trim().lowercase()) {
                 "splittunnel", "split", "split_tunnel", "split-tunnel" -> SPLIT_TUNNEL
@@ -118,8 +134,8 @@ data class TelemetrySnapshot(
 )
 
 data class NetworkSettings(
-    val splitTunneling: Boolean = true,
-    val routeMode: RouteMode = RouteMode.SPLIT_TUNNEL,
+    val splitTunneling: Boolean = false,
+    val routeMode: RouteMode = RouteMode.MESH_ONLY,
     val bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
     val dnsServers: String = "1.1.1.1, 8.8.8.8",
     val daitaMode: DaitaMode = DaitaMode.CONSERVATIVE

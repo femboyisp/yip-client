@@ -374,7 +374,12 @@ public struct QrScannerSheet: View {
                 VStack(spacing: 8) {
                     paramRow(label: "Network", value: ticket.name, valueColor: .neonOrange)
                     paramRow(label: "Network ID", value: ticket.networkId, valueColor: .connectedGreen, isMonospace: true)
-                    paramRow(label: "Route Mode", value: ticket.routeMode)
+                    paramRow(
+                        label: "Route Mode",
+                        value: RouteMode.from(ticket.routeMode).isAvailable
+                            ? ticket.routeMode
+                            : "\(ticket.routeMode) (not available yet, connects mesh-only)"
+                    )
                     paramRow(
                         label: "Endpoint",
                         value: ticket.endpoint.isEmpty ? "Dynamic Peer Exchange" : ticket.endpoint,

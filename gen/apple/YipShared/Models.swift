@@ -34,6 +34,27 @@ public enum RouteMode: String, CaseIterable, Identifiable, Codable, Hashable {
         }
     }
 
+    /// False for modes the app cannot deliver yet; they are hidden from pickers.
+    /// No exit gateway exists yet (femboyisp/yip#298), so Full Tunnel would
+    /// blackhole all traffic: it connects mesh-only instead.
+    public var isAvailable: Bool {
+        self != .exitNode
+    }
+
+    /// The mode actually applied to the tunnel.
+    public var effective: RouteMode {
+        isAvailable ? self : .meshOnly
+    }
+
+    /// Modes the user can pick.
+    public static var selectableCases: [RouteMode] {
+        allCases.filter { $0.isAvailable }
+    }
+
+    /// Shown wherever a saved profile asks for a mode that is not available yet.
+    public static let unavailableNote =
+        "Full Tunnel is not available yet: no exit gateway exists. This network connects mesh-only."
+
     public static func from(_ raw: String) -> RouteMode {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "splittunnel", "split", "split_tunnel", "split-tunnel":
@@ -217,8 +238,8 @@ public struct NetworkSettings: Hashable {
     public var daitaMode: DaitaMode
 
     public init(
-        splitTunneling: Bool = true,
-        routeMode: RouteMode = .splitTunnel,
+        splitTunneling: Bool = false,
+        routeMode: RouteMode = .meshOnly,
         bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
         dnsServers: String = "1.1.1.1, 8.8.8.8",
         daitaMode: DaitaMode = .conservative

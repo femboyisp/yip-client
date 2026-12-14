@@ -246,7 +246,7 @@ public struct SettingsView: View {
                         Text("TUNNELING MODE")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
-                        Text(vpn.settings.routeMode.label)
+                        Text(vpn.settings.routeMode.effective.label)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(.textPrimary)
                     }
@@ -255,8 +255,8 @@ public struct SettingsView: View {
             }
 
             HStack(spacing: 8) {
-                ForEach(RouteMode.allCases) { mode in
-                    let isSelected = vpn.settings.routeMode == mode
+                ForEach(RouteMode.selectableCases) { mode in
+                    let isSelected = vpn.settings.routeMode.effective == mode
                     Button {
                         vpn.setRouteMode(mode)
                     } label: {
@@ -276,9 +276,15 @@ public struct SettingsView: View {
                 }
             }
 
-            Text(vpn.settings.routeMode.description)
+            Text(vpn.settings.routeMode.effective.description)
                 .font(.system(size: 11))
                 .foregroundColor(.textSecondary)
+
+            if !vpn.settings.routeMode.isAvailable {
+                Text(RouteMode.unavailableNote)
+                    .font(.system(size: 11))
+                    .foregroundColor(.neonOrange)
+            }
 
             if vpn.settings.routeMode == .splitTunnel {
                 VStack(alignment: .leading, spacing: 4) {

@@ -456,7 +456,7 @@ private fun SplitTunnelingCard(
                         color = TextSecondary
                     )
                     Text(
-                        text = routeMode.label,
+                        text = routeMode.effective().label,
                         style = MaterialTheme.typography.bodySmall,
                         color = TextPrimary
                     )
@@ -469,8 +469,8 @@ private fun SplitTunnelingCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                com.femboyisp.yip.data.RouteMode.entries.forEach { mode ->
-                    val isSelected = routeMode == mode
+                com.femboyisp.yip.data.RouteMode.selectable.forEach { mode ->
+                    val isSelected = routeMode.effective() == mode
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -498,11 +498,21 @@ private fun SplitTunnelingCard(
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = routeMode.description,
+                text = routeMode.effective().description,
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
                 fontSize = 11.sp
             )
+
+            if (!routeMode.available) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = com.femboyisp.yip.data.RouteMode.UNAVAILABLE_NOTE,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NeonOrange,
+                    fontSize = 11.sp
+                )
+            }
 
             if (routeMode == com.femboyisp.yip.data.RouteMode.SPLIT_TUNNEL) {
                 Spacer(modifier = Modifier.height(10.dp))

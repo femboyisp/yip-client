@@ -213,11 +213,13 @@ class YipVpnService : VpnService() {
         }
 
         when (routeMode) {
-            "exitnode", "exit", "vpn", "fullexitnode" -> {
-                Log.i(TAG, "Configuring Full ExitNode routing")
-                builder.addAddress("192.0.2.1", 32)
-                builder.addRoute("::", 0)
-                builder.addRoute("0.0.0.0", 0)
+            "exitnode", "exit", "vpn", "fullexitnode", "full", "exit_node", "exit-node" -> {
+                // No exit gateway exists yet (femboyisp/yip#298): routing 0/0 and ::/0
+                // into the tunnel would blackhole all traffic. Connect mesh-only.
+                Log.w(TAG, "Full Tunnel requested but no exit gateway exists; using MeshOnly routing")
+                parsedConfig.put("route_mode", "MeshOnly")
+                builder.allowBypass()
+                builder.addRoute("fd00::", 8)
             }
             "splittunnel", "split" -> {
                 Log.i(TAG, "Configuring SplitTunnel routing")
@@ -277,7 +279,7 @@ class YipVpnService : VpnService() {
         val rawFd = pfd.detachFd()
 
         val handle = try {
-            startTunnel(rawFd, configJson, this)
+            startTunnel(rawFd, parsedConfig.toString(), this)
         } catch (e: Exception) {
             Log.e(TAG, "Native startTunnel threw exception: ${e.message}", e)
             0L

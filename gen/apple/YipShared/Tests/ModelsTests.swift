@@ -78,9 +78,18 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(snapshot.natProbe.stunRttMs, 0.0)
     }
 
+    func testFullTunnelIsHiddenAndFallsBackToMeshOnly() {
+        XCTAssertFalse(RouteMode.exitNode.isAvailable)
+        XCTAssertFalse(RouteMode.selectableCases.contains(.exitNode))
+        XCTAssertEqual(RouteMode.exitNode.effective, .meshOnly)
+        XCTAssertEqual(RouteMode.splitTunnel.effective, .splitTunnel)
+        XCTAssertEqual(RouteMode.from("vpn"), .exitNode)
+    }
+
     func testNetworkSettingsDefaultInitialization() {
         let settings = NetworkSettings()
-        XCTAssertTrue(settings.splitTunneling)
+        XCTAssertFalse(settings.splitTunneling)
+        XCTAssertEqual(settings.routeMode, .meshOnly)
         XCTAssertEqual(settings.daitaMode, .conservative)
         XCTAssertFalse(settings.bypassLanSubnets.isEmpty)
     }

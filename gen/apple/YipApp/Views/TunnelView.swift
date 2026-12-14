@@ -679,7 +679,7 @@ private struct ProfileEditorSheet: View {
         _networkId = State(initialValue: existing?.networkId ?? "sandbox-mesh")
         _overlayIp = State(initialValue: existing?.overlayIp ?? "fd00:7969:70::42/64")
         _endpoint = State(initialValue: existing?.endpoint ?? "94.156.238.77:4444")
-        _routeMode = State(initialValue: existing?.routeMode ?? .meshOnly)
+        _routeMode = State(initialValue: existing?.routeMode.effective ?? .meshOnly)
     }
 
     var body: some View {
@@ -701,7 +701,7 @@ private struct ProfileEditorSheet: View {
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
                         HStack(spacing: 8) {
-                            ForEach(RouteMode.allCases) { mode in
+                            ForEach(RouteMode.selectableCases) { mode in
                                 let selected = routeMode == mode
                                 Button {
                                     routeMode = mode
