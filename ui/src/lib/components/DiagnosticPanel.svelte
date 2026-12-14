@@ -287,7 +287,7 @@
       <div class="flex items-center gap-2">
         <span class="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
         <span class="text-[11px] font-semibold text-neutral-200 uppercase tracking-wider">
-          POST-QUANTUM HYBRID KEY EXCHANGE (ML-KEM-768 / X25519)
+          POST-QUANTUM HYBRID KEY EXCHANGE (ML-KEM-768 / X25519) - LOCAL SIMULATION
         </span>
         <span class="text-[9px] px-1.5 py-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-300 font-bold uppercase">
           {selectedKem === 'ML-KEM-1024' ? 'FIPS 203 LEVEL 5' : selectedKem === 'ML-KEM-512' ? 'FIPS 203 LEVEL 1' : 'FIPS 203 LEVEL 3'}

@@ -199,7 +199,7 @@
     <div class="p-3 bg-neutral-950/80 border border-neutral-800 rounded space-y-3">
       <div class="flex items-center justify-between text-[11px] text-neutral-400 border-b border-neutral-800 pb-1.5">
         <span class="text-neonOrange font-bold tracking-wider">ACTIVE PEER FORWARD-SECRECY EPOCHS</span>
-        <span class="text-[10px] text-neutral-500">ML-KEM-768 HYBRID KEM / ANTI-REPLAY WINDOW</span>
+        <span class="text-[10px] text-neutral-500">AS REPORTED BY YIPD</span>
       </div>
 
       {#if cryptoSessions.length === 0}

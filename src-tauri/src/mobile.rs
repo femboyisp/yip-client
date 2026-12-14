@@ -319,7 +319,7 @@ impl MobileVpnBridge {
                 connected: true,
                 overlay_ip,
                 network_id: Some(prof.network_id.clone()),
-                active_kem: Some("ML-KEM-768 (FIPS 203)".to_string()),
+                active_kem: None,
                 crypto_workers: prof.crypto_workers,
             })
         } else {
@@ -327,7 +327,7 @@ impl MobileVpnBridge {
                 connected: false,
                 overlay_ip: None,
                 network_id: None,
-                active_kem: Some("ML-KEM-768 (FIPS 203)".to_string()),
+                active_kem: None,
                 crypto_workers: 0,
             })
         }

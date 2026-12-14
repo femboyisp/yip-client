@@ -15,14 +15,14 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('// CONTROL NODE')).toBeVisible();
     await expect(page.getByText('USERSPACE ENGINE')).toBeVisible();
     await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
-    await expect(page.getByText('FROST / PQC-KEM')).toBeVisible();
     await expect(page.getByText(/(?:ML-KEM-768|ML-KEM-512) \(FIPS 203\)/).first()).toBeVisible();
 
     // Verify footer branding
     const footer = page.locator('footer');
     await expect(footer).toContainText('yip');
     await expect(footer).toContainText('ZERO-FRICTION PQC MESH OVERLAY');
-    await expect(footer).toContainText(/SECURITY: ML-KEM-(?:768|512) \+ ED25519/);
+    // The browser preview's demo telemetry reports ML-KEM-768.
+    await expect(footer).toContainText(/KEM: ML-KEM-(?:768|512)/);
 
     // Strict Zero-Emoji Rule Verification: ensure UI does not contain emoji characters
     const bodyContent = await page.textContent('body');

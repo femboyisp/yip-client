@@ -202,10 +202,6 @@
             {status.connected ? 'MESH SYNCHRONIZED' : 'OFFLINE'}
           </span>
         </div>
-        <span class="text-neutral-700">|</span>
-        <div class="text-neutral-400 font-mono">
-          FROST / PQC-KEM
-        </div>
       </div>
     </header>
 
@@ -298,7 +294,7 @@
         <span>ZERO-FRICTION PQC MESH OVERLAY</span>
       </div>
       <div class="flex items-center gap-3">
-        <span>SECURITY: {telemetry.active_kem ? telemetry.active_kem.split(' ')[0] : 'ML-KEM-768'} + ED25519</span>
+        <span>KEM: {telemetry.active_kem && telemetry.active_kem !== 'unknown' ? telemetry.active_kem.split(' ')[0] : 'unknown'}</span>
         <span class="text-neutral-700">•</span>
         <span>HARDWARE VAULT: OS KEYRING</span>
       </div>

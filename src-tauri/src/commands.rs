@@ -284,14 +284,8 @@ impl AppState {
         let result =
             HybridHandshakeNegotiator::complete(pending, &resp).map_err(|e| e.to_string())?;
 
-        if let Ok(mut telem) = self.telemetry.lock() {
-            telem.set_active_kem(
-                format!("{} (FIPS 203)", result.negotiated_kem.as_str()),
-                result.security_bits,
-            );
-            telem.increment_pqc_handshakes();
-        }
-
+        // Both sides of this handshake run in-process: it is a local
+        // simulation, so it does not change the reported session state.
         Ok(result)
     }
 
@@ -1685,7 +1679,7 @@ mod tests {
         assert!(!status.connected);
         assert!(status.overlay_ip.is_none());
         assert!(status.network_id.is_none());
-        assert_eq!(status.active_kem.as_deref(), Some("ML-KEM-768 (FIPS 203)"));
+        assert_eq!(status.active_kem, None);
 
         // 3. Save a mobile profile
         let mut prof = Profile::new(
@@ -1706,7 +1700,7 @@ mod tests {
         assert!(status.connected);
         assert_eq!(status.overlay_ip.as_deref(), Some("fd00:7969:70::99"));
         assert_eq!(status.network_id.as_deref(), Some("net-mesh-mobile-99"));
-        assert_eq!(status.active_kem.as_deref(), Some("ML-KEM-768 (FIPS 203)"));
+        assert_eq!(status.active_kem, None);
         assert!(state.mobile_bridge.tunnel_handle().is_some());
         assert_eq!(
             state
@@ -1722,7 +1716,7 @@ mod tests {
         assert!(telem.down_mbps > 0.0);
         assert!(telem.up_mbps > 0.0);
         assert!(!telem.sparkline_samples.is_empty());
-        assert_eq!(telem.active_kem, "ML-KEM-768 (FIPS 203)");
+        assert_eq!(telem.active_kem, "unknown");
 
         // 7. Verify peers via mobile bridge
         let peers = state.list_peers_inner().await.unwrap();
@@ -1899,10 +1893,7 @@ mod tests {
             connected_status.network_id.as_deref(),
             Some("net-ios-test-lifecycle")
         );
-        assert_eq!(
-            connected_status.active_kem.as_deref(),
-            Some("ML-KEM-768 (FIPS 203)")
-        );
+        assert_eq!(connected_status.active_kem, None);
         assert!(state.mobile_bridge.tunnel_handle().is_some());
         assert_eq!(
             state

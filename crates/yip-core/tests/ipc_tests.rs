@@ -276,7 +276,7 @@ fn test_telemetry_engine_edge_cases() {
 #[test]
 fn test_telemetry_snapshot_and_serde() {
     let mut engine = TelemetryEngine::new(10);
-    assert_eq!(engine.active_kem(), "ML-KEM-768 (FIPS 203)");
+    assert_eq!(engine.active_kem(), "unknown");
     assert_eq!(engine.pqc_handshakes(), 1);
 
     engine.set_active_kem("ML-KEM-512", 256);

@@ -7,7 +7,9 @@
     activeKem?: string;
   }
 
-  let { connected, overlayIp, networkId, ontoggle, activeKem }: Props = $props();
+  let { connected, overlayIp, networkId, ontoggle, activeKem: rawKem }: Props = $props();
+  // yipd may not report a KEM; show "unknown" rather than assuming one.
+  const activeKem = $derived(rawKem && rawKem !== 'unknown' ? rawKem : undefined);
 
   let copied = $state(false);
 
