@@ -296,7 +296,7 @@
       <div class="flex items-center gap-3">
         <span>KEM: {telemetry.active_kem && telemetry.active_kem !== 'unknown' ? telemetry.active_kem.split(' ')[0] : 'unknown'}</span>
         <span class="text-neutral-700">•</span>
-        <span>HARDWARE VAULT: OS KEYRING</span>
+        <span>KEY STORE: OS KEYRING</span>
       </div>
     </footer>
   </main>

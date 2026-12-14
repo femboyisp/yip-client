@@ -28,7 +28,7 @@ public enum RouteMode: String, CaseIterable, Identifiable, Codable, Hashable {
         case .meshOnly:
             return "Only route fd00::/8 mesh overlay traffic through the tunnel."
         case .splitTunnel:
-            return "Route mesh and internet traffic while bypassing private LAN subnets."
+            return "Same routes as Mesh Only for now (fd00::/8); per-subnet split tunneling is not implemented yet."
         case .exitNode:
             return "Route all IPv4 and IPv6 traffic through the mesh exit node."
         }

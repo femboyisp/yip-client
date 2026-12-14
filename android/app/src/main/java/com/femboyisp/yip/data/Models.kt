@@ -40,7 +40,7 @@ enum class RouteMode(
     SPLIT_TUNNEL(
         wireValue = "SplitTunnel",
         label = "Split Tunnel",
-        description = "Route mesh and internet traffic while bypassing private LAN subnets."
+        description = "Same routes as Mesh Only for now (fd00::/8); per-subnet split tunneling is not implemented yet."
     ),
     EXIT_NODE(
         wireValue = "ExitNode",

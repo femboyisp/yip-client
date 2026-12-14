@@ -221,7 +221,7 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Do not share this 24-word phrase with anyone. It can regenerate your ML-KEM-768 mesh identity keypair.",
+                    text = "Do not share this 24-word phrase with anyone. It is not used for your mesh identity yet: that still comes from the network ticket.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )

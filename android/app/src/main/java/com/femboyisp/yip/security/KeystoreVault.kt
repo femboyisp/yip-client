@@ -14,6 +14,8 @@ import javax.crypto.SecretKeyFactory
 enum class SecurityEnclaveType {
     STRONGBOX,
     TEE,
+    /** Secure hardware, but the platform does not say which (SECURITY_LEVEL_UNKNOWN_SECURE). */
+    TEE_UNKNOWN_LEVEL,
     SOFTWARE,
     UNKNOWN
 }
@@ -39,7 +41,7 @@ internal fun classifyKeySecurity(securityLevel: Int?, insideSecureHardware: Bool
             KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> SecurityEnclaveType.TEE
             KeyProperties.SECURITY_LEVEL_SOFTWARE -> SecurityEnclaveType.SOFTWARE
             // UNKNOWN_SECURE: secure hardware, but the platform cannot say which.
-            KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> SecurityEnclaveType.TEE
+            KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> SecurityEnclaveType.TEE_UNKNOWN_LEVEL
             else -> SecurityEnclaveType.UNKNOWN
         }
     }
@@ -52,6 +54,7 @@ internal fun classifyKeySecurity(securityLevel: Int?, insideSecureHardware: Bool
 
 internal fun keystoreStatusFor(enclave: SecurityEnclaveType, keyAlias: String): KeystoreStatus {
     val (description, level) = when (enclave) {
+        SecurityEnclaveType.TEE_UNKNOWN_LEVEL -> "Secure hardware protected" to "Secure hardware (level unknown)"
         SecurityEnclaveType.STRONGBOX -> "StrongBox hardware protected" to "StrongBox"
         SecurityEnclaveType.TEE -> "TEE hardware protected" to "Trusted execution environment"
         SecurityEnclaveType.SOFTWARE -> "Software keystore (not hardware backed)" to "Software"
@@ -62,7 +65,9 @@ internal fun keystoreStatusFor(enclave: SecurityEnclaveType, keyAlias: String): 
         description = description,
         algorithm = "AES-256-GCM",
         keyAlias = keyAlias,
-        isHardwareBacked = enclave == SecurityEnclaveType.STRONGBOX || enclave == SecurityEnclaveType.TEE,
+        isHardwareBacked = enclave == SecurityEnclaveType.STRONGBOX ||
+            enclave == SecurityEnclaveType.TEE ||
+            enclave == SecurityEnclaveType.TEE_UNKNOWN_LEVEL,
         securityLevel = level
     )
 }

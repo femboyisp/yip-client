@@ -13,6 +13,15 @@ class KeystoreStatusTest {
         assertEquals(SecurityEnclaveType.TEE, classifyKeySecurity(KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT, null))
         assertEquals(SecurityEnclaveType.SOFTWARE, classifyKeySecurity(KeyProperties.SECURITY_LEVEL_SOFTWARE, null))
         assertEquals(SecurityEnclaveType.UNKNOWN, classifyKeySecurity(KeyProperties.SECURITY_LEVEL_UNKNOWN, null))
+        assertEquals(
+            SecurityEnclaveType.TEE_UNKNOWN_LEVEL,
+            classifyKeySecurity(KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE, null)
+        )
+        assertEquals(
+            "Secure hardware (level unknown)",
+            keystoreStatusFor(SecurityEnclaveType.TEE_UNKNOWN_LEVEL, "k").securityLevel
+        )
+        assertTrue(keystoreStatusFor(SecurityEnclaveType.TEE_UNKNOWN_LEVEL, "k").isHardwareBacked)
     }
 
     @Test

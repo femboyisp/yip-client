@@ -792,7 +792,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // 1. Verify Card Header & Badges
     await expect(page.getByText('BIP-39 HARDWARE KEY & MNEMONIC VAULT')).toBeVisible();
-    await expect(page.getByText('ED25519 IDENTITY + ML-KEM-768 SEED PHRASE PAPER BACKUP & ZERO-LOSS DISASTER RECOVERY')).toBeVisible();
+    await expect(page.getByText('ED25519 IDENTITY SEED PHRASE PAPER BACKUP')).toBeVisible();
     await expect(page.getByText('256-BIT ENTROPY')).toBeVisible();
     await expect(page.getByText('BACKUP STATUS:')).toBeVisible();
 

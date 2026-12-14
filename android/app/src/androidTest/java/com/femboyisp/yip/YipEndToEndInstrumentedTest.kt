@@ -46,7 +46,11 @@ class YipEndToEndInstrumentedTest {
         assertEquals("yip_mesh_pq_root_key", status.keyAlias)
         // An emulator may honestly report a software keystore; the flag must match the level.
         assertEquals(
-            status.enclaveType == SecurityEnclaveType.STRONGBOX || status.enclaveType == SecurityEnclaveType.TEE,
+            status.enclaveType in setOf(
+                SecurityEnclaveType.STRONGBOX,
+                SecurityEnclaveType.TEE,
+                SecurityEnclaveType.TEE_UNKNOWN_LEVEL
+            ),
             status.isHardwareBacked
         )
 
