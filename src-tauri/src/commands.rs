@@ -3,15 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::State;
 use yip_core::audit::{
-    AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, KeylogExporter, PcapngBuilder,
-    SessionKeyEntry, WiresharkDissectorExporter,
+    AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, WiresharkDissectorExporter,
 };
-use yip_core::certificate::{
-    hex_encode, CertificateStatus, MeshCertificate, ThresholdCaCoordinator,
-};
+use yip_core::certificate::hex_encode;
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
-use yip_core::ipc::{DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo};
+use yip_core::ipc::{
+    DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
+};
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
     BackupQuiz, MnemonicBackupStatus, MnemonicGenerationResult, MnemonicValidationResult,
@@ -34,14 +33,50 @@ pub struct DaitaShapingResult {
     pub overhead_pct: f64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+/// The node certificate as yipd reports it. The desktop app has no CA of its
+/// own: when yipd cannot be asked, `available` is false and `error` says why.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct CertificateInfo {
-    pub certificate: Option<MeshCertificate>,
-    pub status: CertificateStatus,
+    pub available: bool,
+    pub error: Option<String>,
+    pub status: Option<DaemonCertStatus>,
+    /// Elapsed share of the certificate's lifetime, 0-100.
     pub renewal_progress: f64,
-    pub ttl_remaining_secs: u64,
     pub is_due_for_renewal: bool,
-    pub root_pubkey: String,
+    pub is_expired: bool,
+}
+
+impl CertificateInfo {
+    fn unavailable(error: String) -> Self {
+        Self {
+            available: false,
+            error: Some(error),
+            status: None,
+            renewal_progress: 0.0,
+            is_due_for_renewal: false,
+            is_expired: false,
+        }
+    }
+
+    fn from_status(status: DaemonCertStatus) -> Self {
+        let total = status.not_after.saturating_sub(status.not_before);
+        let elapsed = total.saturating_sub(status.ttl_remaining_secs);
+        let renewal_progress = if total > 0 {
+            (elapsed as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        let is_expired = status.ttl_remaining_secs == 0;
+        let is_due_for_renewal = !is_expired && elapsed >= status.renewal_threshold_secs;
+        Self {
+            available: true,
+            error: None,
+            status: Some(status),
+            renewal_progress,
+            is_due_for_renewal,
+            is_expired,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -66,7 +101,6 @@ pub struct AppState {
     pub profiles: Mutex<ProfileStore>,
     pub telemetry: Mutex<TelemetryEngine>,
     pub keyring: Arc<dyn SecretStore>,
-    pub coordinator: Arc<ThresholdCaCoordinator>,
     pub tray_prefs: Mutex<TrayPreferences>,
     pub audit_store: Mutex<CryptoAuditStore>,
     pub mobile_bridge: Arc<MobileVpnBridge>,
@@ -79,55 +113,8 @@ impl AppState {
         telemetry: TelemetryEngine,
         keyring: Arc<dyn SecretStore>,
     ) -> Self {
-        let coordinator = Arc::new(ThresholdCaCoordinator::new(
-            &[0xca; 32],
-            "https://coordinator.yip.mesh:4443",
-            2,
-            3,
-        ));
-        let mut audit_store = CryptoAuditStore::new(1000);
-        audit_store.record_event(
-            AuditLevel::Info,
-            AuditEventType::KemRenegotiation,
-            "core-relay-us-east",
-            Some("core-relay-us-east".to_string()),
-            1,
-            "ML-KEM-768 (FIPS 203)",
-            "Initial post-quantum hybrid KEM handshake established",
-            serde_json::json!({
-                "cipher_suite": "ChaCha20Poly1305-BLAKE3",
-                "pq_security_level": 3,
-                "rekey_interval_secs": 1800
-            }),
-        );
-        audit_store.record_event(
-            AuditLevel::Info,
-            AuditEventType::EpochRotation,
-            "core-relay-us-east",
-            Some("core-relay-us-east".to_string()),
-            2,
-            "ML-KEM-768 (FIPS 203)",
-            "Forward-secrecy epoch rotation completed",
-            serde_json::json!({
-                "prev_epoch": 1,
-                "new_epoch": 2,
-                "trigger": "scheduled_timer"
-            }),
-        );
-        audit_store.record_event(
-            AuditLevel::Warn,
-            AuditEventType::AntiReplayAlert,
-            "home-nas",
-            Some("home-nas".to_string()),
-            2,
-            "ML-KEM-768 (FIPS 203)",
-            "Out-of-window packet rejected by sliding replay filter",
-            serde_json::json!({
-                "packet_counter": 12,
-                "replay_floor": 40,
-                "action": "dropped"
-            }),
-        );
+        // Starts empty: only events this app records are shown.
+        let audit_store = CryptoAuditStore::new(1000);
 
         let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
         let mobile_bridge = Arc::new(MobileVpnBridge::new(is_mobile));
@@ -137,7 +124,6 @@ impl AppState {
             profiles: Mutex::new(profiles),
             telemetry: Mutex::new(telemetry),
             keyring,
-            coordinator,
             tray_prefs: Mutex::new(TrayPreferences::default()),
             audit_store: Mutex::new(audit_store),
             mobile_bridge,
@@ -262,106 +248,23 @@ impl AppState {
         serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())
     }
 
-    pub fn check_certificate_inner(&self, profile_id: &str) -> Result<CertificateInfo, String> {
-        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        let profile = store
-            .get(profile_id)
-            .ok_or_else(|| format!("Profile not found: {profile_id}"))?
-            .clone();
-
-        let cert = match profile.certificate {
-            Some(mut c) => {
-                // If 70% threshold reached and not revoked, auto-renew
-                if !c.is_revoked && c.is_due_for_renewal(now) {
-                    if let Ok(renewed) = self.coordinator.renew(&c, now, 86_400) {
-                        c = renewed;
-                        store
-                            .attach_certificate(profile_id, c.clone())
-                            .map_err(|e| e.to_string())?;
-                        let _ = store.save();
-                    }
-                }
-                c
-            }
-            None => {
-                // Initial zero-touch enrollment ceremony
-                let member_pk = hex_encode(
-                    &blake3::hash(format!("{profile_id}:member").as_bytes()).as_bytes()[..],
-                );
-                let sign_pk = hex_encode(
-                    &blake3::hash(format!("{profile_id}:sign").as_bytes()).as_bytes()[..],
-                );
-                let net_id =
-                    hex_encode(&blake3::hash(profile.network_id.as_bytes()).as_bytes()[..16]);
-                let new_cert = self
-                    .coordinator
-                    .enroll(&member_pk, &sign_pk, &net_id, now, 86_400)
-                    .map_err(|e| e.to_string())?;
-                store
-                    .attach_certificate(profile_id, new_cert.clone())
-                    .map_err(|e| e.to_string())?;
-                let _ = store.save();
-                new_cert
-            }
-        };
-
-        let root_pub = self.coordinator.root_pubkey().to_string();
-        let status = cert.status(&root_pub, now, 30);
-        let renewal_progress = cert.renewal_progress(now);
-        let ttl_remaining_secs = cert.ttl_remaining_secs(now);
-        let is_due_for_renewal = cert.is_due_for_renewal(now);
-
-        Ok(CertificateInfo {
-            certificate: Some(cert),
-            status,
-            renewal_progress,
-            ttl_remaining_secs,
-            is_due_for_renewal,
-            root_pubkey: root_pub,
-        })
+    /// The node certificate comes from yipd (`cert_status`); yipd holds one
+    /// certificate for the node, whichever profile is selected.
+    pub async fn check_certificate_inner(&self) -> CertificateInfo {
+        match self.client.cert_status().await {
+            Ok(status) => CertificateInfo::from_status(status),
+            Err(e) => CertificateInfo::unavailable(format!(
+                "Certificate status not available from yipd: {e}"
+            )),
+        }
     }
 
-    pub fn renew_certificate_inner(&self, profile_id: &str) -> Result<MeshCertificate, String> {
-        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        let profile = store
-            .get(profile_id)
-            .ok_or_else(|| format!("Profile not found: {profile_id}"))?
-            .clone();
-
-        let existing = profile
-            .certificate
-            .ok_or_else(|| "No existing certificate to renew".to_string())?;
-
-        let renewed = self
-            .coordinator
-            .renew(&existing, now, 86_400)
-            .map_err(|e| e.to_string())?;
-
-        store
-            .attach_certificate(profile_id, renewed.clone())
-            .map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
-
-        Ok(renewed)
-    }
-
-    pub fn revoke_certificate_inner(&self, profile_id: &str, reason: &str) -> Result<bool, String> {
-        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let revoked = store
-            .revoke_profile_certificate(profile_id, reason.to_string())
-            .map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
-        Ok(revoked)
+    /// Asks yipd to renew the node certificate with its CA (`cert_renew`).
+    pub async fn renew_certificate_inner(&self) -> Result<DaemonCertRenew, String> {
+        self.client
+            .cert_renew()
+            .await
+            .map_err(|e| format!("Certificate renewal not available from yipd: {e}"))
     }
 
     pub fn negotiate_hybrid_handshake_inner(
@@ -823,72 +726,11 @@ impl AppState {
         }
     }
 
-    pub fn export_session_keylog_inner(&self) -> Result<String, String> {
-        let sample_keys = vec![
-            SessionKeyEntry {
-                peer_id: "core-relay-us-east".to_string(),
-                peer_name: Some("core-relay-us-east".to_string()),
-                epoch: 2,
-                cipher_suite: "ChaCha20-Poly1305".to_string(),
-                client_random: [0x59; 32],
-                traffic_secret: [0x71; 32],
-            },
-            SessionKeyEntry {
-                peer_id: "home-nas".to_string(),
-                peer_name: Some("home-nas".to_string()),
-                epoch: 1,
-                cipher_suite: "ChaCha20-Poly1305".to_string(),
-                client_random: [0x62; 32],
-                traffic_secret: [0x83; 32],
-            },
-        ];
-
-        let out = KeylogExporter::export_sslkeylogfile(&sample_keys);
-
-        if let Ok(mut store) = self.audit_store.lock() {
-            store.record_event(
-                AuditLevel::Info,
-                AuditEventType::KeylogExport,
-                "local",
-                None,
-                2,
-                "ML-KEM-768",
-                "Exported session keylog in SSLKEYLOGFILE format",
-                serde_json::json!({ "entry_count": sample_keys.len() }),
-            );
-        }
-
-        Ok(out)
-    }
-
     pub fn export_wireshark_dissector_inner(ports: Option<Vec<u16>>) -> Result<String, String> {
         let ports_ref = ports.as_deref().unwrap_or(&[443, 8443]);
         Ok(WiresharkDissectorExporter::generate_lua_dissector(
             ports_ref,
         ))
-    }
-
-    pub fn export_pcapng_capture_inner(
-        &self,
-        packet_count: Option<usize>,
-    ) -> Result<Vec<u8>, String> {
-        let count = packet_count.unwrap_or(20);
-        let capture = PcapngBuilder::generate_sample_capture(count);
-
-        if let Ok(mut store) = self.audit_store.lock() {
-            store.record_event(
-                AuditLevel::Info,
-                AuditEventType::PcapExport,
-                "local",
-                None,
-                2,
-                "ML-KEM-768",
-                format!("Exported PCAPng capture with {count} packets"),
-                serde_json::json!({ "packet_count": count, "size_bytes": capture.len() }),
-            );
-        }
-
-        Ok(capture)
     }
 
     pub async fn get_crypto_sessions_inner(&self) -> Result<Vec<PeerCryptoStatus>, String> {
@@ -1006,28 +848,13 @@ pub async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, St
 }
 
 #[tauri::command]
-pub fn check_certificate(
-    profile_id: String,
-    state: State<'_, AppState>,
-) -> Result<CertificateInfo, String> {
-    state.check_certificate_inner(&profile_id)
+pub async fn check_certificate(state: State<'_, AppState>) -> Result<CertificateInfo, String> {
+    Ok(state.check_certificate_inner().await)
 }
 
 #[tauri::command]
-pub fn renew_certificate(
-    profile_id: String,
-    state: State<'_, AppState>,
-) -> Result<MeshCertificate, String> {
-    state.renew_certificate_inner(&profile_id)
-}
-
-#[tauri::command]
-pub fn revoke_certificate(
-    profile_id: String,
-    reason: String,
-    state: State<'_, AppState>,
-) -> Result<bool, String> {
-    state.revoke_certificate_inner(&profile_id, &reason)
+pub async fn renew_certificate(state: State<'_, AppState>) -> Result<DaemonCertRenew, String> {
+    state.renew_certificate_inner().await
 }
 
 #[tauri::command]
@@ -1286,21 +1113,8 @@ pub fn export_audit_logs(
 }
 
 #[tauri::command]
-pub fn export_session_keylog(state: State<'_, AppState>) -> Result<String, String> {
-    state.export_session_keylog_inner()
-}
-
-#[tauri::command]
 pub fn export_wireshark_dissector(ports: Option<Vec<u16>>) -> Result<String, String> {
     AppState::export_wireshark_dissector_inner(ports)
-}
-
-#[tauri::command]
-pub fn export_pcapng_capture(
-    state: State<'_, AppState>,
-    packet_count: Option<usize>,
-) -> Result<Vec<u8>, String> {
-    state.export_pcapng_capture_inner(packet_count)
 }
 
 #[tauri::command]
@@ -1362,6 +1176,31 @@ mod tests {
     use tempfile::tempdir;
     use yip_core::mock::MockYipd;
     use yip_core::profile::RouteMode;
+
+    #[test]
+    fn certificate_info_reflects_the_daemon_status() {
+        let status = |ttl: u64| DaemonCertStatus {
+            not_before: 1_000,
+            not_after: 2_000,
+            ttl_remaining_secs: ttl,
+            renewal_threshold_secs: 700,
+            ..DaemonCertStatus::default()
+        };
+        let fresh = CertificateInfo::from_status(status(900));
+        assert!(fresh.available && !fresh.is_due_for_renewal && !fresh.is_expired);
+        assert!((fresh.renewal_progress - 10.0).abs() < 0.01);
+
+        let due = CertificateInfo::from_status(status(200));
+        assert!(due.is_due_for_renewal && !due.is_expired);
+
+        let expired = CertificateInfo::from_status(status(0));
+        assert!(expired.is_expired && !expired.is_due_for_renewal);
+        assert_eq!(expired.renewal_progress, 100.0);
+
+        let none = CertificateInfo::unavailable("no yipd".to_string());
+        assert!(!none.available && none.status.is_none());
+        assert_eq!(none.error.as_deref(), Some("no yipd"));
+    }
 
     #[tokio::test]
     async fn test_commands_with_mock_daemon_and_profiles() {
@@ -1426,7 +1265,7 @@ mod tests {
         assert!(diag_bundle.contains("yip"));
         assert!(diag_bundle.contains("telemetry"));
 
-        // 7. Threshold CA Certificate Lifecycle
+        // 7. Node certificate from yipd (no local CA)
         let prof2 = Profile::new(
             "CertTest".to_string(),
             "net-cert-456".to_string(),
@@ -1435,27 +1274,17 @@ mod tests {
         let prof2_id = prof2.id.clone();
         state.save_profile_inner(prof2).unwrap();
 
-        // Check/Enroll
-        let cert_info = state.check_certificate_inner(&prof2_id).unwrap();
-        assert_eq!(cert_info.status, CertificateStatus::Valid);
-        assert!(cert_info.certificate.is_some());
+        let cert_info = state.check_certificate_inner().await;
+        assert!(cert_info.available);
+        assert!(cert_info.error.is_none());
+        let cert_status = cert_info.status.clone().unwrap();
+        assert_eq!(cert_status.ttl_remaining_secs, 43_200);
+        assert!((cert_info.renewal_progress - 50.0).abs() < 0.01);
         assert!(!cert_info.is_due_for_renewal);
+        assert!(!cert_info.is_expired);
 
-        // Renew
-        let renewed = state.renew_certificate_inner(&prof2_id).unwrap();
-        assert_eq!(renewed.version, 1);
-
-        // Revoke
-        let revoked = state
-            .revoke_certificate_inner(&prof2_id, "Key compromised")
-            .unwrap();
-        assert!(revoked);
-
-        let cert_info_revoked = state.check_certificate_inner(&prof2_id).unwrap();
-        assert!(matches!(
-            cert_info_revoked.status,
-            CertificateStatus::Revoked { .. }
-        ));
+        let renew = state.renew_certificate_inner().await.unwrap();
+        assert_eq!(renew.message, "certificate renewal started");
 
         // 8. Hybrid Post-Quantum Handshake Negotiation
         let hs_768 = state
@@ -1760,9 +1589,24 @@ mod tests {
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
         let state = AppState::new(client, profiles, telemetry, keyring);
 
-        // Initial logs from default seed
+        // The log starts empty: no invented events.
         let logs = state.get_audit_logs_inner(None, None).unwrap();
-        assert_eq!(logs.len(), 3);
+        assert!(logs.is_empty());
+
+        state
+            .record_audit_event_inner(AuditLogEntry {
+                id: "warn-001".to_string(),
+                timestamp_ms: 12345000,
+                level: AuditLevel::Warn,
+                event_type: AuditEventType::AntiReplayAlert,
+                peer_id: "core-relay".to_string(),
+                peer_name: None,
+                epoch: 2,
+                kem_algo: "unknown".to_string(),
+                summary: "Replay rejected".to_string(),
+                details: serde_json::json!({}),
+            })
+            .unwrap();
 
         // Filter by level
         let warn_logs = state.get_audit_logs_inner(Some("WARN"), None).unwrap();
@@ -1773,7 +1617,7 @@ mod tests {
         let relay_logs = state
             .get_audit_logs_inner(None, Some("core-relay"))
             .unwrap();
-        assert_eq!(relay_logs.len(), 2);
+        assert_eq!(relay_logs.len(), 1);
 
         // Record a new audit event
         state
@@ -1801,19 +1645,11 @@ mod tests {
         let csv = state.export_audit_logs_inner("csv", None, None).unwrap();
         assert!(csv.contains("SEC_CRIT"));
 
-        // Export session keylog
-        let keylog = state.export_session_keylog_inner().unwrap();
-        assert!(keylog.contains("CLIENT_TRAFFIC_SECRET_0"));
-
         // Export Wireshark dissector
         let dissector = AppState::export_wireshark_dissector_inner(Some(vec![443, 8443])).unwrap();
         assert!(dissector.contains("proto_yip"));
         assert!(dissector.contains("443"));
         assert!(dissector.contains("8443"));
-
-        // Export PCAPng capture
-        let pcap = state.export_pcapng_capture_inner(Some(5)).unwrap();
-        assert_eq!(&pcap[0..4], &[0x0A, 0x0D, 0x0D, 0x0A]);
 
         // Get crypto status from daemon
         let sessions = state.get_crypto_sessions_inner().await.unwrap();

@@ -127,7 +127,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('UP:')).toBeVisible();
     await expect(page.getByText('RTT:', { exact: true })).toBeVisible();
     await expect(page.getByText('FEC:')).toBeVisible();
-    await expect(page.getByText('DAITA DEFENSE: ACTIVE')).toBeVisible();
+    await expect(page.getByText('DAITA: NOT APPLIED')).toBeVisible();
 
     // Check Active Mesh Peers Matrix
     await expect(page.getByText('ACTIVE MESH PEERS')).toBeVisible();
@@ -300,7 +300,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // Check FEC Counters Section
     await expect(page.getByText('FEC LOSS RECOVERY COUNTERS')).toBeVisible();
-    await expect(page.getByText('REED-SOLOMON RS(10, 4)')).toBeVisible();
+    await expect(page.getByText('NOT REPORTED BY YIPD YET')).toBeVisible();
 
     // Check Individual Counters
     await expect(page.getByText('TRANSMITTED SYMBOLS').first()).toBeVisible();
@@ -356,59 +356,33 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('COPIED TO CLIPBOARD!')).toBeVisible();
   });
 
-  test('13. Decentralized Threshold CA: renders FROST quorum verification and 70% TTL auto-renewal gate', async ({ page }) => {
+  test('13. Node certificate: shows the certificate state reported by yipd', async ({ page }) => {
     await page.goto('/');
 
-    // Check CA Header
-    await expect(page.getByText('DECENTRALIZED THRESHOLD CA (YIP-CA)')).toBeVisible();
-    await expect(page.getByText('RFC 9591 FROST(Ed25519) + ROAST 2-OF-3 QUORUM')).toBeVisible();
+    await expect(page.getByText('NODE CERTIFICATE (YIPD)')).toBeVisible();
+    await expect(page.getByText('As reported by the local yipd daemon')).toBeVisible();
+    await expect(page.getByText('VALID', { exact: true })).toBeVisible();
+    await expect(page.getByText('CERTIFICATE LIFETIME')).toBeVisible();
+    await expect(page.getByText('NOT BEFORE')).toBeVisible();
+    await expect(page.getByText('NOT AFTER')).toBeVisible();
 
-    // Check Quorum Verified Badge
-    await expect(page.getByText('2-OF-3 FROST VERIFIED')).toBeVisible();
-
-    // Check 70% Gate & Lifetime
-    await expect(page.getByText('CERTIFICATE LIFETIME (70% AUTO-RENEWAL GATE)')).toBeVisible();
-    await expect(page.getByText('70% AUTO-RENEWAL GATE').first()).toBeVisible();
-    await expect(page.getByText('0% (ISSUED)')).toBeVisible();
-    await expect(page.getByText('100% (EXPIRED)')).toBeVisible();
-
-    // Check Fingerprints & Active Profile
-    await expect(page.getByText('CA ROOT GROUP PUBKEY')).toBeVisible();
-    await expect(page.getByText('NODE MEMBER PUBKEY')).toBeVisible();
-    await expect(page.getByText('2-of-3 Threshold Master')).toBeVisible();
-    await expect(page.getByText(/BACKGROUND DAEMON RENEWAL AT (?:>=|≥) 70% TTL/)).toBeVisible();
+    // No invented CA quorum or revocation simulation
+    await expect(page.getByText('2-OF-3 FROST VERIFIED')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Simulate Revocation' })).toHaveCount(0);
   });
 
-  test('14. Threshold CA Renewal: manual quorum renewal resets 70% TTL gate', async ({ page }) => {
+  test('14. Node certificate renewal: asks yipd and shows its answer', async ({ page }) => {
     await page.goto('/');
 
     const renewBtn = page.getByRole('button', { name: /Renew Certificate/i });
     await expect(renewBtn).toBeVisible();
     await renewBtn.click();
 
-    // Verify visual confirmation
-    await expect(page.getByText('RENEWED & 70% RESET!')).toBeVisible();
+    await expect(page.getByText('certificate renewal started')).toBeVisible();
   });
 
-  test('15. Certificate Revocation Notification: displays critical security alert banner upon quorum revocation', async ({ page }) => {
+  test('15. Zero-emoji rule holds across the page', async ({ page }) => {
     await page.goto('/');
-
-    // Initially valid
-    await expect(page.getByText('2-OF-3 FROST VERIFIED')).toBeVisible();
-    await expect(page.getByText('SECURITY ALERT: CERTIFICATE REVOKED BY MESH CA QUORUM')).not.toBeVisible();
-
-    // Click Simulate Revocation
-    const revokeBtn = page.getByRole('button', { name: 'Simulate Revocation' });
-    await expect(revokeBtn).toBeVisible();
-    await revokeBtn.click();
-
-    // Verify status changes to REVOKED BY QUORUM
-    await expect(page.getByText('REVOKED BY QUORUM')).toBeVisible();
-
-    // Verify alert banner appears with description
-    await expect(page.getByText('SECURITY ALERT: CERTIFICATE REVOKED BY MESH CA QUORUM')).toBeVisible();
-    await expect(page.getByText('Key compromise simulated by security test')).toBeVisible();
-    await expect(page.getByText('All active YIP transport sessions were dropped by remote peers.')).toBeVisible();
 
     // Strict Zero-Emoji Rule Verification across the entire page body including revocation alerts
     const bodyContent = await page.textContent('body');
@@ -569,13 +543,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // 4. Preset Switching: Disabled
     const disabledBtn = page.getByRole('button', { name: 'DISABLED 0% OVR Raw payload sizes on wire. Zero padding or decoy overhead. High vulnerability to DPI packet size profiling.' });
     await disabledBtn.click();
-    await expect(page.getByText('BYPASS / DISABLED')).toBeVisible();
+    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET')).toBeVisible();
     await expect(page.getByText('NONE (RAW LENGTHS)')).toBeVisible();
 
     // 5. Preset Switching: Balanced
     const balancedBtn = page.getByRole('button', { name: /BALANCED/i });
     await balancedBtn.click();
-    await expect(page.getByText('ACTIVE DEFENSE')).toBeVisible();
+    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET')).toBeVisible();
     await expect(page.getByText('256, 512, 1024, 1420 B')).toBeVisible();
 
     // 6. Cover interval and burst selector

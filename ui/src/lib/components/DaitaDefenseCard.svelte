@@ -178,7 +178,7 @@
           DAITA TRAFFIC ANALYSIS DEFENSE
         </h2>
         <div class="text-[10px] text-neutral-500">
-          ALGORITHM: <span class="text-neutral-300">DISCRETE BUCKETING + COVER BURSTS</span> • STATUS: <span class="{config.mode !== 'Disabled' && config.mode !== 'Off' ? 'text-optimalGreen' : 'text-neutral-500'}">{config.mode !== 'Disabled' && config.mode !== 'Off' ? 'ACTIVE DEFENSE' : 'BYPASS / DISABLED'}</span>
+          ALGORITHM: <span class="text-neutral-300">DISCRETE BUCKETING + COVER BURSTS</span> • STATUS: <span class="text-neonOrange">SAVED TO PROFILE, NOT APPLIED BY YIPD YET</span>
         </div>
       </div>
     </div>
@@ -397,7 +397,7 @@
   <div class="bg-neutral-950/60 border border-cardBorder p-4 rounded space-y-3">
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-cardBorder/60 pb-2">
       <div class="flex items-center gap-2">
-        <span class="text-xs font-bold text-neutral-200">// PACKET SHAPING SIMULATOR</span>
+        <span class="text-xs font-bold text-neutral-200">// PACKET SHAPING SIMULATOR (SIMULATED, NOT LIVE TRAFFIC)</span>
         <span class="text-[10px] text-neutral-500">• TEST WIRE BUCKETING</span>
       </div>
       <div class="text-xs font-mono text-neutral-400">

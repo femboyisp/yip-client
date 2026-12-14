@@ -151,8 +151,8 @@
         <h2 class="text-xs font-mono font-bold tracking-widest text-neutral-300 uppercase">
           REED-SOLOMON FEC WIRE RESILIENCE
         </h2>
-        <span class="text-[10px] font-mono px-2 py-0.5 rounded border {config.mode === 'Off' ? 'bg-neutral-900 border-neutral-800 text-neutral-500' : 'bg-optimalGreen/10 border-optimalGreen/30 text-optimalGreen'}">
-          {config.mode === 'Off' ? 'FEC DISABLED' : `${config.mode.toUpperCase()} ACTIVE`}
+        <span class="text-[10px] font-mono px-2 py-0.5 rounded border bg-neutral-900 border-neutral-800 text-neutral-500" title="FEC settings are saved to the profile but not applied by yipd yet">
+          {config.mode === 'Off' ? 'FEC DISABLED' : `${config.mode.toUpperCase()} (SAVED, NOT APPLIED)`}
         </span>
       </div>
       <p class="text-[11px] font-mono text-neutral-500">
@@ -255,7 +255,7 @@
     <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-cardBorder/60 gap-3">
       <div>
         <div class="text-xs font-mono font-bold text-neutral-300">
-          // BURST LOSS RECOVERY SIMULATOR
+          // BURST LOSS RECOVERY SIMULATOR (SIMULATED, NOT LIVE TRAFFIC)
         </div>
         <div class="text-[11px] font-mono text-neutral-500">
           Inject synthetic packet erasures to verify Reed-Solomon algebraic reconstruction

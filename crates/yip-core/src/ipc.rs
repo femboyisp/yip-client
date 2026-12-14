@@ -139,6 +139,37 @@ pub struct PeerCryptoStatus {
     pub crypto_workers: Option<usize>,
 }
 
+/// The node certificate as yipd reports it (`cert_status`).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct DaemonCertStatus {
+    pub not_before: u64,
+    pub not_after: u64,
+    pub ttl_remaining_secs: u64,
+    pub renewal_threshold_secs: u64,
+    #[serde(default)]
+    pub is_threshold_ca: bool,
+    #[serde(default)]
+    pub renewal_in_progress: bool,
+    #[serde(default)]
+    pub renewals: u64,
+    #[serde(default)]
+    pub last_renewal_error: Option<String>,
+    #[serde(default)]
+    pub cert_save_error: Option<String>,
+}
+
+/// yipd's answer to `cert_renew`: the renewal runs in the background and is
+/// followed through `cert_status`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct DaemonCertRenew {
+    #[serde(default)]
+    pub renewed: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub new_not_after: Option<u64>,
+}
+
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.
 #[derive(Debug, Clone)]
 pub struct IpcClient {
@@ -304,6 +335,25 @@ impl IpcClient {
             active_kem: res["active_kem"].as_str().map(|s| s.to_string()),
             crypto_workers,
         })
+    }
+
+    /// Ask yipd for the node certificate's validity and renewal state.
+    pub async fn cert_status(&self) -> Result<DaemonCertStatus, YipError> {
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "cert_status" }))
+            .await?;
+        serde_json::from_value(res)
+            .map_err(|e| YipError::Ipc(format!("Invalid cert_status response: {e}")))
+    }
+
+    /// Ask yipd to renew the node certificate with its CA. yipd may refuse
+    /// (e.g. the caller lacks the admin grant); the error says why.
+    pub async fn cert_renew(&self) -> Result<DaemonCertRenew, YipError> {
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "cert_renew" }))
+            .await?;
+        serde_json::from_value(res)
+            .map_err(|e| YipError::Ipc(format!("Invalid cert_renew response: {e}")))
     }
 
     /// Configure parallel cryptographic worker threads on the daemon.

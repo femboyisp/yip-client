@@ -140,6 +140,24 @@ impl MockYipd {
                                     "sessions": filtered
                                 })
                             }
+                            "cert_status" => serde_json::json!({
+                                "ok": true,
+                                "not_before": 1_700_000_000u64,
+                                "not_after": 1_700_086_400u64,
+                                "ttl_remaining_secs": 43_200u64,
+                                "renewal_threshold_secs": 60_480u64,
+                                "is_threshold_ca": false,
+                                "renewal_in_progress": false,
+                                "renewals": 0u64,
+                                "last_renewal_error": null,
+                                "cert_save_error": null
+                            }),
+                            "cert_renew" => serde_json::json!({
+                                "ok": true,
+                                "renewed": false,
+                                "message": "certificate renewal started",
+                                "new_not_after": null
+                            }),
                             "trigger_rekey" => {
                                 let peer =
                                     parsed.get("peer").and_then(|p| p.as_str()).unwrap_or("");

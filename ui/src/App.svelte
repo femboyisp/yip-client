@@ -10,7 +10,6 @@
     saveProfile,
     checkCertificate,
     renewCertificate,
-    revokeCertificate,
     updateSplitTunnelConfig,
     updateDaitaConfig,
     type DaemonStatus,
@@ -50,7 +49,6 @@
   const activeProfile = $derived(
     profiles.find((p) => p.id === activeProfileId) ?? profiles[0]
   );
-  const activeProfileName = $derived(activeProfile?.name ?? 'femboy-mesh');
 
   let telemetry = $state<TelemetrySnapshot>({
     down_mbps: 24.8,
@@ -65,12 +63,11 @@
 
   async function refreshData() {
     try {
-      const currentProfileId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
       const [newStatus, newPeers, newTelemetry, newCert] = await Promise.all([
         getStatus(),
         listPeers(),
         getTelemetry(),
-        checkCertificate(currentProfileId),
+        checkCertificate(),
       ]);
       status = newStatus;
       peers = newPeers;
@@ -87,16 +84,10 @@
     }
   }
 
-  async function handleRenewCertificate() {
-    const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-    await renewCertificate(targetId);
+  async function handleRenewCertificate(): Promise<string> {
+    const result = await renewCertificate();
     await refreshData();
-  }
-
-  async function handleRevokeCertificate(reason: string) {
-    const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-    await revokeCertificate(targetId, reason);
-    await refreshData();
+    return result.message;
   }
 
   async function handleUpdateSplitTunnel(config: SplitTunnelConfig) {
@@ -229,13 +220,8 @@
         activeKem={telemetry.active_kem}
       />
 
-      <!-- 2. Decentralized Threshold CA (yip-ca) Status & 70% TTL Auto-Renewal Card -->
-      <CertificateStatusCard
-        {certInfo}
-        {activeProfileName}
-        onrenew={handleRenewCertificate}
-        onrevoke={handleRevokeCertificate}
-      />
+      <!-- 2. Node certificate as reported by yipd -->
+      <CertificateStatusCard {certInfo} onrenew={handleRenewCertificate} />
 
       <!-- 3. Equalizer Sparkline & Telemetry -->
       <EqualizerSparkline

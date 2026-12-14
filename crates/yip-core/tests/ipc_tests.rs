@@ -912,3 +912,72 @@ async fn test_ipc_client_extended_coverage() {
     assert!(!default_peer.pqc_hybrid);
     assert_eq!(default_daemon.active_kem, None);
 }
+
+#[tokio::test]
+async fn test_ipc_client_cert_status_and_renew() {
+    let dir = tempdir().unwrap();
+    let socket_path = dir.path().join("yipd.sock");
+    let _mock = MockYipd::bind(&socket_path).await.unwrap();
+    let client = IpcClient::new(socket_path);
+
+    let status = client.cert_status().await.expect("cert_status");
+    assert_eq!(status.not_before, 1_700_000_000);
+    assert_eq!(status.not_after, 1_700_086_400);
+    assert_eq!(status.ttl_remaining_secs, 43_200);
+    assert!(!status.renewal_in_progress);
+    assert_eq!(status.last_renewal_error, None);
+
+    let renew = client.cert_renew().await.expect("cert_renew");
+    assert!(!renew.renewed);
+    assert_eq!(renew.message, "certificate renewal started");
+}
+
+/// Serve one canned reply line on a fresh socket.
+fn serve_once(socket_path: &std::path::Path, reply: &'static [u8]) {
+    let listener = UnixListener::bind(socket_path).unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.write_all(reply).await;
+        }
+    });
+}
+
+#[tokio::test]
+async fn test_ipc_client_cert_commands_surface_refusals_and_bad_replies() {
+    let dir = tempdir().unwrap();
+
+    // yipd refuses a renewal for a caller without the admin grant.
+    let refused = dir.path().join("refused.sock");
+    serve_once(
+        &refused,
+        b"{\"ok\":false,\"error\":\"cert_renew needs the admin grant\",\"code\":\"forbidden\"}\n",
+    );
+    match IpcClient::new(&refused).cert_renew().await.unwrap_err() {
+        YipError::Ipc(msg) => assert_eq!(msg, "cert_renew needs the admin grant"),
+        other => panic!("expected YipError::Ipc, got {other:?}"),
+    }
+
+    // An older yipd without the command answers with an error.
+    let unknown = dir.path().join("unknown.sock");
+    serve_once(&unknown, b"{\"ok\":false,\"error\":\"unknown command\"}\n");
+    assert!(IpcClient::new(&unknown).cert_status().await.is_err());
+
+    // A reply without the certificate fields is rejected, not defaulted.
+    let malformed = dir.path().join("malformed.sock");
+    serve_once(&malformed, b"{\"ok\":true}\n");
+    match IpcClient::new(&malformed).cert_status().await.unwrap_err() {
+        YipError::Ipc(msg) => assert!(msg.contains("Invalid cert_status response")),
+        other => panic!("expected YipError::Ipc, got {other:?}"),
+    }
+
+    let malformed_renew = dir.path().join("malformed-renew.sock");
+    serve_once(&malformed_renew, b"{\"ok\":true,\"renewed\":\"yes\"}\n");
+    match IpcClient::new(&malformed_renew)
+        .cert_renew()
+        .await
+        .unwrap_err()
+    {
+        YipError::Ipc(msg) => assert!(msg.contains("Invalid cert_renew response")),
+        other => panic!("expected YipError::Ipc, got {other:?}"),
+    }
+}

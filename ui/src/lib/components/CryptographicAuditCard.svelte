@@ -3,9 +3,7 @@
   import {
     getAuditLogs,
     exportAuditLogs,
-    exportSessionKeylog,
     exportWiresharkDissector,
-    exportPcapngCapture,
     getCryptoSessions,
     triggerPeerRekey,
     type AuditLogEntry,
@@ -28,7 +26,6 @@
   let expandedEntryId = $state<string | null>(null);
 
   // User feedback states for export actions
-  let copyKeylogSuccess = $state<boolean>(false);
   let exportSuccessMsg = $state<string | null>(null);
   let rekeyingPeerId = $state<string | null>(null);
 
@@ -118,18 +115,6 @@
     }
   }
 
-  async function handleCopyKeylog() {
-    try {
-      const keylog = await exportSessionKeylog();
-      await navigator.clipboard.writeText(keylog);
-      copyKeylogSuccess = true;
-      setTimeout(() => (copyKeylogSuccess = false), 2500);
-      loadAuditData();
-    } catch (e) {
-      console.error('Failed to copy SSLKEYLOGFILE:', e);
-    }
-  }
-
   async function handleDownloadDissector() {
     try {
       const lua = await exportWiresharkDissector([443, 8443]);
@@ -137,17 +122,6 @@
       showFeedback('DISSECTOR DOWNLOADED');
     } catch (e) {
       console.error('Failed to export dissector:', e);
-    }
-  }
-
-  async function handleDownloadPcapng() {
-    try {
-      const bytes = await exportPcapngCapture(30);
-      triggerDownload(bytes, `yip_audit_capture_${Date.now()}.pcapng`, 'application/vnd.tcpdump.pcap');
-      showFeedback('PCAPng DOWNLOADED');
-      loadAuditData();
-    } catch (e) {
-      console.error('Failed to export PCAPng capture:', e);
     }
   }
 
@@ -405,10 +379,8 @@
     <div class="text-[11px] text-optimalGreen font-bold tracking-wider">
       {#if exportSuccessMsg}
         <span>[OK] {exportSuccessMsg}</span>
-      {:else if copyKeylogSuccess}
-        <span>[OK] SSLKEYLOGFILE COPIED TO CLIPBOARD</span>
       {:else}
-        <span class="text-neutral-500 font-normal">WIRESHARK & PCAPng COMPLIANT AUDIT SUITE</span>
+        <span class="text-neutral-500 font-normal">AUDIT LOG EXPORT</span>
       {/if}
     </div>
 
@@ -431,14 +403,6 @@
       </button>
 
       <button
-        onclick={handleCopyKeylog}
-        class="px-2.5 py-1.5 text-[10px] rounded border border-neonOrange/50 bg-neonOrange/10 text-neonOrange hover:bg-neonOrange/20 transition-colors"
-        title="Copy SSLKEYLOGFILE format session keys to clipboard for Wireshark live decrypt"
-      >
-        {copyKeylogSuccess ? 'COPIED' : 'COPY SSLKEYLOGFILE'}
-      </button>
-
-      <button
         onclick={handleDownloadDissector}
         class="px-2.5 py-1.5 text-[10px] rounded border border-cardBorder bg-neutral-900 text-neutral-300 hover:border-neutral-600 hover:text-white transition-colors"
         title="Download yip_dissector.lua Wireshark packet dissector script"
@@ -446,13 +410,6 @@
         DISSECTOR (.LUA)
       </button>
 
-      <button
-        onclick={handleDownloadPcapng}
-        class="px-2.5 py-1.5 text-[10px] rounded border border-optimalGreen/50 bg-optimalGreen/10 text-optimalGreen hover:bg-optimalGreen/20 transition-colors"
-        title="Download standardized RFC 9649 PCAPng session packet capture"
-      >
-        DOWNLOAD PCAPNG
-      </button>
     </div>
   </div>
 </div>
