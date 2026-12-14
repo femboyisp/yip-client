@@ -25,8 +25,11 @@ pub fn validate_tunnel_fd(fd: jni::sys::jint) -> Result<i32, String> {
 }
 
 /// Parses a JSON string into `MobileConfig`.
+/// Exit route modes are coerced to `MeshOnly` (see `MobileConfig::without_exit_mode`).
 pub fn parse_config_json(json: &str) -> Result<MobileConfig, String> {
-    serde_json::from_str(json).map_err(|e| format!("Failed to parse MobileConfig JSON: {e}"))
+    serde_json::from_str::<MobileConfig>(json)
+        .map(MobileConfig::without_exit_mode)
+        .map_err(|e| format!("Failed to parse MobileConfig JSON: {e}"))
 }
 
 /// Serializes `MobileStats` into a JSON string.

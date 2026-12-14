@@ -11,11 +11,15 @@
 
   let copied = $state(false);
 
+  // Full Tunnel is not available (no exit gateway yet, femboyisp/yip#298):
+  // never hand out tickets that ask for it.
+  const sharedRouteMode = $derived(profile.route_mode === 'ExitNode' ? 'MeshOnly' : profile.route_mode);
+
   const ticketUri = $derived(
     encodeTicket({
       name: profile.name,
       network_id: profile.network_id,
-      route_mode: profile.route_mode,
+      route_mode: sharedRouteMode,
     })
   );
 
@@ -37,7 +41,7 @@
         v: 1,
         name: profile.name,
         network_id: profile.network_id,
-        route_mode: profile.route_mode,
+        route_mode: sharedRouteMode,
         created_at: new Date().toISOString(),
       },
       null,
@@ -100,7 +104,7 @@
       </div>
       <div class="flex justify-between items-center">
         <span class="text-neutral-500 uppercase">Route Mode</span>
-        <span class="text-optimalGreen uppercase tracking-wider">{profile.route_mode}</span>
+        <span class="text-optimalGreen uppercase tracking-wider">{sharedRouteMode}</span>
       </div>
     </div>
 

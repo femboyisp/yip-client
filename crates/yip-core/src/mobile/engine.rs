@@ -544,7 +544,7 @@ fn resolve_rendezvous_endpoint(endpoint: &str) -> Option<SocketAddr> {
     })
 }
 
-fn is_exit_node_mode(route_mode: &str) -> bool {
+pub(crate) fn is_exit_node_mode(route_mode: &str) -> bool {
     matches!(
         route_mode.trim().to_ascii_lowercase().as_str(),
         "exitnode" | "exit" | "vpn" | "fullexitnode" | "full" | "exit_node" | "exit-node"
@@ -630,6 +630,8 @@ impl MobileTunnelEngine {
         mut peers: Vec<MobilePeer>,
         bind_addr: &str,
     ) -> Result<Self, YipError> {
+        // No caller can start the exit-gateway path until a gateway exists.
+        let config = config.without_exit_mode();
         let rendezvous_addr = resolve_rendezvous_endpoint(&config.endpoint);
         let signed_identity =
             if !config.cert.trim().is_empty() && !config.member_sign_private.trim().is_empty() {
@@ -765,6 +767,8 @@ impl MobileTunnelEngine {
             let mut udp_buf = vec![0u8; 65536];
             let mut rdv_seq: u64 = 0;
             let mut known_peer_nodes: Vec<NodeId> = Vec::new();
+            // Always None while exit mode is coerced to mesh-only (see
+            // `MobileConfig::without_exit_mode`); kept for the future gateway.
             let exit_addr = resolve_exit_gateway_addr(rendezvous_addr, &config.route_mode);
             let exit_secret =
                 blake3::derive_key("yip-v2-mobile-mesh-secret", config.network_id.as_bytes());

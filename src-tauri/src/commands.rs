@@ -1751,7 +1751,7 @@ mod tests {
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
         let state = AppState::new(client, profiles, telemetry, keyring);
 
-        // 1. FullExitNode ("vpn") profile with specified endpoint
+        // 1. FullExitNode profile with specified endpoint
         let mut exit_profile = Profile::new(
             "iOS-Exit-Node".to_string(),
             "net-ios-exit-01".to_string(),
@@ -1768,7 +1768,8 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
 
         assert_eq!(parsed["mtu"].as_u64(), Some(1380));
-        assert_eq!(parsed["route_mode"].as_str(), Some("vpn"));
+        // Exit profiles connect mesh-only: no exit gateway exists yet.
+        assert_eq!(parsed["route_mode"].as_str(), Some("mesh"));
         assert_eq!(parsed["overlay_ipv6"].as_str(), Some("fd00:7969:70::100"));
         assert!(parsed["peers"].as_array().is_some());
         let peers = parsed["peers"].as_array().unwrap();

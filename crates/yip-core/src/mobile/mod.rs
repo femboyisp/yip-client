@@ -80,6 +80,19 @@ impl Default for MobileConfig {
     }
 }
 
+impl MobileConfig {
+    /// Exit (full tunnel) routing is not available: no exit gateway exists yet
+    /// (femboyisp/yip#298), and sending all traffic towards one would
+    /// blackhole it. Any exit alias (`vpn`, `ExitNode`, `exit`, ...) becomes
+    /// `MeshOnly`.
+    pub fn without_exit_mode(mut self) -> Self {
+        if engine::is_exit_node_mode(&self.route_mode) {
+            self.route_mode = "MeshOnly".to_string();
+        }
+        self
+    }
+}
+
 /// Parsed representation of an invitation or network ticket.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetworkTicket {

@@ -87,7 +87,9 @@ pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, Strin
 /// Resolves route mode string for mobile configuration.
 pub fn resolve_route_mode(route_mode: &RouteMode) -> String {
     match route_mode {
-        RouteMode::ExitNode => "vpn".to_string(),
+        // No exit gateway exists yet (femboyisp/yip#298): exit profiles
+        // connect mesh-only instead of sending all traffic into the tunnel.
+        RouteMode::ExitNode => "mesh".to_string(),
         RouteMode::SplitTunnel => "split".to_string(),
         RouteMode::MeshOnly => "mesh".to_string(),
     }
