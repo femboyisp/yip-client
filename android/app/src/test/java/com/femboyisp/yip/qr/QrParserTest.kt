@@ -120,4 +120,39 @@ class QrParserTest {
         assertTrue(missingIpResult is QrTicketResult.Error)
         assertEquals("Ticket missing required overlay IP assignment", (missingIpResult as QrTicketResult.Error).message)
     }
+
+    @Test
+    fun testParseJsonTicketWithCtrlSyncAndRelays() {
+        val json = """
+            {
+                "name": "Ctrl Mesh",
+                "network_id": "0123456789abcdef0123456789abcdef",
+                "overlay_ipv6": "fd00:7969:70::7/128",
+                "endpoint": "198.51.100.1:4444",
+                "control_url": "http://198.51.100.10:8080",
+                "control_ticket": "tkt-abc-123",
+                "node_id": "node-android-1",
+                "relays": ["udp://198.51.100.1:4444", "udp://198.51.100.2:4444"]
+            }
+        """.trimIndent()
+        val result = QrParser.parseTicket(json)
+        assertTrue(result is QrTicketResult.Success)
+        val ticket = (result as QrTicketResult.Success).ticket
+        assertEquals("http://198.51.100.10:8080", ticket.controlUrl)
+        assertEquals("tkt-abc-123", ticket.controlTicket)
+        assertEquals("node-android-1", ticket.nodeId)
+        assertEquals(
+            listOf("udp://198.51.100.1:4444", "udp://198.51.100.2:4444"),
+            ticket.relays
+        )
+
+        val profile = ticket.toProfile()
+        assertEquals("http://198.51.100.10:8080", profile.controlUrl)
+        assertEquals("tkt-abc-123", profile.controlTicket)
+        assertEquals("node-android-1", profile.nodeId)
+        assertEquals(
+            listOf("udp://198.51.100.1:4444", "udp://198.51.100.2:4444"),
+            profile.relays
+        )
+    }
 }
