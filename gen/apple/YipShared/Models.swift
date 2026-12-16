@@ -74,9 +74,19 @@ public struct Profile: Identifiable, Hashable, Codable {
     public var overlayIp: String
     public var endpoint: String
     public var routeMode: RouteMode
+    public var caPublic: String?
+    public var cert: String?
+    public var roots: String?
+    public var localPrivate: String?
+    public var memberSignPrivate: String?
+    public var obfPsk: String?
+    public var controlUrl: String?
+    public var controlTicket: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, networkId, overlayIp, endpoint, routeMode
+        case caPublic, cert, roots, localPrivate, memberSignPrivate, obfPsk
+        case controlUrl, controlTicket
     }
 
     public init(
@@ -85,7 +95,15 @@ public struct Profile: Identifiable, Hashable, Codable {
         networkId: String,
         overlayIp: String,
         endpoint: String = "",
-        routeMode: RouteMode = .meshOnly
+        routeMode: RouteMode = .meshOnly,
+        caPublic: String? = nil,
+        cert: String? = nil,
+        roots: String? = nil,
+        localPrivate: String? = nil,
+        memberSignPrivate: String? = nil,
+        obfPsk: String? = nil,
+        controlUrl: String? = nil,
+        controlTicket: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -93,6 +111,14 @@ public struct Profile: Identifiable, Hashable, Codable {
         self.overlayIp = overlayIp
         self.endpoint = endpoint
         self.routeMode = routeMode
+        self.caPublic = caPublic
+        self.cert = cert
+        self.roots = roots
+        self.localPrivate = localPrivate
+        self.memberSignPrivate = memberSignPrivate
+        self.obfPsk = obfPsk
+        self.controlUrl = controlUrl
+        self.controlTicket = controlTicket
     }
 
     public init(from decoder: Decoder) throws {
@@ -103,6 +129,14 @@ public struct Profile: Identifiable, Hashable, Codable {
         overlayIp = try container.decode(String.self, forKey: .overlayIp)
         endpoint = try container.decodeIfPresent(String.self, forKey: .endpoint) ?? ""
         routeMode = try container.decodeIfPresent(RouteMode.self, forKey: .routeMode) ?? .meshOnly
+        caPublic = try container.decodeIfPresent(String.self, forKey: .caPublic)
+        cert = try container.decodeIfPresent(String.self, forKey: .cert)
+        roots = try container.decodeIfPresent(String.self, forKey: .roots)
+        localPrivate = try container.decodeIfPresent(String.self, forKey: .localPrivate)
+        memberSignPrivate = try container.decodeIfPresent(String.self, forKey: .memberSignPrivate)
+        obfPsk = try container.decodeIfPresent(String.self, forKey: .obfPsk)
+        controlUrl = try container.decodeIfPresent(String.self, forKey: .controlUrl)
+        controlTicket = try container.decodeIfPresent(String.self, forKey: .controlTicket)
     }
 }
 

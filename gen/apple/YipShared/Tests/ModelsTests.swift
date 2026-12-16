@@ -91,4 +91,31 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(settings.daitaMode, .conservative)
         XCTAssertFalse(settings.bypassLanSubnets.isEmpty)
     }
+
+    func testSignedMembershipFieldsRoundTripThroughQrAndCodable() throws {
+        let json = """
+        {
+          "name": "Rooted Mesh",
+          "network_id": "0123456789abcdef0123456789abcdef",
+          "overlay_ipv6": "fd00:7969:70::9",
+          "endpoint": "198.51.100.1:4444",
+          "ca_public": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "cert": "deadbeef",
+          "roots": "cafebabe",
+          "member_sign_private": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "obf_psk": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+        """
+        let parsed = try QrParser.parse(json).get()
+        let profile = parsed.toProfile()
+        XCTAssertEqual(profile.caPublic, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(profile.cert, "deadbeef")
+        XCTAssertEqual(profile.roots, "cafebabe")
+        XCTAssertEqual(profile.memberSignPrivate, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        XCTAssertEqual(profile.obfPsk, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+
+        let encoded = try JSONEncoder().encode(profile)
+        let decoded = try JSONDecoder().decode(Profile.self, from: encoded)
+        XCTAssertEqual(decoded, profile)
+    }
 }

@@ -171,7 +171,7 @@ public final class VpnManager: ObservableObject {
             effectiveConfigJson = config
         } else {
             let cleanIp = profile.overlayIp.components(separatedBy: "/").first ?? profile.overlayIp
-            let configDict: [String: Any] = [
+            var configDict: [String: Any] = [
                 "id": profile.id,
                 "name": profile.name,
                 "network_id": profile.networkId,
@@ -185,6 +185,14 @@ public final class VpnManager: ObservableObject {
                 "keepalive_interval_secs": 25,
                 "excluded_apps": []
             ]
+            // Pass signed membership & obfuscation material so yip-core sends RegisterSigned (#78).
+            if let caPublic = profile.caPublic, !caPublic.isEmpty { configDict["ca_public"] = caPublic }
+            if let cert = profile.cert, !cert.isEmpty { configDict["cert"] = cert }
+            if let roots = profile.roots, !roots.isEmpty { configDict["roots"] = roots }
+            if let localPrivate = profile.localPrivate, !localPrivate.isEmpty { configDict["local_private"] = localPrivate }
+            if let memberSignPrivate = profile.memberSignPrivate, !memberSignPrivate.isEmpty { configDict["member_sign_private"] = memberSignPrivate }
+            if let obfPsk = profile.obfPsk, !obfPsk.isEmpty { configDict["obf_psk"] = obfPsk }
+            if let controlUrl = profile.controlUrl, !controlUrl.isEmpty { configDict["control_url"] = controlUrl }
             if let data = try? JSONSerialization.data(withJSONObject: configDict, options: [.prettyPrinted]),
                let str = String(data: data, encoding: .utf8) {
                 effectiveConfigJson = str
@@ -607,7 +615,15 @@ public final class VpnManager: ObservableObject {
         networkId: String,
         overlayIp: String = "fd00:7969:70::1/64",
         endpoint: String = "",
-        routeMode: RouteMode = .meshOnly
+        routeMode: RouteMode = .meshOnly,
+        caPublic: String? = nil,
+        cert: String? = nil,
+        roots: String? = nil,
+        localPrivate: String? = nil,
+        memberSignPrivate: String? = nil,
+        obfPsk: String? = nil,
+        controlUrl: String? = nil,
+        controlTicket: String? = nil
     ) {
         let newProfile = Profile(
             id: "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
@@ -615,7 +631,15 @@ public final class VpnManager: ObservableObject {
             networkId: networkId,
             overlayIp: overlayIp,
             endpoint: endpoint,
-            routeMode: routeMode
+            routeMode: routeMode,
+            caPublic: caPublic,
+            cert: cert,
+            roots: roots,
+            localPrivate: localPrivate,
+            memberSignPrivate: memberSignPrivate,
+            obfPsk: obfPsk,
+            controlUrl: controlUrl,
+            controlTicket: controlTicket
         )
         self.profiles.removeAll { $0.id == newProfile.id }
         self.profiles.append(newProfile)

@@ -5,7 +5,7 @@
 use ed25519_dalek::{Signer, SigningKey};
 use std::net::SocketAddr;
 use yip_membership::record::{record_signing_body, sign as sign_record};
-use yip_membership::{Cert, Record};
+use yip_membership::{Cert, Record, RootSet};
 
 pub use yip_rendezvous::{
     decode, derive_node_id, encode, Message as RendezvousMessage, NodeId,
@@ -19,6 +19,7 @@ pub struct SignedRendezvousIdentity {
     pub cert: Cert,
     pub member_sign_private: [u8; 32],
     pub ca_pubkeys: Vec<[u8; 32]>,
+    pub verified_roots: Vec<([u8; 32], SocketAddr)>,
 }
 
 fn decode_hex_vec(hex_str: &str) -> Result<Vec<u8>, String> {
@@ -36,11 +37,22 @@ fn decode_hex_vec(hex_str: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Parse a v2 ticket's member certificate, record-signing private key, and optional CA public key.
+/// Parse a v2 ticket's member certificate, record-signing private key, and CA trust anchors.
 pub fn parse_signed_identity(
     cert_hex: &str,
     member_sign_private_hex: &str,
     ca_public_hex: &str,
+) -> Result<SignedRendezvousIdentity, String> {
+    parse_signed_identity_with_roots(cert_hex, member_sign_private_hex, ca_public_hex, "")
+}
+
+/// Parse a v2 ticket's member certificate, record-signing private key, CA public key(s),
+/// and optional signed [`RootSet`] (`roots_hex`) verified against the pinned CA anchor(s) (#83).
+pub fn parse_signed_identity_with_roots(
+    cert_hex: &str,
+    member_sign_private_hex: &str,
+    ca_public_hex: &str,
+    roots_hex: &str,
 ) -> Result<SignedRendezvousIdentity, String> {
     let cert_bytes = decode_hex_vec(cert_hex)?;
     let cert =
@@ -53,8 +65,28 @@ pub fn parse_signed_identity(
     }
 
     let mut ca_pubkeys = Vec::new();
-    if !ca_public_hex.trim().is_empty() {
-        ca_pubkeys.push(decode_hex_bytes::<32>(ca_public_hex)?);
+    for entry in ca_public_hex.split(',') {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() {
+            let pk = decode_hex_bytes::<32>(trimmed)?;
+            if !ca_pubkeys.contains(&pk) {
+                ca_pubkeys.push(pk);
+            }
+        }
+    }
+
+    let mut verified_roots = Vec::new();
+    if !roots_hex.trim().is_empty() {
+        if ca_pubkeys.is_empty() {
+            return Err("roots provided without ca_public trust anchor".to_string());
+        }
+        let roots_bytes = decode_hex_vec(roots_hex)?;
+        let rootset = RootSet::decode(&roots_bytes)
+            .ok_or_else(|| "Invalid RootSet encoding in roots".to_string())?;
+        if !rootset.verify_rootset(&ca_pubkeys) {
+            return Err("RootSet signature failed verification against ca_public".to_string());
+        }
+        verified_roots = rootset.roots;
     }
 
     let node_id = derive_node_id(&cert.member_pubkey);
@@ -63,6 +95,7 @@ pub fn parse_signed_identity(
         cert,
         member_sign_private,
         ca_pubkeys,
+        verified_roots,
     })
 }
 
@@ -360,5 +393,39 @@ mod tests {
             }
             other => panic!("expected RegisterSigned, got {other:?}"),
         }
+
+        // Valid signed RootSet verifies against ca_public and populates verified_roots.
+        let root_ep: SocketAddr = "198.51.100.10:4444".parse().unwrap();
+        let mut rootset = RootSet {
+            version: 1,
+            roots: vec![([0x33u8; 32], root_ep)],
+            ca_sig: [0u8; 64],
+        };
+        let rs_body = yip_membership::cert::rootset_signing_body(&rootset);
+        rootset.ca_sig = SigningKey::from_bytes(&ca_priv).sign(&rs_body).to_bytes();
+        let mut rs_bytes = Vec::new();
+        rootset.encode(&mut rs_bytes);
+        let rs_hex = encode_hex_lower(&rs_bytes);
+
+        let id_with_roots =
+            parse_signed_identity_with_roots(&cert_hex, &sign_priv_hex, &ca_pub_hex, &rs_hex)
+                .expect("valid RootSet must verify");
+        assert_eq!(id_with_roots.verified_roots, vec![([0x33u8; 32], root_ep)]);
+
+        // Roots without ca_public must fail closed.
+        assert!(parse_signed_identity_with_roots(&cert_hex, &sign_priv_hex, "", &rs_hex).is_err());
+
+        // Tampered RootSet signature must fail closed.
+        let mut bad_rs = rootset.clone();
+        bad_rs.ca_sig[0] ^= 0xff;
+        let mut bad_rs_bytes = Vec::new();
+        bad_rs.encode(&mut bad_rs_bytes);
+        assert!(parse_signed_identity_with_roots(
+            &cert_hex,
+            &sign_priv_hex,
+            &ca_pub_hex,
+            &encode_hex_lower(&bad_rs_bytes)
+        )
+        .is_err());
     }
 }
