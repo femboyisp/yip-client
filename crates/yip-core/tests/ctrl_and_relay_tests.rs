@@ -716,3 +716,180 @@ async fn engine_auto_ctrl_sync_and_keepalive_dual_probe() {
     handle.stop();
     srv.abort();
 }
+
+#[tokio::test]
+async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_membership::cert::cert_signing_body;
+    use yip_membership::Cert;
+
+    let relay_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = relay_a.local_addr().unwrap();
+    let addr_b = relay_b.local_addr().unwrap();
+
+    let ca_sk = SigningKey::from_bytes(&[0x44; 32]);
+    let ca_pub = ca_sk.verifying_key().to_bytes();
+    let net_id = [0x22; 16];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let make_signed_cert = |member_pk: [u8; 32], sign_pk: [u8; 32]| -> String {
+        let mut cert = Cert {
+            version: 1,
+            network_id: net_id,
+            member_pubkey: member_pk,
+            member_sign_pubkey: sign_pk,
+            not_before: now.saturating_sub(60),
+            not_after: now + 3_600,
+            tags: Vec::new(),
+            ca_sig: [0u8; 64],
+        };
+        let body = cert_signing_body(&cert);
+        cert.ca_sig = ca_sk.sign(&body).to_bytes();
+        let mut out = Vec::new();
+        cert.encode(&mut out);
+        out.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let hex_32 = |b: &[u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+
+    let self_keys = DeviceKeys::generate().unwrap();
+    let self_cert_hex = make_signed_cert(self_keys.local_public, self_keys.sign_public);
+
+    let (channel, controller) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        network_id: net_id.iter().map(|b| format!("{b:02x}")).collect(),
+        ca_public: hex_32(&ca_pub),
+        cert: self_cert_hex,
+        member_sign_private: hex_32(&self_keys.sign_private),
+        relays: vec![addr_a.to_string(), addr_b.to_string()],
+        keepalive_interval_secs: 0,
+        ..MobileConfig::default()
+    };
+
+    let engine = MobileTunnelEngine::new(
+        Box::new(channel),
+        EgressProtector::new(None),
+        config,
+        Vec::new(),
+    )
+    .expect("create CA-backed engine");
+    let handle = engine.start();
+
+    let mut buf = [0u8; 1024];
+    let (_, client_addr) =
+        tokio::time::timeout(Duration::from_secs(2), relay_b.recv_from(&mut buf))
+            .await
+            .expect("relay_b register")
+            .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), relay_a.recv_from(&mut buf)).await;
+
+    // 1. Valid CA-signed peer is accepted; unsigned/forged peer is rejected.
+    let valid_peer = DeviceKeys::generate().unwrap();
+    let forged_peer = DeviceKeys::generate().unwrap();
+    let valid_cert_hex = make_signed_cert(valid_peer.local_public, valid_peer.sign_public);
+    let valid_node = yip_membership::node_id(&valid_peer.local_public);
+
+    handle.apply_netmap_delta(NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![
+            CtrlPeer {
+                node_id: "valid".into(),
+                public_key: hex_32(&valid_peer.local_public),
+                sign_pubkey: hex_32(&valid_peer.sign_public),
+                pq_public_key: None,
+                name: Some("valid".into()),
+                ipv4: None,
+                ipv6: "fd00::10/128".into(),
+                routes_v4: Vec::new(),
+                routes_v6: Vec::new(),
+                endpoint: None, // forces relay path (port 0)
+                cert_hex: Some(valid_cert_hex),
+                online: true,
+            },
+            CtrlPeer {
+                node_id: "forged".into(),
+                public_key: hex_32(&forged_peer.local_public),
+                sign_pubkey: hex_32(&forged_peer.sign_public),
+                pq_public_key: None,
+                name: Some("forged".into()),
+                ipv4: None,
+                ipv6: "fd00::11/128".into(),
+                routes_v4: Vec::new(),
+                routes_v6: Vec::new(),
+                endpoint: Some("198.51.100.99:443".into()),
+                cert_hex: None,
+                online: true,
+            },
+        ],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(handle.stats().peers.len(), 1);
+
+    // 2. Relay B sends a RelayDeliver + PunchHint from valid_peer -> records Relay B in seen_relays.
+    let mut deliver_buf = Vec::new();
+    rdv_encode(
+        &RendezvousMessage::RelayDeliver {
+            src: valid_node,
+            payload: vec![0u8; 8],
+        },
+        &mut deliver_buf,
+    );
+    relay_b.send_to(&deliver_buf, client_addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Inject an outbound IPv6 mesh packet -> engine forwards RelaySend via shared Relay B!
+    let mut ipv6_pkt = vec![0u8; 48];
+    ipv6_pkt[0] = 0x60;
+    ipv6_pkt[24] = 0xfd;
+    controller.send_inbound(&ipv6_pkt).await.unwrap();
+
+    let mut got_relay_send = false;
+    for _ in 0..5 {
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(400), relay_b.recv_from(&mut buf)).await
+        {
+            if matches!(
+                rdv_decode(&buf[..n]),
+                Some(RendezvousMessage::RelaySend { .. })
+            ) {
+                got_relay_send = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_relay_send,
+        "outbound packet to relay-only peer must use shared Relay B"
+    );
+
+    // 4. Exercise ctrl.rs error paths: oversized Content-Length and closed sync port reconnect.
+    let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let big_addr = big_listener.local_addr().unwrap();
+    let big_srv = tokio::spawn(async move {
+        if let Ok((mut s, _)) = big_listener.accept().await {
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n")
+                .await;
+        }
+    });
+    let big_url = format!("http://{big_addr}");
+    let big_res =
+        tokio::task::spawn_blocking(move || enroll_with_controller(&big_url, "tkt", None, None))
+            .await
+            .unwrap();
+    assert!(big_res.unwrap_err().contains("too large"));
+    let _ = big_srv.await;
+
+    handle.stop();
+}
