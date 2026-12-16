@@ -1049,4 +1049,54 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
     assert!(future_err
         .to_string()
         .contains("no control protocol version in common"));
+
+    // Cover Exclude mode on set_split_tunnel, invalid get_split_tunnel reply,
+    // and TelemetrySubscription Debug + EOF + daemon error frame.
+    let mock_path = dir.path().join("split_excl.sock");
+    let _mock = MockYipd::bind(&mock_path).await.unwrap();
+    let mc = IpcClient::new(&mock_path);
+    mc.set_split_tunnel(&yip_core::profile::SplitTunnelConfig {
+        enabled: false,
+        mode: yip_core::profile::SplitMode::Exclude,
+        cidrs: Vec::new(),
+        domains: Vec::new(),
+        apps: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let sub = mc.subscribe(250, false).await.unwrap();
+    assert!(format!("{sub:?}").contains("TelemetrySubscription"));
+    sub.unsubscribe().await.unwrap();
+
+    let bad_split = dir.path().join("bad_split.sock");
+    serve_once(&bad_split, b"{\"ok\":true,\"enabled\":\"nope\"}\n");
+    assert!(IpcClient::new(&bad_split).get_split_tunnel().await.is_err());
+
+    let sub_err_sock = dir.path().join("sub_err.sock");
+    let sub_listener = UnixListener::bind(&sub_err_sock).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = sub_listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+            let _ = lines.next_line().await; // hello
+            let _ = writer
+                .write_all(b"{\"ok\":true,\"protocol_version\":1,\"supported\":{\"min_version\":1,\"max_version\":1}}\n")
+                .await;
+            let _ = lines.next_line().await; // subscribe
+            let _ = writer
+                .write_all(b"{\"ok\":true,\"message\":\"subscribed\"}\n")
+                .await;
+            let _ = writer
+                .write_all(b"{\"ok\":false,\"error\":\"stream aborted\"}\n")
+                .await;
+        }
+    });
+    let mut err_sub = IpcClient::new(&sub_err_sock)
+        .subscribe(500, true)
+        .await
+        .unwrap();
+    let frame_err = err_sub.next_frame().await.unwrap_err();
+    assert!(frame_err.to_string().contains("stream aborted"));
+    // EOF on next_frame returns Ok(None).
+    assert!(err_sub.next_frame().await.unwrap().is_none());
 }
