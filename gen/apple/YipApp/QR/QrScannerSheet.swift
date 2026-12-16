@@ -467,7 +467,15 @@ public struct QrScannerSheet: View {
             networkId: ticket.networkId,
             overlayIp: ticket.overlayIp,
             endpoint: ticket.endpoint,
-            routeMode: RouteMode.from(ticket.routeMode)
+            routeMode: RouteMode.from(ticket.routeMode),
+            caPublic: ticket.caPublic,
+            cert: ticket.cert,
+            roots: ticket.roots,
+            localPrivate: ticket.localPrivate,
+            memberSignPrivate: ticket.memberSignPrivate,
+            obfPsk: ticket.obfPsk,
+            controlUrl: ticket.controlUrl,
+            controlTicket: ticket.controlTicket
         )
         #if canImport(UIKit)
         let generator = UIImpactFeedbackGenerator(style: .medium)

@@ -876,11 +876,15 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
     let big_addr = big_listener.local_addr().unwrap();
     let big_srv = tokio::spawn(async move {
         if let Ok((mut s, _)) = big_listener.accept().await {
-            let mut b = [0u8; 1024];
+            let mut b = [0u8; 2048];
             let _ = s.read(&mut b).await;
             let _ = s
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n")
                 .await;
+            let _ = s.flush().await;
+            // Keep the socket open until the client rejects the oversized Content-Length and closes,
+            // preventing a TCP RST race on Windows.
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await;
         }
     });
     let big_url = format!("http://{big_addr}");

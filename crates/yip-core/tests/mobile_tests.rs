@@ -2028,3 +2028,149 @@ async fn test_mobile_tunnel_engine_wire_session_and_blind_relay() {
 
     handle.stop();
 }
+
+#[tokio::test]
+async fn test_signed_mesh_fail_closed_peer_info_punch_hint_and_relay_deliver() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_core::ipc::IpcClient;
+    use yip_core::mnemonic::MnemonicBackupStatus;
+    use yip_core::mobile::rendezvous::{decode, encode, RendezvousMessage};
+    use yip_core::profile::{Profile, ProfileStore, RouteMode};
+    use yip_membership::cert::{cert_signing_body, Cert};
+
+    // Exercise IpcClient::default() + ProfileStore update helpers
+    let _ipc_default = IpcClient::default();
+    let mut store = ProfileStore::new(std::env::temp_dir().join("yip-test-97-cov.json"));
+    let profile = Profile::new(
+        "SignedMesh".into(),
+        "0123456789abcdef0123456789abcdef".into(),
+        RouteMode::MeshOnly,
+    );
+    let pid = profile.id.clone();
+    store.add(profile).expect("add profile");
+    let status = MnemonicBackupStatus {
+        profile_id: pid.clone(),
+        backed_up: true,
+        verified_at: Some("2026-12-16T00:00:00Z".into()),
+        fingerprint: "abcd1234".into(),
+    };
+    assert!(store
+        .update_mnemonic_backup_status(&pid, status.clone())
+        .is_ok());
+    assert!(store
+        .update_mnemonic_backup_status("missing", status)
+        .is_err());
+    assert!(store.update_crypto_workers(&pid, 2).is_ok());
+    assert!(store.update_crypto_workers("missing", 2).is_err());
+
+    // Build a signed member cert (with NO ca_public configured -> must fail closed on PeerInfo)
+    let ca_priv = [0x11u8; 32];
+    let member_sign_priv = [0x22u8; 32];
+    let member_sign_pub = SigningKey::from_bytes(&member_sign_priv)
+        .verifying_key()
+        .to_bytes();
+    let network_id = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
+    ];
+    let mut cert = Cert {
+        version: 1,
+        network_id,
+        member_pubkey: [0x33u8; 32],
+        member_sign_pubkey: member_sign_pub,
+        tags: Vec::new(),
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+    };
+    let body = cert_signing_body(&cert);
+    cert.ca_sig = SigningKey::from_bytes(&ca_priv).sign(&body).to_bytes();
+    let mut cert_bytes = Vec::new();
+    cert.encode(&mut cert_bytes);
+    let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+
+    let fake_rdv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = fake_rdv.local_addr().unwrap();
+
+    let (channel, _ctrl) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        network_id: to_hex(&network_id),
+        endpoint: rdv_addr.to_string(),
+        cert: to_hex(&cert_bytes),
+        member_sign_private: to_hex(&member_sign_priv),
+        ca_public: String::new(), // empty ca_public -> fail closed (#83)
+        keepalive_interval_secs: 0,
+        ..MobileConfig::default()
+    };
+
+    let engine = MobileTunnelEngine::new(
+        Box::new(channel),
+        EgressProtector::new(None),
+        config,
+        Vec::new(),
+    )
+    .expect("create signed engine");
+    let handle = engine.start();
+
+    let mut buf = [0u8; 2048];
+    let (n, client_addr) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fake_rdv.recv_from(&mut buf),
+    )
+    .await
+    .expect("timeout waiting for RegisterSigned")
+    .unwrap();
+    assert!(matches!(
+        decode(&buf[..n]),
+        Some(RendezvousMessage::RegisterSigned { .. })
+    ));
+
+    let unknown_node = [0x99u8; 16];
+    let peer_addr: std::net::SocketAddr = "198.51.100.77:5555".parse().unwrap();
+
+    // 1. PeerInfo with empty ca_public -> must fail closed and NOT add peer.
+    let mut msg_buf = Vec::new();
+    encode(
+        &RendezvousMessage::PeerInfo {
+            node: unknown_node,
+            reflexive: peer_addr,
+            record: None,
+        },
+        &mut msg_buf,
+    );
+    fake_rdv.send_to(&msg_buf, client_addr).await.unwrap();
+
+    // 2. PunchHint for unknown peer in CA-backed mesh -> must be ignored.
+    msg_buf.clear();
+    encode(
+        &RendezvousMessage::PunchHint {
+            node: unknown_node,
+            reflexive: peer_addr,
+        },
+        &mut msg_buf,
+    );
+    fake_rdv.send_to(&msg_buf, client_addr).await.unwrap();
+
+    // 3. RelayDeliver from unknown peer in CA-backed mesh -> must be ignored.
+    msg_buf.clear();
+    encode(
+        &RendezvousMessage::RelayDeliver {
+            src: unknown_node,
+            payload: vec![0u8; 16],
+        },
+        &mut msg_buf,
+    );
+    fake_rdv.send_to(&msg_buf, client_addr).await.unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !handle
+            .stats()
+            .peers
+            .iter()
+            .any(|p| p.id == "9999999999999999" || p.endpoint == peer_addr.to_string()),
+        "unverified PeerInfo, PunchHint, and RelayDeliver must not add peers in CA-backed mesh"
+    );
+
+    handle.stop();
+}

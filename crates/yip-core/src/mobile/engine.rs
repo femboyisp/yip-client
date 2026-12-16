@@ -643,10 +643,11 @@ impl MobileTunnelEngine {
         let primary_rdv = relay_set.primary_addr();
         let signed_identity =
             if !config.cert.trim().is_empty() && !config.member_sign_private.trim().is_empty() {
-                rendezvous::parse_signed_identity(
+                rendezvous::parse_signed_identity_with_roots(
                     &config.cert,
                     &config.member_sign_private,
                     &config.ca_public,
+                    &config.roots,
                 )
                 .ok()
             } else {
@@ -1255,8 +1256,12 @@ impl MobileTunnelEngine {
                                                 if node == local_node_id {
                                                     continue;
                                                 }
+                                                // Fail-closed (#83): a signed identity MUST have non-empty ca_pubkeys
+                                                // and a verified peer record — never trust peers when ca_public is empty.
                                                 let trusted = if let Some(ref id) = signed_identity {
-                                                    if !id.ca_pubkeys.is_empty() {
+                                                    if id.ca_pubkeys.is_empty() {
+                                                        false
+                                                    } else {
                                                         let now_secs = std::time::SystemTime::now()
                                                             .duration_since(std::time::UNIX_EPOCH)
                                                             .unwrap_or_default()
@@ -1269,8 +1274,6 @@ impl MobileTunnelEngine {
                                                                 now_secs,
                                                             )
                                                         })
-                                                    } else {
-                                                        true
                                                     }
                                                 } else {
                                                     true
@@ -1297,6 +1300,24 @@ impl MobileTunnelEngine {
                                                 }
                                             }
                                             RendezvousMessage::PunchHint { node, reflexive } => {
+                                                // In CA-backed meshes (#83), ignore unauthenticated
+                                                // PunchHints for peers not already verified.
+                                                let peer_known = if signed_identity.is_some() {
+                                                    let mut pid = [0u8; 8];
+                                                    pid.copy_from_slice(&node[..8]);
+                                                    peer_runtime
+                                                        .read()
+                                                        .expect("peer runtime lock")
+                                                        .get(&pid)
+                                                        .is_some_and(|rt| {
+                                                            rt.full_node_id == Some(node)
+                                                        })
+                                                } else {
+                                                    true
+                                                };
+                                                if !peer_known {
+                                                    continue;
+                                                }
                                                 upsert_rendezvous_peer(
                                                     &peers,
                                                     &peer_runtime,
@@ -1316,6 +1337,22 @@ impl MobileTunnelEngine {
                                                 }
                                             }
                                             RendezvousMessage::RelayDeliver { src, payload } => {
+                                                let peer_known = if signed_identity.is_some() {
+                                                    let mut pid = [0u8; 8];
+                                                    pid.copy_from_slice(&src[..8]);
+                                                    peer_runtime
+                                                        .read()
+                                                        .expect("peer runtime lock")
+                                                        .get(&pid)
+                                                        .is_some_and(|rt| {
+                                                            rt.full_node_id == Some(src)
+                                                        })
+                                                } else {
+                                                    true
+                                                };
+                                                if !peer_known {
+                                                    continue;
+                                                }
                                                 let unspecified: SocketAddr =
                                                     SocketAddr::from(([0, 0, 0, 0], 0));
                                                 upsert_rendezvous_peer(

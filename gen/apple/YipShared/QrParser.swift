@@ -7,6 +7,14 @@ public struct ParsedTicket: Equatable {
     public let routeMode: String
     public let endpoint: String
     public let overlayIp: String
+    public let caPublic: String?
+    public let cert: String?
+    public let roots: String?
+    public let localPrivate: String?
+    public let memberSignPrivate: String?
+    public let obfPsk: String?
+    public let controlUrl: String?
+    public let controlTicket: String?
 
     public init(
         id: String = "",
@@ -14,7 +22,15 @@ public struct ParsedTicket: Equatable {
         networkId: String,
         routeMode: String = "MeshOnly",
         endpoint: String = "",
-        overlayIp: String
+        overlayIp: String,
+        caPublic: String? = nil,
+        cert: String? = nil,
+        roots: String? = nil,
+        localPrivate: String? = nil,
+        memberSignPrivate: String? = nil,
+        obfPsk: String? = nil,
+        controlUrl: String? = nil,
+        controlTicket: String? = nil
     ) {
         self.id = id.isEmpty ? "prof-\(Int(Date().timeIntervalSince1970 * 1000))" : id
         self.name = name.isEmpty ? "Enrolled Mesh" : name
@@ -22,6 +38,14 @@ public struct ParsedTicket: Equatable {
         self.routeMode = routeMode.isEmpty ? "MeshOnly" : routeMode
         self.endpoint = endpoint
         self.overlayIp = overlayIp
+        self.caPublic = caPublic
+        self.cert = cert
+        self.roots = roots
+        self.localPrivate = localPrivate
+        self.memberSignPrivate = memberSignPrivate
+        self.obfPsk = obfPsk
+        self.controlUrl = controlUrl
+        self.controlTicket = controlTicket
     }
 
     public func toProfile() -> Profile {
@@ -30,7 +54,16 @@ public struct ParsedTicket: Equatable {
             name: name,
             networkId: networkId,
             overlayIp: overlayIp,
-            endpoint: endpoint
+            endpoint: endpoint,
+            routeMode: RouteMode.from(routeMode),
+            caPublic: caPublic,
+            cert: cert,
+            roots: roots,
+            localPrivate: localPrivate,
+            memberSignPrivate: memberSignPrivate,
+            obfPsk: obfPsk,
+            controlUrl: controlUrl,
+            controlTicket: controlTicket
         )
     }
 }
@@ -256,13 +289,30 @@ public final class QrParser {
 
             let id = (dict["id"] as? String) ?? "prof-\(Int(Date().timeIntervalSince1970 * 1000))"
 
+            let trimStr: ([String]) -> String? = { keys in
+                for k in keys {
+                    if let v = (dict[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                        return v
+                    }
+                }
+                return nil
+            }
+
             let ticket = ParsedTicket(
                 id: id,
                 name: (name?.isEmpty == false) ? name! : "Enrolled Mesh",
                 networkId: net,
                 routeMode: routeMode,
                 endpoint: endpoint,
-                overlayIp: cleanIp
+                overlayIp: cleanIp,
+                caPublic: trimStr(["ca_public", "ca_root_pubkey", "caPublic"]),
+                cert: trimStr(["cert", "member_cert_hex"]),
+                roots: trimStr(["roots", "roots_hex"]),
+                localPrivate: trimStr(["local_private", "local_private_hex", "localPrivate"]),
+                memberSignPrivate: trimStr(["member_sign_private", "member_sign_private_hex", "memberSignPrivate"]),
+                obfPsk: trimStr(["obf_psk", "obf_psk_hex", "obfPsk"]),
+                controlUrl: trimStr(["control_url", "controlUrl"]),
+                controlTicket: trimStr(["control_ticket", "controlTicket"])
             )
 
             return .success(ticket)
