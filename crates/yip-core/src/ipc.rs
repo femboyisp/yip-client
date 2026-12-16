@@ -1,4 +1,5 @@
 use crate::errors::YipError;
+use crate::profile::{SplitMode, SplitTunnelConfig};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -6,6 +7,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::windows::named_pipe::ClientOptions;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use yip_proto::control::{TelemetryFrame, VersionRange, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
 pub const DEFAULT_RUN_SOCKET: &str = "/run/yipd/yip.sock";
 pub const DEFAULT_TMP_SOCKET: &str = "/tmp/yipd.sock";
@@ -170,6 +172,79 @@ pub struct DaemonCertRenew {
     pub new_not_after: Option<u64>,
 }
 
+/// Split-tunnel policy and counters reported by `yipd` (`get_split_tunnel`).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct DaemonSplitTunnelStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
+    pub bypassed_packets: u64,
+    #[serde(default)]
+    pub bypassed_bytes: u64,
+    #[serde(default)]
+    pub overlay_packets: u64,
+    #[serde(default)]
+    pub overlay_bytes: u64,
+}
+
+/// An active `yipd` v1 telemetry subscription (`subscribe`).
+pub struct TelemetrySubscription {
+    lines: tokio::io::Lines<BufReader<Box<dyn AsyncRead + Unpin + Send>>>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+}
+
+impl std::fmt::Debug for TelemetrySubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetrySubscription").finish()
+    }
+}
+
+impl TelemetrySubscription {
+    /// Read the next [`TelemetryFrame`] pushed by `yipd`. Returns `Ok(None)` on EOF.
+    pub async fn next_frame(&mut self) -> Result<Option<TelemetryFrame>, YipError> {
+        while let Some(line) = self
+            .lines
+            .next_line()
+            .await
+            .map_err(|e| YipError::Ipc(format!("Failed to read telemetry frame: {e}")))?
+        {
+            let val: serde_json::Value = serde_json::from_str(&line)
+                .map_err(|e| YipError::Ipc(format!("Invalid telemetry JSON: {e}")))?;
+            if val.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                let msg = val
+                    .get("error")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("daemon error");
+                return Err(YipError::Ipc(msg.to_string()));
+            }
+            if let Some(telem) = val.get("telemetry") {
+                let frame: TelemetryFrame = serde_json::from_value(telem.clone())
+                    .map_err(|e| YipError::Ipc(format!("Invalid telemetry frame: {e}")))?;
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Ask `yipd` to stop streaming telemetry frames on this connection.
+    pub async fn unsubscribe(mut self) -> Result<(), YipError> {
+        let payload = format!("{}\n", serde_json::json!({ "cmd": "unsubscribe" }));
+        self.writer
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| YipError::Ipc(format!("Failed to write unsubscribe: {e}")))?;
+        Ok(())
+    }
+}
+
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.
 #[derive(Debug, Clone)]
 pub struct IpcClient {
@@ -223,15 +298,22 @@ impl IpcClient {
         &self.socket_path
     }
 
-    /// Send a JSON command payload and await the single-line JSON response.
-    pub async fn send_query(&self, cmd: &serde_json::Value) -> Result<serde_json::Value, YipError> {
+    async fn connect_io(
+        &self,
+    ) -> Result<
+        (
+            Box<dyn AsyncRead + Unpin + Send>,
+            Box<dyn AsyncWrite + Unpin + Send>,
+        ),
+        YipError,
+    > {
         #[cfg(unix)]
         {
             let stream = UnixStream::connect(&self.socket_path)
                 .await
                 .map_err(|e| YipError::Ipc(format!("Failed to connect to yipd: {e}")))?;
             let (reader, writer) = stream.into_split();
-            Self::send_query_io(reader, writer, cmd).await
+            Ok((Box::new(reader), Box::new(writer)))
         }
         #[cfg(windows)]
         {
@@ -253,26 +335,86 @@ impl IpcClient {
                 }
             };
             let (reader, writer) = tokio::io::split(pipe);
-            Self::send_query_io(reader, writer, cmd).await
+            Ok((Box::new(reader), Box::new(writer)))
         }
     }
 
-    async fn send_query_io<R, W>(
-        reader: R,
-        mut writer: W,
+    /// Negotiate control protocol v1 (`hello`) on an already-open stream.
+    ///
+    /// Returns `Ok(Some(version))` when `yipd` supports versioned control,
+    /// `Ok(None)` when talking to a pre-v1 daemon that replies `unknown_command`,
+    /// or `Err` on version mismatch / transport / parse error.
+    async fn negotiate_hello_io<R, W>(
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
+    ) -> Result<Option<u32>, YipError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let hello = serde_json::json!({
+            "cmd": "hello",
+            "min_version": MIN_PROTOCOL_VERSION,
+            "max_version": PROTOCOL_VERSION,
+        });
+        let payload = format!("{hello}\n");
+        writer
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| YipError::Ipc(format!("Failed to write hello to yipd: {e}")))?;
+
+        let Some(line) = lines
+            .next_line()
+            .await
+            .map_err(|e| YipError::Ipc(format!("Failed to read response from yipd: {e}")))?
+        else {
+            return Err(YipError::Ipc("Empty response from yipd".to_string()));
+        };
+
+        let res: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|e| YipError::Ipc(format!("Invalid response JSON: {e}")))?;
+
+        if res.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+            let version = res
+                .get("protocol_version")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(PROTOCOL_VERSION);
+            return Ok(Some(version));
+        }
+
+        let code = res.get("code").and_then(|c| c.as_str());
+        let err_msg = res
+            .get("error")
+            .or_else(|| res.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown error");
+
+        // Pre-v1 daemons do not recognize `hello` and reply with `unknown_command`.
+        if code == Some("unknown_command")
+            || err_msg.to_ascii_lowercase().contains("unknown command")
+        {
+            return Ok(None);
+        }
+
+        Err(YipError::Ipc(err_msg.to_string()))
+    }
+
+    async fn write_and_read_one<R, W>(
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
         cmd: &serde_json::Value,
     ) -> Result<serde_json::Value, YipError>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let payload = format!("{}\n", cmd);
+        let payload = format!("{cmd}\n");
         writer
             .write_all(payload.as_bytes())
             .await
             .map_err(|e| YipError::Ipc(format!("Failed to write query to yipd: {e}")))?;
 
-        let mut lines = BufReader::new(reader).lines();
         if let Some(line) = lines
             .next_line()
             .await
@@ -300,6 +442,56 @@ impl IpcClient {
         } else {
             Err(YipError::Ipc("Empty response from yipd".to_string()))
         }
+    }
+
+    /// Negotiates protocol v1 with `yipd` (`hello`) and returns the agreed version.
+    pub async fn hello(&self) -> Result<u32, YipError> {
+        let (reader, mut writer) = self.connect_io().await?;
+        let mut lines = BufReader::new(reader).lines();
+        match Self::negotiate_hello_io(&mut lines, &mut writer).await? {
+            Some(v) => Ok(v),
+            None => Err(YipError::Ipc(format!(
+                "yipd does not support control protocol v{}..={}",
+                VersionRange::SUPPORTED.min_version,
+                VersionRange::SUPPORTED.max_version,
+            ))),
+        }
+    }
+
+    /// Send a JSON command payload (after negotiating `hello` v1) and await the
+    /// single-line JSON response.
+    pub async fn send_query(&self, cmd: &serde_json::Value) -> Result<serde_json::Value, YipError> {
+        let (reader, mut writer) = self.connect_io().await?;
+        let mut lines = BufReader::new(reader).lines();
+        if cmd.get("cmd").and_then(|c| c.as_str()) != Some("hello") {
+            let _ = Self::negotiate_hello_io(&mut lines, &mut writer).await?;
+        }
+        Self::write_and_read_one(&mut lines, &mut writer, cmd).await
+    }
+
+    /// Open a persistent v1 telemetry subscription (`hello` + `subscribe`).
+    pub async fn subscribe(
+        &self,
+        interval_ms: u64,
+        peers: bool,
+    ) -> Result<TelemetrySubscription, YipError> {
+        let (reader, mut writer) = self.connect_io().await?;
+        let mut lines = BufReader::new(reader).lines();
+        match Self::negotiate_hello_io(&mut lines, &mut writer).await? {
+            Some(v) if v >= 1 => {}
+            _ => {
+                return Err(YipError::Ipc(
+                    "subscribe requires yipd control protocol version 1".to_string(),
+                ));
+            }
+        }
+        let cmd = serde_json::json!({
+            "cmd": "subscribe",
+            "interval_ms": interval_ms,
+            "peers": peers,
+        });
+        let _ = Self::write_and_read_one(&mut lines, &mut writer, &cmd).await?;
+        Ok(TelemetrySubscription { lines, writer })
     }
 
     /// Query the current status of the daemon.
@@ -356,44 +548,51 @@ impl IpcClient {
             .map_err(|e| YipError::Ipc(format!("Invalid cert_renew response: {e}")))
     }
 
-    /// Configure parallel cryptographic worker threads on the daemon.
-    pub async fn set_crypto_workers(&self, workers: usize) -> Result<(), YipError> {
-        let _ = self
-            .send_query(
-                &serde_json::json!({ "cmd": "set_crypto_workers", "crypto_workers": workers }),
-            )
+    /// Query the daemon's active split-tunnel policy and counters (`get_split_tunnel`).
+    pub async fn get_split_tunnel(&self) -> Result<DaemonSplitTunnelStatus, YipError> {
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "get_split_tunnel" }))
             .await?;
-        Ok(())
+        serde_json::from_value(res)
+            .map_err(|e| YipError::Ipc(format!("Invalid get_split_tunnel response: {e}")))
     }
 
-    /// Request the daemon to connect to the network using the given profile ID.
-    pub async fn connect_network(&self, profile_id: &str) -> Result<(), YipError> {
-        let _ = self
-            .send_query(&serde_json::json!({ "cmd": "connect", "profile": profile_id }))
-            .await?;
-        Ok(())
-    }
-
-    /// Request the daemon to disconnect from the active network.
-    pub async fn disconnect(&self) -> Result<(), YipError> {
-        let _ = self
-            .send_query(&serde_json::json!({ "cmd": "disconnect" }))
-            .await?;
-        Ok(())
-    }
-
-    /// Query active mesh peers and their metrics.
-    pub async fn list_peers(&self) -> Result<Vec<PeerInfo>, YipError> {
-        let res = match self
-            .send_query(&serde_json::json!({ "cmd": "list_peers" }))
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => {
-                self.send_query(&serde_json::json!({ "cmd": "peers" }))
-                    .await?
-            }
+    /// Apply a split-tunnel policy live on `yipd` (`set_split_tunnel`).
+    pub async fn set_split_tunnel(&self, cfg: &SplitTunnelConfig) -> Result<(), YipError> {
+        let mode = match cfg.mode {
+            SplitMode::Exclude => "exclude",
+            SplitMode::Include => "include",
         };
+        let _ = self
+            .send_query(&serde_json::json!({
+                "cmd": "set_split_tunnel",
+                "enabled": cfg.enabled,
+                "mode": mode,
+                "cidrs": cfg.cidrs,
+                "domains": cfg.domains,
+                "apps": cfg.apps,
+            }))
+            .await?;
+        Ok(())
+    }
+
+    /// Ask `yipd` to reload its configuration from disk (`reload`, v1-compliant: no `path`).
+    pub async fn reload(&self) -> Result<String, YipError> {
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "reload" }))
+            .await?;
+        Ok(res
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Configuration reloaded")
+            .to_string())
+    }
+
+    /// Query active mesh peers and their metrics (`list_peers`).
+    pub async fn list_peers(&self) -> Result<Vec<PeerInfo>, YipError> {
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "list_peers" }))
+            .await?;
         let peers_val = res
             .get("peers")
             .ok_or_else(|| YipError::Ipc("Missing 'peers' field in response".to_string()))?;
