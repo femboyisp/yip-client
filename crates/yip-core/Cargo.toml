@@ -22,12 +22,12 @@ async-trait = "0.1"
 jni = { version = "0.21", default-features = false }
 base64 = "0.21"
 url = "2.5"
-yip-crypto = "0.2.1"
-yip-membership = "0.2.1"
-yip-proto = "0.2.1"
-yip-rendezvous = "0.2.1"
-yip-transport = "0.2.1"
-yip-wire = "0.2.1"
+yip-crypto = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
+yip-membership = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
+yip-proto = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
+yip-rendezvous = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
+yip-transport = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
+yip-wire = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
