@@ -789,6 +789,15 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
     // 1. Valid CA-signed peer is accepted; unsigned/forged peer is rejected.
     let valid_peer = DeviceKeys::generate().unwrap();
     let forged_peer = DeviceKeys::generate().unwrap();
+    let (valid_pq_ek, _) = yip_crypto::derive_pq_keypair(
+        &valid_peer.local_private,
+        yip_crypto::PqKemAlgorithm::MlKem768,
+    );
+    let valid_pq_ek_hex: String = valid_pq_ek
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let valid_cert_hex = make_signed_cert(valid_peer.local_public, valid_peer.sign_public);
     let valid_node = yip_membership::node_id(&valid_peer.local_public);
 
@@ -802,7 +811,7 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
                 node_id: "valid".into(),
                 public_key: hex_32(&valid_peer.local_public),
                 sign_pubkey: hex_32(&valid_peer.sign_public),
-                pq_public_key: None,
+                pq_public_key: Some(valid_pq_ek_hex),
                 name: Some("valid".into()),
                 ipv4: None,
                 ipv6: "fd00::10/128".into(),

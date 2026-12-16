@@ -6,6 +6,7 @@
 use crate::errors::YipError;
 use crate::mobile::channel::{EgressProtector, PacketChannel};
 use crate::mobile::ctrl::{hex_decode_32, CtrlSyncClient};
+use crate::mobile::handshake::{WireHandshake, YipPacketType};
 use crate::mobile::relay_set::{resolve_relay_uri_async, RelaySet};
 use crate::mobile::rendezvous::{self, NodeId, RendezvousMessage};
 use crate::mobile::session::YipWireSession;
@@ -18,7 +19,9 @@ use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use yip_crypto::{derive_pq_keypair, generate_keypair, PqKemAlgorithm};
 use yip_proto::ctrl::NetmapDelta;
+use yip_wire::fragment::HandshakeReassembler;
 
 pub const PACKET_TYPE_HANDSHAKE_INIT: u8 = 0;
 pub const PACKET_TYPE_HANDSHAKE_RESP: u8 = 1;
@@ -34,16 +37,22 @@ pub const MIN_PACKET_LEN: usize = HEADER_LEN + AUTH_TAG_LEN;
 #[derive(Debug, Default)]
 struct PeerRuntimeState {
     wire_session: Option<YipWireSession>,
+    /// True when `wire_session` uses `yipd` `[PacketType::Data] || wire_frame` framing.
+    yipd_framing: bool,
     full_node_id: Option<NodeId>,
+    remote_static_pub: Option<[u8; 32]>,
+    remote_pq_ek: Option<Vec<u8>>,
+    pending_handshake: Option<WireHandshake>,
     last_handshake_secs: Option<u64>,
     rtt_ms: f64,
     pq_state: String,
     seen_relays: Vec<SocketAddr>,
 }
 
-/// PQ state of a peer reached only through the 28-byte mesh format: its key is
-/// derived from the network ID, with no handshake and no post-quantum KEM.
-pub const PQ_STATE_NONE: &str = "none (shared network key)";
+/// PQ state of a peer awaiting a PQNoise IK handshake (no shared network key is ever derived).
+pub const PQ_STATE_NONE: &str = "awaiting PQNoise_IK handshake";
+/// PQ state of a peer with an established PQNoise IK + ML-KEM-768 session.
+pub const PQ_STATE_PQNOISE: &str = "PQNoise_IK + ML-KEM-768";
 /// PQ state of a peer whose session state is not known.
 pub const PQ_STATE_UNKNOWN: &str = "unknown";
 
@@ -396,7 +405,6 @@ fn upsert_rendezvous_peer(
     peers: &Arc<RwLock<Vec<MobilePeer>>>,
     peer_runtime: &Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
     stats: &Arc<MobileStatsInner>,
-    network_id: &str,
     node: NodeId,
     reflexive: SocketAddr,
 ) {
@@ -408,8 +416,9 @@ fn upsert_rendezvous_peer(
             existing.endpoint = reflexive;
         }
     } else {
-        let mesh_secret = blake3::derive_key("yip-v2-mobile-mesh-secret", network_id.as_bytes());
-        p_guard.push(MobilePeer::new(peer_id, reflexive, mesh_secret));
+        // Never derive key material from network_id (#74); zeroed placeholder cannot
+        // transmit until a real PQNoise IK wire session is established.
+        p_guard.push(MobilePeer::new(peer_id, reflexive, [0u8; 32]));
         stats.active_peers.store(p_guard.len(), Ordering::Relaxed);
     }
     drop(p_guard);
@@ -423,8 +432,139 @@ fn upsert_rendezvous_peer(
     }
 }
 
+/// Handles an inbound `HandshakeFrag`, `HandshakeInit`, or `HandshakeResp` datagram
+/// (from direct UDP or `RelayDeliver`). Returns:
+/// - `Ok(Some(reply_datagrams))` if a `HandshakeInit` was accepted and response datagrams should be sent
+/// - `Ok(None)` if the datagram was a handshake/fragment packet that was handled (or dropped)
+/// - `Err(())` if the datagram is NOT a handshake packet and should continue to data processing.
+#[allow(clippy::too_many_arguments)]
+fn handle_inbound_handshake_datagram(
+    raw: &[u8],
+    src_addr: Option<SocketAddr>,
+    relay_src_node: Option<NodeId>,
+    local_private: &[u8; 32],
+    own_cert_bytes: &[u8],
+    signed_identity: &Option<rendezvous::SignedRendezvousIdentity>,
+    peers: &Arc<RwLock<Vec<MobilePeer>>>,
+    peer_runtime: &Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
+    stats: &Arc<MobileStatsInner>,
+    reassembler: &mut HandshakeReassembler,
+    hs_msg_id: &mut u32,
+) -> Result<Option<Vec<Vec<u8>>>, ()> {
+    if raw.is_empty() {
+        return Err(());
+    }
+    let assembled_buf: Vec<u8>;
+    let pkt: &[u8] = if raw[0] == YipPacketType::HandshakeFrag as u8 {
+        match reassembler.process_datagram_from(src_addr, raw) {
+            Ok(Some(full)) => {
+                assembled_buf = full;
+                &assembled_buf
+            }
+            _ => return Ok(None),
+        }
+    } else if raw[0] == YipPacketType::HandshakeInit as u8
+        || raw[0] == YipPacketType::HandshakeResp as u8
+    {
+        raw
+    } else {
+        return Err(());
+    };
+
+    if pkt.is_empty() {
+        return Ok(None);
+    }
+
+    if pkt[0] == YipPacketType::HandshakeInit as u8 {
+        *hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
+        let Ok(outcome) = WireHandshake::respond(local_private, pkt, own_cert_bytes, *hs_msg_id)
+        else {
+            return Ok(None);
+        };
+        if !verify_handshake_cert(
+            signed_identity,
+            &outcome.peer_cert_bytes,
+            &outcome.remote_static_pub,
+        ) {
+            return Ok(None);
+        }
+        let peer_node = yip_membership::node_id(&outcome.remote_static_pub);
+        let ep = src_addr.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        upsert_rendezvous_peer(peers, peer_runtime, stats, peer_node, ep);
+        let mut pid = [0u8; 8];
+        pid.copy_from_slice(&peer_node[..8]);
+        {
+            let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
+            let entry = rt_guard.entry(pid).or_default();
+            entry.remote_static_pub = Some(outcome.remote_static_pub);
+            entry.wire_session = Some(outcome.session);
+            entry.yipd_framing = true;
+            entry.pending_handshake = None;
+            entry.last_handshake_secs = Some(now_epoch_secs());
+            entry.pq_state = PQ_STATE_PQNOISE.to_string();
+        }
+        stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+        stats
+            .rx_bytes
+            .fetch_add(raw.len() as u64, Ordering::Relaxed);
+        return Ok(Some(outcome.response_datagrams));
+    }
+
+    if pkt[0] == YipPacketType::HandshakeResp as u8 {
+        let candidate_pid: Option<[u8; 8]> = if let Some(node) = relay_src_node {
+            let mut pid = [0u8; 8];
+            pid.copy_from_slice(&node[..8]);
+            Some(pid)
+        } else if let Some(addr) = src_addr {
+            peers
+                .read()
+                .expect("peers lock")
+                .iter()
+                .find(|p| p.endpoint == addr)
+                .map(|p| p.peer_id)
+        } else {
+            None
+        };
+
+        let pending_entry = {
+            let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
+            if let Some(pid) = candidate_pid {
+                rt_guard
+                    .get_mut(&pid)
+                    .and_then(|rt| rt.pending_handshake.take().map(|hs| (pid, hs)))
+            } else {
+                rt_guard
+                    .iter_mut()
+                    .find_map(|(&pid, rt)| rt.pending_handshake.take().map(|hs| (pid, hs)))
+            }
+        };
+
+        if let Some((pid, pending)) = pending_entry {
+            let expected_pub = pending.peer_static_pub;
+            if let Ok((session, resp_cert_bytes)) = pending.complete_initiator(pkt) {
+                if verify_handshake_cert(signed_identity, &resp_cert_bytes, &expected_pub) {
+                    let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
+                    let entry = rt_guard.entry(pid).or_default();
+                    entry.wire_session = Some(session);
+                    entry.yipd_framing = true;
+                    entry.last_handshake_secs = Some(now_epoch_secs());
+                    entry.pq_state = PQ_STATE_PQNOISE.to_string();
+                    stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+                    stats
+                        .rx_bytes
+                        .fetch_add(raw.len() as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    Err(())
+}
+
 /// Process a single inbound peer datagram (either direct UDP or unwrapped from `RelayDeliver`),
-/// trying `YipWireSession::open_frame` first and falling back to legacy 28-byte `PacketHeader`.
+/// trying `YipWireSession` (`yipd` data framing or raw wire frame) first and falling back to
+/// explicitly pre-keyed legacy 28-byte `PacketHeader` peers (never zeroed/network_id keys).
 fn process_inbound_peer_datagram(
     raw: &[u8],
     src_addr: Option<SocketAddr>,
@@ -438,7 +578,12 @@ fn process_inbound_peer_datagram(
         let now = now_epoch_secs();
         for (peer_id, rt) in rt_guard.iter_mut() {
             if let Some(ref mut ws) = rt.wire_session {
-                if let Ok(plaintext) = ws.open_frame(raw) {
+                let opened = if rt.yipd_framing {
+                    ws.open_yipd_data(raw)
+                } else {
+                    ws.open_frame(raw)
+                };
+                if let Ok(plaintext) = opened {
                     rt.last_handshake_secs = Some(now);
                     if let Some(srtt_ms) = ws.rtt.srtt_ms() {
                         rt.rtt_ms = srtt_ms as f64;
@@ -558,6 +703,7 @@ pub(crate) fn is_exit_node_mode(route_mode: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn resolve_exit_gateway_addr(
     rendezvous_addr: Option<SocketAddr>,
     route_mode: &str,
@@ -568,31 +714,33 @@ fn resolve_exit_gateway_addr(
     rendezvous_addr.map(|addr| SocketAddr::new(addr.ip(), 4445))
 }
 
-fn encode_control_register(
-    key: &[u8; 32],
-    epoch: u64,
-    nonce: u64,
-    sender_id: [u8; 8],
-    network_id: &str,
-) -> Vec<u8> {
-    let payload = network_id.as_bytes();
-    let header = PacketHeader {
-        packet_type: PACKET_TYPE_CONTROL,
-        flags: 0x01,
-        epoch,
-        nonce,
-        sender_id,
-        payload_len: payload.len() as u16,
+fn verify_handshake_cert(
+    signed_identity: &Option<rendezvous::SignedRendezvousIdentity>,
+    cert_bytes: &[u8],
+    expected_member_pub: &[u8; 32],
+) -> bool {
+    let Some(ref id) = signed_identity else {
+        return true;
     };
-    let header_bytes = header.to_bytes();
-    let tag = compute_auth_tag(key, &header_bytes, payload);
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len() + AUTH_TAG_LEN);
-    out.extend_from_slice(&header_bytes);
-    out.extend_from_slice(payload);
-    out.extend_from_slice(&tag);
-    out
+    if id.ca_pubkeys.is_empty() {
+        return false;
+    }
+    let Some(cert) = yip_membership::Cert::decode(cert_bytes) else {
+        return false;
+    };
+    let now_secs = now_epoch_secs();
+    yip_membership::verify_cert(
+        &cert,
+        &id.ca_pubkeys,
+        &id.cert.network_id,
+        expected_member_pub,
+        now_secs,
+        300,
+    )
+    .is_ok()
 }
 
+#[cfg(test)]
 fn is_mesh_overlay_packet(pkt: &[u8]) -> bool {
     !pkt.is_empty() && (pkt[0] >> 4) == 6 && pkt.len() >= 40 && pkt[24] == 0xfd
 }
@@ -608,6 +756,9 @@ pub struct MobileTunnelEngine {
     local_sender_id: [u8; 8],
     relay_set: RelaySet,
     local_node_id: NodeId,
+    local_private: [u8; 32],
+    local_public: [u8; 32],
+    own_cert_bytes: Vec<u8>,
     signed_identity: Option<rendezvous::SignedRendezvousIdentity>,
     peer_runtime: Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
     state_machine: TunnelStateMachine,
@@ -653,10 +804,24 @@ impl MobileTunnelEngine {
             } else {
                 None
             };
+        let (local_private, local_public) =
+            if let Ok(priv_bytes) = hex_decode_32(&config.local_private) {
+                let pub_bytes = hex_decode_32(&config.local_public)
+                    .ok()
+                    .or_else(|| signed_identity.as_ref().map(|id| id.cert.member_pubkey))
+                    .unwrap_or([0u8; 32]);
+                (priv_bytes, pub_bytes)
+            } else {
+                let kp = generate_keypair();
+                (kp.private, kp.public)
+            };
+        let own_cert_bytes = decode_hex_vec(&config.cert).unwrap_or_default();
         let local_node_id = if let Some(ref id) = signed_identity {
             id.node_id
         } else if let Ok(pk) = hex_decode_32(&config.local_public) {
             yip_membership::node_id(&pk)
+        } else if !config.local_private.trim().is_empty() {
+            yip_membership::node_id(&local_public)
         } else {
             rendezvous::derive_mobile_identity(&config.network_id, &config.overlay_ipv6).1
         };
@@ -665,9 +830,8 @@ impl MobileTunnelEngine {
             if let Some(rdv_addr) = primary_rdv {
                 let mut rdv_peer_id = [0u8; 8];
                 rdv_peer_id.copy_from_slice(&local_node_id[..8]);
-                let mesh_secret =
-                    blake3::derive_key("yip-v2-mobile-mesh-secret", config.network_id.as_bytes());
-                peers.push(MobilePeer::new(rdv_peer_id, rdv_addr, mesh_secret));
+                // Never derive key material from network_id (#74).
+                peers.push(MobilePeer::new(rdv_peer_id, rdv_addr, [0u8; 32]));
             }
         }
 
@@ -728,6 +892,9 @@ impl MobileTunnelEngine {
             local_sender_id,
             relay_set,
             local_node_id,
+            local_private,
+            local_public,
+            own_cert_bytes,
             signed_identity,
             peer_runtime: Arc::new(RwLock::new(HashMap::new())),
             state_machine: TunnelStateMachine::new(),
@@ -764,6 +931,9 @@ impl MobileTunnelEngine {
         let local_sender_id = self.local_sender_id;
         let mut relay_set = self.relay_set;
         let local_node_id = self.local_node_id;
+        let local_private = self.local_private;
+        let local_public = self.local_public;
+        let own_cert_bytes = self.own_cert_bytes;
         let signed_identity = self.signed_identity;
         let peer_runtime = Arc::clone(&self.peer_runtime);
         let state_machine = self.state_machine.clone();
@@ -816,14 +986,9 @@ impl MobileTunnelEngine {
             let mut tun_buf = vec![0u8; (config.mtu as usize + 256).max(2048)];
             let mut udp_buf = vec![0u8; 65536];
             let mut rdv_seq: u64 = 0;
+            let mut hs_msg_id: u32 = 1;
+            let mut hs_reassembler = HandshakeReassembler::new();
             let mut known_peer_nodes: Vec<NodeId> = Vec::new();
-            // Always None while exit mode is coerced to mesh-only (see
-            // `MobileConfig::without_exit_mode`); kept for the future gateway.
-            let exit_addr = resolve_exit_gateway_addr(relay_set.primary_addr(), &config.route_mode);
-            let exit_secret =
-                blake3::derive_key("yip-v2-mobile-mesh-secret", config.network_id.as_bytes());
-            let mut exit_peer =
-                exit_addr.map(|addr| MobilePeer::new(local_sender_id, addr, exit_secret));
 
             let build_reg_msg = |seq_state: &mut u64| -> RendezvousMessage {
                 if let Some(ref id) = signed_identity {
@@ -874,21 +1039,6 @@ impl MobileTunnelEngine {
                     }
                 }
             }
-            if let Some(ref mut ep) = exit_peer {
-                ep.send_counter += 1;
-                let ctrl = encode_control_register(
-                    &ep.traffic_secret,
-                    ep.epoch,
-                    ep.send_counter,
-                    local_sender_id,
-                    &config.network_id,
-                );
-                if let Ok(sent) = udp_socket.send_to(&ctrl, ep.endpoint).await {
-                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                    stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
-                }
-            }
-
             let mut keepalive_interval = if config.keepalive_interval_secs > 0 {
                 tokio::time::interval(Duration::from_secs(config.keepalive_interval_secs))
             } else {
@@ -1003,34 +1153,43 @@ impl MobileTunnelEngine {
                             if node == local_node_id {
                                 continue;
                             }
-                            // In CA-backed meshes, verify peer certificate before trusting.
+                            // Extract optional cert + PQ encapsulation key for real PQNoise IK handshakes (#52, #74).
+                            let decoded_cert = peer
+                                .cert_hex
+                                .as_deref()
+                                .and_then(|h| decode_hex_vec(h).ok())
+                                .and_then(|b| yip_membership::Cert::decode(&b));
                             if let Some(ref id) = signed_identity {
                                 if !id.ca_pubkeys.is_empty() {
                                     let now_secs = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .unwrap_or_default()
                                         .as_secs();
-                                    let cert_ok = peer
-                                        .cert_hex
-                                        .as_deref()
-                                        .and_then(|h| decode_hex_vec(h).ok())
-                                        .and_then(|b| yip_membership::Cert::decode(&b))
-                                        .is_some_and(|cert| {
-                                            yip_membership::verify_cert(
-                                                &cert,
-                                                &id.ca_pubkeys,
-                                                &id.cert.network_id,
-                                                &pk,
-                                                now_secs,
-                                                300,
-                                            )
-                                            .is_ok()
-                                        });
+                                    let cert_ok = decoded_cert.as_ref().is_some_and(|cert| {
+                                        yip_membership::verify_cert(
+                                            cert,
+                                            &id.ca_pubkeys,
+                                            &id.cert.network_id,
+                                            &pk,
+                                            now_secs,
+                                            300,
+                                        )
+                                        .is_ok()
+                                    });
                                     if !cert_ok {
                                         continue;
                                     }
                                 }
                             }
+                            let peer_pq_ek = peer
+                                .pq_public_key
+                                .as_deref()
+                                .and_then(|h| decode_hex_vec(h).ok())
+                                .or_else(|| {
+                                    decoded_cert
+                                        .as_ref()
+                                        .and_then(|c| c.pq_encaps_key().map(|k| k.to_vec()))
+                                });
                             let mut pid = [0u8; 8];
                             pid.copy_from_slice(&node[..8]);
                             snapshot_keep_ids.insert(pid);
@@ -1043,14 +1202,16 @@ impl MobileTunnelEngine {
                                 .as_deref()
                                 .and_then(|s| s.parse::<SocketAddr>().ok())
                                 .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-                            upsert_rendezvous_peer(
-                                &peers,
-                                &peer_runtime,
-                                &stats,
-                                &config.network_id,
-                                node,
-                                ep,
-                            );
+                            upsert_rendezvous_peer(&peers, &peer_runtime, &stats, node, ep);
+                            {
+                                let mut rt_guard =
+                                    peer_runtime.write().expect("peer runtime lock");
+                                let entry = rt_guard.entry(pid).or_default();
+                                entry.remote_static_pub = Some(pk);
+                                if let Some(ek) = peer_pq_ek {
+                                    entry.remote_pq_ek = Some(ek);
+                                }
+                            }
                             for rdv_addr in relay_set.all_addrs() {
                                 let mut lookup_buf = Vec::with_capacity(24);
                                 rendezvous::encode(
@@ -1120,18 +1281,7 @@ impl MobileTunnelEngine {
                             }
                             Ok(n) => {
                                 let plaintext = &tun_buf[..n];
-                                let target = if !is_mesh_overlay_packet(plaintext) {
-                                    if let Some(ref mut ep) = exit_peer {
-                                        ep.send_counter += 1;
-                                        let nonce = ep.send_counter;
-                                        Some((ep.endpoint, ep.traffic_secret, ep.epoch, nonce, ep.peer_id))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                                .or_else(|| {
+                                let target = {
                                     let mut p_guard = peers.write().expect("peers lock");
                                     if p_guard.is_empty() {
                                         None
@@ -1159,37 +1309,83 @@ impl MobileTunnelEngine {
                                         let nonce = peer.send_counter;
                                         Some((peer.endpoint, peer.traffic_secret, peer.epoch, nonce, peer.peer_id))
                                     }
-                                });
+                                };
 
                                 if let Some((endpoint, secret, epoch, nonce, peer_id)) = target {
-                                    let wire_frame = {
+                                    let outbound_frames: Vec<Vec<u8>> = {
                                         let mut rt_guard =
                                             peer_runtime.write().expect("peer runtime lock");
-                                        if let Some(ws) = rt_guard
-                                            .get_mut(&peer_id)
-                                            .and_then(|rt| rt.wire_session.as_mut())
-                                        {
-                                            ws.seal_frame(plaintext).ok()
+                                        if let Some(rt) = rt_guard.get_mut(&peer_id) {
+                                            if let Some(ref mut ws) = rt.wire_session {
+                                                let sealed = if rt.yipd_framing {
+                                                    ws.seal_yipd_data(plaintext)
+                                                } else {
+                                                    ws.seal_frame(plaintext)
+                                                };
+                                                sealed.map(|f| vec![f]).unwrap_or_default()
+                                            } else if let (Some(peer_pub), Some(ref peer_pq_ek)) =
+                                                (rt.remote_static_pub, &rt.remote_pq_ek)
+                                            {
+                                                if rt.pending_handshake.is_none() {
+                                                    hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
+                                                    match WireHandshake::start_initiator(
+                                                        &local_private,
+                                                        &peer_pub,
+                                                        peer_pq_ek,
+                                                        &own_cert_bytes,
+                                                        hs_msg_id,
+                                                    ) {
+                                                        Ok((pending, dgs)) => {
+                                                            rt.pending_handshake = Some(pending);
+                                                            dgs
+                                                        }
+                                                        Err(_) => Vec::new(),
+                                                    }
+                                                } else {
+                                                    Vec::new()
+                                                }
+                                            } else if secret != [0u8; 32] {
+                                                let sender_id = if local_sender_id != [0u8; 8] {
+                                                    local_sender_id
+                                                } else {
+                                                    peer_id
+                                                };
+                                                let header = PacketHeader {
+                                                    packet_type: PACKET_TYPE_DATA,
+                                                    flags: 0,
+                                                    epoch,
+                                                    nonce,
+                                                    sender_id,
+                                                    payload_len: n as u16,
+                                                };
+                                                vec![encode_packet(&secret, &header, plaintext)]
+                                            } else {
+                                                // Fail closed (#74): never transmit without an established session.
+                                                Vec::new()
+                                            }
+                                        } else if secret != [0u8; 32] {
+                                            let sender_id = if local_sender_id != [0u8; 8] {
+                                                local_sender_id
+                                            } else {
+                                                peer_id
+                                            };
+                                            let header = PacketHeader {
+                                                packet_type: PACKET_TYPE_DATA,
+                                                flags: 0,
+                                                epoch,
+                                                nonce,
+                                                sender_id,
+                                                payload_len: n as u16,
+                                            };
+                                            vec![encode_packet(&secret, &header, plaintext)]
                                         } else {
-                                            None
+                                            Vec::new()
                                         }
+                                    };
+
+                                    if outbound_frames.is_empty() {
+                                        continue;
                                     }
-                                    .unwrap_or_else(|| {
-                                        let sender_id = if local_sender_id != [0u8; 8] {
-                                            local_sender_id
-                                        } else {
-                                            peer_id
-                                        };
-                                        let header = PacketHeader {
-                                            packet_type: PACKET_TYPE_DATA,
-                                            flags: 0,
-                                            epoch,
-                                            nonce,
-                                            sender_id,
-                                            payload_len: n as u16,
-                                        };
-                                        encode_packet(&secret, &header, plaintext)
-                                    });
 
                                     let (relay_dst, peer_seen_relays) = if endpoint.port() == 0 {
                                         let rt_guard =
@@ -1211,26 +1407,28 @@ impl MobileTunnelEngine {
                                         carrying_traffic,
                                         now,
                                     );
-                                    let send_result = match (relay_dst, chosen_relay) {
-                                        (Some(dst), Some(rdv_addr)) => {
-                                            let mut relay_buf =
-                                                Vec::with_capacity(36 + wire_frame.len());
-                                            rendezvous::encode(
-                                                &RendezvousMessage::RelaySend {
-                                                    src: local_node_id,
-                                                    dst,
-                                                    payload: wire_frame,
-                                                },
-                                                &mut relay_buf,
-                                            );
-                                            udp_socket.send_to(&relay_buf, rdv_addr).await
+                                    for wire_frame in outbound_frames {
+                                        let send_result = match (relay_dst, chosen_relay) {
+                                            (Some(dst), Some(rdv_addr)) => {
+                                                let mut relay_buf =
+                                                    Vec::with_capacity(36 + wire_frame.len());
+                                                rendezvous::encode(
+                                                    &RendezvousMessage::RelaySend {
+                                                        src: local_node_id,
+                                                        dst,
+                                                        payload: wire_frame,
+                                                    },
+                                                    &mut relay_buf,
+                                                );
+                                                udp_socket.send_to(&relay_buf, rdv_addr).await
+                                            }
+                                            _ => udp_socket.send_to(&wire_frame, endpoint).await,
+                                        };
+                                        if let Ok(sent) = send_result {
+                                            last_traffic_at = Some(now);
+                                            stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                            stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                         }
-                                        _ => udp_socket.send_to(&wire_frame, endpoint).await,
-                                    };
-                                    if let Ok(sent) = send_result {
-                                        last_traffic_at = Some(now);
-                                        stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                                        stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -1285,7 +1483,6 @@ impl MobileTunnelEngine {
                                                     &peers,
                                                     &peer_runtime,
                                                     &stats,
-                                                    &config.network_id,
                                                     node,
                                                     reflexive,
                                                 );
@@ -1297,6 +1494,13 @@ impl MobileTunnelEngine {
                                                 let entry = rt.entry(pid).or_default();
                                                 if !entry.seen_relays.contains(&src_addr) {
                                                     entry.seen_relays.push(src_addr);
+                                                }
+                                                if let Some(ref rec) = record {
+                                                    entry.remote_static_pub =
+                                                        Some(rec.cert.member_pubkey);
+                                                    if let Some(ek) = rec.cert.pq_encaps_key() {
+                                                        entry.remote_pq_ek = Some(ek.to_vec());
+                                                    }
                                                 }
                                             }
                                             RendezvousMessage::PunchHint { node, reflexive } => {
@@ -1322,7 +1526,6 @@ impl MobileTunnelEngine {
                                                     &peers,
                                                     &peer_runtime,
                                                     &stats,
-                                                    &config.network_id,
                                                     node,
                                                     reflexive,
                                                 );
@@ -1359,7 +1562,6 @@ impl MobileTunnelEngine {
                                                     &peers,
                                                     &peer_runtime,
                                                     &stats,
-                                                    &config.network_id,
                                                     src,
                                                     unspecified,
                                                 );
@@ -1374,16 +1576,61 @@ impl MobileTunnelEngine {
                                                         entry.seen_relays.push(src_addr);
                                                     }
                                                 }
-                                                if let Some(plaintext) =
-                                                    process_inbound_peer_datagram(
-                                                        &payload,
-                                                        None,
-                                                        &peers,
-                                                        &peer_runtime,
-                                                        &stats,
-                                                    )
-                                                {
-                                                    let _ = channel.write_packet(&plaintext).await;
+                                                match handle_inbound_handshake_datagram(
+                                                    &payload,
+                                                    None,
+                                                    Some(src),
+                                                    &local_private,
+                                                    &own_cert_bytes,
+                                                    &signed_identity,
+                                                    &peers,
+                                                    &peer_runtime,
+                                                    &stats,
+                                                    &mut hs_reassembler,
+                                                    &mut hs_msg_id,
+                                                ) {
+                                                    Ok(Some(resp_dgs)) => {
+                                                        for dg in resp_dgs {
+                                                            let mut relay_buf =
+                                                                Vec::with_capacity(dg.len() + 32);
+                                                            rendezvous::encode(
+                                                                &RendezvousMessage::RelaySend {
+                                                                    src: local_node_id,
+                                                                    dst: src,
+                                                                    payload: dg,
+                                                                },
+                                                                &mut relay_buf,
+                                                            );
+                                                            if let Ok(sent) = udp_socket
+                                                                .send_to(&relay_buf, src_addr)
+                                                                .await
+                                                            {
+                                                                stats
+                                                                    .tx_packets
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                                stats.tx_bytes.fetch_add(
+                                                                    sent as u64,
+                                                                    Ordering::Relaxed,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(()) => {
+                                                        if let Some(plaintext) =
+                                                            process_inbound_peer_datagram(
+                                                                &payload,
+                                                                None,
+                                                                &peers,
+                                                                &peer_runtime,
+                                                                &stats,
+                                                            )
+                                                        {
+                                                            let _ = channel
+                                                                .write_packet(&plaintext)
+                                                                .await;
+                                                        }
+                                                    }
                                                 }
                                             }
                                             _ => {}
@@ -1391,73 +1638,44 @@ impl MobileTunnelEngine {
                                         continue;
                                     }
                                 }
-                                if exit_addr == Some(src_addr) {
-                                    if len < MIN_PACKET_LEN {
-                                        continue;
-                                    }
-                                    let mut header_bytes = [0u8; HEADER_LEN];
-                                    header_bytes.copy_from_slice(&udp_buf[..HEADER_LEN]);
-                                    let header = PacketHeader::from_bytes(&header_bytes);
 
-                                    let expected_len =
-                                        HEADER_LEN + header.payload_len as usize + AUTH_TAG_LEN;
-                                    if len != expected_len {
-                                        continue;
-                                    }
-
-                                    let ciphertext = &udp_buf
-                                        [HEADER_LEN..(HEADER_LEN + header.payload_len as usize)];
-                                    let mut auth_tag = [0u8; AUTH_TAG_LEN];
-                                    auth_tag.copy_from_slice(
-                                        &udp_buf
-                                            [(HEADER_LEN + header.payload_len as usize)..expected_len],
-                                    );
-
-                                    if let Some(ref mut ep) = exit_peer {
-                                        if header.packet_type == PACKET_TYPE_CONTROL {
-                                            stats.rx_packets.fetch_add(1, Ordering::Relaxed);
-                                            stats.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                                            continue;
-                                        }
-                                        if !ep.check_nonce(header.nonce) {
-                                            stats.replay_drops.fetch_add(1, Ordering::Relaxed);
-                                            continue;
-                                        }
-                                        if !verify_auth_tag(
-                                            &ep.traffic_secret,
-                                            &header_bytes,
-                                            ciphertext,
-                                            &auth_tag,
-                                        ) {
-                                            continue;
-                                        }
-                                        ep.commit_nonce(header.nonce);
-                                        let plaintext = decrypt_payload(
-                                            &ep.traffic_secret,
-                                            header.epoch,
-                                            header.nonce,
-                                            &header.sender_id,
-                                            ciphertext,
-                                        );
-                                        if header.packet_type == PACKET_TYPE_DATA
-                                            && !plaintext.is_empty()
-                                        {
-                                            let _ = channel.write_packet(&plaintext).await;
-                                        }
-                                        stats.rx_packets.fetch_add(1, Ordering::Relaxed);
-                                        stats.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                                    }
-                                    continue;
-                                }
-
-                                if let Some(plaintext) = process_inbound_peer_datagram(
+                                match handle_inbound_handshake_datagram(
                                     &udp_buf[..len],
                                     Some(src_addr),
+                                    None,
+                                    &local_private,
+                                    &own_cert_bytes,
+                                    &signed_identity,
                                     &peers,
                                     &peer_runtime,
                                     &stats,
+                                    &mut hs_reassembler,
+                                    &mut hs_msg_id,
                                 ) {
-                                    let _ = channel.write_packet(&plaintext).await;
+                                    Ok(Some(resp_dgs)) => {
+                                        for dg in resp_dgs {
+                                            if let Ok(sent) =
+                                                udp_socket.send_to(&dg, src_addr).await
+                                            {
+                                                stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                                stats
+                                                    .tx_bytes
+                                                    .fetch_add(sent as u64, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(()) => {
+                                        if let Some(plaintext) = process_inbound_peer_datagram(
+                                            &udp_buf[..len],
+                                            Some(src_addr),
+                                            &peers,
+                                            &peer_runtime,
+                                            &stats,
+                                        ) {
+                                            let _ = channel.write_packet(&plaintext).await;
+                                        }
+                                    }
                                 }
                             }
                             Err(_) => {
@@ -1509,20 +1727,6 @@ impl MobileTunnelEngine {
                                 }
                             }
                         }
-                        if let Some(ref mut ep) = exit_peer {
-                            ep.send_counter += 1;
-                            let ctrl = encode_control_register(
-                                &ep.traffic_secret,
-                                ep.epoch,
-                                ep.send_counter,
-                                local_sender_id,
-                                &config.network_id,
-                            );
-                            if let Ok(sent) = udp_socket.send_to(&ctrl, ep.endpoint).await {
-                                stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                                stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
-                            }
-                        }
                         if config.keepalive_interval_secs > 0 {
                             let keepalive_frames = {
                                 let mut frames = Vec::new();
@@ -1553,11 +1757,16 @@ impl MobileTunnelEngine {
             }
         });
 
+        let (local_pq_ek_obj, _) = derive_pq_keypair(&local_private, PqKemAlgorithm::MlKem768);
+        let local_pq_ek = local_pq_ek_obj.as_bytes().to_vec();
+
         MobileTunnelHandle {
             shutdown_tx,
             lookup_tx,
             netmap_tx,
             local_node_id,
+            local_public,
+            local_pq_ek,
             stats: self.stats,
             peers: self.peers,
             peer_runtime: self.peer_runtime,
@@ -1577,6 +1786,8 @@ pub struct MobileTunnelHandle {
     lookup_tx: tokio::sync::mpsc::UnboundedSender<Vec<NodeId>>,
     netmap_tx: tokio::sync::mpsc::UnboundedSender<NetmapDelta>,
     local_node_id: NodeId,
+    local_public: [u8; 32],
+    local_pq_ek: Vec<u8>,
     stats: Arc<MobileStatsInner>,
     peers: Arc<RwLock<Vec<MobilePeer>>>,
     local_addr: Option<SocketAddr>,
@@ -1677,6 +1888,16 @@ impl MobileTunnelHandle {
     /// Subscribes a callback to shared tunnel state transitions.
     pub fn subscribe_state(&self, cb: StateCallback) {
         self.state_machine.subscribe(cb);
+    }
+
+    /// Returns this node's static X25519 public key.
+    pub fn local_public_key(&self) -> [u8; 32] {
+        self.local_public
+    }
+
+    /// Returns this node's ML-KEM-768 encapsulation public key for PQNoise IK handshakes.
+    pub fn local_pq_ek(&self) -> &[u8] {
+        &self.local_pq_ek
     }
 
     /// Attaches a negotiated `YipWireSession` (PQNoise + `yip-wire`) to a peer.
@@ -1817,29 +2038,6 @@ mod rendezvous_helper_tests {
         );
         assert_eq!(resolve_exit_gateway_addr(Some(rdv), "mesh"), None);
         assert_eq!(resolve_exit_gateway_addr(None, "exit"), None);
-    }
-
-    #[test]
-    fn control_register_carries_network_id_and_a_valid_tag() {
-        let key = [7u8; 32];
-        let sender = [1, 2, 3, 4, 5, 6, 7, 8];
-        let pkt = encode_control_register(&key, 3, 42, sender, "net-a");
-        assert_eq!(pkt.len(), HEADER_LEN + 5 + AUTH_TAG_LEN);
-        let mut hb = [0u8; HEADER_LEN];
-        hb.copy_from_slice(&pkt[..HEADER_LEN]);
-        let header = PacketHeader::from_bytes(&hb);
-        assert_eq!(header.packet_type, PACKET_TYPE_CONTROL);
-        assert_eq!(header.flags, 0x01);
-        assert_eq!(header.epoch, 3);
-        assert_eq!(header.nonce, 42);
-        assert_eq!(header.sender_id, sender);
-        assert_eq!(header.payload_len, 5);
-        let payload = &pkt[HEADER_LEN..HEADER_LEN + 5];
-        assert_eq!(payload, b"net-a");
-        let mut tag = [0u8; AUTH_TAG_LEN];
-        tag.copy_from_slice(&pkt[HEADER_LEN + 5..]);
-        assert!(verify_auth_tag(&key, &hb, payload, &tag));
-        assert!(!verify_auth_tag(&[8u8; 32], &hb, payload, &tag));
     }
 
     #[test]

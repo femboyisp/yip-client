@@ -7,6 +7,7 @@ pub mod ctrl;
 pub mod engine;
 pub mod ffi_c;
 pub mod ffi_jni;
+pub mod handshake;
 pub mod proxy;
 pub mod relay_set;
 pub mod rendezvous;

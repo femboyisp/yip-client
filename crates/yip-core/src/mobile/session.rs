@@ -5,8 +5,9 @@
 //! `yip-transport` (`RttEstimator`).
 
 use crate::errors::YipError;
+use crate::mobile::handshake::{derive_conn_tag, derive_wire_keys, YipPacketType};
 use yip_crypto::session::{Session, SessionPair};
-use yip_crypto::{InitiatorHandshake, PqKemAlgorithm, ResponderHandshake};
+use yip_crypto::{Handshake, InitiatorHandshake, PqKemAlgorithm, ResponderHandshake};
 use yip_transport::RttEstimator;
 use yip_wire::{Codec, Frame, FrameRef};
 
@@ -67,6 +68,26 @@ impl YipWireSession {
             rtt: RttEstimator::new(),
             next_object_id: 1,
         }
+    }
+
+    /// Construct a `YipWireSession` directly from a completed `yip_crypto::Handshake`,
+    /// deriving `auth_key`, `hp_key`, and `conn_tag` from the Noise channel binding hash
+    /// identically to `yipd`'s `wire_glue::derive_wire_keys`.
+    pub fn from_yip_handshake(handshake: Handshake) -> Result<Self, YipError> {
+        let channel_binding = handshake.channel_binding();
+        let (auth_key, hp_key) = derive_wire_keys(&channel_binding);
+        let conn_tag = derive_conn_tag(&channel_binding);
+        let session = handshake
+            .into_session()
+            .map_err(|e| YipError::Crypto(format!("Handshake into_session failed: {e}")))?;
+        let codec = Codec::new(auth_key, hp_key);
+        Ok(Self {
+            conn_tag,
+            session,
+            codec,
+            rtt: RttEstimator::new(),
+            next_object_id: 1,
+        })
     }
 
     /// Establish a paired `(initiator, responder)` session over a real 2-flight
@@ -179,6 +200,66 @@ impl YipWireSession {
                 .map_err(|_| YipError::Crypto("Invalid counter slice".to_string()))?,
         );
         let ciphertext = &frame.payload[8..];
+        self.session
+            .open(counter, ciphertext)
+            .map_err(|e| YipError::Crypto(format!("Session open/replay failed: {e}")))
+    }
+
+    /// Seal `plaintext` into a `yipd`-framed data datagram: `[PacketType::Data] || wire_frame`
+    /// where `frame.payload = [counter (8 B BE) || object_size (4 B BE) || ciphertext]`.
+    pub fn seal_yipd_data(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, YipError> {
+        let sealed = self
+            .session
+            .seal(plaintext)
+            .map_err(|e| YipError::Crypto(format!("Session seal failed: {e}")))?;
+
+        let object_id = self.next_object_id;
+        self.next_object_id = self.next_object_id.wrapping_add(1).max(1);
+        let obj_size = u32::try_from(sealed.ciphertext.len())
+            .map_err(|_| YipError::Crypto("Ciphertext exceeds u32 length".to_string()))?;
+
+        let mut payload = Vec::with_capacity(12 + sealed.ciphertext.len());
+        payload.extend_from_slice(&sealed.counter.to_be_bytes());
+        payload.extend_from_slice(&obj_size.to_be_bytes());
+        payload.extend_from_slice(&sealed.ciphertext);
+
+        let frame = Frame {
+            conn_tag: self.conn_tag,
+            object_id,
+            payload_id: [0, 0, 0, 1],
+            flags: WIRE_FLAG_DATA,
+            payload,
+        };
+        let mut out =
+            Vec::with_capacity(1 + yip_wire::HEADER_LEN + frame.payload.len() + yip_wire::TAG_LEN);
+        out.push(YipPacketType::Data as u8);
+        self.codec.frame_into(&frame, &mut out);
+        Ok(out)
+    }
+
+    /// Authenticate, deprotect, anti-replay check, and decrypt a `yipd`-framed `[PacketType::Data] || wire_frame`.
+    pub fn open_yipd_data(&mut self, datagram: &[u8]) -> Result<Vec<u8>, YipError> {
+        if datagram.is_empty() || datagram[0] != YipPacketType::Data as u8 {
+            return Err(YipError::Crypto("Expected yipd Data packet".to_string()));
+        }
+        let frame: FrameRef<'_> = self
+            .codec
+            .deframe_borrowed(&datagram[1..])
+            .map_err(|e| YipError::Crypto(format!("Wire deframe failed: {e}")))?;
+        if frame.conn_tag != self.conn_tag {
+            return Err(YipError::Crypto("Wire conn_tag mismatch".to_string()));
+        }
+        if frame.payload.len() < 12 {
+            return Err(YipError::Crypto(
+                "Wire payload missing counter/object_size".to_string(),
+            ));
+        }
+        let counter = u64::from_be_bytes(
+            frame.payload[..8]
+                .try_into()
+                .map_err(|_| YipError::Crypto("Invalid counter slice".to_string()))?,
+        );
+        let ciphertext = &frame.payload[12..];
         self.session
             .open(counter, ciphertext)
             .map_err(|e| YipError::Crypto(format!("Session open/replay failed: {e}")))
