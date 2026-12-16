@@ -167,10 +167,13 @@ impl AppState {
             }
             Ok(())
         } else {
-            self.client
-                .connect_network(profile_id)
-                .await
-                .map_err(|e| e.to_string())
+            // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
+            // Verify yipd is reachable and mark the profile active in the UI store.
+            let _ = self.client.status().await.map_err(|e| e.to_string())?;
+            if let Ok(mut store) = self.profiles.lock() {
+                let _ = store.set_active(Some(profile_id.to_string()));
+            }
+            Ok(())
         }
     }
 
@@ -182,7 +185,10 @@ impl AppState {
             }
             Ok(())
         } else {
-            self.client.disconnect().await.map_err(|e| e.to_string())
+            Err(
+                "yipd does not support disconnecting over IPC; stop the yipd service via your system service manager"
+                    .to_string(),
+            )
         }
     }
 
@@ -785,10 +791,7 @@ impl AppState {
     }
 
     pub async fn set_crypto_workers_inner(&self, workers: usize) -> Result<(), String> {
-        let is_mobile = self.mobile_bridge.is_mobile();
-        if !is_mobile {
-            let _ = self.client.set_crypto_workers(workers).await;
-        }
+        // yipd has no live `set_crypto_workers` IPC command (it is a daemon startup option).
         if let Ok(mut telem) = self.telemetry.lock() {
             telem.set_crypto_workers(workers);
         }
@@ -1202,7 +1205,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let mock = MockYipd::bind(&socket_path).await.unwrap();
 
         let client = IpcClient::new(socket_path);
         let profiles = ProfileStore::new(profile_path);
@@ -1211,11 +1214,12 @@ mod tests {
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
         let state = AppState::new(client, profiles, telemetry, keyring);
 
-        // 1. Initial status
+        // 1. Initial status (a running yipd daemon is active)
         let status = state.get_status_inner().await.unwrap();
-        assert!(!status.connected);
+        assert!(status.connected);
+        assert_eq!(status.overlay_ip.as_deref(), Some("fd00:yip:4f9a::2a"));
 
-        // 2. Connect
+        // 2. Connect checks daemon reachability and activates the profile
         state.connect_profile_inner("prof-1").await.unwrap();
         let status = state.get_status_inner().await.unwrap();
         assert!(status.connected);
@@ -1226,10 +1230,9 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0].name, "core-relay-us-east");
 
-        // 4. Disconnect
-        state.disconnect_inner().await.unwrap();
-        let status = state.get_status_inner().await.unwrap();
-        assert!(!status.connected);
+        // 4. Desktop disconnect explains yipd is managed by the OS service manager
+        let disc_err = state.disconnect_inner().await.unwrap_err();
+        assert!(disc_err.contains("service manager"));
 
         // 5. Profile management
         let prof = Profile::new(
@@ -1418,6 +1421,7 @@ mod tests {
         assert_eq!(sim_max_100.padding_bytes, 412);
 
         // 12. Mesh Topology Graph projection
+        mock.set_connected(false);
         let topology = state.get_mesh_topology_inner().await.unwrap();
         // Disconnected state: self node has fallback IP
         assert_eq!(topology.nodes.len(), 3);
@@ -1428,6 +1432,7 @@ mod tests {
         assert_eq!(topology.total_peers, 2);
 
         // Reconnect and verify self node overlay IP is populated from status
+        mock.set_connected(true);
         state.connect_profile_inner(&prof2_id).await.unwrap();
         let topology_conn = state.get_mesh_topology_inner().await.unwrap();
         assert_eq!(topology_conn.nodes[0].ip, "fd00:yip:4f9a::2a");

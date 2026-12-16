@@ -15,7 +15,7 @@ async fn test_mock_yipd_responds_to_status_command() {
         .expect("failed to bind mock yipd");
 
     assert_eq!(mock.socket_path(), socket_path.as_path());
-    assert!(!mock.is_connected());
+    assert!(mock.is_connected());
 
     let mut stream = UnixStream::connect(&socket_path)
         .await
@@ -27,8 +27,8 @@ async fn test_mock_yipd_responds_to_status_command() {
     let resp: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
 
     assert_eq!(resp["status"], "ok");
-    assert_eq!(resp["connected"], false);
-    assert!(resp["overlay_ip"].is_null());
+    assert_eq!(resp["connected"], true);
+    assert_eq!(resp["overlay_ip"], "fd00:yip:4f9a::2a");
     assert_eq!(resp["network_id"], "e4f892a0b1c2d3e4");
 }
 
@@ -52,52 +52,60 @@ async fn test_mock_yipd_full_command_lifecycle() {
         serde_json::from_slice(&buf[..n]).unwrap()
     }
 
-    // 1. Initial status
-    let resp = send_cmd(&mut stream, "{\"cmd\":\"status\"}\n").await;
-    assert_eq!(resp["status"], "ok");
-    assert_eq!(resp["connected"], false);
+    // 1. Negotiate hello v1
+    let resp = send_cmd(
+        &mut stream,
+        "{\"cmd\":\"hello\",\"min_version\":1,\"max_version\":1}\n",
+    )
+    .await;
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["protocol_version"], 1);
 
-    // 2. Connect command
-    let resp = send_cmd(&mut stream, "{\"cmd\":\"connect\"}\n").await;
-    assert_eq!(resp["status"], "ok");
-    assert_eq!(resp["message"], "Connected");
-    assert!(mock.is_connected());
-
-    // 3. Status after connect
+    // 2. Status
     let resp = send_cmd(&mut stream, "{\"cmd\":\"status\"}\n").await;
-    assert_eq!(resp["status"], "ok");
+    assert_eq!(resp["ok"], true);
     assert_eq!(resp["connected"], true);
     assert_eq!(resp["overlay_ip"], "fd00:yip:4f9a::2a");
 
-    // 4. Peers command
-    let resp = send_cmd(&mut stream, "{\"cmd\":\"peers\"}\n").await;
-    assert_eq!(resp["status"], "ok");
+    // 3. list_peers (real yipd command)
+    let resp = send_cmd(&mut stream, "{\"cmd\":\"list_peers\"}\n").await;
+    assert_eq!(resp["ok"], true);
     let peers = resp["peers"].as_array().expect("peers array");
     assert_eq!(peers.len(), 2);
     assert_eq!(peers[0]["name"], "core-relay-us-east");
     assert_eq!(peers[1]["name"], "home-nas");
 
-    // 5. Disconnect command
-    let resp = send_cmd(&mut stream, "{\"cmd\":\"disconnect\"}\n").await;
-    assert_eq!(resp["status"], "ok");
-    assert_eq!(resp["message"], "Disconnected");
-    assert!(!mock.is_connected());
+    // 4. get_split_tunnel / set_split_tunnel
+    let resp = send_cmd(&mut stream, "{\"cmd\":\"get_split_tunnel\"}\n").await;
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["enabled"], false);
 
-    // 6. Unknown command
-    let resp = send_cmd(&mut stream, "{\"cmd\":\"unknown_foo\"}\n").await;
-    assert_eq!(resp["status"], "error");
-    assert_eq!(resp["message"], "unknown command");
+    // 5. reload without path succeeds at v1; reload with path is refused
+    let resp = send_cmd(&mut stream, "{\"cmd\":\"reload\"}\n").await;
+    assert_eq!(resp["ok"], true);
+    let resp = send_cmd(
+        &mut stream,
+        "{\"cmd\":\"reload\",\"path\":\"/tmp/x.conf\"}\n",
+    )
+    .await;
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["code"], "field_not_allowed");
+
+    // 6. Non-yipd commands return unknown_command
+    let resp = send_cmd(&mut stream, "{\"cmd\":\"connect\"}\n").await;
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["code"], "unknown_command");
 
     // 7. Invalid JSON line followed by valid command (ensure parser doesn't crash)
     stream.write_all(b"not valid json\n").await.unwrap();
     let resp = send_cmd(&mut stream, "{\"cmd\":\"status\"}\n").await;
-    assert_eq!(resp["status"], "ok");
+    assert_eq!(resp["ok"], true);
 
     // Test programmatic set_connected
-    mock.set_connected(true);
-    assert!(mock.is_connected());
+    mock.set_connected(false);
+    assert!(!mock.is_connected());
     let resp = send_cmd(&mut stream, "{\"cmd\":\"status\"}\n").await;
-    assert_eq!(resp["connected"], true);
+    assert_eq!(resp["connected"], false);
 
     // Test drop cleanup
     drop(stream);

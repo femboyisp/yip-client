@@ -13,25 +13,20 @@ use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
 async fn test_ipc_client_connection_lifecycle() {
     let dir = tempdir().unwrap();
     let socket_path = dir.path().join("yipd.sock");
-    let _mock = MockYipd::bind(&socket_path).await.unwrap();
+    let mock = MockYipd::bind(&socket_path).await.unwrap();
 
     let client = IpcClient::new(socket_path.clone());
     assert_eq!(client.socket_path(), socket_path.as_path());
 
-    // 1. Initial status - disconnected
-    let status = client.status().await.expect("failed to query status");
-    assert!(!status.connected);
-    assert_eq!(status.overlay_ip, None);
-    assert_eq!(status.network_id.as_deref(), Some("e4f892a0b1c2d3e4"));
+    // 1. Negotiate hello v1
+    let version = client.hello().await.expect("failed to negotiate hello");
+    assert_eq!(version, 1);
 
-    // 2. Connect network
-    client
-        .connect_network("profile-1")
-        .await
-        .expect("failed to connect");
+    // 2. Status (running yipd is connected)
     let status = client.status().await.expect("failed to query status");
     assert!(status.connected);
     assert_eq!(status.overlay_ip.as_deref(), Some("fd00:yip:4f9a::2a"));
+    assert_eq!(status.network_id.as_deref(), Some("e4f892a0b1c2d3e4"));
 
     // 3. List peers
     let peers = client.list_peers().await.expect("failed to list peers");
@@ -50,8 +45,54 @@ async fn test_ipc_client_connection_lifecycle() {
     assert_eq!(peers[1].tx_bytes, 1200000);
     assert!(peers[1].direct);
 
-    // 4. Disconnect network
-    client.disconnect().await.expect("failed to disconnect");
+    // 4. Split tunnel query + update round-trip across connections
+    let st = client
+        .get_split_tunnel()
+        .await
+        .expect("failed to get split tunnel");
+    assert!(!st.enabled);
+
+    let new_cfg = yip_core::profile::SplitTunnelConfig {
+        enabled: true,
+        mode: yip_core::profile::SplitMode::Include,
+        cidrs: vec!["10.42.0.0/16".to_string()],
+        domains: vec!["internal.example".to_string()],
+        apps: vec!["firefox".to_string()],
+    };
+    client
+        .set_split_tunnel(&new_cfg)
+        .await
+        .expect("failed to set split tunnel");
+    let st2 = client
+        .get_split_tunnel()
+        .await
+        .expect("failed to get updated split tunnel");
+    assert!(st2.enabled);
+    assert_eq!(st2.mode, "include");
+    assert_eq!(st2.cidrs, vec!["10.42.0.0/16"]);
+    assert_eq!(st2.domains, vec!["internal.example"]);
+    assert_eq!(st2.apps, vec!["firefox"]);
+
+    // 5. Subscribe to v1 telemetry stream
+    let mut sub = client
+        .subscribe(500, true)
+        .await
+        .expect("failed to subscribe");
+    let frame = sub
+        .next_frame()
+        .await
+        .expect("failed to read telemetry frame")
+        .expect("expected initial telemetry frame");
+    assert_eq!(frame.seq, 0);
+    assert!(frame.peers.is_some());
+    sub.unsubscribe().await.expect("failed to unsubscribe");
+
+    // 6. Reload (v1 without path)
+    let reload_msg = client.reload().await.expect("failed to reload");
+    assert!(reload_msg.contains("reloaded"));
+
+    // 7. Disconnected status reflection
+    mock.set_connected(false);
     let status = client.status().await.expect("failed to query status");
     assert!(!status.connected);
     assert_eq!(status.overlay_ip, None);
@@ -81,7 +122,7 @@ async fn test_ipc_client_server_error_response() {
     });
 
     let client = IpcClient::new(&socket_path);
-    let err = client.connect_network("bad-id").await.unwrap_err();
+    let err = client.status().await.unwrap_err();
     match err {
         YipError::Ipc(msg) => assert_eq!(msg, "profile not found"),
         other => panic!("expected YipError::Ipc, got {other:?}"),
@@ -157,14 +198,10 @@ async fn test_ipc_client_empty_response_eof() {
 async fn test_ipc_client_list_peers_invalid_peers_format() {
     let dir = tempdir().unwrap();
     let socket_path = dir.path().join("bad_peers.sock");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let resp = b"{\"status\":\"ok\",\"peers\":{\"not\":\"a list\"}}\n";
-            let _ = stream.write_all(resp).await;
-        }
-    });
+    serve_once(
+        &socket_path,
+        b"{\"status\":\"ok\",\"peers\":{\"not\":\"a list\"}}\n",
+    );
 
     let client = IpcClient::new(&socket_path);
     let err = client.list_peers().await.unwrap_err();
@@ -720,21 +757,11 @@ async fn test_ipc_client_ok_false_responses() {
 
     // Test ok: false without error or message
     let sock_path3 = dir.path().join("mock_error3.sock");
-    let listener3 = UnixListener::bind(&sock_path3).expect("bind listener 3");
-    let server_task3 = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener3.accept().await {
-            let mut line = String::new();
-            let mut reader = tokio::io::BufReader::new(&mut stream);
-            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
-            let response = "{\"ok\": false}\n";
-            let _ = stream.write_all(response.as_bytes()).await;
-        }
-    });
+    serve_once(&sock_path3, b"{\"ok\": false}\n");
 
     let client3 = IpcClient::new(sock_path3.to_str().unwrap());
     let err3 = client3.status().await.expect_err("expected error");
     assert_eq!(err3.to_string(), "IPC error: daemon error");
-    let _ = server_task3.await;
 }
 
 #[tokio::test]
@@ -751,26 +778,10 @@ async fn test_ipc_client_default_socket_path_resolution() {
 async fn test_ipc_client_yipd_status_schema() {
     let dir = tempdir().unwrap();
     let sock_path = dir.path().join("yipd_status.sock");
-    let listener = UnixListener::bind(&sock_path).unwrap();
-
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let mut line = String::new();
-            let mut reader = tokio::io::BufReader::new(&mut stream);
-            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
-            let response = serde_json::json!({
-                "ok": true,
-                "node_addr": "fd00:yip:4f9a::1",
-                "device": "yip0",
-                "uptime_secs": 120,
-                "peers": 3,
-                "active_kem": "ML-KEM-768 (FIPS 203)"
-            });
-            let mut payload = serde_json::to_vec(&response).unwrap();
-            payload.push(b'\n');
-            let _ = stream.write_all(&payload).await;
-        }
-    });
+    serve_once(
+        &sock_path,
+        br#"{"ok":true,"node_addr":"fd00:yip:4f9a::1","device":"yip0","uptime_secs":120,"peers":3,"active_kem":"ML-KEM-768 (FIPS 203)"}"#,
+    );
 
     let client = IpcClient::new(&sock_path);
     let status = client.status().await.unwrap();
@@ -783,32 +794,10 @@ async fn test_ipc_client_yipd_status_schema() {
 async fn test_ipc_client_yipd_list_peers_schema() {
     let dir = tempdir().unwrap();
     let sock_path = dir.path().join("yipd_peers.sock");
-    let listener = UnixListener::bind(&sock_path).unwrap();
-
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let mut line = String::new();
-            let mut reader = tokio::io::BufReader::new(&mut stream);
-            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
-            let response = serde_json::json!({
-                "ok": true,
-                "peers": [
-                    {
-                        "public_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                        "node_addr": "fd00:yip:4f9a::2",
-                        "endpoint": "198.51.100.1:443",
-                        "state": "Established",
-                        "rx_bytes": 4096,
-                        "tx_bytes": 8192,
-                        "rtt_ms": 14.5
-                    }
-                ]
-            });
-            let mut payload = serde_json::to_vec(&response).unwrap();
-            payload.push(b'\n');
-            let _ = stream.write_all(&payload).await;
-        }
-    });
+    serve_once(
+        &sock_path,
+        br#"{"ok":true,"peers":[{"public_key":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","node_addr":"fd00:yip:4f9a::2","endpoint":"198.51.100.1:443","state":"Established","rx_bytes":4096,"tx_bytes":8192,"rtt_ms":14.5}]}"#,
+    );
 
     let client = IpcClient::new(&sock_path);
     let peers = client.list_peers().await.unwrap();
@@ -827,17 +816,18 @@ async fn test_ipc_client_extended_coverage() {
     let listener = UnixListener::bind(&sock_path).unwrap();
 
     tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut line = String::new();
-            let mut reader = tokio::io::BufReader::new(&mut stream);
-            if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
-                .await
-                .is_ok()
-            {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+            while let Ok(Some(line)) = lines.next_line().await {
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
                 let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
                 let resp = match cmd {
-                    "set_crypto_workers" => serde_json::json!({ "ok": true, "crypto_workers": 4 }),
+                    "hello" => serde_json::json!({
+                        "ok": true,
+                        "protocol_version": 1,
+                        "supported": { "min_version": 1, "max_version": 1 }
+                    }),
                     "get_crypto_status" => serde_json::json!({
                         "ok": true,
                         "sessions": [
@@ -867,15 +857,14 @@ async fn test_ipc_client_extended_coverage() {
                 };
                 let mut payload = serde_json::to_vec(&resp).unwrap();
                 payload.push(b'\n');
-                let _ = stream.write_all(&payload).await;
+                if writer.write_all(&payload).await.is_err() {
+                    break;
+                }
             }
         }
     });
 
     let client = IpcClient::new(&sock_path);
-
-    // Test set_crypto_workers
-    assert!(client.set_crypto_workers(4).await.is_ok());
 
     // Test get_crypto_status with peer filter
     let status_res = client
@@ -932,12 +921,27 @@ async fn test_ipc_client_cert_status_and_renew() {
     assert_eq!(renew.message, "certificate renewal started");
 }
 
-/// Serve one canned reply line on a fresh socket.
+/// Serve a v1 `hello` handshake followed by one canned reply line on a fresh socket.
 fn serve_once(socket_path: &std::path::Path, reply: &'static [u8]) {
     let listener = UnixListener::bind(socket_path).unwrap();
     tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let _ = stream.write_all(reply).await;
+        if let Ok((stream, _)) = listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+            if let Ok(Some(first)) = lines.next_line().await {
+                if first.contains("\"hello\"") {
+                    let _ = writer
+                        .write_all(
+                            b"{\"ok\":true,\"protocol_version\":1,\"supported\":{\"min_version\":1,\"max_version\":1}}\n",
+                        )
+                        .await;
+                    let _ = lines.next_line().await;
+                }
+            }
+            let _ = writer.write_all(reply).await;
+            if !reply.ends_with(b"\n") {
+                let _ = writer.write_all(b"\n").await;
+            }
         }
     });
 }
@@ -980,4 +984,119 @@ async fn test_ipc_client_cert_commands_surface_refusals_and_bad_replies() {
         YipError::Ipc(msg) => assert!(msg.contains("Invalid cert_renew response")),
         other => panic!("expected YipError::Ipc, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
+    let dir = tempdir().unwrap();
+
+    // Pre-v1 daemon (prior to femboyisp/yip#409): serde rejects `hello` with
+    // `unknown variant \`hello\`` and no `code` field, then serves `status` on v0.
+    let legacy = dir.path().join("legacy.sock");
+    let listener = UnixListener::bind(&legacy).unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                let resp = match req["cmd"].as_str().unwrap_or("") {
+                    "status" => serde_json::json!({
+                        "ok": true,
+                        "node_addr": "fd00:yip:4f9a::9",
+                        "device": "yip0"
+                    }),
+                    _ => serde_json::json!({
+                        "ok": false,
+                        "error": "invalid JSON command: unknown variant `hello`, expected one of `status`, `list_peers`"
+                    }),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                if writer.write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let client = IpcClient::new(&legacy);
+    // `status` still works via v0 fallback.
+    let st = client.status().await.expect("legacy status fallback");
+    assert!(st.connected);
+    assert_eq!(st.overlay_ip.as_deref(), Some("fd00:yip:4f9a::9"));
+    // `hello()` and `subscribe()` require v1 and must fail clearly.
+    assert!(client.hello().await.is_err());
+    let sub_err = client.subscribe(500, true).await.unwrap_err();
+    assert!(sub_err.to_string().contains("protocol version 1"));
+
+    // Incompatible future daemon replying `unsupported_version` must NOT fall back to v0.
+    let future = dir.path().join("future.sock");
+    let future_listener = UnixListener::bind(&future).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = future_listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+            let _ = lines.next_line().await;
+            let _ = writer
+                .write_all(
+                    b"{\"ok\":false,\"code\":\"unsupported_version\",\"error\":\"no control protocol version in common\"}\n",
+                )
+                .await;
+        }
+    });
+    let future_err = IpcClient::new(&future).status().await.unwrap_err();
+    assert!(future_err
+        .to_string()
+        .contains("no control protocol version in common"));
+
+    // Cover Exclude mode on set_split_tunnel, invalid get_split_tunnel reply,
+    // and TelemetrySubscription Debug + EOF + daemon error frame.
+    let mock_path = dir.path().join("split_excl.sock");
+    let _mock = MockYipd::bind(&mock_path).await.unwrap();
+    let mc = IpcClient::new(&mock_path);
+    mc.set_split_tunnel(&yip_core::profile::SplitTunnelConfig {
+        enabled: false,
+        mode: yip_core::profile::SplitMode::Exclude,
+        cidrs: Vec::new(),
+        domains: Vec::new(),
+        apps: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let sub = mc.subscribe(250, false).await.unwrap();
+    assert!(format!("{sub:?}").contains("TelemetrySubscription"));
+    sub.unsubscribe().await.unwrap();
+
+    let bad_split = dir.path().join("bad_split.sock");
+    serve_once(&bad_split, b"{\"ok\":true,\"enabled\":\"nope\"}\n");
+    assert!(IpcClient::new(&bad_split).get_split_tunnel().await.is_err());
+
+    let sub_err_sock = dir.path().join("sub_err.sock");
+    let sub_listener = UnixListener::bind(&sub_err_sock).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = sub_listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+            let _ = lines.next_line().await; // hello
+            let _ = writer
+                .write_all(b"{\"ok\":true,\"protocol_version\":1,\"supported\":{\"min_version\":1,\"max_version\":1}}\n")
+                .await;
+            let _ = lines.next_line().await; // subscribe
+            let _ = writer
+                .write_all(b"{\"ok\":true,\"message\":\"subscribed\"}\n")
+                .await;
+            let _ = writer
+                .write_all(b"{\"ok\":false,\"error\":\"stream aborted\"}\n")
+                .await;
+        }
+    });
+    let mut err_sub = IpcClient::new(&sub_err_sock)
+        .subscribe(500, true)
+        .await
+        .unwrap();
+    let frame_err = err_sub.next_frame().await.unwrap_err();
+    assert!(frame_err.to_string().contains("stream aborted"));
+    // EOF on next_frame returns Ok(None).
+    assert!(err_sub.next_frame().await.unwrap().is_none());
 }

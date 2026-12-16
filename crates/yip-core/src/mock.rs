@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(unix)]
+use std::sync::Mutex;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -38,22 +40,91 @@ impl MockYipd {
         }
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
-        let is_connected = Arc::new(AtomicBool::new(false));
+        let is_connected = Arc::new(AtomicBool::new(true));
         let conn_flag = Arc::clone(&is_connected);
+        let split_state = Arc::new(Mutex::new((
+            false,
+            "exclude".to_string(),
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+        )));
 
         let handle = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let conn = Arc::clone(&conn_flag);
+                let split_shared = Arc::clone(&split_state);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.split();
                     let mut lines = BufReader::new(reader).lines();
+                    let mut negotiated_version: Option<u32> = None;
                     while let Ok(Some(line)) = lines.next_line().await {
                         let parsed: serde_json::Value = match serde_json::from_str(&line) {
                             Ok(v) => v,
                             Err(_) => continue,
                         };
                         let cmd = parsed["cmd"].as_str().unwrap_or("");
+                        let mut follow_up_frame: Option<serde_json::Value> = None;
                         let response = match cmd {
+                            "hello" => {
+                                let min_v = parsed["min_version"].as_u64().unwrap_or(0) as u32;
+                                let max_v = parsed["max_version"].as_u64().unwrap_or(0) as u32;
+                                let client_range = yip_proto::control::VersionRange {
+                                    min_version: min_v,
+                                    max_version: max_v,
+                                };
+                                if let Some(v) = yip_proto::control::VersionRange::SUPPORTED
+                                    .negotiate(client_range)
+                                {
+                                    negotiated_version = Some(v);
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "protocol_version": v,
+                                        "supported": yip_proto::control::VersionRange::SUPPORTED
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "code": "unsupported_version",
+                                        "error": "no control protocol version in common",
+                                        "supported": yip_proto::control::VersionRange::SUPPORTED
+                                    })
+                                }
+                            }
+                            "subscribe" => {
+                                if negotiated_version.unwrap_or(0) < 1 {
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "code": "unsupported_version",
+                                        "error": "`subscribe` needs protocol version 1: send `hello` first"
+                                    })
+                                } else {
+                                    let interval_ms =
+                                        parsed["interval_ms"].as_u64().unwrap_or(1000);
+                                    let include_peers = parsed["peers"].as_bool().unwrap_or(true);
+                                    let frame = yip_proto::control::TelemetryFrame {
+                                        seq: 0,
+                                        snapshot: yip_proto::metrics::TelemetrySnapshot::default(),
+                                        peers: if include_peers {
+                                            Some(Vec::new())
+                                        } else {
+                                            None
+                                        },
+                                    };
+                                    follow_up_frame = Some(serde_json::json!({
+                                        "ok": true,
+                                        "telemetry": frame
+                                    }));
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "message": format!("subscribed: a telemetry frame every {interval_ms} ms")
+                                    })
+                                }
+                            }
+                            "unsubscribe" => serde_json::json!({
+                                "ok": true,
+                                "message": "unsubscribed"
+                            }),
                             "status" => serde_json::json!({
                                 "status": "ok",
                                 "ok": true,
@@ -64,15 +135,7 @@ impl MockYipd {
                                 "network_id": "e4f892a0b1c2d3e4",
                                 "active_kem": "ML-KEM-768 (FIPS 203)"
                             }),
-                            "connect" => {
-                                conn.store(true, Ordering::SeqCst);
-                                serde_json::json!({ "status": "ok", "message": "Connected" })
-                            }
-                            "disconnect" => {
-                                conn.store(false, Ordering::SeqCst);
-                                serde_json::json!({ "status": "ok", "message": "Disconnected" })
-                            }
-                            "peers" | "list_peers" => serde_json::json!({
+                            "list_peers" => serde_json::json!({
                                 "status": "ok",
                                 "ok": true,
                                 "peers": [
@@ -80,6 +143,65 @@ impl MockYipd {
                                     { "name": "home-nas", "ip": "fd00:yip:4f9a::12", "rtt_ms": 3.1, "rx_bytes": 5800000, "tx_bytes": 1200000, "direct": true, "kem_algo": "ML-KEM-768", "pqc_hybrid": true }
                                 ]
                             }),
+                            "get_split_tunnel" => {
+                                let st = split_shared.lock().unwrap();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "enabled": st.0,
+                                    "mode": st.1,
+                                    "cidrs": st.2,
+                                    "domains": st.3,
+                                    "apps": st.4,
+                                    "bypassed_packets": 0u64,
+                                    "bypassed_bytes": 0u64,
+                                    "overlay_packets": 0u64,
+                                    "overlay_bytes": 0u64
+                                })
+                            }
+                            "set_split_tunnel" => {
+                                let mut st = split_shared.lock().unwrap();
+                                if let Some(en) = parsed["enabled"].as_bool() {
+                                    st.0 = en;
+                                }
+                                if let Some(m) = parsed["mode"].as_str() {
+                                    st.1 = m.to_string();
+                                }
+                                if let Some(arr) = parsed["cidrs"].as_array() {
+                                    st.2 = arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                        .collect();
+                                }
+                                if let Some(arr) = parsed["domains"].as_array() {
+                                    st.3 = arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                        .collect();
+                                }
+                                if let Some(arr) = parsed["apps"].as_array() {
+                                    st.4 = arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                        .collect();
+                                }
+                                serde_json::json!({ "ok": true, "message": "split tunnel updated" })
+                            }
+                            "reload" => {
+                                if negotiated_version.unwrap_or(0) >= 1
+                                    && parsed.get("path").is_some()
+                                {
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "code": "field_not_allowed",
+                                        "error": "`reload.path` is not allowed in protocol version 1"
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "message": "Configuration reloaded"
+                                    })
+                                }
+                            }
                             "handshake" => serde_json::json!({
                                 "status": "ok",
                                 "negotiated_kem": "ML-KEM-768",
@@ -172,12 +294,22 @@ impl MockYipd {
                                 }
                             }
                             _ => {
-                                serde_json::json!({ "status": "error", "message": "unknown command" })
+                                serde_json::json!({
+                                    "ok": false,
+                                    "code": "unknown_command",
+                                    "error": format!("unknown command: {cmd}")
+                                })
                             }
                         };
-                        let out = format!("{}\n", response);
+                        let out = format!("{response}\n");
                         if writer.write_all(out.as_bytes()).await.is_err() {
                             break;
+                        }
+                        if let Some(frame) = follow_up_frame {
+                            let frame_out = format!("{frame}\n");
+                            if writer.write_all(frame_out.as_bytes()).await.is_err() {
+                                break;
+                            }
                         }
                     }
                 });
