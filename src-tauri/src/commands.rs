@@ -185,9 +185,6 @@ impl AppState {
             }
             Ok(())
         } else {
-            if let Ok(mut store) = self.profiles.lock() {
-                let _ = store.set_active(None);
-            }
             Err(
                 "yipd does not support disconnecting over IPC; stop the yipd service via your system service manager"
                     .to_string(),

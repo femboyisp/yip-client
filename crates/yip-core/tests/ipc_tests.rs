@@ -45,12 +45,33 @@ async fn test_ipc_client_connection_lifecycle() {
     assert_eq!(peers[1].tx_bytes, 1200000);
     assert!(peers[1].direct);
 
-    // 4. Split tunnel query + update
+    // 4. Split tunnel query + update round-trip across connections
     let st = client
         .get_split_tunnel()
         .await
         .expect("failed to get split tunnel");
     assert!(!st.enabled);
+
+    let new_cfg = yip_core::profile::SplitTunnelConfig {
+        enabled: true,
+        mode: yip_core::profile::SplitMode::Include,
+        cidrs: vec!["10.42.0.0/16".to_string()],
+        domains: vec!["internal.example".to_string()],
+        apps: vec!["firefox".to_string()],
+    };
+    client
+        .set_split_tunnel(&new_cfg)
+        .await
+        .expect("failed to set split tunnel");
+    let st2 = client
+        .get_split_tunnel()
+        .await
+        .expect("failed to get updated split tunnel");
+    assert!(st2.enabled);
+    assert_eq!(st2.mode, "include");
+    assert_eq!(st2.cidrs, vec!["10.42.0.0/16"]);
+    assert_eq!(st2.domains, vec!["internal.example"]);
+    assert_eq!(st2.apps, vec!["firefox"]);
 
     // 5. Subscribe to v1 telemetry stream
     let mut sub = client
@@ -969,7 +990,8 @@ async fn test_ipc_client_cert_commands_surface_refusals_and_bad_replies() {
 async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
     let dir = tempdir().unwrap();
 
-    // Pre-v1 daemon: rejects `hello` with `unknown_command`, serves `status` on v0.
+    // Pre-v1 daemon (prior to femboyisp/yip#409): serde rejects `hello` with
+    // `unknown variant \`hello\`` and no `code` field, then serves `status` on v0.
     let legacy = dir.path().join("legacy.sock");
     let listener = UnixListener::bind(&legacy).unwrap();
     tokio::spawn(async move {
@@ -986,8 +1008,7 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
                     }),
                     _ => serde_json::json!({
                         "ok": false,
-                        "code": "unknown_command",
-                        "error": "unknown command"
+                        "error": "invalid JSON command: unknown variant `hello`, expected one of `status`, `list_peers`"
                     }),
                 };
                 let mut out = serde_json::to_vec(&resp).unwrap();
@@ -1008,4 +1029,24 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
     assert!(client.hello().await.is_err());
     let sub_err = client.subscribe(500, true).await.unwrap_err();
     assert!(sub_err.to_string().contains("protocol version 1"));
+
+    // Incompatible future daemon replying `unsupported_version` must NOT fall back to v0.
+    let future = dir.path().join("future.sock");
+    let future_listener = UnixListener::bind(&future).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = future_listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+            let _ = lines.next_line().await;
+            let _ = writer
+                .write_all(
+                    b"{\"ok\":false,\"code\":\"unsupported_version\",\"error\":\"no control protocol version in common\"}\n",
+                )
+                .await;
+        }
+    });
+    let future_err = IpcClient::new(&future).status().await.unwrap_err();
+    assert!(future_err
+        .to_string()
+        .contains("no control protocol version in common"));
 }
