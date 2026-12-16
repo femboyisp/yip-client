@@ -241,6 +241,10 @@ impl TelemetrySubscription {
             .write_all(payload.as_bytes())
             .await
             .map_err(|e| YipError::Ipc(format!("Failed to write unsubscribe: {e}")))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|e| YipError::Ipc(format!("Failed to flush unsubscribe: {e}")))?;
         Ok(())
     }
 }
@@ -390,9 +394,13 @@ impl IpcClient {
             .and_then(|m| m.as_str())
             .unwrap_or("unknown error");
 
-        // Pre-v1 daemons do not recognize `hello` and reply with `unknown_command`.
+        // Pre-v1 daemons do not recognize `hello`: either they reply with
+        // `code: "unknown_command"` or (prior to femboyisp/yip#409) serde's
+        // `invalid JSON command: unknown variant `hello`, expected one of ...`.
+        let lower_err = err_msg.to_ascii_lowercase();
         if code == Some("unknown_command")
-            || err_msg.to_ascii_lowercase().contains("unknown command")
+            || lower_err.contains("unknown command")
+            || (code.is_none() && lower_err.contains("unknown variant `hello`"))
         {
             return Ok(None);
         }

@@ -1,7 +1,7 @@
 use crate::errors::YipError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
@@ -40,19 +40,22 @@ impl MockYipd {
         let listener = UnixListener::bind(path)?;
         let is_connected = Arc::new(AtomicBool::new(true));
         let conn_flag = Arc::clone(&is_connected);
+        let split_state = Arc::new(Mutex::new((
+            false,
+            "exclude".to_string(),
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+        )));
 
         let handle = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let conn = Arc::clone(&conn_flag);
+                let split_shared = Arc::clone(&split_state);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.split();
                     let mut lines = BufReader::new(reader).lines();
                     let mut negotiated_version: Option<u32> = None;
-                    let mut split_enabled = false;
-                    let mut split_mode = "exclude".to_string();
-                    let mut split_cidrs: Vec<String> = Vec::new();
-                    let mut split_domains: Vec<String> = Vec::new();
-                    let mut split_apps: Vec<String> = Vec::new();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let parsed: serde_json::Value = match serde_json::from_str(&line) {
                             Ok(v) => v,
@@ -138,39 +141,43 @@ impl MockYipd {
                                     { "name": "home-nas", "ip": "fd00:yip:4f9a::12", "rtt_ms": 3.1, "rx_bytes": 5800000, "tx_bytes": 1200000, "direct": true, "kem_algo": "ML-KEM-768", "pqc_hybrid": true }
                                 ]
                             }),
-                            "get_split_tunnel" => serde_json::json!({
-                                "ok": true,
-                                "enabled": split_enabled,
-                                "mode": split_mode,
-                                "cidrs": split_cidrs,
-                                "domains": split_domains,
-                                "apps": split_apps,
-                                "bypassed_packets": 0u64,
-                                "bypassed_bytes": 0u64,
-                                "overlay_packets": 0u64,
-                                "overlay_bytes": 0u64
-                            }),
+                            "get_split_tunnel" => {
+                                let st = split_shared.lock().unwrap();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "enabled": st.0,
+                                    "mode": st.1,
+                                    "cidrs": st.2,
+                                    "domains": st.3,
+                                    "apps": st.4,
+                                    "bypassed_packets": 0u64,
+                                    "bypassed_bytes": 0u64,
+                                    "overlay_packets": 0u64,
+                                    "overlay_bytes": 0u64
+                                })
+                            }
                             "set_split_tunnel" => {
+                                let mut st = split_shared.lock().unwrap();
                                 if let Some(en) = parsed["enabled"].as_bool() {
-                                    split_enabled = en;
+                                    st.0 = en;
                                 }
                                 if let Some(m) = parsed["mode"].as_str() {
-                                    split_mode = m.to_string();
+                                    st.1 = m.to_string();
                                 }
                                 if let Some(arr) = parsed["cidrs"].as_array() {
-                                    split_cidrs = arr
+                                    st.2 = arr
                                         .iter()
                                         .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                                         .collect();
                                 }
                                 if let Some(arr) = parsed["domains"].as_array() {
-                                    split_domains = arr
+                                    st.3 = arr
                                         .iter()
                                         .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                                         .collect();
                                 }
                                 if let Some(arr) = parsed["apps"].as_array() {
-                                    split_apps = arr
+                                    st.4 = arr
                                         .iter()
                                         .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                                         .collect();
