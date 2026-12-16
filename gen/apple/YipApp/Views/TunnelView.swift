@@ -540,15 +540,6 @@ public struct TunnelView: View {
         )
     }
 
-    private func copyProxyEndpoint() {
-        copyToClipboard("socks5://\(vpn.proxyEndpoint)")
-        copiedToast = true
-        triggerHaptic()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            copiedToast = false
-        }
-    }
-
     private func errorBanner(_ message: String) -> some View {
         Text(message)
             .font(.system(size: 12, weight: .medium, design: .monospaced))

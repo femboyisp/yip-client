@@ -46,14 +46,15 @@ public final class VpnManager: ObservableObject {
     private var providerManager: NETunnelProviderManager?
     private let log = OSLog(subsystem: "com.femboyisp.yip", category: "VpnManager")
     private var appGroup: String {
-        let candidates = ["group.XTL-FXANBGJ5G4.com.femboyisp.yip", "group.com.femboyisp.yip"]
+        let candidates = ["group.com.femboyisp.yip", "group.XTL-FXANBGJ5G4.com.femboyisp.yip"]
         for group in candidates {
             if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil {
                 return group
             }
         }
-        return "group.XTL-FXANBGJ5G4.com.femboyisp.yip"
+        return "group.com.femboyisp.yip"
     }
+    private let keychainQueue = DispatchQueue(label: "com.femboyisp.yip.keychain", qos: .userInitiated)
     private var fallbackTunnelHandle: OpaquePointer?
     private var statsTimer: Task<Void, Never>?
     private var lastRxBytes: UInt64 = 0
@@ -247,9 +248,11 @@ public final class VpnManager: ObservableObject {
             Task { @MainActor in
                 guard let self = self else { return }
                 if let error = error {
-                    let msg = "Failed to reload preferences before start: \(error.localizedDescription)"
-                    print("YIP: \(msg) - falling back to in-app user-space tunnel engine")
-                    self.startFallbackTunnel(configJson: configJson, completion: completion)
+                    let msg = "Failed to reload VPN preferences: \(error.localizedDescription)"
+                    os_log("YIP %{public}@", log: self.log, type: .error, msg)
+                    self.lastError = msg
+                    self.updateStatus(.disconnected)
+                    completion?(error)
                     return
                 }
 
@@ -259,14 +262,9 @@ public final class VpnManager: ObservableObject {
                         if let error = error {
                             let msg = "Failed to enable VPN: \(error.localizedDescription)"
                             os_log("YIP %{public}@", log: self.log, type: .error, msg)
-                            print("YIP: \(msg)")
-                            if self.connectionMode == .systemVpn {
-                                self.lastError = msg
-                                self.updateStatus(.disconnected)
-                                completion?(error)
-                            } else {
-                                self.startFallbackTunnel(configJson: configJson, completion: completion)
-                            }
+                            self.lastError = msg
+                            self.updateStatus(.disconnected)
+                            completion?(error)
                             return
                         }
 
@@ -285,14 +283,9 @@ public final class VpnManager: ObservableObject {
                         } catch {
                             let msg = "Failed to start VPNTunnel: \(error.localizedDescription)"
                             os_log("YIP %{public}@", log: self.log, type: .error, msg)
-                            print("YIP: \(msg)")
-                            if self.connectionMode == .systemVpn {
-                                self.lastError = msg
-                                self.updateStatus(.disconnected)
-                                completion?(error)
-                            } else {
-                                self.startFallbackTunnel(configJson: configJson, completion: completion)
-                            }
+                            self.lastError = msg
+                            self.updateStatus(.disconnected)
+                            completion?(error)
                         }
                     }
                 }
@@ -671,11 +664,23 @@ public final class VpnManager: ObservableObject {
 
         let activeId = self.activeProfile?.id
         let group = self.appGroup
-        Task.detached(priority: .utility) {
+        let log = self.log
+        keychainQueue.async {
             let vault = KeychainVault(accessGroup: group)
-            try? vault.saveSecret(key: "enrolled_profiles", secretData: data)
+            do {
+                try vault.saveSecret(key: "enrolled_profiles", secretData: data)
+            } catch {
+                os_log("YIP failed to save enrolled_profiles to Keychain: %{public}@", log: log, type: .error, error.localizedDescription)
+            }
             if let activeId = activeId {
-                try? vault.saveSecretString(key: "active_profile_id", secretString: activeId)
+                do {
+                    try vault.saveSecretString(key: "active_profile_id", secretString: activeId)
+                } catch {
+                    os_log("YIP failed to save active_profile_id to Keychain: %{public}@", log: log, type: .error, error.localizedDescription)
+                }
+            } else {
+                try? vault.deleteSecretIfExists(key: "active_profile_id")
+                try? vault.deleteSecretIfExists(key: "active_tunnel_config")
             }
         }
     }
@@ -691,17 +696,33 @@ public final class VpnManager: ObservableObject {
         var data = try? vault.loadSecret(key: "enrolled_profiles")
         var activeId = try? vault.loadSecretString(key: "active_profile_id")
 
-        if data == nil, let legacyData = userDefaults.data(forKey: "enrolled_profiles") {
-            data = legacyData
-            try? vault.saveSecret(key: "enrolled_profiles", secretData: legacyData)
+        if data != nil {
+            // Upgrading installs that already have Keychain entries must still wipe plaintext UserDefaults.
             userDefaults.removeObject(forKey: "enrolled_profiles")
             UserDefaults.standard.removeObject(forKey: "enrolled_profiles")
+        } else if let legacyData = userDefaults.data(forKey: "enrolled_profiles") ?? UserDefaults.standard.data(forKey: "enrolled_profiles") {
+            data = legacyData
+            do {
+                try vault.saveSecret(key: "enrolled_profiles", secretData: legacyData)
+                userDefaults.removeObject(forKey: "enrolled_profiles")
+                UserDefaults.standard.removeObject(forKey: "enrolled_profiles")
+            } catch {
+                os_log("YIP Keychain migration failed for enrolled_profiles: %{public}@", log: self.log, type: .error, error.localizedDescription)
+            }
         }
-        if activeId == nil, let legacyActiveId = userDefaults.string(forKey: "active_profile_id") {
-            activeId = legacyActiveId
-            try? vault.saveSecretString(key: "active_profile_id", secretString: legacyActiveId)
+
+        if activeId != nil {
             userDefaults.removeObject(forKey: "active_profile_id")
             UserDefaults.standard.removeObject(forKey: "active_profile_id")
+        } else if let legacyActiveId = userDefaults.string(forKey: "active_profile_id") ?? UserDefaults.standard.string(forKey: "active_profile_id") {
+            activeId = legacyActiveId
+            do {
+                try vault.saveSecretString(key: "active_profile_id", secretString: legacyActiveId)
+                userDefaults.removeObject(forKey: "active_profile_id")
+                UserDefaults.standard.removeObject(forKey: "active_profile_id")
+            } catch {
+                os_log("YIP Keychain migration failed for active_profile_id: %{public}@", log: self.log, type: .error, error.localizedDescription)
+            }
         }
 
         guard let profileData = data,
