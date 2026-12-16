@@ -5,11 +5,14 @@
 //! Private keys are always generated on the device (`DeviceKeys::generate`) and
 //! never carried in QR codes or invitation URLs. `CtrlEnrollRequest` transmits
 //! only public keys plus the operator-issued enrollment ticket.
+//!
+//! Note: direct `https://` TLS is not yet implemented in this lightweight client
+//! (tracked as a follow-up before production mobile controller enrollment).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -21,8 +24,13 @@ use yip_proto::ctrl::{
 
 const MIN_RECONNECT_MS: u64 = 1_000;
 const MAX_RECONNECT_MS: u64 = 30_000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum bytes accepted in a single HTTP status/header/chunk-size line (8 KiB).
+const MAX_LINE_BYTES: usize = 8 * 1024;
+/// Maximum HTTP response headers accepted per response.
+const MAX_HEADERS: usize = 64;
 /// Maximum HTTP response body or single NDJSON frame accepted from `yip-ctrl` (16 MiB).
 const MAX_CTRL_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -34,6 +42,13 @@ pub struct DeviceKeys {
     pub pq_public_key: Vec<u8>,
     pub sign_private: [u8; 32],
     pub sign_public: [u8; 32],
+}
+
+impl Drop for DeviceKeys {
+    fn drop(&mut self) {
+        self.local_private.fill(0);
+        self.sign_private.fill(0);
+    }
 }
 
 impl std::fmt::Debug for DeviceKeys {
@@ -85,14 +100,32 @@ pub struct CtrlEndpoint {
     pub base_path: String,
 }
 
+fn validate_http_token(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err(format!(
+            "invalid {label}: contains control/whitespace chars"
+        ));
+    }
+    Ok(())
+}
+
 /// Parses a controller URL (`http://host:port[/prefix]` or bare `host:port`).
 pub fn parse_ctrl_url(raw: &str) -> Result<CtrlEndpoint, String> {
     let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(format!(
+            "invalid control URL '{raw}': contains control/whitespace characters"
+        ));
+    }
     let rest = if let Some(r) = trimmed.strip_prefix("http://") {
         r
     } else if trimmed.starts_with("https://") {
         return Err(
-            "https:// direct TLS requires a local TLS terminator or http:// upstream; \
+            "https:// direct TLS is not yet supported by yip-core ctrl client; \
              use http://host:port"
                 .into(),
         );
@@ -154,18 +187,60 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
-fn random_nonce_hex() -> String {
+fn random_nonce_hex() -> Result<String, String> {
     let mut buf = [0u8; 8];
-    let _ = getrandom::fill(&mut buf);
-    hex_encode(&buf)
+    getrandom::fill(&mut buf).map_err(|e| format!("os rng failed: {e}"))?;
+    Ok(hex_encode(&buf))
 }
 
-fn sign_auth(node_id: &str, sk: &SigningKey, method: &str, target: &str, body: &[u8]) -> String {
+fn sign_auth(
+    node_id: &str,
+    sk: &SigningKey,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<String, String> {
     let ts = now_unix();
-    let nonce = random_nonce_hex();
+    let nonce = random_nonce_hex()?;
     let msg = ctrl_request_signing_bytes(method, target, ts, &nonce, body);
     let sig = sk.sign(&msg).to_bytes();
-    format_yip_sig_header(node_id, ts, &nonce, &sig)
+    Ok(format_yip_sig_header(node_id, ts, &nonce, &sig))
+}
+
+/// Reads a single `\n`-terminated line without allocating more than `max_bytes + 1` bytes.
+pub(crate) fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut line = String::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|e| format!("read line: {e}"))?;
+    if n > max_bytes {
+        return Err(format!("HTTP line exceeds {max_bytes} byte limit"));
+    }
+    Ok(line)
+}
+
+fn connect_with_timeout(host_port: &str) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host_port}: {e}"))?
+        .collect();
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(format!(
+        "connect {host_port}: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no addresses".into())
+    ))
 }
 
 fn http_request(
@@ -175,8 +250,7 @@ fn http_request(
     auth: Option<&str>,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), String> {
-    let mut stream =
-        TcpStream::connect(&ep.host_port).map_err(|e| format!("connect {}: {e}", ep.host_port))?;
+    let mut stream = connect_with_timeout(&ep.host_port)?;
     let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
     let full_target = format!("{}{}", ep.base_path, path_and_query);
@@ -201,10 +275,7 @@ fn http_request(
         .map_err(|e| format!("write request: {e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("read status: {e}"))?;
+    let status_line = read_line_limited(&mut reader, MAX_LINE_BYTES)?;
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -212,32 +283,44 @@ fn http_request(
         .parse()
         .map_err(|_| format!("invalid HTTP status code: {status_line}"))?;
 
-    let mut content_len = 0usize;
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header: {e}"))?;
-        if n == 0 || line.trim_end_matches(['\r', '\n']).is_empty() {
+    let mut content_len: Option<usize> = None;
+    for _ in 0..=MAX_HEADERS {
+        let line = read_line_limited(&mut reader, MAX_LINE_BYTES)?;
+        if line.is_empty() || line.trim_end_matches(['\r', '\n']).is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                content_len = v.trim().parse().ok();
             }
         }
     }
-    if content_len > MAX_CTRL_BODY_BYTES {
-        return Err(format!(
-            "controller response body too large ({content_len} > {MAX_CTRL_BODY_BYTES})"
-        ));
-    }
-    let mut resp_body = vec![0u8; content_len];
-    if content_len > 0 {
+    let resp_body = if let Some(len) = content_len {
+        if len > MAX_CTRL_BODY_BYTES {
+            return Err(format!(
+                "controller response body too large ({len} > {MAX_CTRL_BODY_BYTES})"
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            reader
+                .read_exact(&mut buf)
+                .map_err(|e| format!("read body: {e}"))?;
+        }
+        buf
+    } else {
+        let mut buf = Vec::new();
         reader
-            .read_exact(&mut resp_body)
+            .take((MAX_CTRL_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("read body: {e}"))?;
-    }
+        if buf.len() > MAX_CTRL_BODY_BYTES {
+            return Err(format!(
+                "controller response body exceeds {MAX_CTRL_BODY_BYTES} byte limit"
+            ));
+        }
+        buf
+    };
     Ok((status, resp_body))
 }
 
@@ -255,14 +338,16 @@ fn send_heartbeat(
         listen_port: None,
     })
     .unwrap_or_default();
-    let hb_auth = sign_auth(node_id, sign_key, "POST", &hb_full, &hb_body);
-    let _ = http_request(ep, "POST", &hb_path, Some(&hb_auth), &hb_body);
+    if let Ok(hb_auth) = sign_auth(node_id, sign_key, "POST", &hb_full, &hb_body) {
+        let _ = http_request(ep, "POST", &hb_path, Some(&hb_auth), &hb_body);
+    }
 }
 
 /// Enrolls this device with `yip-ctrl` using freshly generated on-device keys.
 ///
 /// Only public keys and the enrollment ticket leave the device; private keys
-/// stay local in `CtrlEnrollment::keys`.
+/// stay local in `CtrlEnrollment::keys`. Optional `yip-ca` cert issuance is
+/// left to the caller using `response.ca_addr` and `response.bootstrap_token_hex`.
 pub fn enroll_with_controller(
     control_url: &str,
     ticket: &str,
@@ -321,11 +406,8 @@ where
 {
     let mut line_buf: Vec<u8> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| format!("read chunk size: {e}"))?;
-        if n == 0 {
+        let size_line = read_line_limited(reader, MAX_LINE_BYTES)?;
+        if size_line.is_empty() {
             return Err("sync stream closed by server".into());
         }
         let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
@@ -376,6 +458,7 @@ where
 pub struct CtrlSyncClient {
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    active_stream: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl std::fmt::Debug for CtrlSyncClient {
@@ -388,7 +471,7 @@ impl std::fmt::Debug for CtrlSyncClient {
 
 impl Drop for CtrlSyncClient {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop();
     }
 }
 
@@ -404,11 +487,15 @@ impl CtrlSyncClient {
         advertised_endpoint: Option<String>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NetmapDelta>), String> {
         let ep = parse_ctrl_url(&control_url)?;
+        validate_http_token("mesh_id", &mesh_id)?;
+        validate_http_token("node_id", &node_id)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let last_rev = Arc::new(AtomicU64::new(initial_rev));
         let stop = Arc::new(AtomicBool::new(false));
+        let active_stream = Arc::new(Mutex::new(None));
         let rev_bg = Arc::clone(&last_rev);
         let stop_bg = Arc::clone(&stop);
+        let stream_bg = Arc::clone(&active_stream);
 
         std::thread::Builder::new()
             .name("yip-core-ctrl-sync".into())
@@ -421,20 +508,34 @@ impl CtrlSyncClient {
                     advertised_endpoint,
                     rev_bg,
                     stop_bg,
+                    stream_bg,
                     tx,
                 );
             })
             .map_err(|e| format!("spawn yip-core-ctrl-sync thread: {e}"))?;
 
-        Ok((Self { last_rev, stop }, rx))
+        Ok((
+            Self {
+                last_rev,
+                stop,
+                active_stream,
+            },
+            rx,
+        ))
     }
 
     pub fn last_rev(&self) -> u64 {
         self.last_rev.load(Ordering::Relaxed)
     }
 
+    /// Signals shutdown and unblocks any in-flight TCP read immediately.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.active_stream.lock() {
+            if let Some(stream) = guard.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -447,10 +548,11 @@ fn sync_loop(
     advertised_endpoint: Option<String>,
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    active_stream: Arc<Mutex<Option<TcpStream>>>,
     tx: mpsc::UnboundedSender<NetmapDelta>,
 ) {
     let mut backoff_ms = MIN_RECONNECT_MS;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
         send_heartbeat(
             &ep,
             &mesh_id,
@@ -469,18 +571,19 @@ fn sync_loop(
             since,
             &last_rev,
             &stop,
+            &active_stream,
             &tx,
         ) {
             Ok(()) => {
                 backoff_ms = MIN_RECONNECT_MS;
             }
             Err(_) => {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) || tx.is_closed() {
                     break;
                 }
                 let sleep_step = Duration::from_millis(100);
                 let mut slept = 0u64;
-                while slept < backoff_ms && !stop.load(Ordering::Relaxed) {
+                while slept < backoff_ms && !stop.load(Ordering::Relaxed) && !tx.is_closed() {
                     std::thread::sleep(sleep_step);
                     slept += 100;
                 }
@@ -500,16 +603,21 @@ fn stream_sync_once(
     since_rev: u64,
     last_rev: &Arc<AtomicU64>,
     stop: &Arc<AtomicBool>,
+    active_stream: &Arc<Mutex<Option<TcpStream>>>,
     tx: &mpsc::UnboundedSender<NetmapDelta>,
 ) -> Result<(), String> {
-    let mut stream =
-        TcpStream::connect(&ep.host_port).map_err(|e| format!("connect {}: {e}", ep.host_port))?;
+    let mut stream = connect_with_timeout(&ep.host_port)?;
     let _ = stream.set_read_timeout(Some(SYNC_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+    if let Ok(cloned) = stream.try_clone() {
+        if let Ok(mut guard) = active_stream.lock() {
+            *guard = Some(cloned);
+        }
+    }
 
     let path = format!("/v1/meshes/{mesh_id}/sync?since={since_rev}");
     let full_target = format!("{}{}", ep.base_path, path);
-    let auth = sign_auth(node_id, sign_key, "GET", &full_target, b"");
+    let auth = sign_auth(node_id, sign_key, "GET", &full_target, b"")?;
     let req = format!(
         "GET {full_target} HTTP/1.1\r\n\
          Host: {}\r\n\
@@ -522,31 +630,29 @@ fn stream_sync_once(
         .map_err(|e| format!("write sync request: {e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("read sync status: {e}"))?;
+    let status_line = read_line_limited(&mut reader, MAX_LINE_BYTES)?;
     if !status_line.contains(" 200 ") {
         return Err(format!("sync HTTP error: {}", status_line.trim()));
     }
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read sync header: {e}"))?;
-        if n == 0 || line.trim_end_matches(['\r', '\n']).is_empty() {
+    for _ in 0..=MAX_HEADERS {
+        let line = read_line_limited(&mut reader, MAX_LINE_BYTES)?;
+        if line.is_empty() || line.trim_end_matches(['\r', '\n']).is_empty() {
             break;
         }
     }
 
-    read_chunked_ndjson(&mut reader, stop, |delta| {
+    let res = read_chunked_ndjson(&mut reader, stop, |delta| {
         if delta.rev > last_rev.load(Ordering::Relaxed) {
             last_rev.store(delta.rev, Ordering::Relaxed);
         }
         if delta.keepalive {
             send_heartbeat(ep, mesh_id, node_id, sign_key, advertised_endpoint);
-            return true;
+            return !tx.is_closed();
         }
         tx.send(delta).is_ok()
-    })
+    });
+    if let Ok(mut guard) = active_stream.lock() {
+        guard.take();
+    }
+    res
 }

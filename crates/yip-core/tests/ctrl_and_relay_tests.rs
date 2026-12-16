@@ -10,10 +10,11 @@ use yip_core::mobile::channel::{EgressProtector, MockPacketChannel};
 use yip_core::mobile::ctrl::{enroll_with_controller, parse_ctrl_url, CtrlSyncClient, DeviceKeys};
 use yip_core::mobile::engine::MobileTunnelEngine;
 use yip_core::mobile::relay_set::{
-    resolve_relay_uri, RelaySet, ACTIVE_FAILOVER_DURATION, IDLE_FAILOVER_DURATION,
+    is_valid_relay_addr, resolve_relay_uri, resolve_relay_uri_async, RelaySet,
+    ACTIVE_FAILOVER_DURATION, IDLE_FAILOVER_DURATION, MAX_RELAYS,
 };
 use yip_core::mobile::rendezvous::{decode as rdv_decode, encode as rdv_encode, RendezvousMessage};
-use yip_core::mobile::{parse_mobile_ticket, MobileConfig};
+use yip_core::mobile::{parse_mobile_ticket, MobileConfig, NetworkTicket};
 use yip_proto::ctrl::{
     parse_yip_sig_header, CtrlEnrollRequest, CtrlEnrollResponse, CtrlPeer, NetmapDelta,
     RelayEndpoint,
@@ -35,6 +36,8 @@ fn parse_ctrl_url_handles_variants_and_rejects_invalid() {
 
     assert!(parse_ctrl_url("https://ctrl.example.com").is_err());
     assert!(parse_ctrl_url("http://").is_err());
+    assert!(parse_ctrl_url("http://127.0.0.1:8080\r\nX-Injected: 1").is_err());
+    assert!(parse_ctrl_url("http://bad host:8080").is_err());
 }
 
 #[test]
@@ -45,8 +48,44 @@ fn key_free_ctrl_ticket_uri_parses_without_private_keys() {
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["name"], "HomeMesh");
     assert_eq!(v["network_id"], "mesh-42");
+    assert_eq!(v["control_url"], "http://127.0.0.1:8080");
+    assert_eq!(v["control_ticket"], "tkt-abc");
     assert!(v["local_private_hex"].is_null());
     assert!(v["member_sign_private_hex"].is_null());
+
+    // Ensure Debug impls redact all secret fields.
+    let cfg = MobileConfig {
+        local_private: "super-secret-local".into(),
+        member_sign_private: "super-secret-member".into(),
+        obf_psk: "super-secret-psk".into(),
+        control_sign_private: "super-secret-ctrl".into(),
+        ..MobileConfig::default()
+    };
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("super-secret"));
+    assert!(dbg.contains("<redacted>"));
+
+    let tkt = NetworkTicket {
+        v: 2,
+        name: "n".into(),
+        network_id: "net".into(),
+        route_mode: "MeshOnly".into(),
+        endpoint: None,
+        seeds: None,
+        created_at: None,
+        overlay_ipv6: None,
+        ca_public: None,
+        cert: None,
+        roots: None,
+        local_private: Some("priv-secret".into()),
+        member_sign_private: Some("sign-secret".into()),
+        obf_psk: Some("psk-secret".into()),
+        control_url: Some("http://127.0.0.1:8080".into()),
+        control_ticket: Some("ticket-secret".into()),
+    };
+    let tdbg = format!("{tkt:?}");
+    assert!(!tdbg.contains("secret"));
+    assert!(tdbg.contains("<redacted>"));
 }
 
 #[test]
@@ -137,7 +176,62 @@ fn relay_set_dual_tracking_migration_and_failover() {
             uri: r3.to_string(),
         },
     ]));
+    // Empty or invalid relay update must NOT wipe the working relay set.
+    assert!(!set.apply_netmap_relays(&[]));
+    assert_eq!(set.all_addrs(), vec![r2, r3]);
+
+    // MAX_RELAYS cap and invalid address filtering.
+    assert!(!is_valid_relay_addr("0.0.0.0:4444".parse().unwrap(), None));
+    assert!(!is_valid_relay_addr(
+        "198.51.100.1:0".parse().unwrap(),
+        None
+    ));
+    assert!(!is_valid_relay_addr(
+        "224.0.0.1:4444".parse().unwrap(),
+        None
+    ));
+    assert!(!is_valid_relay_addr(
+        "255.255.255.255:4444".parse().unwrap(),
+        None
+    ));
+    assert!(!is_valid_relay_addr(r1, Some(r1)));
+    assert!(is_valid_relay_addr(
+        "[2001:db8::1]:4444".parse().unwrap(),
+        None
+    ));
+    assert!(!is_valid_relay_addr("[::]:4444".parse().unwrap(), None));
+    assert!(!is_valid_relay_addr(
+        "[ff02::1]:4444".parse().unwrap(),
+        None
+    ));
+
+    let capped = RelaySet::from_config(&[r1.to_string(), r2.to_string(), r3.to_string()], "");
+    assert_eq!(capped.slots().len(), MAX_RELAYS);
+
+    // Degraded shared relay fallback and unknown-peer fallback.
+    let mut degraded = RelaySet::from_config(&[r1.to_string(), r2.to_string()], "");
+    degraded.mark_probe_sent(r1, t0);
+    degraded.mark_probe_sent(r2, t0);
+    assert_eq!(
+        degraded.select_relay_for_peer(&[r2], true, t_idle_fail),
+        Some(r2)
+    );
+    assert_eq!(
+        degraded.select_relay_for_peer(&[], true, t_idle_fail),
+        Some(r1)
+    );
     assert!(resolve_relay_uri("").is_none());
+}
+
+#[tokio::test]
+async fn resolve_relay_uri_async_handles_literals_and_invalid() {
+    assert_eq!(
+        resolve_relay_uri_async("udp://198.51.100.1:4444").await,
+        Some("198.51.100.1:4444".parse().unwrap())
+    );
+    assert!(resolve_relay_uri_async("localhost:4444").await.is_some());
+    assert!(resolve_relay_uri_async("").await.is_none());
+    assert!(resolve_relay_uri_async("0.0.0.0:4444").await.is_none());
 }
 
 #[tokio::test]
@@ -293,8 +387,40 @@ async fn enroll_with_controller_sends_public_keys_only_and_syncs_deltas() {
         .expect("delta received");
     assert_eq!(delta.rev, 2);
     assert_eq!(sync_client.last_rev(), 2);
+    assert!(format!("{sync_client:?}").contains("CtrlSyncClient"));
     assert_eq!(delta.relays.as_ref().unwrap().len(), 1);
     sync_client.stop();
+
+    // Validation rejects CR/LF in mesh_id or node_id.
+    assert!(CtrlSyncClient::start(
+        enrolled.control_url.clone(),
+        "bad\r\nmesh".into(),
+        "node-1".into(),
+        enrolled.keys.signing_key(),
+        0,
+        None,
+    )
+    .is_err());
+
+    // Non-200 enroll response surfaces HTTP error cleanly.
+    let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err_addr = err_listener.local_addr().unwrap();
+    let err_srv = tokio::spawn(async move {
+        if let Ok((mut s, _)) = err_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninvalid ticket";
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+    let err_url = format!("http://{err_addr}");
+    let err_res = tokio::task::spawn_blocking(move || {
+        enroll_with_controller(&err_url, "bad-ticket", None, None)
+    })
+    .await
+    .unwrap();
+    assert!(err_res.unwrap_err().contains("HTTP 401"));
+    let _ = err_srv.await;
     server.abort();
 }
 
@@ -392,6 +518,88 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
         rdv_decode(&buf_c[..nc]),
         Some(RendezvousMessage::Register { .. })
     ));
+
+    // Upsert 2 peers via NetmapDelta, then verify full_snapshot prunes revoked peer
+    // and remove_peers removes the remaining peer.
+    let k1 = DeviceKeys::generate().unwrap();
+    let k2 = DeviceKeys::generate().unwrap();
+    let hex_pk = |b: &[u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let pk1_hex = hex_pk(&k1.local_public);
+    let pk2_hex = hex_pk(&k2.local_public);
+    let make_peer = |id: &str, pk: &str, ep: &str| CtrlPeer {
+        node_id: id.into(),
+        public_key: pk.into(),
+        sign_pubkey: "cc".repeat(32),
+        pq_public_key: None,
+        name: Some(id.into()),
+        ipv4: None,
+        ipv6: "fd00::9/128".into(),
+        routes_v4: Vec::new(),
+        routes_v6: Vec::new(),
+        endpoint: Some(ep.into()),
+        cert_hex: None,
+        online: true,
+    };
+
+    // Keepalive delta is a no-op.
+    handle.apply_netmap_delta(NetmapDelta {
+        rev: 11,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: Vec::new(),
+        remove_peers: Vec::new(),
+        keepalive: true,
+        relays: None,
+    });
+
+    // Authoritative full_snapshot adds peer1 + peer2 and prunes earlier unverified peers.
+    handle.apply_netmap_delta(NetmapDelta {
+        rev: 12,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![
+            make_peer("p1", &pk1_hex, "198.51.100.11:443"),
+            make_peer("p2", &pk2_hex, "198.51.100.12:443"),
+        ],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let peers_after_snap = handle.stats().peers;
+    assert_eq!(peers_after_snap.len(), 2);
+
+    // Next full_snapshot keeps only peer1 -> peer2 must be pruned!
+    handle.apply_netmap_delta(NetmapDelta {
+        rev: 13,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![make_peer("p1", &pk1_hex, "198.51.100.11:443")],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let peers_after_prune = handle.stats().peers;
+    assert_eq!(peers_after_prune.len(), 1);
+    assert_eq!(peers_after_prune[0].endpoint, "198.51.100.11:443");
+
+    // Incremental remove_peers removes peer1.
+    handle.apply_netmap_delta(NetmapDelta {
+        rev: 14,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: Vec::new(),
+        remove_peers: vec![pk1_hex],
+        keepalive: false,
+        relays: None,
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(handle.stats().peers.is_empty());
 
     handle.stop();
 }

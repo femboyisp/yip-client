@@ -31,7 +31,7 @@ pub use ffi_c::{
 pub use proxy::{ProxyStats, UserSpaceProxy, DEFAULT_PROXY_PORT};
 
 /// Mobile VPN configuration payload passed from platform service into YIP core.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MobileConfig {
     pub overlay_ipv6: String,
@@ -53,6 +53,10 @@ pub struct MobileConfig {
     pub roots: String,
     #[serde(default)]
     pub local_private: String,
+    /// Optional hex-encoded 32-byte X25519 public key (used to derive `NodeId`
+    /// matching `yip-ctrl` peers when no CA cert is present).
+    #[serde(default)]
+    pub local_public: String,
     #[serde(default)]
     pub member_sign_private: String,
     #[serde(default)]
@@ -91,6 +95,7 @@ impl Default for MobileConfig {
             cert: String::new(),
             roots: String::new(),
             local_private: String::new(),
+            local_public: String::new(),
             member_sign_private: String::new(),
             obf_psk: String::new(),
             control_url: String::new(),
@@ -115,8 +120,29 @@ impl MobileConfig {
     }
 }
 
+impl std::fmt::Debug for MobileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileConfig")
+            .field("overlay_ipv6", &self.overlay_ipv6)
+            .field("route_mode", &self.route_mode)
+            .field("mtu", &self.mtu)
+            .field("keepalive_interval_secs", &self.keepalive_interval_secs)
+            .field("network_id", &self.network_id)
+            .field("endpoint", &self.endpoint)
+            .field("control_url", &self.control_url)
+            .field("control_mesh_id", &self.control_mesh_id)
+            .field("control_node_id", &self.control_node_id)
+            .field("relays", &self.relays)
+            .field("local_private", &"<redacted>")
+            .field("member_sign_private", &"<redacted>")
+            .field("obf_psk", &"<redacted>")
+            .field("control_sign_private", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Parsed representation of an invitation or network ticket.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetworkTicket {
     #[serde(default = "default_ticket_version")]
     pub v: u32,
@@ -150,6 +176,32 @@ pub struct NetworkTicket {
     /// One-time or multi-use enrollment ticket for `POST /v1/enroll` (#75).
     #[serde(default)]
     pub control_ticket: Option<String>,
+}
+
+impl std::fmt::Debug for NetworkTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkTicket")
+            .field("v", &self.v)
+            .field("name", &self.name)
+            .field("network_id", &self.network_id)
+            .field("route_mode", &self.route_mode)
+            .field("endpoint", &self.endpoint)
+            .field("control_url", &self.control_url)
+            .field(
+                "control_ticket",
+                &self.control_ticket.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "local_private",
+                &self.local_private.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "member_sign_private",
+                &self.member_sign_private.as_ref().map(|_| "<redacted>"),
+            )
+            .field("obf_psk", &self.obf_psk.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 fn default_ticket_version() -> u32 {
@@ -307,6 +359,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     profile.local_private_hex = trim_opt(ticket.local_private);
     profile.member_sign_private_hex = trim_opt(ticket.member_sign_private);
     profile.obf_psk_hex = trim_opt(ticket.obf_psk);
+    profile.control_url = trim_opt(ticket.control_url);
+    profile.control_ticket = trim_opt(ticket.control_ticket);
 
     serde_json::to_string(&profile).map_err(|e| format!("Failed to serialize profile: {e}"))
 }

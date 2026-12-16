@@ -6,18 +6,18 @@
 use crate::errors::YipError;
 use crate::mobile::channel::{EgressProtector, PacketChannel};
 use crate::mobile::ctrl::{hex_decode_32, CtrlSyncClient};
-use crate::mobile::relay_set::RelaySet;
+use crate::mobile::relay_set::{resolve_relay_uri_async, RelaySet};
 use crate::mobile::rendezvous::{self, NodeId, RendezvousMessage};
 use crate::mobile::session::YipWireSession;
 use crate::mobile::MobileConfig;
 use crate::tunnel::{StateCallback, TunnelState, TunnelStateMachine};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use yip_proto::ctrl::NetmapDelta;
 
 pub const PACKET_TYPE_HANDSHAKE_INIT: u8 = 0;
@@ -654,6 +654,8 @@ impl MobileTunnelEngine {
             };
         let local_node_id = if let Some(ref id) = signed_identity {
             id.node_id
+        } else if let Ok(pk) = hex_decode_32(&config.local_public) {
+            yip_membership::node_id(&pk)
         } else {
             rendezvous::derive_mobile_identity(&config.network_id, &config.overlay_ipv6).1
         };
@@ -669,7 +671,8 @@ impl MobileTunnelEngine {
         }
 
         let effective_bind = if bind_addr == "[::]:0"
-            && primary_rdv.is_some_and(|addr| addr.is_ipv4())
+            && !relay_set.is_empty()
+            && !relay_set.all_addrs().iter().any(|a| a.is_ipv6())
             && !peers.iter().any(|p| p.endpoint.is_ipv6())
         {
             "0.0.0.0:0"
@@ -770,6 +773,7 @@ impl MobileTunnelEngine {
             .filter(|a| !a.ip().is_unspecified());
 
         // Start background yip-ctrl sync automatically when control credentials are configured.
+        let mut ctrl_fwd_handle = None;
         let ctrl_sync = if !config.control_url.trim().is_empty()
             && !config.control_mesh_id.trim().is_empty()
             && !config.control_node_id.trim().is_empty()
@@ -777,8 +781,9 @@ impl MobileTunnelEngine {
         {
             hex_decode_32(&config.control_sign_private)
                 .ok()
-                .and_then(|sk_bytes| {
+                .and_then(|mut sk_bytes| {
                     let sign_key = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
+                    sk_bytes.fill(0);
                     CtrlSyncClient::start(
                         config.control_url.clone(),
                         config.control_mesh_id.clone(),
@@ -791,13 +796,13 @@ impl MobileTunnelEngine {
                 })
                 .map(|(client, mut rx)| {
                     let tx = netmap_tx.clone();
-                    tokio::spawn(async move {
+                    ctrl_fwd_handle = Some(tokio::spawn(async move {
                         while let Some(delta) = rx.recv().await {
                             if tx.send(delta).is_err() {
                                 break;
                             }
                         }
-                    });
+                    }));
                     Arc::new(client)
                 })
         } else {
@@ -884,13 +889,17 @@ impl MobileTunnelEngine {
             }
 
             let mut keepalive_interval = if config.keepalive_interval_secs > 0 {
-                tokio::time::interval(tokio::time::Duration::from_secs(
-                    config.keepalive_interval_secs,
-                ))
+                tokio::time::interval(Duration::from_secs(config.keepalive_interval_secs))
             } else {
-                tokio::time::interval(tokio::time::Duration::from_secs(86400))
+                tokio::time::interval(Duration::from_secs(86400))
             };
             keepalive_interval.tick().await;
+
+            // Dedicated 4 s failover probe timer (independent of keepalive_interval_secs)
+            // so unanswered probes reliably trigger the ~11 s active / ~30 s idle deadlines (#89).
+            let mut probe_interval = tokio::time::interval(Duration::from_secs(4));
+            probe_interval.tick().await;
+            let mut last_traffic_at: Option<Instant> = None;
 
             loop {
                 tokio::select! {
@@ -899,31 +908,71 @@ impl MobileTunnelEngine {
                             break;
                         }
                     }
+                    _ = probe_interval.tick() => {
+                        if relay_set.slots().len() > 1 {
+                            let mut self_lookup = Vec::with_capacity(24);
+                            rendezvous::encode(
+                                &RendezvousMessage::Lookup {
+                                    node: local_node_id,
+                                },
+                                &mut self_lookup,
+                            );
+                            let now = Instant::now();
+                            for rdv_addr in relay_set.all_addrs() {
+                                if let Ok(sent) = udp_socket.send_to(&self_lookup, rdv_addr).await {
+                                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                                    relay_set.mark_probe_sent(rdv_addr, now);
+                                }
+                            }
+                        }
+                    }
                     Some(delta) = netmap_rx.recv() => {
                         if delta.keepalive {
                             continue;
                         }
                         if let Some(ref relays) = delta.relays {
-                            if relay_set.apply_netmap_relays(relays) && !relay_set.is_empty() {
+                            let mut resolved = Vec::with_capacity(relays.len());
+                            for r in relays {
+                                if let Some(addr) = resolve_relay_uri_async(&r.uri).await {
+                                    resolved.push((r.id.clone(), r.uri.clone(), addr));
+                                }
+                            }
+                            if relay_set.apply_resolved_relays(resolved, local_endpoint)
+                                && !relay_set.is_empty()
+                            {
+                                // Prune stale seen_relays entries no longer in the assigned set.
+                                if let Ok(mut rt) = peer_runtime.write() {
+                                    for entry in rt.values_mut() {
+                                        entry.seen_relays.retain(|a| relay_set.contains_addr(*a));
+                                    }
+                                }
                                 let mut reg_buf = Vec::with_capacity(256);
                                 rendezvous::encode(&build_reg_msg(&mut rdv_seq), &mut reg_buf);
+                                let probe_liveness = relay_set.slots().len() > 1;
                                 let mut self_lookup = Vec::with_capacity(24);
-                                rendezvous::encode(
-                                    &RendezvousMessage::Lookup {
-                                        node: local_node_id,
-                                    },
-                                    &mut self_lookup,
-                                );
+                                if probe_liveness {
+                                    rendezvous::encode(
+                                        &RendezvousMessage::Lookup {
+                                            node: local_node_id,
+                                        },
+                                        &mut self_lookup,
+                                    );
+                                }
                                 let now = Instant::now();
                                 for rdv_addr in relay_set.all_addrs() {
                                     if let Ok(sent) = udp_socket.send_to(&reg_buf, rdv_addr).await {
                                         stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                         stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                     }
-                                    if let Ok(sent) = udp_socket.send_to(&self_lookup, rdv_addr).await {
-                                        stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                                        stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
-                                        relay_set.mark_probe_sent(rdv_addr, now);
+                                    if probe_liveness {
+                                        if let Ok(sent) =
+                                            udp_socket.send_to(&self_lookup, rdv_addr).await
+                                        {
+                                            stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                            stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                                            relay_set.mark_probe_sent(rdv_addr, now);
+                                        }
                                     }
                                     for &peer_node in &known_peer_nodes {
                                         let mut lookup_buf = Vec::with_capacity(24);
@@ -941,38 +990,92 @@ impl MobileTunnelEngine {
                                 }
                             }
                         }
+
+                        let mut snapshot_keep_ids: HashSet<[u8; 8]> = HashSet::new();
+                        let mut snapshot_keep_nodes: HashSet<NodeId> = HashSet::new();
+
                         for peer in &delta.upsert_peers {
-                            if let Ok(pk) = hex_decode_32(&peer.public_key) {
-                                let node = yip_membership::node_id(&pk);
-                                if node == local_node_id {
-                                    continue;
+                            let Ok(pk) = hex_decode_32(&peer.public_key) else {
+                                continue;
+                            };
+                            let node = yip_membership::node_id(&pk);
+                            if node == local_node_id {
+                                continue;
+                            }
+                            // In CA-backed meshes, verify peer certificate before trusting.
+                            if let Some(ref id) = signed_identity {
+                                if !id.ca_pubkeys.is_empty() {
+                                    let now_secs = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    let cert_ok = peer
+                                        .cert_hex
+                                        .as_deref()
+                                        .and_then(|h| decode_hex_vec(h).ok())
+                                        .and_then(|b| yip_membership::Cert::decode(&b))
+                                        .is_some_and(|cert| {
+                                            yip_membership::verify_cert(
+                                                &cert,
+                                                &id.ca_pubkeys,
+                                                &id.cert.network_id,
+                                                &pk,
+                                                now_secs,
+                                                300,
+                                            )
+                                            .is_ok()
+                                        });
+                                    if !cert_ok {
+                                        continue;
+                                    }
                                 }
-                                if !known_peer_nodes.contains(&node) {
-                                    known_peer_nodes.push(node);
-                                }
-                                let ep = peer
-                                    .endpoint
-                                    .as_deref()
-                                    .and_then(|s| s.parse::<SocketAddr>().ok())
-                                    .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-                                upsert_rendezvous_peer(
-                                    &peers,
-                                    &peer_runtime,
-                                    &stats,
-                                    &config.network_id,
-                                    node,
-                                    ep,
+                            }
+                            let mut pid = [0u8; 8];
+                            pid.copy_from_slice(&node[..8]);
+                            snapshot_keep_ids.insert(pid);
+                            snapshot_keep_nodes.insert(node);
+                            if !known_peer_nodes.contains(&node) {
+                                known_peer_nodes.push(node);
+                            }
+                            let ep = peer
+                                .endpoint
+                                .as_deref()
+                                .and_then(|s| s.parse::<SocketAddr>().ok())
+                                .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+                            upsert_rendezvous_peer(
+                                &peers,
+                                &peer_runtime,
+                                &stats,
+                                &config.network_id,
+                                node,
+                                ep,
+                            );
+                            for rdv_addr in relay_set.all_addrs() {
+                                let mut lookup_buf = Vec::with_capacity(24);
+                                rendezvous::encode(
+                                    &RendezvousMessage::Lookup { node },
+                                    &mut lookup_buf,
                                 );
-                                for rdv_addr in relay_set.all_addrs() {
-                                    let mut lookup_buf = Vec::with_capacity(24);
-                                    rendezvous::encode(
-                                        &RendezvousMessage::Lookup { node },
-                                        &mut lookup_buf,
-                                    );
-                                    let _ = udp_socket.send_to(&lookup_buf, rdv_addr).await;
+                                if let Ok(sent) = udp_socket.send_to(&lookup_buf, rdv_addr).await {
+                                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                 }
                             }
                         }
+
+                        if delta.full_snapshot {
+                            known_peer_nodes.retain(|n| snapshot_keep_nodes.contains(n));
+                            {
+                                let mut p_guard = peers.write().expect("peers lock");
+                                p_guard.retain(|p| snapshot_keep_ids.contains(&p.peer_id));
+                                stats.active_peers.store(p_guard.len(), Ordering::Relaxed);
+                            }
+                            peer_runtime
+                                .write()
+                                .expect("peer runtime lock")
+                                .retain(|pid, _| snapshot_keep_ids.contains(pid));
+                        }
+
                         for pk_hex in &delta.remove_peers {
                             if let Ok(pk) = hex_decode_32(pk_hex) {
                                 let node = yip_membership::node_id(&pk);
@@ -1099,10 +1202,13 @@ impl MobileTunnelEngine {
                                         (None, Vec::new())
                                     };
 
+                                    let now = Instant::now();
+                                    let carrying_traffic = last_traffic_at
+                                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(15));
                                     let chosen_relay = relay_set.select_relay_for_peer(
                                         &peer_seen_relays,
-                                        true,
-                                        Instant::now(),
+                                        carrying_traffic,
+                                        now,
                                     );
                                     let send_result = match (relay_dst, chosen_relay) {
                                         (Some(dst), Some(rdv_addr)) => {
@@ -1121,6 +1227,7 @@ impl MobileTunnelEngine {
                                         _ => udp_socket.send_to(&wire_frame, endpoint).await,
                                     };
                                     if let Ok(sent) = send_result {
+                                        last_traffic_at = Some(now);
                                         stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                         stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                     }
@@ -1420,6 +1527,7 @@ impl MobileTunnelEngine {
             local_addr,
             state_machine,
             ctrl_sync,
+            ctrl_fwd_handle: Arc::new(Mutex::new(ctrl_fwd_handle)),
             join_handle: Arc::new(Mutex::new(Some(join_handle))),
         }
     }
@@ -1438,7 +1546,26 @@ pub struct MobileTunnelHandle {
     peer_runtime: Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
     state_machine: TunnelStateMachine,
     ctrl_sync: Option<Arc<CtrlSyncClient>>,
+    ctrl_fwd_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     join_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+fn decode_hex_vec(raw: &str) -> Result<Vec<u8>, String> {
+    let clean = raw.trim();
+    if !clean.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for chunk in clean.as_bytes().as_chunks::<2>().0 {
+        let hi = (chunk[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex".to_string())? as u8;
+        let lo = (chunk[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex".to_string())? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -1490,6 +1617,11 @@ impl MobileTunnelHandle {
     pub fn stop(&self) {
         if let Some(ref c) = self.ctrl_sync {
             c.stop();
+        }
+        if let Ok(mut guard) = self.ctrl_fwd_handle.lock() {
+            if let Some(h) = guard.take() {
+                h.abort();
+            }
         }
         let _ = self.shutdown_tx.send(true);
         self.state_machine.disconnect();

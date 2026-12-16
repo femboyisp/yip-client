@@ -195,6 +195,11 @@ impl MobileVpnBridge {
             local_private: profile.local_private_hex.clone().unwrap_or_default(),
             member_sign_private: profile.member_sign_private_hex.clone().unwrap_or_default(),
             obf_psk: profile.obf_psk_hex.clone().unwrap_or_default(),
+            control_url: profile.control_url.clone().unwrap_or_default(),
+            control_mesh_id: profile.control_mesh_id.clone().unwrap_or_default(),
+            control_node_id: profile.control_node_id.clone().unwrap_or_default(),
+            control_sign_private: profile.control_sign_private_hex.clone().unwrap_or_default(),
+            relays: profile.relays.clone(),
             ..MobileConfig::default()
         };
 
@@ -235,6 +240,11 @@ impl MobileVpnBridge {
             local_private: profile.local_private_hex.clone().unwrap_or_default(),
             member_sign_private: profile.member_sign_private_hex.clone().unwrap_or_default(),
             obf_psk: profile.obf_psk_hex.clone().unwrap_or_default(),
+            control_url: profile.control_url.clone().unwrap_or_default(),
+            control_mesh_id: profile.control_mesh_id.clone().unwrap_or_default(),
+            control_node_id: profile.control_node_id.clone().unwrap_or_default(),
+            control_sign_private: profile.control_sign_private_hex.clone().unwrap_or_default(),
+            relays: profile.relays.clone(),
             ..MobileConfig::default()
         };
 
