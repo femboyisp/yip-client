@@ -893,3 +893,275 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
 
     handle.stop();
 }
+
+#[test]
+fn relay_uri_sync_resolution_and_relay_set_accessors() {
+    assert_eq!(resolve_relay_uri(""), None);
+    assert_eq!(resolve_relay_uri("   "), None);
+    assert_eq!(resolve_relay_uri("udp://127.0.0.1:0"), None);
+    assert_eq!(resolve_relay_uri("udp://224.0.0.1:4444"), None);
+    assert_eq!(
+        resolve_relay_uri("udp://127.0.0.1:4444"),
+        Some("127.0.0.1:4444".parse().unwrap())
+    );
+    // Hostname resolution path (lines 86-95)
+    let resolved_host = resolve_relay_uri("localhost:4444");
+    assert!(resolved_host.is_some());
+    assert_eq!(resolved_host.unwrap().port(), 4444);
+
+    let a: SocketAddr = "198.51.100.1:4444".parse().unwrap();
+    let b: SocketAddr = "198.51.100.2:4444".parse().unwrap();
+    let c: SocketAddr = "198.51.100.3:4444".parse().unwrap();
+    let mut set = RelaySet::from_config(&[], "");
+    assert_eq!(set.primary_addr(), None);
+    assert!(!set.contains_addr(a));
+
+    assert!(set.apply_resolved_relays(
+        vec![
+            ("r1".into(), a.to_string(), a),
+            ("r2".into(), b.to_string(), b),
+        ],
+        None,
+    ));
+    assert_eq!(set.primary_addr(), Some(a));
+    assert!(set.contains_addr(a));
+    assert!(set.contains_addr(b));
+    assert!(!set.contains_addr(c));
+
+    // Unknown address is a no-op.
+    let t0 = Instant::now();
+    set.mark_probe_sent(c, t0);
+    set.record_reply(c, t0);
+
+    // When primary (a) fails active deadline, select_relay_for_peer falls back to healthy b,
+    // and when peer only shares unhealthy (a), it still selects (a) as shared fallback.
+    set.mark_probe_sent(a, t0);
+    set.record_reply(b, t0 + Duration::from_secs(5));
+    let t_fail = t0 + Duration::from_secs(15);
+    assert_eq!(set.select_relay_for_peer(&[], true, t_fail), Some(b));
+    assert_eq!(set.select_relay_for_peer(&[c], true, t_fail), Some(b));
+    assert_eq!(set.select_relay_for_peer(&[a], true, t_fail), Some(a));
+}
+
+#[test]
+fn profile_store_mnemonic_backup_and_crypto_workers_updates() {
+    use yip_core::mnemonic::MnemonicBackupStatus;
+    use yip_core::profile::{Profile, ProfileStore, RouteMode};
+
+    let tmp_path = std::env::temp_dir().join("yip-test-profile-store-cov.json");
+    let mut store = ProfileStore::new(tmp_path);
+    let profile = Profile::new(
+        "TestMesh".into(),
+        "0123456789abcdef0123456789abcdef".into(),
+        RouteMode::MeshOnly,
+    );
+    let pid = profile.id.clone();
+    store.add(profile).expect("add profile");
+
+    let status = MnemonicBackupStatus {
+        profile_id: pid.clone(),
+        backed_up: true,
+        verified_at: Some("2026-12-16T00:00:00Z".into()),
+        fingerprint: "abcd1234".into(),
+    };
+    let updated = store
+        .update_mnemonic_backup_status(&pid, status.clone())
+        .expect("update mnemonic backup status");
+    assert_eq!(updated.mnemonic_backup, Some(status.clone()));
+    assert!(store
+        .update_mnemonic_backup_status("nonexistent", status)
+        .is_err());
+
+    let updated_workers = store
+        .update_crypto_workers(&pid, 4)
+        .expect("update crypto workers");
+    assert_eq!(updated_workers.crypto_workers, 4);
+    assert!(store.update_crypto_workers("nonexistent", 2).is_err());
+}
+
+#[tokio::test]
+async fn ctrl_sync_handles_http_error_backoff_and_active_stop() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut req_idx = 0usize;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("POST ") {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+                continue;
+            }
+            req_idx += 1;
+            if req_idx == 1 {
+                // Trigger non-200 sync error + reconnect backoff path
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            } else {
+                // Hold stream open after sending headers + one delta so stop() exercises Shutdown::Both
+                let delta =
+                    r#"{"rev":1,"full_snapshot":false,"keepalive":false,"upsert_peers":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\n\r\n",
+                    delta.len() + 1,
+                    delta
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    });
+
+    let keys = DeviceKeys::generate().expect("generate keys");
+    let (client, mut rx) = CtrlSyncClient::start(
+        format!("http://{addr}"),
+        "0123456789abcdef0123456789abcdef".into(),
+        "node-err-test".into(),
+        keys.signing_key(),
+        0,
+        None,
+    )
+    .expect("start ctrl sync");
+
+    // Wait for the reconnect after the 503 to deliver rev=1
+    let delta = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for reconnect delta")
+        .expect("delta received");
+    assert_eq!(delta.rev, 1);
+
+    // Calling stop() while the stream is open must unblock immediately via Shutdown::Both.
+    client.stop();
+    server.abort();
+}
+
+#[tokio::test]
+async fn engine_relay_migration_re_looks_up_known_peers_and_fires_probe_timer() {
+    let relay_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = relay_a.local_addr().unwrap();
+    let addr_b = relay_b.local_addr().unwrap();
+    let addr_c = relay_c.local_addr().unwrap();
+
+    let (channel, _ctrl) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        network_id: "0123456789abcdef0123456789abcdef".into(),
+        relays: vec![addr_a.to_string(), addr_b.to_string()],
+        keepalive_interval_secs: 0,
+        ..MobileConfig::default()
+    };
+
+    let engine = MobileTunnelEngine::new(
+        Box::new(channel),
+        EgressProtector::new(None),
+        config,
+        Vec::new(),
+    )
+    .expect("create engine");
+    let handle = engine.start();
+
+    let mut buf = [0u8; 2048];
+    let _ = tokio::time::timeout(Duration::from_secs(2), relay_a.recv_from(&mut buf))
+        .await
+        .expect("initial register on relay A");
+    let _ = tokio::time::timeout(Duration::from_secs(2), relay_b.recv_from(&mut buf))
+        .await
+        .expect("initial register on relay B");
+
+    // First delta populates known_peer_nodes with a peer.
+    let peer_pub = "42".repeat(32);
+    let delta1 = NetmapDelta {
+        rev: 1,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: "peer-1".into(),
+            public_key: peer_pub,
+            sign_pubkey: "cc".repeat(32),
+            pq_public_key: None,
+            name: Some("peer-1".into()),
+            ipv4: None,
+            ipv6: "fd00::42/128".into(),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            endpoint: None,
+            cert_hex: None,
+            online: true,
+        }],
+        remove_peers: vec![],
+        relays: None,
+        keepalive: false,
+    };
+    handle.apply_netmap_delta(delta1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Second delta migrates relays to [relay_b, relay_c] -> re-looks up known_peer_nodes on both!
+    let delta2 = NetmapDelta {
+        rev: 2,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![],
+        remove_peers: vec![],
+        relays: Some(vec![
+            RelayEndpoint {
+                id: "b".into(),
+                uri: format!("udp://{addr_b}"),
+            },
+            RelayEndpoint {
+                id: "c".into(),
+                uri: format!("udp://{addr_c}"),
+            },
+        ]),
+        keepalive: false,
+    };
+    handle.apply_netmap_delta(delta2);
+
+    // Relay C must receive Register, self-Lookup, and peer Lookup.
+    let mut got_peer_lookup = false;
+    for _ in 0..6 {
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(400), relay_c.recv_from(&mut buf)).await
+        {
+            if let Some(RendezvousMessage::Lookup { node }) = rdv_decode(&buf[..n]) {
+                if node != [0u8; 16] {
+                    got_peer_lookup = true;
+                }
+            }
+        }
+    }
+    assert!(
+        got_peer_lookup,
+        "relay C must receive Lookup after migration"
+    );
+
+    // Wait for the 4s probe_interval tick to fire once.
+    let mut got_probe = false;
+    for _ in 0..3 {
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_secs(5), relay_c.recv_from(&mut buf)).await
+        {
+            if matches!(
+                rdv_decode(&buf[..n]),
+                Some(RendezvousMessage::Lookup { .. })
+            ) {
+                got_probe = true;
+                break;
+            }
+        }
+    }
+    assert!(got_probe, "4s probe timer must send self-Lookup to relay C");
+    handle.stop();
+}
