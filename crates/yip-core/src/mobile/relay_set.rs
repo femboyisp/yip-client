@@ -3,17 +3,19 @@
 //! Multi-relay tracking, dual registration, shared-relay selection, and
 //! liveness failover following `yip` relay sharding (#89, femboyisp/yip#452).
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use yip_proto::ctrl::RelayEndpoint;
 
+/// Maximum number of relays accepted per mesh (matches upstream `yipd`: primary + secondary).
+pub const MAX_RELAYS: usize = 2;
 /// Failover deadline while carrying traffic (matches `yipd`: ~11 s).
 pub const ACTIVE_FAILOVER_DURATION: Duration = Duration::from_secs(11);
 /// Failover deadline while idle (matches `yipd`: ~30 s).
 pub const IDLE_FAILOVER_DURATION: Duration = Duration::from_secs(30);
 
-/// One assigned relay slot (ordered primary, secondary, ...).
+/// One assigned relay slot (ordered primary, secondary).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelaySlot {
     pub id: Option<String>,
@@ -54,6 +56,21 @@ pub struct RelaySet {
     slots: Vec<RelaySlot>,
 }
 
+/// Returns `true` if `addr` is a valid unicast relay socket address (not port 0,
+/// unspecified, multicast, broadcast, or `self_addr`).
+pub fn is_valid_relay_addr(addr: SocketAddr, self_addr: Option<SocketAddr>) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    if self_addr.is_some_and(|s| s == addr) {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast(),
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+    }
+}
+
 /// Resolves a relay URI (`ip:port` or `host:port`, stripping optional `udp://`).
 pub fn resolve_relay_uri(raw: &str) -> Option<SocketAddr> {
     let trimmed = raw
@@ -64,10 +81,13 @@ pub fn resolve_relay_uri(raw: &str) -> Option<SocketAddr> {
         return None;
     }
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Some(addr);
+        return is_valid_relay_addr(addr, None).then_some(addr);
     }
     trimmed.to_socket_addrs().ok().and_then(|mut addrs| {
-        let all: Vec<SocketAddr> = addrs.by_ref().collect();
+        let all: Vec<SocketAddr> = addrs
+            .by_ref()
+            .filter(|a| is_valid_relay_addr(*a, None))
+            .collect();
         all.iter()
             .copied()
             .find(|a| a.is_ipv4())
@@ -75,18 +95,40 @@ pub fn resolve_relay_uri(raw: &str) -> Option<SocketAddr> {
     })
 }
 
+/// Async non-blocking relay URI resolver for use inside Tokio tasks.
+pub async fn resolve_relay_uri_async(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("udp://")
+        .unwrap_or_else(|| raw.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return is_valid_relay_addr(addr, None).then_some(addr);
+    }
+    let addrs = tokio::net::lookup_host(trimmed).await.ok()?;
+    let valid: Vec<SocketAddr> = addrs.filter(|a| is_valid_relay_addr(*a, None)).collect();
+    valid
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4())
+        .or_else(|| valid.into_iter().next())
+}
+
 impl RelaySet {
     /// Builds a `RelaySet` from an ordered list of relay URI strings, falling
     /// back to `fallback_endpoint` when `uris` is empty.
     pub fn from_config(uris: &[String], fallback_endpoint: &str) -> Self {
         let mut set = Self::default();
-        if !uris.is_empty() {
-            for u in uris {
-                if let Some(addr) = resolve_relay_uri(u) {
-                    if !set.slots.iter().any(|s| s.addr == addr) {
-                        set.slots
-                            .push(RelaySlot::new(None, u.trim().to_string(), addr));
-                    }
+        for u in uris {
+            if set.slots.len() >= MAX_RELAYS {
+                break;
+            }
+            if let Some(addr) = resolve_relay_uri(u) {
+                if !set.slots.iter().any(|s| s.addr == addr) {
+                    set.slots
+                        .push(RelaySlot::new(None, u.trim().to_string(), addr));
                 }
             }
         }
@@ -102,27 +144,51 @@ impl RelaySet {
         set
     }
 
-    /// Applies an updated relay list from `NetmapDelta.relays`.
+    /// Applies an updated relay list from `NetmapDelta.relays` (synchronous resolution).
     ///
-    /// Preserves liveness state for relays that remain in the set and returns
-    /// `true` if the ordered address list changed (signaling immediate re-registration).
+    /// Preserves the last good relay set if `relays` is empty or yields no valid
+    /// unicast addresses, caps at [`MAX_RELAYS`], and returns `true` iff the ordered
+    /// address list changed.
     pub fn apply_netmap_relays(&mut self, relays: &[RelayEndpoint]) -> bool {
-        let mut next = Vec::with_capacity(relays.len());
-        for r in relays {
-            let Some(addr) = resolve_relay_uri(&r.uri) else {
+        let resolved: Vec<(String, String, SocketAddr)> = relays
+            .iter()
+            .filter_map(|r| {
+                resolve_relay_uri(&r.uri).map(|addr| (r.id.clone(), r.uri.clone(), addr))
+            })
+            .collect();
+        self.apply_resolved_relays(resolved, None)
+    }
+
+    /// Applies pre-resolved relay endpoints (from async DNS resolution), rejecting
+    /// empty/invalid/self addresses and capping at [`MAX_RELAYS`].
+    pub fn apply_resolved_relays(
+        &mut self,
+        resolved: Vec<(String, String, SocketAddr)>,
+        self_addr: Option<SocketAddr>,
+    ) -> bool {
+        let mut next = Vec::with_capacity(MAX_RELAYS);
+        for (id, uri, addr) in resolved {
+            if next.len() >= MAX_RELAYS {
+                break;
+            }
+            if !is_valid_relay_addr(addr, self_addr) {
                 continue;
-            };
+            }
             if next.iter().any(|s: &RelaySlot| s.addr == addr) {
                 continue;
             }
             if let Some(existing) = self.slots.iter().find(|s| s.addr == addr) {
                 let mut kept = existing.clone();
-                kept.id = Some(r.id.clone());
-                kept.uri = r.uri.clone();
+                kept.id = Some(id);
+                kept.uri = uri;
                 next.push(kept);
             } else {
-                next.push(RelaySlot::new(Some(r.id.clone()), r.uri.clone(), addr));
+                next.push(RelaySlot::new(Some(id), uri, addr));
             }
+        }
+        // Never wipe a working relay set on an empty or unresolvable update.
+        if next.is_empty() {
+            return false;
         }
         let old_addrs: Vec<SocketAddr> = self.slots.iter().map(|s| s.addr).collect();
         let new_addrs: Vec<SocketAddr> = next.iter().map(|s| s.addr).collect();

@@ -601,6 +601,24 @@ pub struct Profile {
     pub member_sign_private_hex: Option<String>,
     #[serde(default)]
     pub obf_psk_hex: Option<String>,
+    /// `yip-ctrl` coordination server URL for key-free enrollment & sync (#75).
+    #[serde(default)]
+    pub control_url: Option<String>,
+    /// One-time/multi-use enrollment ticket for `POST /v1/enroll` (#75).
+    #[serde(default)]
+    pub control_ticket: Option<String>,
+    /// Mesh ID returned by `yip-ctrl` enrollment.
+    #[serde(default)]
+    pub control_mesh_id: Option<String>,
+    /// Node ID returned by `yip-ctrl` enrollment.
+    #[serde(default)]
+    pub control_node_id: Option<String>,
+    /// Hex-encoded Ed25519 signing seed generated on-device for `YipSig` auth.
+    #[serde(default)]
+    pub control_sign_private_hex: Option<String>,
+    /// Ordered relay URIs (`[primary, secondary]`) assigned by `yip-ctrl` (#89).
+    #[serde(default)]
+    pub relays: Vec<String>,
     #[serde(default)]
     pub fec_config: Option<FecConfig>,
     #[serde(default)]
@@ -638,6 +656,12 @@ impl Profile {
             local_private_hex: None,
             member_sign_private_hex: None,
             obf_psk_hex: None,
+            control_url: None,
+            control_ticket: None,
+            control_mesh_id: None,
+            control_node_id: None,
+            control_sign_private_hex: None,
+            relays: Vec::new(),
             mnemonic_backup: None,
             crypto_workers: 0,
             created_at: "2026-10-27T20:00:00Z".to_string(),
