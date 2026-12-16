@@ -603,3 +603,116 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
 
     handle.stop();
 }
+
+#[tokio::test]
+async fn engine_auto_ctrl_sync_and_keepalive_dual_probe() {
+    let relay_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = relay_a.local_addr().unwrap();
+    let addr_b = relay_b.local_addr().unwrap();
+
+    // Mock yip-ctrl serving a keepalive frame + snapshot with relays [addr_a, addr_b].
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctrl_addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut first = String::new();
+            if reader.read_line(&mut first).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap_or(0);
+                if n == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            if first.starts_with("POST ") {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                    .await;
+            } else if first.starts_with("GET ") {
+                let ka = NetmapDelta {
+                    rev: 1,
+                    full_snapshot: false,
+                    self_ipv4: None,
+                    self_ipv6: None,
+                    upsert_peers: Vec::new(),
+                    remove_peers: Vec::new(),
+                    keepalive: true,
+                    relays: None,
+                };
+                let snap = NetmapDelta {
+                    rev: 2,
+                    full_snapshot: true,
+                    self_ipv4: None,
+                    self_ipv6: None,
+                    upsert_peers: Vec::new(),
+                    remove_peers: Vec::new(),
+                    keepalive: false,
+                    relays: Some(vec![
+                        RelayEndpoint {
+                            id: "ra".into(),
+                            uri: addr_a.to_string(),
+                        },
+                        RelayEndpoint {
+                            id: "rb".into(),
+                            uri: addr_b.to_string(),
+                        },
+                    ]),
+                };
+                let l1 = format!("{}\n", serde_json::to_string(&ka).unwrap());
+                let l2 = format!("{}\n", serde_json::to_string(&snap).unwrap());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    l1.len(),
+                    l1,
+                    l2.len(),
+                    l2
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        }
+    });
+
+    let keys = DeviceKeys::generate().unwrap();
+    let hex_32 = |b: &[u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let (channel, _ctrl) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        network_id: "0123456789abcdef0123456789abcdef".into(),
+        local_public: hex_32(&keys.local_public),
+        control_url: format!("http://{ctrl_addr}"),
+        control_mesh_id: "mesh-auto".into(),
+        control_node_id: "node-auto".into(),
+        control_sign_private: hex_32(&keys.sign_private),
+        keepalive_interval_secs: 1,
+        ..MobileConfig::default()
+    };
+
+    let engine = MobileTunnelEngine::new(
+        Box::new(channel),
+        EgressProtector::new(None),
+        config,
+        Vec::new(),
+    )
+    .expect("create auto-sync engine");
+    let handle = engine.start();
+
+    // Auto-sync receives [addr_a, addr_b] -> both relays receive Register, and keepalive tick
+    // fires within ~1.2 s sending another Register + self-Lookup probe.
+    let mut buf = [0u8; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), relay_a.recv_from(&mut buf))
+        .await
+        .expect("relay_a register via auto ctrl sync")
+        .unwrap();
+    assert!(matches!(
+        rdv_decode(&buf[..n]),
+        Some(RendezvousMessage::Register { .. })
+    ));
+    // Wait for keepalive tick (1 s) to exercise the dual-relay keepalive + probe path.
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    handle.stop();
+    srv.abort();
+}
