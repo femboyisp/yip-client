@@ -195,6 +195,7 @@ impl MobileVpnBridge {
             local_private: profile.local_private_hex.clone().unwrap_or_default(),
             member_sign_private: profile.member_sign_private_hex.clone().unwrap_or_default(),
             obf_psk: profile.obf_psk_hex.clone().unwrap_or_default(),
+            ..MobileConfig::default()
         };
 
         let provider_config = IosProviderConfig {
@@ -234,6 +235,7 @@ impl MobileVpnBridge {
             local_private: profile.local_private_hex.clone().unwrap_or_default(),
             member_sign_private: profile.member_sign_private_hex.clone().unwrap_or_default(),
             obf_psk: profile.obf_psk_hex.clone().unwrap_or_default(),
+            ..MobileConfig::default()
         };
 
         let (channel, controller) = MockPacketChannel::pair(128);

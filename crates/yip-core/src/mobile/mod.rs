@@ -3,10 +3,12 @@
 //! Mobile tunnel abstraction, packet channel, and runtime components.
 
 pub mod channel;
+pub mod ctrl;
 pub mod engine;
 pub mod ffi_c;
 pub mod ffi_jni;
 pub mod proxy;
+pub mod relay_set;
 pub mod rendezvous;
 pub mod session;
 
@@ -55,6 +57,21 @@ pub struct MobileConfig {
     pub member_sign_private: String,
     #[serde(default)]
     pub obf_psk: String,
+    /// `yip-ctrl` coordination server URL (e.g. `http://ctrl.example.com:8080`).
+    #[serde(default)]
+    pub control_url: String,
+    /// Mesh ID returned by `yip-ctrl` enrollment.
+    #[serde(default)]
+    pub control_mesh_id: String,
+    /// Node ID returned by `yip-ctrl` enrollment.
+    #[serde(default)]
+    pub control_node_id: String,
+    /// Hex-encoded 32-byte Ed25519 signing seed generated on-device for `YipSig` auth.
+    #[serde(default)]
+    pub control_sign_private: String,
+    /// Ordered relay URIs (`[primary, secondary, ...]`) assigned by `yip-ctrl` (#89).
+    #[serde(default)]
+    pub relays: Vec<String>,
 }
 
 impl Default for MobileConfig {
@@ -76,6 +93,11 @@ impl Default for MobileConfig {
             local_private: String::new(),
             member_sign_private: String::new(),
             obf_psk: String::new(),
+            control_url: String::new(),
+            control_mesh_id: String::new(),
+            control_node_id: String::new(),
+            control_sign_private: String::new(),
+            relays: Vec::new(),
         }
     }
 }
@@ -122,6 +144,12 @@ pub struct NetworkTicket {
     pub member_sign_private: Option<String>,
     #[serde(default)]
     pub obf_psk: Option<String>,
+    /// `yip-ctrl` URL for key-free enrollment tickets (#75).
+    #[serde(default)]
+    pub control_url: Option<String>,
+    /// One-time or multi-use enrollment ticket for `POST /v1/enroll` (#75).
+    #[serde(default)]
+    pub control_ticket: Option<String>,
 }
 
 fn default_ticket_version() -> u32 {
@@ -160,6 +188,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
             let mut mode_param = None;
             let mut endpoint_param = None;
             let mut ip_param = None;
+            let mut ctrl_url_param = None;
+            let mut ctrl_ticket_param = None;
 
             for (k, v) in parsed_url.query_pairs() {
                 match k.to_ascii_lowercase().as_str() {
@@ -168,6 +198,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     "net" | "network_id" | "networkid" => net_param = Some(v.to_string()),
                     "mode" | "route_mode" | "routemode" => mode_param = Some(v.to_string()),
                     "endpoint" => endpoint_param = Some(v.to_string()),
+                    "ctrl" | "control_url" => ctrl_url_param = Some(v.to_string()),
+                    "control_ticket" | "enroll_ticket" => ctrl_ticket_param = Some(v.to_string()),
                     "ip" | "overlay_ipv6" | "overlay_ip" | "overlayip" => {
                         ip_param = Some(v.to_string())
                     }
@@ -209,6 +241,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     local_private: None,
                     member_sign_private: None,
                     obf_psk: None,
+                    control_url: ctrl_url_param,
+                    control_ticket: ctrl_ticket_param,
                 };
                 serde_json::to_string(&ticket)
                     .map_err(|e| format!("Failed to serialize parsed ticket: {e}"))?
