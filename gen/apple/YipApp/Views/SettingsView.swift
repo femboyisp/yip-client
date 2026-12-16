@@ -215,13 +215,13 @@ public struct SettingsView: View {
     }
 
     private var proxyModeTitle: String {
-        isProxyModeActive ? "In-App Proxy Forwarder Active" : "System VPN Mode"
+        isProxyModeActive ? "In-App Proxy Disabled (Not a VPN)" : "System VPN Mode"
     }
 
     private var proxyModeDescription: String {
         isProxyModeActive
-            ? "Bypasses Apple Developer NetworkExtension entitlement restrictions on personal free accounts. Listens on 127.0.0.1:1080."
-            : "Routes all system traffic through NEPacketTunnelProvider (requires paid Apple Developer Program membership)."
+            ? "The in-app proxy bypassed the mesh and exposed an unauthenticated local port, so it is disabled. Select System VPN Mode."
+            : "Routes mesh traffic through NEPacketTunnelProvider (requires Apple NetworkExtension entitlement)."
     }
 
     // MARK: - 2. Split Tunneling

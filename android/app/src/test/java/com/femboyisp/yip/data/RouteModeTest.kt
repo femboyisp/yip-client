@@ -30,4 +30,24 @@ class RouteModeTest {
             assertEquals("MeshOnly", mode.effective().wireValue)
         }
     }
+
+    @Test
+    fun meshOnlyRoutesNeverHijackAllOfFd00Slash8() {
+        // Legacy yip prefix gets /128 + /48, never fd00::/8.
+        val legacyRoutes = MeshRoutes.forOverlay("fd00:7969:70::42/128")
+        assertTrue(legacyRoutes.contains("fd00:7969:70::42" to 128))
+        assertTrue(legacyRoutes.contains("fd00:7969:70::" to 48))
+        assertFalse(legacyRoutes.contains("fd00::" to 8))
+
+        // Cryptographic ULA address outside fd00:7969:70::/48 gets only /128 + explicit peer routes.
+        val cryptoRoutes = MeshRoutes.forOverlay(
+            "fdd5:3099:24d0:545e::1",
+            listOf("fdcd:edcb:d76f::/64", "fd00::/8", "::/0", "10.42.0.0/16")
+        )
+        assertTrue(cryptoRoutes.contains("fdd5:3099:24d0:545e::1" to 128))
+        assertTrue(cryptoRoutes.contains("fdcd:edcb:d76f::" to 64))
+        assertTrue(cryptoRoutes.contains("10.42.0.0" to 16))
+        assertFalse(cryptoRoutes.any { it.first.startsWith("fd00") && it.second <= 8 })
+        assertFalse(cryptoRoutes.any { it.second == 0 })
+    }
 }

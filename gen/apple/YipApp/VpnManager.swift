@@ -192,15 +192,28 @@ public final class VpnManager: ObservableObject {
             }
         }
 
+        // Store active tunnel config in Keychain (never plaintext config.json on disk, #80).
+        let vault = KeychainVault(accessGroup: appGroup)
+        try? vault.saveSecretString(key: "active_tunnel_config", secretString: effectiveConfigJson)
+        // Clean up any legacy plaintext config.json from earlier builds.
         if let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
-            let configFileUrl = containerUrl.appendingPathComponent("config.json")
-            try? effectiveConfigJson.data(using: .utf8)?.write(to: configFileUrl)
+            let legacyConfigUrl = containerUrl.appendingPathComponent("config.json")
+            try? FileManager.default.removeItem(at: legacyConfigUrl)
         }
 
-        // Direct in-app user-space fallback mode bypasses NetworkExtension entirely
+        // Direct in-app proxy mode is NOT a VPN tunnel (it connects straight to targets
+        // and exposes an unauthenticated local listener, #77). Refuse it instead of
+        // misleading the user into thinking traffic is encrypted over the mesh.
         if connectionMode == .inAppProxy {
-            print("YIP: In-App Proxy mode selected, bypassing NetworkExtension provisioning")
-            startFallbackTunnel(configJson: effectiveConfigJson, completion: completion)
+            let errorMsg = "In-App Proxy mode is disabled: it is not a VPN tunnel. Use System VPN (NetworkExtension) mode."
+            self.lastError = errorMsg
+            self.updateStatus(.disconnected)
+            self.statusDescription = "System VPN Required"
+            completion?(NSError(
+                domain: "com.femboyisp.yip",
+                code: -4,
+                userInfo: [NSLocalizedDescriptionKey: errorMsg]
+            ))
             return
         }
 
@@ -211,8 +224,15 @@ public final class VpnManager: ObservableObject {
                     if success, let mgr = self.providerManager {
                         self.performStart(manager: mgr, configJson: effectiveConfigJson, completion: completion)
                     } else {
-                        // Fallback in-app user-space tunnel engine when NetworkExtension entitlements are missing
-                        self.startFallbackTunnel(configJson: effectiveConfigJson, completion: completion)
+                        let errorMsg = "System VPN tunnel (NetworkExtension) is unavailable; direct proxy fallback is disabled for security."
+                        self.lastError = errorMsg
+                        self.updateStatus(.disconnected)
+                        self.statusDescription = "System VPN Unavailable"
+                        completion?(NSError(
+                            domain: "com.femboyisp.yip",
+                            code: -4,
+                            userInfo: [NSLocalizedDescriptionKey: errorMsg]
+                        ))
                     }
                 }
             }
@@ -354,18 +374,9 @@ public final class VpnManager: ObservableObject {
 
         self.fallbackTunnelHandle = validHandle
         self.isUsingFallbackEngine = true
-
-        let proxyStatus = yip_mobile_start_proxy(validHandle, 1080)
-        if proxyStatus == 0 {
-            print("YIP: In-app user-space SOCKS5/HTTP proxy forwarder active on 127.0.0.1:1080")
-            self.isProxyRunning = true
-            self.proxyEndpoint = "127.0.0.1:1080"
-            self.statusDescription = "Connected (In-App SOCKS5 :1080)"
-        } else {
-            print("YIP: In-app proxy listener status: \(proxyStatus)")
-            self.isProxyRunning = false
-            self.statusDescription = "Connected (Fallback Engine)"
-        }
+        // Never start the unauthenticated direct-bypass SOCKS5/HTTP proxy (#77).
+        self.isProxyRunning = false
+        self.statusDescription = "Connected (Fallback Engine — No System Route)"
 
         self.lastError = nil
         self.updateStatus(.connected)
@@ -649,9 +660,14 @@ public final class VpnManager: ObservableObject {
     private func savePersistedProfiles() {
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(self.profiles) else { return }
-        let userDefaults = UserDefaults(suiteName: appGroup) ?? UserDefaults.standard
-        userDefaults.set(data, forKey: "enrolled_profiles")
-        userDefaults.set(self.activeProfile?.id, forKey: "active_profile_id")
+
+        // Remove any legacy plaintext profile copies from UserDefaults (#80).
+        if let groupDefaults = UserDefaults(suiteName: appGroup) {
+            groupDefaults.removeObject(forKey: "enrolled_profiles")
+            groupDefaults.removeObject(forKey: "active_profile_id")
+        }
+        UserDefaults.standard.removeObject(forKey: "enrolled_profiles")
+        UserDefaults.standard.removeObject(forKey: "active_profile_id")
 
         let activeId = self.activeProfile?.id
         let group = self.appGroup
@@ -669,16 +685,23 @@ public final class VpnManager: ObservableObject {
         if let savedDns = userDefaults.string(forKey: "dns_servers"), !savedDns.isEmpty {
             self.settings.dnsServers = savedDns
         }
-        var data = userDefaults.data(forKey: "enrolled_profiles")
-        var activeId = userDefaults.string(forKey: "active_profile_id")
 
-        if data == nil {
-            let vault = KeychainVault(accessGroup: appGroup)
-            data = try? vault.loadSecret(key: "enrolled_profiles")
+        // Load profiles from Keychain first (#80); migrate & wipe any legacy UserDefaults copy.
+        let vault = KeychainVault(accessGroup: appGroup)
+        var data = try? vault.loadSecret(key: "enrolled_profiles")
+        var activeId = try? vault.loadSecretString(key: "active_profile_id")
+
+        if data == nil, let legacyData = userDefaults.data(forKey: "enrolled_profiles") {
+            data = legacyData
+            try? vault.saveSecret(key: "enrolled_profiles", secretData: legacyData)
+            userDefaults.removeObject(forKey: "enrolled_profiles")
+            UserDefaults.standard.removeObject(forKey: "enrolled_profiles")
         }
-        if activeId == nil {
-            let vault = KeychainVault(accessGroup: appGroup)
-            activeId = try? vault.loadSecretString(key: "active_profile_id")
+        if activeId == nil, let legacyActiveId = userDefaults.string(forKey: "active_profile_id") {
+            activeId = legacyActiveId
+            try? vault.saveSecretString(key: "active_profile_id", secretString: legacyActiveId)
+            userDefaults.removeObject(forKey: "active_profile_id")
+            UserDefaults.standard.removeObject(forKey: "active_profile_id")
         }
 
         guard let profileData = data,
