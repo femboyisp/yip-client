@@ -3,10 +3,12 @@
 //! Mobile tunnel abstraction, packet channel, and runtime components.
 
 pub mod channel;
+pub mod ctrl;
 pub mod engine;
 pub mod ffi_c;
 pub mod ffi_jni;
 pub mod proxy;
+pub mod relay_set;
 pub mod rendezvous;
 pub mod session;
 
@@ -29,7 +31,7 @@ pub use ffi_c::{
 pub use proxy::{ProxyStats, UserSpaceProxy, DEFAULT_PROXY_PORT};
 
 /// Mobile VPN configuration payload passed from platform service into YIP core.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MobileConfig {
     pub overlay_ipv6: String,
@@ -51,10 +53,29 @@ pub struct MobileConfig {
     pub roots: String,
     #[serde(default)]
     pub local_private: String,
+    /// Optional hex-encoded 32-byte X25519 public key (used to derive `NodeId`
+    /// matching `yip-ctrl` peers when no CA cert is present).
+    #[serde(default)]
+    pub local_public: String,
     #[serde(default)]
     pub member_sign_private: String,
     #[serde(default)]
     pub obf_psk: String,
+    /// `yip-ctrl` coordination server URL (e.g. `http://ctrl.example.com:8080`).
+    #[serde(default)]
+    pub control_url: String,
+    /// Mesh ID returned by `yip-ctrl` enrollment.
+    #[serde(default)]
+    pub control_mesh_id: String,
+    /// Node ID returned by `yip-ctrl` enrollment.
+    #[serde(default)]
+    pub control_node_id: String,
+    /// Hex-encoded 32-byte Ed25519 signing seed generated on-device for `YipSig` auth.
+    #[serde(default)]
+    pub control_sign_private: String,
+    /// Ordered relay URIs (`[primary, secondary, ...]`) assigned by `yip-ctrl` (#89).
+    #[serde(default)]
+    pub relays: Vec<String>,
 }
 
 impl Default for MobileConfig {
@@ -74,8 +95,14 @@ impl Default for MobileConfig {
             cert: String::new(),
             roots: String::new(),
             local_private: String::new(),
+            local_public: String::new(),
             member_sign_private: String::new(),
             obf_psk: String::new(),
+            control_url: String::new(),
+            control_mesh_id: String::new(),
+            control_node_id: String::new(),
+            control_sign_private: String::new(),
+            relays: Vec::new(),
         }
     }
 }
@@ -93,8 +120,29 @@ impl MobileConfig {
     }
 }
 
+impl std::fmt::Debug for MobileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileConfig")
+            .field("overlay_ipv6", &self.overlay_ipv6)
+            .field("route_mode", &self.route_mode)
+            .field("mtu", &self.mtu)
+            .field("keepalive_interval_secs", &self.keepalive_interval_secs)
+            .field("network_id", &self.network_id)
+            .field("endpoint", &self.endpoint)
+            .field("control_url", &self.control_url)
+            .field("control_mesh_id", &self.control_mesh_id)
+            .field("control_node_id", &self.control_node_id)
+            .field("relays", &self.relays)
+            .field("local_private", &"<redacted>")
+            .field("member_sign_private", &"<redacted>")
+            .field("obf_psk", &"<redacted>")
+            .field("control_sign_private", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Parsed representation of an invitation or network ticket.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetworkTicket {
     #[serde(default = "default_ticket_version")]
     pub v: u32,
@@ -122,6 +170,38 @@ pub struct NetworkTicket {
     pub member_sign_private: Option<String>,
     #[serde(default)]
     pub obf_psk: Option<String>,
+    /// `yip-ctrl` URL for key-free enrollment tickets (#75).
+    #[serde(default)]
+    pub control_url: Option<String>,
+    /// One-time or multi-use enrollment ticket for `POST /v1/enroll` (#75).
+    #[serde(default)]
+    pub control_ticket: Option<String>,
+}
+
+impl std::fmt::Debug for NetworkTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkTicket")
+            .field("v", &self.v)
+            .field("name", &self.name)
+            .field("network_id", &self.network_id)
+            .field("route_mode", &self.route_mode)
+            .field("endpoint", &self.endpoint)
+            .field("control_url", &self.control_url)
+            .field(
+                "control_ticket",
+                &self.control_ticket.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "local_private",
+                &self.local_private.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "member_sign_private",
+                &self.member_sign_private.as_ref().map(|_| "<redacted>"),
+            )
+            .field("obf_psk", &self.obf_psk.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 fn default_ticket_version() -> u32 {
@@ -160,6 +240,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
             let mut mode_param = None;
             let mut endpoint_param = None;
             let mut ip_param = None;
+            let mut ctrl_url_param = None;
+            let mut ctrl_ticket_param = None;
 
             for (k, v) in parsed_url.query_pairs() {
                 match k.to_ascii_lowercase().as_str() {
@@ -168,6 +250,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     "net" | "network_id" | "networkid" => net_param = Some(v.to_string()),
                     "mode" | "route_mode" | "routemode" => mode_param = Some(v.to_string()),
                     "endpoint" => endpoint_param = Some(v.to_string()),
+                    "ctrl" | "control_url" => ctrl_url_param = Some(v.to_string()),
+                    "control_ticket" | "enroll_ticket" => ctrl_ticket_param = Some(v.to_string()),
                     "ip" | "overlay_ipv6" | "overlay_ip" | "overlayip" => {
                         ip_param = Some(v.to_string())
                     }
@@ -209,6 +293,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     local_private: None,
                     member_sign_private: None,
                     obf_psk: None,
+                    control_url: ctrl_url_param,
+                    control_ticket: ctrl_ticket_param,
                 };
                 serde_json::to_string(&ticket)
                     .map_err(|e| format!("Failed to serialize parsed ticket: {e}"))?
@@ -273,6 +359,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     profile.local_private_hex = trim_opt(ticket.local_private);
     profile.member_sign_private_hex = trim_opt(ticket.member_sign_private);
     profile.obf_psk_hex = trim_opt(ticket.obf_psk);
+    profile.control_url = trim_opt(ticket.control_url);
+    profile.control_ticket = trim_opt(ticket.control_ticket);
 
     serde_json::to_string(&profile).map_err(|e| format!("Failed to serialize profile: {e}"))
 }
