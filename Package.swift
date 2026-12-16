@@ -34,6 +34,9 @@ var packageTargets: [Target] = [
             "Info.plist",
             "YipPacketTunnel.entitlements",
             "BridgingHeader.h",
+        ],
+        resources: [
+            .copy("PrivacyInfo.xcprivacy"),
         ]
     ),
     .target(
@@ -46,6 +49,9 @@ var packageTargets: [Target] = [
         exclude: [
             "Info.plist",
             "YipApp.entitlements",
+        ],
+        resources: [
+            .copy("PrivacyInfo.xcprivacy"),
         ]
     ),
 ]

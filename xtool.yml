@@ -6,6 +6,7 @@ entitlementsPath: gen/apple/YipApp/YipApp.entitlements
 iconPath: src-tauri/icons/icon.png
 resources:
   - ui/dist
+  - gen/apple/YipApp/PrivacyInfo.xcprivacy
 extensions:
   - product: YipPacketTunnel
     bundleID: com.femboyisp.yip.network-extension

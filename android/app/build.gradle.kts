@@ -6,12 +6,12 @@ plugins {
 
 android {
     namespace = "com.femboyisp.yip"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.femboyisp.yip"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 35
         versionCode = 2001
         versionName = "0.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
