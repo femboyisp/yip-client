@@ -85,7 +85,11 @@ data class Profile(
     val rootsHex: String = "",
     val localPrivateHex: String = "",
     val memberSignPrivateHex: String = "",
-    val obfPskHex: String = ""
+    val obfPskHex: String = "",
+    val controlUrl: String = "",
+    val controlTicket: String = "",
+    val nodeId: String = "",
+    val relays: List<String> = emptyList()
 )
 
 enum class DaitaMode(val label: String, val description: String) {

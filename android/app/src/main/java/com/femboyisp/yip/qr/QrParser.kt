@@ -19,7 +19,11 @@ data class ParsedTicket(
     val rootsHex: String = "",
     val localPrivateHex: String = "",
     val memberSignPrivateHex: String = "",
-    val obfPskHex: String = ""
+    val obfPskHex: String = "",
+    val controlUrl: String = "",
+    val controlTicket: String = "",
+    val nodeId: String = "",
+    val relays: List<String> = emptyList()
 ) {
     fun toProfile(): Profile {
         return Profile(
@@ -34,7 +38,11 @@ data class ParsedTicket(
             rootsHex = rootsHex,
             localPrivateHex = localPrivateHex,
             memberSignPrivateHex = memberSignPrivateHex,
-            obfPskHex = obfPskHex
+            obfPskHex = obfPskHex,
+            controlUrl = controlUrl,
+            controlTicket = controlTicket,
+            nodeId = nodeId,
+            relays = relays
         )
     }
 }
@@ -302,6 +310,16 @@ class QrParser {
         endpoint: String,
         overlayIp: String
     ): ParsedTicket {
+        val relaysList = mutableListOf<String>()
+        val relaysArray = obj.optJSONArray("relays")
+        if (relaysArray != null) {
+            for (i in 0 until relaysArray.length()) {
+                val r = relaysArray.optString(i, "").trim()
+                if (r.isNotEmpty() && r != "null") {
+                    relaysList.add(r)
+                }
+            }
+        }
         return ParsedTicket(
             id = id,
             name = name,
@@ -314,7 +332,11 @@ class QrParser {
             rootsHex = optNonEmpty(obj, "roots", "roots_hex"),
             localPrivateHex = optNonEmpty(obj, "local_private", "local_private_hex"),
             memberSignPrivateHex = optNonEmpty(obj, "member_sign_private", "member_sign_private_hex"),
-            obfPskHex = optNonEmpty(obj, "obf_psk", "obf_psk_hex")
+            obfPskHex = optNonEmpty(obj, "obf_psk", "obf_psk_hex"),
+            controlUrl = optNonEmpty(obj, "control_url", "ctrl", "ctrl_url"),
+            controlTicket = optNonEmpty(obj, "control_ticket", "ctrl_ticket"),
+            nodeId = optNonEmpty(obj, "node_id", "nodeId"),
+            relays = relaysList
         )
     }
 }

@@ -134,6 +134,18 @@ class VpnRepository(
                 if (profile.obfPskHex.isNotBlank()) {
                     put("obf_psk", profile.obfPskHex)
                 }
+                if (profile.controlUrl.isNotBlank()) {
+                    put("control_url", profile.controlUrl)
+                }
+                if (profile.controlTicket.isNotBlank()) {
+                    put("control_ticket", profile.controlTicket)
+                }
+                if (profile.nodeId.isNotBlank()) {
+                    put("node_id", profile.nodeId)
+                }
+                if (profile.relays.isNotEmpty()) {
+                    put("relays", org.json.JSONArray(profile.relays))
+                }
             }.toString()
 
             val intent = Intent(ctx, YipVpnService::class.java).apply {
@@ -311,6 +323,10 @@ class VpnRepository(
                         if (p.localPrivateHex.isNotBlank()) put("localPrivateHex", p.localPrivateHex)
                         if (p.memberSignPrivateHex.isNotBlank()) put("memberSignPrivateHex", p.memberSignPrivateHex)
                         if (p.obfPskHex.isNotBlank()) put("obfPskHex", p.obfPskHex)
+                        if (p.controlUrl.isNotBlank()) put("controlUrl", p.controlUrl)
+                        if (p.controlTicket.isNotBlank()) put("controlTicket", p.controlTicket)
+                        if (p.nodeId.isNotBlank()) put("nodeId", p.nodeId)
+                        if (p.relays.isNotEmpty()) put("relays", org.json.JSONArray(p.relays))
                     }
                     array.put(obj)
                 }
@@ -350,7 +366,19 @@ class VpnRepository(
                         rootsHex = obj.optString("rootsHex", ""),
                         localPrivateHex = obj.optString("localPrivateHex", ""),
                         memberSignPrivateHex = obj.optString("memberSignPrivateHex", ""),
-                        obfPskHex = obj.optString("obfPskHex", "")
+                        obfPskHex = obj.optString("obfPskHex", ""),
+                        controlUrl = obj.optString("controlUrl", ""),
+                        controlTicket = obj.optString("controlTicket", ""),
+                        nodeId = obj.optString("nodeId", ""),
+                        relays = buildList {
+                            val arr = obj.optJSONArray("relays")
+                            if (arr != null) {
+                                for (j in 0 until arr.length()) {
+                                    val r = arr.optString(j, "").trim()
+                                    if (r.isNotEmpty()) add(r)
+                                }
+                            }
+                        }
                     )
                 )
             }

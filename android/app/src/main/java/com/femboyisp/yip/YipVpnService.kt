@@ -66,11 +66,6 @@ class YipVpnService : VpnService() {
     private var lastRxBytes: Long = 0L
     private var lastTxBytes: Long = 0L
     private var lastTimestampMs: Long = 0L
-    private var lastPeerDirectorySyncMs: Long = 0L
-    private var activeNetworkId: String = ""
-    private var activeOverlayIpv6: String = ""
-    private var activeCertHex: String = ""
-    private var activeMemberSignPrivateHex: String = ""
 
     fun protectSocket(socketFd: Int): Boolean = protect(socketFd)
 
@@ -119,10 +114,6 @@ class YipVpnService : VpnService() {
             Log.w(TAG, "Error closing VPN interface: ${e.message}", e)
         }
         vpnInterface = null
-        activeNetworkId = ""
-        activeOverlayIpv6 = ""
-        activeCertHex = ""
-        activeMemberSignPrivateHex = ""
         com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
     }
 
@@ -180,10 +171,6 @@ class YipVpnService : VpnService() {
             abortWithError("network_id is missing from config")
             return
         }
-        activeNetworkId = networkId
-        activeOverlayIpv6 = overlayIpv6
-        activeCertHex = parsedConfig.optString("cert", "").takeIf { it != "null" }?.trim().orEmpty()
-        activeMemberSignPrivateHex = parsedConfig.optString("member_sign_private", "").takeIf { it != "null" }?.trim().orEmpty()
 
         val routeMode = parsedConfig.optString("route_mode", "mesh").lowercase(Locale.ROOT)
         val mtu = parsedConfig.optInt("mtu", 1380)
@@ -496,11 +483,9 @@ class YipVpnService : VpnService() {
             }
         }
         val liveRttMs = com.femboyisp.yip.data.VpnRepository.current.computeAveragePeerRttMs(peersList)
-        val localNodeId = statsObj.optString("local_node_id", "")
-        if (localNodeId.isNotBlank() && activeNetworkId.isNotBlank() && now - lastPeerDirectorySyncMs >= 8000L) {
-            lastPeerDirectorySyncMs = now
-            syncPeerDirectory(handle, activeNetworkId, localNodeId, activeOverlayIpv6)
-        }
+        // Peer and relay discovery is handled natively by yip-core's yip-ctrl NetmapDelta
+        // stream (configured via control_url / node_id / relays in MobileConfig) rather than
+        // unpinned HTTP polling (#84).
 
         com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
             downMbps = kotlin.math.round(rxMbps * 10.0) / 10.0,
@@ -510,72 +495,6 @@ class YipVpnService : VpnService() {
             replayDrops = replayDrops,
             peersList = peersList
         )
-    }
-
-    private fun syncPeerDirectory(
-        handle: Long,
-        networkId: String,
-        localNodeId: String,
-        overlayIpv6: String
-    ) {
-        val certHex = activeCertHex
-        val memberSignPrivateHex = activeMemberSignPrivateHex
-        if (certHex.isBlank() || memberSignPrivateHex.isBlank()) {
-            Log.d(TAG, "Peer directory sync skipped: missing v2 ticket cert or signing key")
-            return
-        }
-
-        try {
-            val timestampMs = System.currentTimeMillis()
-            val payload = buildSignedPeerRegisterBody(
-                networkId,
-                localNodeId,
-                overlayIpv6,
-                certHex,
-                timestampMs,
-                memberSignPrivateHex
-            )
-            if (payload.isBlank()) {
-                Log.w(TAG, "Peer directory sync skipped: failed to sign register payload")
-                return
-            }
-
-            val url = java.net.URL("https://yipmesh.tech/api/mesh/peers/register")
-            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 4000
-                readTimeout = 4000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
-            conn.outputStream.use { os ->
-                os.write(payload.toByteArray(Charsets.UTF_8))
-            }
-            val code = conn.responseCode
-            if (code in 200..299) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val resp = JSONObject(body)
-                val peers = resp.optJSONArray("peers")
-                if (peers != null) {
-                    val peerIds = org.json.JSONArray()
-                    for (i in 0 until peers.length()) {
-                        val entry = peers.optJSONObject(i) ?: continue
-                        val peerNodeId = entry.optString("node_id", "")
-                        if (peerNodeId.isNotBlank() && peerNodeId != localNodeId) {
-                            peerIds.put(peerNodeId)
-                        }
-                    }
-                    if (peerIds.length() > 0) {
-                        lookupPeers(handle, peerIds.toString())
-                    }
-                }
-            } else {
-                Log.w(TAG, "Peer directory sync rejected with HTTP $code")
-            }
-            conn.disconnect()
-        } catch (e: Exception) {
-            Log.d(TAG, "Peer directory sync skipped: ${e.message}")
-        }
     }
 
     private fun formatRate(bytesPerSec: Long): String {
