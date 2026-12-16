@@ -212,6 +212,16 @@ class YipVpnService : VpnService() {
             dnsServers.add("8.8.8.8")
         }
 
+        val extraRoutes = mutableListOf<String>()
+        val routesArray = parsedConfig.optJSONArray("routes_v6")
+        if (routesArray != null) {
+            for (i in 0 until routesArray.length()) {
+                val r = routesArray.optString(i).trim()
+                if (r.isNotEmpty()) extraRoutes.add(r)
+            }
+        }
+        val meshRoutes = com.femboyisp.yip.data.MeshRoutes.forOverlay(overlayIpv6, extraRoutes)
+
         when (routeMode) {
             "exitnode", "exit", "vpn", "fullexitnode", "full", "exit_node", "exit-node" -> {
                 // No exit gateway exists yet (femboyisp/yip#298): routing 0/0 and ::/0
@@ -219,17 +229,21 @@ class YipVpnService : VpnService() {
                 Log.w(TAG, "Full Tunnel requested but no exit gateway exists; using MeshOnly routing")
                 parsedConfig.put("route_mode", "MeshOnly")
                 builder.allowBypass()
-                builder.addRoute("fd00::", 8)
             }
             "splittunnel", "split" -> {
                 Log.i(TAG, "Configuring SplitTunnel routing")
                 builder.allowBypass()
-                builder.addRoute("fd00::", 8)
             }
             else -> {
                 Log.i(TAG, "Configuring MeshOnly routing")
                 builder.allowBypass()
-                builder.addRoute("fd00::", 8)
+            }
+        }
+        for ((addr, prefix) in meshRoutes) {
+            try {
+                builder.addRoute(addr, prefix)
+            } catch (e: Exception) {
+                Log.w(TAG, "Ignoring invalid mesh route '$addr/$prefix': ${e.message}")
             }
         }
 

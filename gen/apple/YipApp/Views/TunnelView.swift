@@ -521,27 +521,14 @@ public struct TunnelView: View {
                     Circle()
                         .fill(Color.neonOrange)
                         .frame(width: 8, height: 8)
-                    Text("USER-SPACE PROXY ACTIVE")
+                    Text("DIRECT PROXY DISABLED (NOT A VPN)")
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(.neonOrange)
                 }
                 Spacer()
-                Button(action: copyProxyEndpoint) {
-                    Text("COPY SOCKS5")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(.neonOrange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.surfaceElevated)
-                        .cornerRadius(4)
-                }
             }
 
-            Text("socks5://\(vpn.proxyEndpoint) (HTTP CONNECT supported)")
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                .foregroundColor(.textPrimary)
-
-            Text("Tunnel running in user-space without Apple NetworkExtension entitlements. Configure your browser or apps to use 127.0.0.1:1080.")
+            Text("System VPN (NetworkExtension) is required to encrypt traffic over the yip mesh. The unauthenticated local proxy bypass has been disabled.")
                 .font(.system(size: 11))
                 .foregroundColor(.textSecondary)
         }
@@ -551,15 +538,6 @@ public struct TunnelView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10).stroke(Color.cardBorder, lineWidth: 1)
         )
-    }
-
-    private func copyProxyEndpoint() {
-        copyToClipboard("socks5://\(vpn.proxyEndpoint)")
-        copiedToast = true
-        triggerHaptic()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            copiedToast = false
-        }
     }
 
     private func errorBanner(_ message: String) -> some View {

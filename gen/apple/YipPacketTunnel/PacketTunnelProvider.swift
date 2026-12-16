@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+import YipShared
 import os.log
 #if canImport(CYipCore)
 import CYipCore
@@ -50,14 +51,18 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         if configJsonString == nil {
             let appGroups = ["group.XTL-FXANBGJ5G4.com.femboyisp.yip", "group.com.femboyisp.yip"]
             for group in appGroups {
-                if let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
-                    let configFileUrl = containerUrl.appendingPathComponent("config.json")
-                    if let data = try? Data(contentsOf: configFileUrl),
-                       let str = String(data: data, encoding: .utf8) {
-                        configJsonString = str
-                        break
-                    }
+                let vault = KeychainVault(accessGroup: group)
+                if let str = try? vault.loadSecretString(key: "active_tunnel_config"), !str.isEmpty {
+                    configJsonString = str
+                    break
                 }
+            }
+        }
+        // Clean up any legacy plaintext config.json left by earlier builds (#80).
+        for group in ["group.XTL-FXANBGJ5G4.com.femboyisp.yip", "group.com.femboyisp.yip"] {
+            if let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                let legacyUrl = containerUrl.appendingPathComponent("config.json")
+                try? FileManager.default.removeItem(at: legacyUrl)
             }
         }
 
@@ -102,8 +107,27 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
-        let ipv6 = NEIPv6Settings(addresses: [overlayIpv6], networkPrefixLengths: [128])
-        ipv6.includedRoutes = [NEIPv6Route(destinationAddress: "fd00::", networkPrefixLength: 8)]
+        let cleanOverlayIpv6 = overlayIpv6.components(separatedBy: "/").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? overlayIpv6
+        let ipv6 = NEIPv6Settings(addresses: [cleanOverlayIpv6], networkPrefixLengths: [128])
+        // Avoid hijacking all of fd00::/8 ULA space (#87): route only the node's /128,
+        // the legacy fd00:7969:70::/48 mesh prefix when applicable, and explicit routes_v6.
+        var routes: [NEIPv6Route] = [NEIPv6Route(destinationAddress: cleanOverlayIpv6, networkPrefixLength: 128)]
+        if cleanOverlayIpv6.lowercased().hasPrefix("fd00:7969:70:") || cleanOverlayIpv6.lowercased().hasPrefix("fd00:7969:0070:") {
+            routes.append(NEIPv6Route(destinationAddress: "fd00:7969:70::", networkPrefixLength: 48))
+        }
+        if let extraV6 = parsedConfig["routes_v6"] as? [String] {
+            for raw in extraV6 {
+                let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/", maxSplits: 1)
+                guard parts.count == 2,
+                      let prefix = Int(parts[1]),
+                      prefix > 8 && prefix <= 128 else { continue }
+                let dest = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if dest.contains(":") {
+                    routes.append(NEIPv6Route(destinationAddress: dest, networkPrefixLength: NSNumber(value: prefix)))
+                }
+            }
+        }
+        ipv6.includedRoutes = routes
         settings.ipv6Settings = ipv6
 
         let configuredDns = (parsedConfig["dns_servers"] as? [String])?
