@@ -656,3 +656,75 @@ fn stream_sync_once(
     }
     res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn hex_decode_32_validates_length_and_chars() {
+        let ok = hex_decode_32(&"ab".repeat(32)).unwrap();
+        assert_eq!(ok, [0xab; 32]);
+        assert!(hex_decode_32("abcd").is_err());
+        assert!(hex_decode_32(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn read_line_limited_enforces_bound() {
+        let mut ok_cur = Cursor::new(b"hello\n".to_vec());
+        assert_eq!(read_line_limited(&mut ok_cur, 16).unwrap(), "hello\n");
+
+        let mut big_cur = Cursor::new(vec![b'A'; 32]);
+        assert!(read_line_limited(&mut big_cur, 16).is_err());
+    }
+
+    #[test]
+    fn read_chunked_ndjson_handles_errors_trailing_and_keepalive() {
+        let stop = AtomicBool::new(false);
+        // EOF without terminal 0 chunk -> Err
+        let mut eof_cur = Cursor::new(Vec::<u8>::new());
+        assert!(read_chunked_ndjson(&mut eof_cur, &stop, |_| true).is_err());
+
+        // Bad hex chunk size -> Err
+        let mut bad_hex = Cursor::new(b"nothex\r\n".to_vec());
+        assert!(read_chunked_ndjson(&mut bad_hex, &stop, |_| true).is_err());
+
+        // Oversized chunk -> Err
+        let mut huge = Cursor::new(b"2000000\r\n".to_vec());
+        assert!(read_chunked_ndjson(&mut huge, &stop, |_| true).is_err());
+
+        // Trailing delta without newline before 0\r\n\r\n
+        let d = NetmapDelta {
+            rev: 7,
+            full_snapshot: false,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: Vec::new(),
+            remove_peers: Vec::new(),
+            keepalive: false,
+            relays: None,
+        };
+        let json = serde_json::to_string(&d).unwrap();
+        let wire = format!("{:x}\r\n{}\r\n0\r\n\r\n", json.len(), json);
+        let mut trailing_cur = Cursor::new(wire.into_bytes());
+        let mut seen = Vec::new();
+        read_chunked_ndjson(&mut trailing_cur, &stop, |delta| {
+            seen.push(delta.rev);
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, vec![7]);
+
+        // Blank line + callback returning false stops cleanly
+        let wire2 = format!("{:x}\r\n\n{}\n\r\n0\r\n\r\n", json.len() + 2, json);
+        let mut stop_cur = Cursor::new(wire2.into_bytes());
+        let mut count = 0;
+        read_chunked_ndjson(&mut stop_cur, &stop, |_| {
+            count += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+}
