@@ -11,6 +11,7 @@ pub mod handshake;
 pub mod proxy;
 pub mod relay_set;
 pub mod rendezvous;
+pub mod routing;
 pub mod session;
 
 pub use channel::{
@@ -77,6 +78,12 @@ pub struct MobileConfig {
     /// Ordered relay URIs (`[primary, secondary, ...]`) assigned by `yip-ctrl` (#89).
     #[serde(default)]
     pub relays: Vec<String>,
+    /// CIDRs explicitly included in the tunnel when `route_mode` is `SplitTunnel` (#88).
+    #[serde(default)]
+    pub split_include_cidrs: Vec<String>,
+    /// CIDRs explicitly excluded (bypassed) from the tunnel (#88).
+    #[serde(default)]
+    pub split_exclude_cidrs: Vec<String>,
 }
 
 impl Default for MobileConfig {
@@ -104,6 +111,8 @@ impl Default for MobileConfig {
             control_node_id: String::new(),
             control_sign_private: String::new(),
             relays: Vec::new(),
+            split_include_cidrs: Vec::new(),
+            split_exclude_cidrs: Vec::new(),
         }
     }
 }

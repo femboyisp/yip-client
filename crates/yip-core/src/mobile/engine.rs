@@ -9,6 +9,7 @@ use crate::mobile::ctrl::{hex_decode_32, CtrlSyncClient};
 use crate::mobile::handshake::{now_tai64n_minus, WireHandshake, YipPacketType, TAI64N_LEN};
 use crate::mobile::relay_set::{resolve_relay_uri_async, RelaySet};
 use crate::mobile::rendezvous::{self, NodeId, RendezvousMessage};
+use crate::mobile::routing::{NetmapRoutingTable, SplitTunnelPolicy};
 use crate::mobile::session::YipWireSession;
 use crate::mobile::MobileConfig;
 use crate::tunnel::{StateCallback, TunnelState, TunnelStateMachine};
@@ -111,6 +112,14 @@ pub struct MobileStats {
     pub local_node_id: String,
     #[serde(default)]
     pub peers: Vec<MobilePeerSummary>,
+    #[serde(default)]
+    pub self_ipv4: Option<String>,
+    #[serde(default)]
+    pub self_ipv6: Option<String>,
+    #[serde(default)]
+    pub routes_v4: Vec<String>,
+    #[serde(default)]
+    pub routes_v6: Vec<String>,
 }
 
 #[derive(Default)]
@@ -780,13 +789,10 @@ fn resolve_rendezvous_endpoint(endpoint: &str) -> Option<SocketAddr> {
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
         return Some(addr);
     }
-    trimmed.to_socket_addrs().ok().and_then(|mut addrs| {
-        let all: Vec<SocketAddr> = addrs.by_ref().collect();
-        all.iter()
-            .copied()
-            .find(|a| a.is_ipv4())
-            .or_else(|| all.into_iter().next())
-    })
+    trimmed
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
 }
 
 pub(crate) fn is_exit_node_mode(route_mode: &str) -> bool {
@@ -854,6 +860,7 @@ pub struct MobileTunnelEngine {
     own_cert_bytes: Vec<u8>,
     signed_identity: Option<rendezvous::SignedRendezvousIdentity>,
     peer_runtime: Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
+    routing_table: Arc<RwLock<NetmapRoutingTable>>,
     state_machine: TunnelStateMachine,
 }
 
@@ -865,11 +872,11 @@ impl MobileTunnelEngine {
         config: MobileConfig,
         peers: Vec<MobilePeer>,
     ) -> Result<Self, YipError> {
-        let bind_addr = if peers.iter().any(|p| p.endpoint.is_ipv6()) {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
+        // Bind dual-stack [::]:0 whenever any peer or configured relay uses IPv6 (#88).
+        let preview_relays = RelaySet::from_config(&config.relays, &config.endpoint);
+        let needs_v6 = peers.iter().any(|p| p.endpoint.is_ipv6())
+            || preview_relays.all_addrs().iter().any(|a| a.is_ipv6());
+        let bind_addr = if needs_v6 { "[::]:0" } else { "0.0.0.0:0" };
         Self::with_bind_addr_str(channel, protector, config, peers, bind_addr)
     }
 
@@ -1003,6 +1010,7 @@ impl MobileTunnelEngine {
             own_cert_bytes,
             signed_identity,
             peer_runtime: Arc::new(RwLock::new(HashMap::new())),
+            routing_table: Arc::new(RwLock::new(NetmapRoutingTable::new())),
             state_machine: TunnelStateMachine::new(),
         })
     }
@@ -1042,6 +1050,12 @@ impl MobileTunnelEngine {
         let own_cert_bytes = self.own_cert_bytes;
         let signed_identity = self.signed_identity;
         let peer_runtime = Arc::clone(&self.peer_runtime);
+        let routing_table = Arc::clone(&self.routing_table);
+        let split_policy = SplitTunnelPolicy::from_config(
+            &config.route_mode,
+            &config.split_include_cidrs,
+            &config.split_exclude_cidrs,
+        );
         let state_machine = self.state_machine.clone();
         state_machine.begin_connect();
         let local_endpoint = udp_socket
@@ -1241,6 +1255,15 @@ impl MobileTunnelEngine {
                         if delta.keepalive {
                             continue;
                         }
+                        if delta.self_ipv4.is_some() || delta.self_ipv6.is_some() {
+                            routing_table
+                                .write()
+                                .expect("routing table lock")
+                                .update_self_ips(
+                                    delta.self_ipv4.as_deref(),
+                                    delta.self_ipv6.as_deref(),
+                                );
+                        }
                         if let Some(ref relays) = delta.relays {
                             let mut resolved = Vec::with_capacity(relays.len());
                             for r in relays {
@@ -1362,6 +1385,10 @@ impl MobileTunnelEngine {
                                 .and_then(|s| s.parse::<SocketAddr>().ok())
                                 .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
                             upsert_rendezvous_peer(&peers, &peer_runtime, &stats, node, ep);
+                            routing_table
+                                .write()
+                                .expect("routing table lock")
+                                .upsert_peer(pid, peer);
                             {
                                 let mut rt_guard =
                                     peer_runtime.write().expect("peer runtime lock");
@@ -1395,6 +1422,10 @@ impl MobileTunnelEngine {
                                 .write()
                                 .expect("peer runtime lock")
                                 .retain(|pid, _| snapshot_keep_ids.contains(pid));
+                            routing_table
+                                .write()
+                                .expect("routing table lock")
+                                .retain_peers(&snapshot_keep_ids);
                         }
 
                         for pk_hex in &delta.remove_peers {
@@ -1409,6 +1440,10 @@ impl MobileTunnelEngine {
                                     stats.active_peers.store(p_guard.len(), Ordering::Relaxed);
                                 }
                                 peer_runtime.write().expect("peer runtime lock").remove(&pid);
+                                routing_table
+                                    .write()
+                                    .expect("routing table lock")
+                                    .remove_peer(pid);
                             }
                         }
                     }
@@ -1440,6 +1475,14 @@ impl MobileTunnelEngine {
                             }
                             Ok(n) => {
                                 let plaintext = &tun_buf[..n];
+                                // Enforce real CIDR split-tunnel include/exclude policy (#88).
+                                if !split_policy.should_tunnel_packet(plaintext) {
+                                    continue;
+                                }
+                                let lpm_pid = routing_table
+                                    .read()
+                                    .ok()
+                                    .and_then(|t| t.lookup_packet(plaintext));
                                 let target = {
                                     let mut p_guard = peers.write().expect("peers lock");
                                     if p_guard.is_empty() {
@@ -1447,12 +1490,16 @@ impl MobileTunnelEngine {
                                     } else {
                                         let rt_guard =
                                             peer_runtime.read().expect("peer runtime lock");
-                                        let idx = p_guard
-                                            .iter()
-                                            .position(|p| {
-                                                rt_guard
-                                                    .get(&p.peer_id)
-                                                    .is_some_and(|r| r.wire_session.is_some())
+                                        let idx = lpm_pid
+                                            .and_then(|pid| {
+                                                p_guard.iter().position(|p| p.peer_id == pid)
+                                            })
+                                            .or_else(|| {
+                                                p_guard.iter().position(|p| {
+                                                    rt_guard
+                                                        .get(&p.peer_id)
+                                                        .is_some_and(|r| r.wire_session.is_some())
+                                                })
                                             })
                                             .or_else(|| {
                                                 p_guard.iter().position(|p| {
@@ -1950,6 +1997,7 @@ impl MobileTunnelEngine {
             stats: self.stats,
             peers: self.peers,
             peer_runtime: self.peer_runtime,
+            routing_table: self.routing_table,
             local_addr,
             state_machine,
             ctrl_sync,
@@ -1972,6 +2020,7 @@ pub struct MobileTunnelHandle {
     peers: Arc<RwLock<Vec<MobilePeer>>>,
     local_addr: Option<SocketAddr>,
     peer_runtime: Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
+    routing_table: Arc<RwLock<NetmapRoutingTable>>,
     state_machine: TunnelStateMachine,
     ctrl_sync: Option<Arc<CtrlSyncClient>>,
     ctrl_fwd_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -2131,6 +2180,19 @@ impl MobileTunnelHandle {
             })
             .unwrap_or_default();
 
+        let (self_ipv4, self_ipv6, routes_v4, routes_v6) = self
+            .routing_table
+            .read()
+            .map(|tbl| {
+                (
+                    tbl.self_ipv4.clone(),
+                    tbl.self_ipv6.clone(),
+                    tbl.all_routes_v4(),
+                    tbl.all_routes_v6(),
+                )
+            })
+            .unwrap_or_default();
+
         MobileStats {
             rx_bytes: self.stats.rx_bytes.load(Ordering::Relaxed),
             tx_bytes: self.stats.tx_bytes.load(Ordering::Relaxed),
@@ -2140,6 +2202,10 @@ impl MobileTunnelHandle {
             active_peers: self.stats.active_peers.load(Ordering::Relaxed),
             local_node_id: encode_hex(&self.local_node_id),
             peers: peers_summary,
+            self_ipv4,
+            self_ipv6,
+            routes_v4,
+            routes_v6,
         }
     }
 

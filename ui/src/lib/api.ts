@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
 export interface DaemonStatus {
   connected: boolean;
@@ -2064,4 +2065,37 @@ export async function triggerPeerRekey(peerId: string): Promise<string> {
   mockAuditLogs.unshift(logEntry);
 
   return `Forward-secrecy rekey initiated for peer ${peerId}`;
+}
+
+export interface TelemetryStreamFrame {
+  seq: number;
+  snapshot: {
+    traffic?: { rx_bytes?: number; tx_bytes?: number };
+    fec?: { recovery_rate?: number };
+    peers?: { avg_rtt_ms?: number };
+  };
+  peers?: Array<{
+    name?: string | null;
+    ip?: string;
+    rtt_ms?: number;
+    rx_bytes?: number;
+    tx_bytes?: number;
+    direct?: boolean;
+    kem_algo?: string;
+  }>;
+}
+
+/**
+ * Subscribe to live `yipd` telemetry frames pushed over the desktop IPC `subscribe` stream (#88).
+ * Returns an unlisten function (no-op when running outside Tauri).
+ */
+export async function subscribeTelemetry(
+  onFrame: (frame: TelemetryStreamFrame) => void
+): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<TelemetryStreamFrame>('yip-telemetry', (event) => {
+    onFrame(event.payload);
+  });
 }

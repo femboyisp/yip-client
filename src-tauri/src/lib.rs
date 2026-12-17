@@ -9,6 +9,8 @@ pub mod tray;
 use commands::AppState;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(desktop)]
+use tauri::Emitter;
 use tauri::Manager;
 use yip_core::ipc::IpcClient;
 use yip_core::profile::ProfileStore;
@@ -22,6 +24,8 @@ pub fn run() {
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
     let socket_path = IpcClient::default_socket_path();
+    #[cfg(desktop)]
+    let sub_socket_path = socket_path.clone();
     let profile_path = std::env::var("YIP_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(format!("{home}/.config/yip/profiles.json")));
@@ -39,7 +43,27 @@ pub fn run() {
     tauri::Builder::default()
         .setup(move |app| {
             #[cfg(desktop)]
-            let _ = tray::setup_tray(app.handle());
+            {
+                let _ = tray::setup_tray(app.handle());
+                // Stream live telemetry frames from yipd `subscribe` to the Status UI (#88).
+                let stream_app = app.handle().clone();
+                let stream_sock = sub_socket_path.clone();
+                tauri::async_runtime::spawn(async move {
+                    let ipc = IpcClient::new(stream_sock);
+                    loop {
+                        match ipc.subscribe(1000, true).await {
+                            Ok(mut sub) => {
+                                while let Ok(Some(frame)) = sub.next_frame().await {
+                                    let _ = stream_app.emit("yip-telemetry", &frame);
+                                }
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            }
+                        }
+                    }
+                });
+            }
 
             if let Some(window) = app.get_webview_window("main") {
                 let state = app.state::<AppState>();

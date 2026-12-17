@@ -12,6 +12,7 @@
     renewCertificate,
     updateSplitTunnelConfig,
     updateDaitaConfig,
+    subscribeTelemetry,
     type DaemonStatus,
     type Profile,
     type PeerInfo,
@@ -150,6 +151,8 @@
 
   onMount(() => {
     let timer: number;
+    let unlistenTelemetry: (() => void) | null = null;
+    let lastStreamMs = 0;
 
     async function init() {
       try {
@@ -159,16 +162,46 @@
           activeProfileId = loadedProfiles[0].id;
         }
         await refreshData();
+        unlistenTelemetry = await subscribeTelemetry((frame) => {
+          lastStreamMs = Date.now();
+          if (frame.snapshot?.peers?.avg_rtt_ms !== undefined) {
+            telemetry = {
+              ...telemetry,
+              avg_rtt_ms: frame.snapshot.peers.avg_rtt_ms,
+              fec_recovery_rate:
+                frame.snapshot.fec?.recovery_rate ?? telemetry.fec_recovery_rate,
+            };
+          }
+          if (Array.isArray(frame.peers)) {
+            peers = frame.peers.map((p, idx) => ({
+              name: p.name ?? `peer-${idx + 1}`,
+              ip: p.ip ?? '',
+              rtt_ms: p.rtt_ms ?? 0,
+              rx_bytes: p.rx_bytes ?? 0,
+              tx_bytes: p.tx_bytes ?? 0,
+              direct: p.direct ?? false,
+              kem_algo: p.kem_algo,
+            }));
+          }
+        });
       } catch (e) {
         console.warn('Init error', e);
       }
     }
 
     init();
-    timer = window.setInterval(refreshData, 1000);
+    timer = window.setInterval(() => {
+      // Skip 1s poll when yipd `subscribe` frames are arriving live (#88).
+      if (Date.now() - lastStreamMs >= 3000) {
+        refreshData();
+      }
+    }, 1000);
 
     return () => {
       clearInterval(timer);
+      if (unlistenTelemetry) {
+        unlistenTelemetry();
+      }
     };
   });
 </script>
