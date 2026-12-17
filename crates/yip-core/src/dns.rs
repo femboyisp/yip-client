@@ -34,6 +34,18 @@ pub fn sanitize_dns_label(raw: &str) -> String {
     }
 }
 
+#[cfg(unix)]
+fn read_etc_hostname() -> Option<String> {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+#[cfg(not(unix))]
+fn read_etc_hostname() -> Option<String> {
+    None
+}
+
 /// Returns a sanitized default device name derived from the host environment
 /// (`HOSTNAME` / `COMPUTERNAME` or `/etc/hostname` on Unix), falling back to `"device"` (#64).
 pub fn default_device_name() -> String {
@@ -41,18 +53,7 @@ pub fn default_device_name() -> String {
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            #[cfg(unix)]
-            {
-                std::fs::read_to_string("/etc/hostname")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        })
+        .or_else(read_etc_hostname)
         .unwrap_or_default();
     sanitize_dns_label(&raw)
 }
