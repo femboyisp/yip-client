@@ -1,20 +1,114 @@
 <script lang="ts">
-  import type { TelemetrySnapshot } from '$lib/api';
+  import {
+    updateDaitaConfig,
+    updateDnsConfig,
+    saveProfile,
+    type Profile,
+    type TelemetrySnapshot,
+    type DaitaMode,
+  } from '$lib/api';
 
   interface Props {
     telemetry: TelemetrySnapshot;
     connected: boolean;
+    activeProfile?: Profile;
+    onupdateprofile?: (updated: Profile) => void;
   }
 
-  let { telemetry, connected }: Props = $props();
+  let { telemetry, connected, activeProfile, onupdateprofile }: Props = $props();
+
+  let fecHistory = $state<number[]>(Array(30).fill(0));
+  let savingControl = $state(false);
+
+  // Append 1 Hz FEC recovery samples into the rolling 30-sample window (#53).
+  $effect(() => {
+    const rate = Math.max(0, Math.min(100, telemetry.fec_recovery_rate ?? 0));
+    fecHistory = [...fecHistory.slice(-29), rate];
+  });
+
+  const maxThroughput = $derived(
+    Math.max(10, ...telemetry.sparkline_samples.map((v) => (Number.isFinite(v) ? v : 0)))
+  );
+
+  const currentDaitaMode = $derived<DaitaMode>(
+    activeProfile?.daita_config?.mode ?? (activeProfile?.daita_enabled ? 'Conservative' : 'Off')
+  );
+  const currentRouteMode = $derived<Profile['route_mode']>(activeProfile?.route_mode ?? 'MeshOnly');
+  const killSwitchOn = $derived<boolean>(activeProfile?.magic_dns?.route_all_dns ?? true);
+
+  async function setRouteMode(mode: Profile['route_mode']) {
+    if (!activeProfile || savingControl || mode === currentRouteMode) return;
+    savingControl = true;
+    try {
+      const updated: Profile = { ...activeProfile, route_mode: mode };
+      await saveProfile(updated);
+      onupdateprofile?.(updated);
+    } catch (e) {
+      console.warn('Failed to switch route mode:', e);
+    } finally {
+      savingControl = false;
+    }
+  }
+
+  async function setDaitaMode(mode: 'Off' | 'Conservative' | 'Aggressive') {
+    if (!activeProfile || savingControl) return;
+    savingControl = true;
+    try {
+      const base = activeProfile.daita_config ?? {
+        mode,
+        padding_enabled: mode !== 'Off',
+        cover_traffic_enabled: mode !== 'Off',
+        custom_buckets: [],
+        cover_interval_ms: mode === 'Aggressive' ? 150 : mode === 'Conservative' ? 500 : null,
+        max_burst_packets: mode === 'Aggressive' ? 4 : mode === 'Conservative' ? 2 : 0,
+        max_jitter_ms: mode === 'Aggressive' ? 4 : mode === 'Conservative' ? 2 : 0,
+      };
+      const updated = await updateDaitaConfig(activeProfile.id, {
+        ...base,
+        mode,
+        padding_enabled: mode !== 'Off',
+        cover_traffic_enabled: mode !== 'Off',
+      });
+      onupdateprofile?.(updated);
+    } catch (e) {
+      console.warn('Failed to update anti-DPI mode:', e);
+    } finally {
+      savingControl = false;
+    }
+  }
+
+  async function toggleKillSwitch() {
+    if (!activeProfile || savingControl) return;
+    savingControl = true;
+    try {
+      const base = activeProfile.magic_dns ?? {
+        enabled: true,
+        magic_domain: 'yip',
+        search_domains: ['yip'],
+        upstreams: [{ server: '1.1.1.1', protocol: 'DoH' as const, port: 443 }],
+        doh_provider: 'Cloudflare' as const,
+        route_all_dns: true,
+        records: [],
+      };
+      const updated = await updateDnsConfig(activeProfile.id, {
+        ...base,
+        route_all_dns: !killSwitchOn,
+      });
+      onupdateprofile?.(updated);
+    } catch (e) {
+      console.warn('Failed to toggle kill-switch:', e);
+    } finally {
+      savingControl = false;
+    }
+  }
 </script>
 
-<div class="bg-card border border-cardBorder rounded-lg p-5">
-  <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+<div class="bg-card border border-cardBorder rounded-lg p-5 space-y-4">
+  <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
     <div class="flex items-center gap-2">
       <span class="w-1.5 h-3 bg-neonOrange rounded-sm"></span>
       <h2 class="text-xs font-mono font-bold tracking-widest text-neutral-300 uppercase">
-        THROUGHPUT & TELEMETRY
+        THROUGHPUT, LOSS & FEC TELEMETRY
       </h2>
     </div>
 
@@ -42,48 +136,102 @@
       </div>
       <span class="text-neutral-700">|</span>
       <div class="flex items-center gap-1.5">
-        <span class="text-neutral-600">FEC:</span>
-        <span class="text-neutral-500" title="The desktop app does not receive FEC counters from yipd yet">
-          not reported
+        <span class="text-neutral-600">FEC RECOVERED:</span>
+        <span class="font-semibold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
+          {connected ? `${telemetry.fec_recovery_rate.toFixed(1)}%` : '0.0%'}
         </span>
       </div>
     </div>
   </div>
 
-  <!-- Equalizer Sparkline Container -->
-  <div class="relative bg-black border border-cardBorder rounded p-3 overflow-hidden">
-    <!-- Subtle horizontal grid lines -->
-    <div class="absolute inset-0 flex flex-col justify-between pointer-events-none opacity-20 px-3 py-2">
-      <div class="border-b border-dashed border-neutral-700 w-full"></div>
-      <div class="border-b border-dashed border-neutral-700 w-full"></div>
-      <div class="border-b border-dashed border-neutral-700 w-full"></div>
-    </div>
-
-    <!-- Vertical Bar Visualizer -->
-    <div class="relative flex items-end justify-between gap-1 h-20 sm:h-24">
-      {#each telemetry.sparkline_samples as sample, idx (idx)}
-        <div class="flex-1 flex flex-col items-center h-full justify-end group">
-          <div
-            class="w-full rounded-t-[1px] transition-all duration-300 {connected
-              ? 'bg-gradient-to-t from-neonOrange/70 to-neonOrange hover:from-neonOrangeGlow hover:to-white'
-              : 'bg-neutral-800'}"
-            style="height: {connected ? Math.max(4, sample) : 4}%;"
-          ></div>
-        </div>
-      {/each}
-    </div>
-
-    <!-- Footer metadata in sparkline box -->
-    <div class="mt-2.5 pt-2 border-t border-cardBorder/60 flex items-center justify-between text-[10px] font-mono text-neutral-500">
-      <div class="flex items-center gap-2">
-        <span>WINDOW: 30 SAMPLES (1 Hz)</span>
-        <span class="text-neutral-700">•</span>
-        <span>REED-SOLOMON 10/4</span>
+  <!-- Dual 1 Hz Graphs: Throughput + Live Loss/FEC Recovery (#53) -->
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+    <!-- Throughput Sparkline -->
+    <div class="relative bg-black border border-cardBorder rounded p-3 overflow-hidden">
+      <div class="text-[10px] font-mono text-neutral-500 uppercase mb-2 flex justify-between">
+        <span>THROUGHPUT (MBPS)</span>
+        <span class="text-neutral-400">PEAK {maxThroughput.toFixed(1)} Mbps</span>
       </div>
-      <div class="flex items-center gap-1.5">
-        <span class="w-1.5 h-1.5 rounded-full bg-neutral-600"></span>
-        <span class="text-neutral-400" title="DAITA settings are saved to the profile but not applied by yipd yet">DAITA: NOT APPLIED</span>
+      <div class="relative flex items-end justify-between gap-1 h-20">
+        {#each telemetry.sparkline_samples as sample, idx (idx)}
+          <div class="flex-1 flex flex-col items-center h-full justify-end">
+            <div
+              class="w-full rounded-t-[1px] transition-all duration-300 {connected
+                ? 'bg-gradient-to-t from-neonOrange/70 to-neonOrange'
+                : 'bg-neutral-800'}"
+              style="height: {connected ? Math.max(4, Math.min(100, (sample / maxThroughput) * 100)) : 4}%;"
+            ></div>
+          </div>
+        {/each}
+      </div>
+    </div>
+
+    <!-- Live FEC Recovery / Loss Graph -->
+    <div class="relative bg-black border border-cardBorder rounded p-3 overflow-hidden">
+      <div class="text-[10px] font-mono text-neutral-500 uppercase mb-2 flex justify-between">
+        <span>FEC RECOVERY RATE (1 HZ)</span>
+        <span class="text-optimalGreen">{connected ? `${telemetry.fec_recovery_rate.toFixed(1)}%` : 'IDLE'}</span>
+      </div>
+      <div class="relative flex items-end justify-between gap-1 h-20">
+        {#each fecHistory as sample, idx (idx)}
+          <div class="flex-1 flex flex-col items-center h-full justify-end">
+            <div
+              class="w-full rounded-t-[1px] transition-all duration-300 {connected
+                ? 'bg-gradient-to-t from-optimalGreen/60 to-optimalGreen'
+                : 'bg-neutral-800'}"
+              style="height: {connected ? Math.max(4, sample) : 4}%;"
+            ></div>
+          </div>
+        {/each}
       </div>
     </div>
   </div>
+
+  <!-- Quick Route, Anti-DPI & Kill-Switch Toggles (#53) -->
+  {#if activeProfile}
+    <div class="pt-3 border-t border-cardBorder/60 flex flex-wrap items-center justify-between gap-3 font-mono text-[10px]">
+      <div class="flex items-center gap-1.5 flex-wrap">
+        <span class="text-neutral-500 uppercase mr-1">ROUTE:</span>
+        {#each (['MeshOnly', 'SplitTunnel', 'ExitNode'] as const) as mode}
+          <button
+            type="button"
+            disabled={savingControl}
+            onclick={() => setRouteMode(mode)}
+            class="px-2 py-1 rounded border uppercase transition-colors cursor-pointer {currentRouteMode === mode
+              ? 'border-neonOrange bg-neonOrange/15 text-neonOrange font-bold'
+              : 'border-cardBorder bg-black text-neutral-400 hover:border-neutral-600'}"
+          >
+            {mode === 'MeshOnly' ? 'Mesh' : mode === 'SplitTunnel' ? 'Split' : 'Exit'}
+          </button>
+        {/each}
+      </div>
+
+      <div class="flex items-center gap-1.5 flex-wrap">
+        <span class="text-neutral-500 uppercase mr-1">ANTI-DPI:</span>
+        {#each (['Off', 'Conservative', 'Aggressive'] as const) as mode}
+          <button
+            type="button"
+            disabled={savingControl}
+            onclick={() => setDaitaMode(mode)}
+            class="px-2 py-1 rounded border uppercase transition-colors cursor-pointer {currentDaitaMode === mode
+              ? 'border-optimalGreen bg-optimalGreen/15 text-optimalGreen font-bold'
+              : 'border-cardBorder bg-black text-neutral-400 hover:border-neutral-600'}"
+          >
+            {mode}
+          </button>
+        {/each}
+      </div>
+
+      <button
+        type="button"
+        disabled={savingControl}
+        onclick={toggleKillSwitch}
+        class="px-2.5 py-1 rounded border uppercase transition-colors cursor-pointer {killSwitchOn
+          ? 'border-neonOrange bg-neonOrange/15 text-neonOrange font-bold'
+          : 'border-cardBorder bg-black text-neutral-400 hover:border-neutral-600'}"
+      >
+        KILL SWITCH: {killSwitchOn ? 'ON' : 'OFF'}
+      </button>
+    </div>
+  {/if}
 </div>

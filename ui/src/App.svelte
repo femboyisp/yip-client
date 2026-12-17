@@ -261,10 +261,14 @@
       <!-- 2. Node certificate as reported by yipd -->
       <CertificateStatusCard {certInfo} onrenew={handleRenewCertificate} />
 
-      <!-- 3. Equalizer Sparkline & Telemetry -->
+      <!-- 3. Equalizer Sparkline, Live FEC Graph & Quick Toggles (#53) -->
       <EqualizerSparkline
         {telemetry}
         connected={status.connected}
+        {activeProfile}
+        onupdateprofile={(updated) => {
+          profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
+        }}
       />
 
       <!-- 4. Mesh Diagnostics & Telemetry Jitter Engine -->
