@@ -35,10 +35,24 @@ pub fn sanitize_dns_label(raw: &str) -> String {
 }
 
 /// Returns a sanitized default device name derived from the host environment
-/// (`HOSTNAME` / `COMPUTERNAME`), falling back to `"device"` (#64).
+/// (`HOSTNAME` / `COMPUTERNAME` or `/etc/hostname` on Unix), falling back to `"device"` (#64).
 pub fn default_device_name() -> String {
     let raw = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        })
         .unwrap_or_default();
     sanitize_dns_label(&raw)
 }
@@ -92,8 +106,9 @@ pub struct WindowsNrptDnsConfig {
 fn clean_dns_servers(resolver_ips: &[String]) -> Vec<String> {
     resolver_ips
         .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(|s| s.trim())
+        .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+        .map(ToString::to_string)
         .collect()
 }
 
@@ -361,24 +376,51 @@ impl MagicDnsConfig {
                 }
             }
 
-            // 2. Peer name resolution in overlay mesh (supports <peer>, <peer>.<magic_domain>,
-            //    and <peer>.<network>.<magic_domain> per #64 / femboyisp/yip#383).
-            let suffix = format!(".{}", self.magic_domain);
-            let stripped = clean.strip_suffix(&suffix).unwrap_or(&clean);
-            let first_label = stripped.split('.').next().unwrap_or(stripped);
+            // 2. Peer name resolution in overlay mesh:
+            //    - Bare single-label query (`<peer>`), OR
+            //    - Query ending in `.<magic_domain>` with 1 or 2 labels (`<peer>.<magic_domain>`
+            //      or `<peer>.<network>.<magic_domain>` per #64 / femboyisp/yip#383).
+            //    Never match external FQDNs (e.g. `alice.example.com`) or over-deep names.
+            let norm_domain = self
+                .magic_domain
+                .trim()
+                .trim_matches('.')
+                .to_ascii_lowercase();
+            let suffix = format!(".{norm_domain}");
+            let candidate_label: Option<&str> = if let Some(stripped) = clean.strip_suffix(&suffix)
+            {
+                let mut parts = stripped.split('.');
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some(first), None, None) if !first.is_empty() => Some(first),
+                    (Some(first), Some(net), None) if !first.is_empty() && !net.is_empty() => {
+                        Some(first)
+                    }
+                    _ => None,
+                }
+            } else if !clean.is_empty() && !clean.contains('.') {
+                Some(clean.as_str())
+            } else {
+                None
+            };
 
-            for peer in peers {
-                let peer_name = peer.name.to_lowercase();
-                let peer_label = sanitize_dns_label(&peer.name);
-                if stripped == peer_name || first_label == peer_name || first_label == peer_label {
-                    return DnsResolutionResult {
-                        query: query.to_string(),
-                        resolved_ips: vec![peer.ip.clone()],
-                        resolver_type: "MagicDNS Peer Direct".to_string(),
-                        latency_ms: peer.rtt_ms.max(0.4),
-                        dnssec_authenticated: true,
-                        authority: format!("mesh-node:{}", peer.name),
-                    };
+            if let Some(target_label) = candidate_label {
+                for peer in peers {
+                    let raw_name = peer.name.trim();
+                    if raw_name.is_empty() {
+                        continue;
+                    }
+                    let peer_name = raw_name.to_lowercase();
+                    let peer_label = sanitize_dns_label(raw_name);
+                    if target_label == peer_name || target_label == peer_label {
+                        return DnsResolutionResult {
+                            query: query.to_string(),
+                            resolved_ips: vec![peer.ip.clone()],
+                            resolver_type: "MagicDNS Peer Direct".to_string(),
+                            latency_ms: peer.rtt_ms.max(0.4),
+                            dnssec_authenticated: true,
+                            authority: format!("mesh-node:{}", peer.name),
+                        };
+                    }
                 }
             }
         }
@@ -473,14 +515,39 @@ mod tests {
     fn magic_dns_resolves_device_network_yip_fqdn_and_defaults_mdns_off() {
         let cfg = MagicDnsConfig::default();
         assert!(!cfg.mdns_enabled);
-        let peer = PeerInfo {
-            name: "Zoa Laptop".to_string(),
-            ip: "fd00::42".to_string(),
-            rtt_ms: 4.5,
-            ..PeerInfo::default()
-        };
-        let res = cfg.resolve_query("zoa-laptop.home-mesh.yip", &[peer]);
+        let peers = vec![
+            PeerInfo {
+                name: "Zoa Laptop".to_string(),
+                ip: "fd00::42".to_string(),
+                rtt_ms: 4.5,
+                ..PeerInfo::default()
+            },
+            PeerInfo {
+                name: "   ".to_string(),
+                ip: "fd00::99".to_string(),
+                rtt_ms: 1.0,
+                ..PeerInfo::default()
+            },
+        ];
+        let res = cfg.resolve_query("zoa-laptop.home-mesh.yip", &peers);
         assert_eq!(res.resolved_ips, vec!["fd00::42"]);
         assert_eq!(res.resolver_type, "MagicDNS Peer Direct");
+
+        // External FQDNs and over-deep `.yip` names must NOT hijack to mesh peers!
+        let ext = cfg.resolve_query("zoa-laptop.example.com", &peers);
+        assert_ne!(ext.resolved_ips, vec!["fd00::42"]);
+        assert_ne!(ext.resolver_type, "MagicDNS Peer Direct");
+
+        let deep = cfg.resolve_query("zoa-laptop.a.b.yip", &peers);
+        assert_ne!(deep.resolved_ips, vec!["fd00::42"]);
+        assert_ne!(deep.resolver_type, "MagicDNS Peer Direct");
+
+        // Empty-named peer must not hijack `device.yip`
+        let dev = cfg.resolve_query("device.yip", &peers);
+        assert_ne!(dev.resolved_ips, vec!["fd00::99"]);
+
+        // Hyphen-boundary truncation at 63 chars strips trailing hyphen cleanly
+        let boundary = format!("{} b", "a".repeat(62));
+        assert_eq!(sanitize_dns_label(&boundary), "a".repeat(62));
     }
 }

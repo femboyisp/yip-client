@@ -30,6 +30,7 @@
     ],
     doh_provider: 'Cloudflare',
     route_all_dns: true,
+    mdns_enabled: false,
     records: [
       { name: 'gateway.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::1', ttl_secs: 300 },
       { name: 'derp.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::ff', ttl_secs: 300 },
@@ -41,11 +42,16 @@
   let queryResult = $state<DnsResolutionResult | null>(null);
   let errorMessage = $state<string | null>(null);
   let deviceNameInput = $state('device');
+  let lastSyncedDeviceKey = $state('');
   let mdnsEnabled = $state(false);
   let savingDeviceName = $state(false);
 
   $effect(() => {
-    deviceNameInput = activeProfile?.device_name ?? 'device';
+    const syncKey = `${activeProfile?.id ?? ''}:${activeProfile?.device_name ?? ''}`;
+    if (syncKey !== lastSyncedDeviceKey) {
+      lastSyncedDeviceKey = syncKey;
+      deviceNameInput = activeProfile?.device_name ?? 'device';
+    }
     mdnsEnabled = activeProfile?.mdns_enabled ?? activeProfile?.magic_dns?.mdns_enabled ?? false;
   });
 
@@ -55,7 +61,9 @@
     errorMessage = null;
     try {
       const updated = await renameProfileDevice(activeProfile.id, deviceNameInput);
-      deviceNameInput = updated.device_name ?? sanitizeDnsLabel(deviceNameInput);
+      const nextName = updated.device_name ?? sanitizeDnsLabel(deviceNameInput);
+      deviceNameInput = nextName;
+      lastSyncedDeviceKey = `${updated.id}:${nextName}`;
       onupdate?.(updated);
     } catch (e) {
       errorMessage = `Failed to rename device: ${e}`;
@@ -67,12 +75,14 @@
   async function toggleMdns() {
     const next = !mdnsEnabled;
     mdnsEnabled = next;
+    config = { ...config, mdns_enabled: next };
     if (activeProfile?.id) {
       try {
         const updated = await setProfileMdns(activeProfile.id, next);
         onupdate?.(updated);
       } catch (e) {
         mdnsEnabled = !next;
+        config = { ...config, mdns_enabled: !next };
         errorMessage = `Failed to toggle mDNS: ${e}`;
       }
     }
@@ -230,10 +240,16 @@
     <div class="space-y-0.5">
       <div class="text-[11px] text-neutral-400 uppercase tracking-wider">DEVICE MESH NAME</div>
       <div class="text-xs text-optimalGreen">
-        {sanitizeDnsLabel(deviceNameInput)}.{sanitizeDnsLabel(activeProfile?.name ?? activeProfile?.network_id ?? 'mesh')}.yip
+        {sanitizeDnsLabel(deviceNameInput)}.{sanitizeDnsLabel(activeProfile?.name ?? activeProfile?.network_id ?? 'mesh')}.{config.magic_domain || 'yip'}
       </div>
     </div>
-    <div class="flex items-center gap-2">
+    <form
+      class="flex items-center gap-2"
+      onsubmit={(e) => {
+        e.preventDefault();
+        handleSaveDeviceName();
+      }}
+    >
       <input
         type="text"
         bind:value={deviceNameInput}
@@ -242,14 +258,13 @@
         class="bg-neutral-950 border border-cardBorder rounded px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-neonOrange"
       />
       <button
-        type="button"
+        type="submit"
         disabled={savingDeviceName || !activeProfile?.id}
-        onclick={handleSaveDeviceName}
         class="px-3 py-1.5 rounded font-mono text-xs font-semibold uppercase tracking-wider border border-neonOrange/60 bg-neonOrange/10 text-neonOrange hover:bg-neonOrange/20 disabled:opacity-40"
       >
         {savingDeviceName ? 'SAVING...' : 'RENAME'}
       </button>
-    </div>
+    </form>
   </div>
 
   {#if errorMessage}

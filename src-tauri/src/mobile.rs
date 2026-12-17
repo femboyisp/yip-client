@@ -465,6 +465,11 @@ impl MobileVpnBridge {
 
         if let Some(ref handle) = *handle_guard {
             let stats = handle.stats();
+            let aliases: std::collections::HashMap<&str, &str> = stats
+                .peers
+                .iter()
+                .map(|s| (s.id.as_str(), s.alias.as_str()))
+                .collect();
             handle
                 .peers()
                 .into_iter()
@@ -476,8 +481,14 @@ impl MobileVpnBridge {
                     } else {
                         &id_hex
                     };
+                    let name = aliases
+                        .get(id_hex.as_str())
+                        .copied()
+                        .filter(|a| !a.is_empty() && !a.starts_with("peer-"))
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("mobile-peer-{}-{}", i + 1, display_id));
                     PeerInfo {
-                        name: format!("mobile-peer-{}-{}", i + 1, display_id),
+                        name,
                         ip: p.endpoint.to_string(),
                         rtt_ms: 12.0,
                         rx_bytes: stats.rx_bytes,

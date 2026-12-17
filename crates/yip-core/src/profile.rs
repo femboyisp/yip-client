@@ -896,7 +896,40 @@ impl ProfileStore {
     ) -> Result<Profile, YipError> {
         config.validate()?;
         if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.mdns_enabled = config.mdns_enabled;
             profile.magic_dns = Some(config);
+            Ok(profile.clone())
+        } else {
+            Err(YipError::Profile(format!("Profile {profile_id} not found")))
+        }
+    }
+
+    /// Update the sanitized DNS-label device name for a specific profile in-place (#64).
+    pub fn update_device_name(
+        &mut self,
+        profile_id: &str,
+        device_name: &str,
+    ) -> Result<Profile, YipError> {
+        let sanitized = crate::dns::sanitize_dns_label(device_name);
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.device_name = Some(sanitized);
+            Ok(profile.clone())
+        } else {
+            Err(YipError::Profile(format!("Profile {profile_id} not found")))
+        }
+    }
+
+    /// Toggle per-network opt-in mesh mDNS discovery for a specific profile in-place (#64).
+    pub fn set_mdns_enabled(
+        &mut self,
+        profile_id: &str,
+        enabled: bool,
+    ) -> Result<Profile, YipError> {
+        if let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.mdns_enabled = enabled;
+            if let Some(ref mut dns) = profile.magic_dns {
+                dns.mdns_enabled = enabled;
+            }
             Ok(profile.clone())
         } else {
             Err(YipError::Profile(format!("Profile {profile_id} not found")))

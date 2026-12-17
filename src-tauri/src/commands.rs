@@ -543,16 +543,12 @@ impl AppState {
         profile_id: &str,
         device_name: &str,
     ) -> Result<Profile, String> {
-        let sanitized = yip_core::dns::sanitize_dns_label(device_name);
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let mut profile = store
-            .get(profile_id)
-            .cloned()
-            .ok_or_else(|| format!("Profile '{profile_id}' not found"))?;
-        profile.device_name = Some(sanitized);
-        store.add(profile.clone()).map_err(|e| e.to_string())?;
+        let updated = store
+            .update_device_name(profile_id, device_name)
+            .map_err(|e| e.to_string())?;
         store.save().map_err(|e| e.to_string())?;
-        Ok(profile)
+        Ok(updated)
     }
 
     pub fn set_profile_mdns_inner(
@@ -561,17 +557,11 @@ impl AppState {
         enabled: bool,
     ) -> Result<Profile, String> {
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let mut profile = store
-            .get(profile_id)
-            .cloned()
-            .ok_or_else(|| format!("Profile '{profile_id}' not found"))?;
-        profile.mdns_enabled = enabled;
-        if let Some(ref mut dns) = profile.magic_dns {
-            dns.mdns_enabled = enabled;
-        }
-        store.add(profile.clone()).map_err(|e| e.to_string())?;
+        let updated = store
+            .set_mdns_enabled(profile_id, enabled)
+            .map_err(|e| e.to_string())?;
         store.save().map_err(|e| e.to_string())?;
-        Ok(profile)
+        Ok(updated)
     }
 
     pub async fn resolve_dns_query_inner(

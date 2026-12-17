@@ -1539,12 +1539,12 @@ impl MobileTunnelEngine {
                                 if let Some(ek) = peer_pq_ek {
                                     entry.remote_pq_ek = Some(ek);
                                 }
-                                if let Some(ref name) = peer.name {
-                                    let trimmed = name.trim();
-                                    if !trimmed.is_empty() {
-                                        entry.peer_name = Some(trimmed.to_string());
-                                    }
-                                }
+                                entry.peer_name = peer
+                                    .name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(crate::dns::sanitize_dns_label);
                             }
                             for rdv_addr in relay_set.all_addrs() {
                                 let mut lookup_buf = Vec::with_capacity(24);

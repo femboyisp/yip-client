@@ -37,7 +37,7 @@
     <table class="w-full text-left text-xs font-mono">
       <thead>
         <tr class="border-b border-cardBorder text-neutral-500 text-[10px] tracking-wider uppercase bg-neutral-950/80">
-          <th class="py-2.5 px-3 font-medium">PEER ALIAS</th>
+          <th class="py-2.5 px-3 font-medium">DEVICE NAME</th>
           <th class="py-2.5 px-3 font-medium">TRANSPORT</th>
           <th class="py-2.5 px-3 font-medium">PQC KEM</th>
           <th class="py-2.5 px-3 font-medium">OVERLAY IP</th>
@@ -55,7 +55,7 @@
         {:else}
           {#each peers as peer (peer.ip)}
             <tr class="hover:bg-neutral-950/60 transition-colors">
-              <!-- Device Name (address shown on hover & subtitle per #64) -->
+              <!-- Device Name (address shown on hover per #64) -->
               <td class="py-2.5 px-3 text-neutral-200 font-medium whitespace-nowrap" title={peer.ip}>
                 <div class="flex items-center gap-2">
                   <span class="w-1.5 h-1.5 rounded-full {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
