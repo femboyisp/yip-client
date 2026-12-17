@@ -13,8 +13,9 @@ use crate::mobile::routing::{NetmapRoutingTable, SplitTunnelPolicy};
 use crate::mobile::session::YipWireSession;
 use crate::mobile::MobileConfig;
 use crate::tunnel::{StateCallback, TunnelState, TunnelStateMachine};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
@@ -864,20 +865,70 @@ pub struct MobileTunnelEngine {
     state_machine: TunnelStateMachine,
 }
 
+/// Bind a UDP socket. When `bind_addr` is an IPv6 address (e.g. `[::]:0`),
+/// clears `IPV6_V6ONLY` so a single socket handles both IPv6 and IPv4-mapped peers/relays
+/// on Linux, macOS, iOS, Android, and Windows, falling back to `0.0.0.0:0` only if IPv6
+/// is unavailable on the host.
+fn bind_dual_stack_udp(bind_addr: &str) -> Result<std::net::UdpSocket, YipError> {
+    if let Ok(SocketAddr::V6(v6_addr)) = bind_addr.parse::<SocketAddr>() {
+        if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+            let _ = sock.set_only_v6(false);
+            if sock.bind(&SockAddr::from(v6_addr)).is_ok() {
+                return Ok(sock.into());
+            }
+        }
+        if bind_addr == "[::]:0" {
+            return std::net::UdpSocket::bind("0.0.0.0:0")
+                .map_err(|e| YipError::Io(format!("Failed to bind mobile transport socket: {e}")));
+        }
+    }
+    std::net::UdpSocket::bind(bind_addr)
+        .map_err(|e| YipError::Io(format!("Failed to bind mobile transport socket: {e}")))
+}
+
+/// Convert `SocketAddr::V4` to IPv4-mapped IPv6 (`::ffff:a.b.c.d`) when sending on a
+/// dual-stack IPv6 socket so `sendto()` succeeds across all OSes.
+fn normalize_udp_dst(socket_is_v6: bool, dst: SocketAddr) -> SocketAddr {
+    if socket_is_v6 {
+        if let SocketAddr::V4(v4) = dst {
+            return SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0));
+        }
+    }
+    dst
+}
+
+/// Unmap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) source addresses back to `SocketAddr::V4`
+/// so peer/relay lookup tables match consistently regardless of socket family.
+fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = addr {
+        if let Some(v4) = v6.ip().to_ipv4_mapped() {
+            return SocketAddr::V4(SocketAddrV4::new(v4, v6.port()));
+        }
+    }
+    addr
+}
+
+async fn send_udp(
+    sock: &tokio::net::UdpSocket,
+    socket_is_v6: bool,
+    buf: &[u8],
+    dst: SocketAddr,
+) -> std::io::Result<usize> {
+    sock.send_to(buf, normalize_udp_dst(socket_is_v6, dst))
+        .await
+}
+
 impl MobileTunnelEngine {
-    /// Creates a new MobileTunnelEngine with an egress protected UDP transport socket.
+    /// Creates a new MobileTunnelEngine with an egress protected dual-stack UDP transport socket.
     pub fn new(
         channel: Box<dyn PacketChannel>,
         protector: EgressProtector,
         config: MobileConfig,
         peers: Vec<MobilePeer>,
     ) -> Result<Self, YipError> {
-        // Bind dual-stack [::]:0 whenever any peer or configured relay uses IPv6 (#88).
-        let preview_relays = RelaySet::from_config(&config.relays, &config.endpoint);
-        let needs_v6 = peers.iter().any(|p| p.endpoint.is_ipv6())
-            || preview_relays.all_addrs().iter().any(|a| a.is_ipv6());
-        let bind_addr = if needs_v6 { "[::]:0" } else { "0.0.0.0:0" };
-        Self::with_bind_addr_str(channel, protector, config, peers, bind_addr)
+        // Default to dual-stack [::]:0 (IPV6_V6ONLY=0) so both IPv6 and IPv4 relays/peers
+        // (including dynamic NetmapDelta additions) work on one socket (#88).
+        Self::with_bind_addr_str(channel, protector, config, peers, "[::]:0")
     }
 
     /// Creates a new MobileTunnelEngine binding to a specific address string.
@@ -948,28 +999,7 @@ impl MobileTunnelEngine {
             }
         }
 
-        let effective_bind = if bind_addr == "[::]:0"
-            && !relay_set.is_empty()
-            && !relay_set.all_addrs().iter().any(|a| a.is_ipv6())
-            && !peers.iter().any(|p| p.endpoint.is_ipv6())
-        {
-            "0.0.0.0:0"
-        } else {
-            bind_addr
-        };
-
-        let std_socket = match std::net::UdpSocket::bind(effective_bind) {
-            Ok(s) => s,
-            Err(_) if effective_bind == "[::]:0" => std::net::UdpSocket::bind("0.0.0.0:0")
-                .map_err(|e| {
-                    YipError::Io(format!("Failed to bind mobile transport socket: {e}"))
-                })?,
-            Err(e) => {
-                return Err(YipError::Io(format!(
-                    "Failed to bind mobile transport socket: {e}"
-                )));
-            }
-        };
+        let std_socket = bind_dual_stack_udp(bind_addr)?;
 
         #[cfg(unix)]
         {
@@ -1031,6 +1061,7 @@ impl MobileTunnelEngine {
     /// Starts the asynchronous dual-direction tunnel event loop and returns an operating handle.
     pub fn start(self) -> MobileTunnelHandle {
         let local_addr = self.socket.local_addr().ok();
+        let socket_is_v6 = local_addr.is_some_and(|a| a.is_ipv6());
         let tokio_socket = tokio::net::UdpSocket::from_std(self.socket)
             .expect("Failed to convert std::net::UdpSocket to tokio::net::UdpSocket");
         let udp_socket = Arc::new(tokio_socket);
@@ -1152,12 +1183,15 @@ impl MobileTunnelEngine {
                 }
                 let now = Instant::now();
                 for rdv_addr in relay_set.all_addrs() {
-                    if let Ok(sent) = udp_socket.send_to(&reg_buf, rdv_addr).await {
+                    if let Ok(sent) = send_udp(&udp_socket, socket_is_v6, &reg_buf, rdv_addr).await
+                    {
                         stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                         stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                     }
                     if probe_liveness {
-                        if let Ok(sent) = udp_socket.send_to(&self_lookup, rdv_addr).await {
+                        if let Ok(sent) =
+                            send_udp(&udp_socket, socket_is_v6, &self_lookup, rdv_addr).await
+                        {
                             stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                             stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                             relay_set.mark_probe_sent(rdv_addr, now);
@@ -1196,7 +1230,7 @@ impl MobileTunnelEngine {
                                 &mut self_lookup,
                             );
                             for rdv_addr in relay_set.all_addrs() {
-                                if let Ok(sent) = udp_socket.send_to(&self_lookup, rdv_addr).await {
+                                if let Ok(sent) = send_udp(&udp_socket, socket_is_v6, &self_lookup, rdv_addr).await {
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                     relay_set.mark_probe_sent(rdv_addr, now);
@@ -1239,9 +1273,9 @@ impl MobileTunnelEngine {
                                             },
                                             &mut relay_buf,
                                         );
-                                        udp_socket.send_to(&relay_buf, rdv_addr).await
+                                        send_udp(&udp_socket, socket_is_v6, &relay_buf, rdv_addr).await
                                     }
-                                    _ if ep.port() != 0 => udp_socket.send_to(&dg, ep).await,
+                                    _ if ep.port() != 0 => send_udp(&udp_socket, socket_is_v6, &dg, ep).await,
                                     _ => continue,
                                 };
                                 if let Ok(sent) = send_res {
@@ -1255,13 +1289,14 @@ impl MobileTunnelEngine {
                         if delta.keepalive {
                             continue;
                         }
-                        if delta.self_ipv4.is_some() || delta.self_ipv6.is_some() {
+                        if delta.full_snapshot || delta.self_ipv4.is_some() || delta.self_ipv6.is_some() {
                             routing_table
                                 .write()
                                 .expect("routing table lock")
                                 .update_self_ips(
                                     delta.self_ipv4.as_deref(),
                                     delta.self_ipv6.as_deref(),
+                                    delta.full_snapshot,
                                 );
                         }
                         if let Some(ref relays) = delta.relays {
@@ -1294,13 +1329,13 @@ impl MobileTunnelEngine {
                                 }
                                 let now = Instant::now();
                                 for rdv_addr in relay_set.all_addrs() {
-                                    if let Ok(sent) = udp_socket.send_to(&reg_buf, rdv_addr).await {
+                                    if let Ok(sent) = send_udp(&udp_socket, socket_is_v6, &reg_buf, rdv_addr).await {
                                         stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                         stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                     }
                                     if probe_liveness {
                                         if let Ok(sent) =
-                                            udp_socket.send_to(&self_lookup, rdv_addr).await
+                                            send_udp(&udp_socket, socket_is_v6, &self_lookup, rdv_addr).await
                                         {
                                             stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                             stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
@@ -1314,7 +1349,7 @@ impl MobileTunnelEngine {
                                             &mut lookup_buf,
                                         );
                                         if let Ok(sent) =
-                                            udp_socket.send_to(&lookup_buf, rdv_addr).await
+                                            send_udp(&udp_socket, socket_is_v6, &lookup_buf, rdv_addr).await
                                         {
                                             stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                             stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
@@ -1404,7 +1439,7 @@ impl MobileTunnelEngine {
                                     &RendezvousMessage::Lookup { node },
                                     &mut lookup_buf,
                                 );
-                                if let Ok(sent) = udp_socket.send_to(&lookup_buf, rdv_addr).await {
+                                if let Ok(sent) = send_udp(&udp_socket, socket_is_v6, &lookup_buf, rdv_addr).await {
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                 }
@@ -1461,7 +1496,7 @@ impl MobileTunnelEngine {
                                 &mut lookup_buf,
                             );
                             for rdv_addr in relay_set.all_addrs() {
-                                if let Ok(sent) = udp_socket.send_to(&lookup_buf, rdv_addr).await {
+                                if let Ok(sent) = send_udp(&udp_socket, socket_is_v6, &lookup_buf, rdv_addr).await {
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                 }
@@ -1479,10 +1514,10 @@ impl MobileTunnelEngine {
                                 if !split_policy.should_tunnel_packet(plaintext) {
                                     continue;
                                 }
-                                let lpm_pid = routing_table
+                                let (has_routes, lpm_pid) = routing_table
                                     .read()
-                                    .ok()
-                                    .and_then(|t| t.lookup_packet(plaintext));
+                                    .map(|t| (!t.is_empty(), t.lookup_packet(plaintext)))
+                                    .unwrap_or((false, None));
                                 let target = {
                                     let mut p_guard = peers.write().expect("peers lock");
                                     if p_guard.is_empty() {
@@ -1490,30 +1525,43 @@ impl MobileTunnelEngine {
                                     } else {
                                         let rt_guard =
                                             peer_runtime.read().expect("peer runtime lock");
-                                        let idx = lpm_pid
-                                            .and_then(|pid| {
+                                        // When a netmap routing table is active, NEVER fall back
+                                        // to an arbitrary peer on miss (prevents leaking traffic
+                                        // to the wrong peer).
+                                        let idx_opt = if has_routes {
+                                            lpm_pid.and_then(|pid| {
                                                 p_guard.iter().position(|p| p.peer_id == pid)
                                             })
-                                            .or_else(|| {
-                                                p_guard.iter().position(|p| {
+                                        } else {
+                                            p_guard
+                                                .iter()
+                                                .position(|p| {
                                                     rt_guard
                                                         .get(&p.peer_id)
                                                         .is_some_and(|r| r.wire_session.is_some())
                                                 })
-                                            })
-                                            .or_else(|| {
-                                                p_guard.iter().position(|p| {
-                                                    rt_guard
-                                                        .get(&p.peer_id)
-                                                        .is_some_and(|r| r.full_node_id.is_some())
+                                                .or_else(|| {
+                                                    p_guard.iter().position(|p| {
+                                                        rt_guard
+                                                            .get(&p.peer_id)
+                                                            .is_some_and(|r| r.full_node_id.is_some())
+                                                    })
                                                 })
-                                            })
-                                            .unwrap_or(0);
+                                                .or(Some(0))
+                                        };
                                         drop(rt_guard);
-                                        let peer = &mut p_guard[idx];
-                                        peer.send_counter += 1;
-                                        let nonce = peer.send_counter;
-                                        Some((peer.endpoint, peer.traffic_secret, peer.epoch, nonce, peer.peer_id))
+                                        idx_opt.map(|idx| {
+                                            let peer = &mut p_guard[idx];
+                                            peer.send_counter += 1;
+                                            let nonce = peer.send_counter;
+                                            (
+                                                peer.endpoint,
+                                                peer.traffic_secret,
+                                                peer.epoch,
+                                                nonce,
+                                                peer.peer_id,
+                                            )
+                                        })
                                     }
                                 };
 
@@ -1634,9 +1682,9 @@ impl MobileTunnelEngine {
                                                     },
                                                     &mut relay_buf,
                                                 );
-                                                udp_socket.send_to(&relay_buf, rdv_addr).await
+                                                send_udp(&udp_socket, socket_is_v6, &relay_buf, rdv_addr).await
                                             }
-                                            _ => udp_socket.send_to(&wire_frame, endpoint).await,
+                                            _ => send_udp(&udp_socket, socket_is_v6, &wire_frame, endpoint).await,
                                         };
                                         if let Ok(sent) = send_result {
                                             last_traffic_at = Some(now);
@@ -1653,7 +1701,8 @@ impl MobileTunnelEngine {
                     }
                     recv_res = udp_socket.recv_from(&mut udp_buf) => {
                         match recv_res {
-                            Ok((len, src_addr)) => {
+                            Ok((len, raw_src_addr)) => {
+                                let src_addr = unmap_v4_mapped(raw_src_addr);
                                 if relay_set.contains_addr(src_addr) {
                                     if let Some(rdv_msg) = rendezvous::decode(&udp_buf[..len]) {
                                         relay_set.record_reply(src_addr, Instant::now());
@@ -1817,9 +1866,13 @@ impl MobileTunnelEngine {
                                                                 },
                                                                 &mut relay_buf,
                                                             );
-                                                            if let Ok(sent) = udp_socket
-                                                                .send_to(&relay_buf, src_addr)
-                                                                .await
+                                                            if let Ok(sent) = send_udp(
+                                                                &udp_socket,
+                                                                socket_is_v6,
+                                                                &relay_buf,
+                                                                src_addr,
+                                                            )
+                                                            .await
                                                             {
                                                                 stats
                                                                     .tx_packets
@@ -1873,7 +1926,7 @@ impl MobileTunnelEngine {
                                     Ok(Some(resp_dgs)) => {
                                         for dg in resp_dgs {
                                             if let Ok(sent) =
-                                                udp_socket.send_to(&dg, src_addr).await
+                                                send_udp(&udp_socket, socket_is_v6, &dg, src_addr).await
                                             {
                                                 stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                                 stats
@@ -1917,13 +1970,13 @@ impl MobileTunnelEngine {
                             }
                             let now = Instant::now();
                             for rdv_addr in relay_set.all_addrs() {
-                                if let Ok(sent) = udp_socket.send_to(&reg_buf, rdv_addr).await {
+                                if let Ok(sent) = send_udp(&udp_socket, socket_is_v6, &reg_buf, rdv_addr).await {
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                 }
                                 if probe_liveness {
                                     if let Ok(sent) =
-                                        udp_socket.send_to(&self_lookup, rdv_addr).await
+                                        send_udp(&udp_socket, socket_is_v6, &self_lookup, rdv_addr).await
                                     {
                                         stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                         stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
@@ -1937,7 +1990,7 @@ impl MobileTunnelEngine {
                                         &mut lookup_buf,
                                     );
                                     if let Ok(sent) =
-                                        udp_socket.send_to(&lookup_buf, rdv_addr).await
+                                        send_udp(&udp_socket, socket_is_v6, &lookup_buf, rdv_addr).await
                                     {
                                         stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                         stats.tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
@@ -1979,7 +2032,7 @@ impl MobileTunnelEngine {
                             };
 
                             for (wire_frame, endpoint) in keepalive_frames {
-                                let _ = udp_socket.send_to(&wire_frame, endpoint).await;
+                                let _ = send_udp(&udp_socket, socket_is_v6, &wire_frame, endpoint).await;
                             }
                         }
                     }

@@ -2069,20 +2069,11 @@ export async function triggerPeerRekey(peerId: string): Promise<string> {
 
 export interface TelemetryStreamFrame {
   seq: number;
-  snapshot: {
-    traffic?: { rx_bytes?: number; tx_bytes?: number };
-    fec?: { recovery_rate?: number };
-    peers?: { avg_rtt_ms?: number };
-  };
-  peers?: Array<{
-    name?: string | null;
-    ip?: string;
-    rtt_ms?: number;
-    rx_bytes?: number;
-    tx_bytes?: number;
-    direct?: boolean;
-    kem_algo?: string;
-  }>;
+  down_mbps: number;
+  up_mbps: number;
+  fec_recovery_rate: number;
+  avg_rtt_ms: number;
+  peers?: PeerInfo[] | null;
 }
 
 /**

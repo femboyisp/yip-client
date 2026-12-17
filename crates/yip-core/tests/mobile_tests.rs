@@ -2306,10 +2306,11 @@ async fn test_two_mobile_engines_complete_direct_pqnoise_ik_handshake_and_exchan
     // 3. Regression check (#6): off-path bogus HandshakeResp must not abort A's handshake.
     attacker_sock.send_to(&[1u8, 0u8], addr_a).await.unwrap();
 
-    // First outbound packet on A triggers real over-the-wire PQNoise IK HandshakeInit -> B responds with HandshakeResp.
+    // First outbound packet on A targeting B (fd00::2) triggers real over-the-wire PQNoise IK HandshakeInit -> B responds with HandshakeResp.
     let mut trigger_pkt = vec![0u8; 48];
     trigger_pkt[0] = 0x60;
     trigger_pkt[24] = 0xfd;
+    trigger_pkt[39] = 0x02;
     ctrl_a.send_inbound(&trigger_pkt).await.unwrap();
 
     // Wait for both A and B to reach PQNoise_IK + ML-KEM-768 established state.
@@ -2339,16 +2340,24 @@ async fn test_two_mobile_engines_complete_direct_pqnoise_ik_handshake_and_exchan
     );
 
     // Now exchange bidirectional encrypted IPv6 data packets over the established yipd-framed PQNoise session!
-    let msg_a_to_b = b"\x60\x00\x00\x00hello-from-A-over-pqnoise-ik";
-    ctrl_a.send_inbound(msg_a_to_b).await.unwrap();
+    let mut msg_a_to_b = vec![0u8; 40];
+    msg_a_to_b[0] = 0x60;
+    msg_a_to_b[24] = 0xfd;
+    msg_a_to_b[39] = 0x02;
+    msg_a_to_b.extend_from_slice(b"hello-from-A-over-pqnoise-ik");
+    ctrl_a.send_inbound(&msg_a_to_b).await.unwrap();
     let recv_at_b = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_b.recv_outbound())
         .await
         .expect("timeout waiting for A->B PQNoise data")
         .expect("A->B payload");
     assert_eq!(recv_at_b, msg_a_to_b);
 
-    let msg_b_to_a = b"\x60\x00\x00\x00reply-from-B-over-pqnoise-ik";
-    ctrl_b.send_inbound(msg_b_to_a).await.unwrap();
+    let mut msg_b_to_a = vec![0u8; 40];
+    msg_b_to_a[0] = 0x60;
+    msg_b_to_a[24] = 0xfd;
+    msg_b_to_a[39] = 0x01;
+    msg_b_to_a.extend_from_slice(b"reply-from-B-over-pqnoise-ik");
+    ctrl_b.send_inbound(&msg_b_to_a).await.unwrap();
     let recv_at_a = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_a.recv_outbound())
         .await
         .expect("timeout waiting for B->A PQNoise data")
@@ -2595,10 +2604,13 @@ async fn test_ipv6_underlay_netmap_lpm_routing_and_split_tunnel_filtering() {
 
     let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
 
-    // 1. IPv6 underlay: engine binds dual-stack [::]:0 and registers on an IPv6 relay ([::1]).
+    // 1. Dual-stack IPv6+IPv4 underlay: engine binds [::]:0 (IPV6_V6ONLY=0) and
+    // communicates with BOTH an IPv6 relay ([::1]) AND an IPv4 peer (127.0.0.1) on one socket!
     if let Ok(v6_relay) = tokio::net::UdpSocket::bind("[::1]:0").await {
         let v6_relay_addr = v6_relay.local_addr().unwrap();
-        let (ch_v6, _ctrl_v6) = MockPacketChannel::pair(8);
+        let v4_peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v4_peer_addr = v4_peer_sock.local_addr().unwrap();
+        let (ch_v6, ctrl_v6) = MockPacketChannel::pair(8);
         let v6_engine = MobileTunnelEngine::new(
             Box::new(ch_v6),
             EgressProtector::new(None),
@@ -2610,10 +2622,10 @@ async fn test_ipv6_underlay_netmap_lpm_routing_and_split_tunnel_filtering() {
             },
             Vec::new(),
         )
-        .expect("engine binds IPv6 underlay");
+        .expect("engine binds dual-stack IPv6 underlay");
         assert!(v6_engine.local_addr().unwrap().is_ipv6());
         let v6_handle = v6_engine.start();
-        let mut rbuf = [0u8; 2048];
+        let mut rbuf = [0u8; 4096];
         let (n, _) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             v6_relay.recv_from(&mut rbuf),
@@ -2625,6 +2637,61 @@ async fn test_ipv6_underlay_netmap_lpm_routing_and_split_tunnel_filtering() {
             decode(&rbuf[..n]),
             Some(RendezvousMessage::Register { .. })
         ));
+        let v4_kp = yip_crypto::generate_keypair();
+        let (v4_ek, _) =
+            yip_crypto::derive_pq_keypair(&v4_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        v6_handle.apply_netmap_delta(NetmapDelta {
+            rev: 1,
+            full_snapshot: true,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: vec![CtrlPeer {
+                node_id: "v4-peer".into(),
+                public_key: to_hex(&v4_kp.public),
+                sign_pubkey: "00".repeat(32),
+                pq_public_key: Some(to_hex(v4_ek.as_bytes())),
+                name: Some("v4-peer".into()),
+                ipv4: Some("100.64.0.99/32".into()),
+                ipv6: "fd00::99/128".into(),
+                routes_v4: vec![],
+                routes_v6: vec![],
+                endpoint: Some(v4_peer_addr.to_string()),
+                cert_hex: None,
+                online: true,
+            }],
+            remove_peers: vec![],
+            keepalive: false,
+            relays: None,
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Unmatched destination must be dropped (never leaked to v4-peer)!
+        let mut unrouted = vec![0u8; 28];
+        unrouted[0] = 0x45;
+        unrouted[16..20].copy_from_slice(&[192, 168, 99, 1]);
+        ctrl_v6.send_inbound(&unrouted).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                v4_peer_sock.recv_from(&mut rbuf),
+            )
+            .await
+            .is_err(),
+            "unmatched destination in active netmap must not leak to another peer"
+        );
+        // Matched destination reaches IPv4 peer over dual-stack [::]:0 socket!
+        let mut v4_pkt = vec![0u8; 28];
+        v4_pkt[0] = 0x45;
+        v4_pkt[16..20].copy_from_slice(&[100, 64, 0, 99]);
+        ctrl_v6.send_inbound(&v4_pkt).await.unwrap();
+        let (nv4, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            v4_peer_sock.recv_from(&mut rbuf),
+        )
+        .await
+        .expect("dual-stack [::]:0 socket must reach IPv4 peer via IPv4-mapped IPv6")
+        .unwrap();
+        assert_eq!(rbuf[0], 0);
+        assert!(nv4 > 1000);
         v6_handle.stop();
     }
 
