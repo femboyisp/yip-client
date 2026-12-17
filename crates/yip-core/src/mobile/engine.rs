@@ -59,11 +59,16 @@ struct PendingHandshake {
     relay_dst: Option<NodeId>,
 }
 
+/// Maximum grace window to retain a previous `YipWireSession` for in-flight packets after a rekey (#63).
+const PREV_SESSION_GRACE: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Default)]
 struct PeerRuntimeState {
     wire_session: Option<YipWireSession>,
-    /// Previous `YipWireSession` retained across a rekey so in-flight packets decrypt cleanly (#63).
+    /// Previous `YipWireSession` retained briefly across a rekey so in-flight packets decrypt cleanly (#63).
     prev_wire_session: Option<YipWireSession>,
+    /// Hard expiry deadline for `prev_wire_session` to preserve post-rekey forward secrecy (#63).
+    prev_wire_session_expires_at: Option<Instant>,
     /// Monotonic counter incremented each time a new PQNoise IK session is established/rotated (#63).
     session_generation: u64,
     /// True when `wire_session` uses `yipd` `[PacketType::Data] || wire_frame` framing.
@@ -586,6 +591,10 @@ fn handle_inbound_handshake_datagram(
             let entry = rt_guard.entry(pid).or_default();
             entry.remote_static_pub = Some(outcome.remote_static_pub);
             entry.prev_wire_session = entry.wire_session.take();
+            entry.prev_wire_session_expires_at = entry
+                .prev_wire_session
+                .as_ref()
+                .map(|_| Instant::now() + PREV_SESSION_GRACE);
             entry.wire_session = Some(outcome.session);
             entry.session_generation = entry.session_generation.saturating_add(1);
             entry.yipd_framing = true;
@@ -638,6 +647,10 @@ fn handle_inbound_handshake_datagram(
                         let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
                         let entry = rt_guard.entry(pid).or_default();
                         entry.prev_wire_session = entry.wire_session.take();
+                        entry.prev_wire_session_expires_at = entry
+                            .prev_wire_session
+                            .as_ref()
+                            .map(|_| Instant::now() + PREV_SESSION_GRACE);
                         entry.wire_session = Some(session);
                         entry.session_generation = entry.session_generation.saturating_add(1);
                         entry.yipd_framing = true;
@@ -679,7 +692,15 @@ fn process_inbound_peer_datagram(
     {
         let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
         let now = now_epoch_secs();
+        let now_inst = Instant::now();
         for (peer_id, rt) in rt_guard.iter_mut() {
+            if rt
+                .prev_wire_session_expires_at
+                .is_some_and(|exp| now_inst >= exp)
+            {
+                rt.prev_wire_session = None;
+                rt.prev_wire_session_expires_at = None;
+            }
             let mut opened_active = false;
             let opened = if let Some(ref mut ws) = rt.wire_session {
                 let res = if rt.yipd_framing {
@@ -709,6 +730,7 @@ fn process_inbound_peer_datagram(
             if let Some(plaintext) = opened {
                 if opened_active {
                     rt.prev_wire_session = None;
+                    rt.prev_wire_session_expires_at = None;
                 }
                 rt.last_handshake_secs = Some(now);
                 if let Some(addr) = src_addr {
@@ -1023,16 +1045,24 @@ impl MobileTunnelEngine {
                             .to_string(),
                     )
                 })?;
+            if gw_addr.port() == 0 {
+                return Err(YipError::Crypto(
+                    "Invalid exit_gateway_endpoint: port must be non-zero".to_string(),
+                ));
+            }
             let gw_pub = hex_decode_32(&config.exit_gateway_public_key)
                 .map_err(|e| YipError::Crypto(format!("Invalid exit_gateway_public_key: {e}")))?;
             let gw_pq_ek = decode_hex_vec(&config.exit_gateway_pq_public_key).map_err(|e| {
                 YipError::Crypto(format!("Invalid exit_gateway_pq_public_key: {e}"))
             })?;
-            if gw_pq_ek.is_empty() {
-                return Err(YipError::Crypto(
-                    "exit_gateway_pq_public_key must be non-empty".to_string(),
-                ));
-            }
+            // Validate exact ML-KEM encapsulation key format & length against yip-crypto at startup
+            // so malformed PQ keys fail closed instead of blackholing traffic.
+            yip_crypto::Handshake::initiator_with_remote_pq_ek(
+                &local_private.0,
+                &gw_pub,
+                &gw_pq_ek,
+            )
+            .map_err(|e| YipError::Crypto(format!("Invalid exit_gateway_pq_public_key: {e}")))?;
             let gw_node = yip_membership::node_id(&gw_pub);
             let mut gw_pid = [0u8; 8];
             gw_pid.copy_from_slice(&gw_node[..8]);
@@ -1310,6 +1340,13 @@ impl MobileTunnelEngine {
                             let mut out = Vec::new();
                             let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
                             for rt in rt_guard.values_mut() {
+                                if rt
+                                    .prev_wire_session_expires_at
+                                    .is_some_and(|exp| now >= exp)
+                                {
+                                    rt.prev_wire_session = None;
+                                    rt.prev_wire_session_expires_at = None;
+                                }
                                 if let Some(ref mut pending) = rt.pending_handshake {
                                     if pending.retries >= MAX_HANDSHAKE_RETRIES {
                                         rt.pending_handshake = None;
@@ -1568,6 +1605,10 @@ impl MobileTunnelEngine {
                                     }
                                 }
                                 if let Some(rt) = rt_guard.get_mut(&peer.peer_id) {
+                                    // Broadcast rekey_all() only rotates peers with an active session.
+                                    if target_pid_opt.is_none() && rt.wire_session.is_none() {
+                                        continue;
+                                    }
                                     if let (Some(peer_pub), Some(ref peer_pq_ek)) =
                                         (rt.remote_static_pub, &rt.remote_pq_ek)
                                     {

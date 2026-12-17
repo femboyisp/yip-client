@@ -136,10 +136,23 @@ impl MobileConfig {
             && !self.exit_gateway_pq_public_key.trim().is_empty()
     }
 
-    /// Coerces exit (full tunnel) routing to `MeshOnly` when no explicit exit gateway
-    /// is configured, preventing traffic from being blackholed.
+    /// Returns true when any explicit exit-gateway field is populated (including partial configs
+    /// that must reach engine validation and fail closed).
+    pub fn has_any_exit_gateway_field(&self) -> bool {
+        !self.exit_gateway_endpoint.trim().is_empty()
+            || !self.exit_gateway_public_key.trim().is_empty()
+            || !self.exit_gateway_pq_public_key.trim().is_empty()
+    }
+
+    /// Coerces exit (full tunnel) routing to `MeshOnly` when neither an explicit exit gateway
+    /// nor a `yip-ctrl` netmap (`control_url`) is configured, preventing traffic from being
+    /// blackholed while still allowing netmap-sourced exit gateways and fail-closed validation
+    /// of partial explicit exit-gateway configs (#63).
     pub fn without_exit_mode(mut self) -> Self {
-        if engine::is_exit_node_mode(&self.route_mode) && !self.has_explicit_exit_gateway() {
+        if engine::is_exit_node_mode(&self.route_mode)
+            && !self.has_any_exit_gateway_field()
+            && self.control_url.trim().is_empty()
+        {
             self.route_mode = "MeshOnly".to_string();
         }
         self

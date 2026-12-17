@@ -2923,7 +2923,7 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
         Some(gw_pq_ek_hex.as_str())
     );
 
-    // 3. Malformed explicit exit gateway config must fail closed.
+    // 3. Malformed explicit exit gateway configs (bad hex, wrong-length PQ key, port 0) must fail closed.
     let (bad_ch, _bad_ctrl) = MockPacketChannel::pair(4);
     assert!(
         MobileTunnelEngine::with_bind_addr_str(
@@ -2941,6 +2941,53 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
         )
         .is_err(),
         "malformed exit_gateway_public_key must fail closed"
+    );
+    let (bad_pq_ch, _bad_pq_ctrl) = MockPacketChannel::pair(4);
+    assert!(
+        MobileTunnelEngine::with_bind_addr_str(
+            Box::new(bad_pq_ch),
+            EgressProtector::new(None),
+            MobileConfig {
+                route_mode: "ExitNode".into(),
+                exit_gateway_endpoint: gw_addr.to_string(),
+                exit_gateway_public_key: to_hex(&gw_kp.public),
+                exit_gateway_pq_public_key: "deadbeef".into(),
+                ..MobileConfig::default()
+            },
+            Vec::new(),
+            "127.0.0.1:0",
+        )
+        .is_err(),
+        "wrong-length exit_gateway_pq_public_key must fail closed at startup"
+    );
+    let (bad_port_ch, _bad_port_ctrl) = MockPacketChannel::pair(4);
+    assert!(
+        MobileTunnelEngine::with_bind_addr_str(
+            Box::new(bad_port_ch),
+            EgressProtector::new(None),
+            MobileConfig {
+                route_mode: "ExitNode".into(),
+                exit_gateway_endpoint: "127.0.0.1:0".into(),
+                exit_gateway_public_key: to_hex(&gw_kp.public),
+                exit_gateway_pq_public_key: gw_pq_ek_hex.clone(),
+                ..MobileConfig::default()
+            },
+            Vec::new(),
+            "127.0.0.1:0",
+        )
+        .is_err(),
+        "port-0 exit_gateway_endpoint must fail closed"
+    );
+    // without_exit_mode preserves ExitNode when control_url (netmap) or partial exit fields are set.
+    assert_eq!(
+        MobileConfig {
+            route_mode: "ExitNode".into(),
+            control_url: "https://ctrl.example.com".into(),
+            ..MobileConfig::default()
+        }
+        .without_exit_mode()
+        .route_mode,
+        "ExitNode"
     );
 
     let make_v4 = |dst: [u8; 4], payload: &[u8]| {
@@ -3196,9 +3243,26 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
     assert_eq!(rbuf[0], 0); // HandshakeInit
     assert!(nm > 1000);
 
-    // Trigger rekey_all() as well to cover broadcast rekey path.
+    // Trigger rekey_all() and verify active exit session rotates to generation 3 with a fresh conn_tag.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     cli_handle.rekey_all();
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let mut rotated_all = false;
+    for _ in 0..40 {
+        if let (Some((g_c, tag_c)), Some((g_g, tag_g))) = (
+            cli_handle.peer_session_info(gw_pid),
+            gw_handle.peer_session_info(cli_pid),
+        ) {
+            if g_c >= 3 && g_g >= 3 && tag_c == tag_g && tag_c != tag2_cli {
+                rotated_all = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        rotated_all,
+        "rekey_all() must rotate active exit session to generation 3 with a fresh conn_tag"
+    );
 
     cli_handle.stop();
     gw_handle.stop();
