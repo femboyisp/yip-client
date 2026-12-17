@@ -2174,3 +2174,418 @@ async fn test_signed_mesh_fail_closed_peer_info_punch_hint_and_relay_deliver() {
 
     handle.stop();
 }
+
+#[tokio::test]
+async fn test_two_mobile_engines_complete_direct_pqnoise_ik_handshake_and_exchange_data() {
+    use yip_core::mobile::engine::PQ_STATE_PQNOISE;
+    use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+    let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+
+    let (ch_a, mut ctrl_a) = MockPacketChannel::pair(16);
+    let (ch_b, mut ctrl_b) = MockPacketChannel::pair(16);
+
+    let engine_a = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(ch_a),
+        EgressProtector::new(None),
+        MobileConfig {
+            network_id: "0123456789abcdef0123456789abcdef".into(),
+            keepalive_interval_secs: 0,
+            ..MobileConfig::default()
+        },
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("create engine A");
+    let addr_a = engine_a.local_addr().unwrap();
+
+    let engine_b = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(ch_b),
+        EgressProtector::new(None),
+        MobileConfig {
+            network_id: "0123456789abcdef0123456789abcdef".into(),
+            keepalive_interval_secs: 0,
+            ..MobileConfig::default()
+        },
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("create engine B");
+    let addr_b = engine_b.local_addr().unwrap();
+
+    let handle_a = engine_a.start();
+    let handle_b = engine_b.start();
+
+    // Teach A about B and B about A (pre-session static-key allowlist in non-CA mode).
+    handle_a.apply_netmap_delta(NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: "node-b".into(),
+            public_key: to_hex(&handle_b.local_public_key()),
+            sign_pubkey: "00".repeat(32),
+            pq_public_key: Some(to_hex(handle_b.local_pq_ek())),
+            name: Some("node-b".into()),
+            ipv4: None,
+            ipv6: "fd00::2/128".into(),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            endpoint: Some(addr_b.to_string()),
+            cert_hex: None,
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    });
+    handle_b.apply_netmap_delta(NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: "node-a".into(),
+            public_key: to_hex(&handle_a.local_public_key()),
+            sign_pubkey: "00".repeat(32),
+            pq_public_key: Some(to_hex(handle_a.local_pq_ek())),
+            name: Some("node-a".into()),
+            ipv4: None,
+            ipv6: "fd00::1/128".into(),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            endpoint: Some(addr_a.to_string()),
+            cert_hex: None,
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    // 1. Regression check (#1): legacy PacketHeader MAC'd with all-zero [0u8; 32] key must be rejected!
+    let attacker_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let forged_hdr = PacketHeader {
+        packet_type: PACKET_TYPE_DATA,
+        flags: 0,
+        epoch: 1,
+        nonce: 1,
+        sender_id: [0u8; 8],
+        payload_len: 12,
+    };
+    let forged_zero_pkt = encode_packet(&[0u8; 32], &forged_hdr, b"forged-injct");
+    attacker_sock
+        .send_to(&forged_zero_pkt, addr_b)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(80), ctrl_b.recv_outbound())
+            .await
+            .is_err(),
+        "legacy packet MAC'd with all-zero key must never be injected into TUN"
+    );
+
+    // 2. Regression check (#5): malformed CA config must fail closed at engine creation.
+    let (bad_ch, _bad_ctrl) = MockPacketChannel::pair(4);
+    assert!(
+        MobileTunnelEngine::with_bind_addr_str(
+            Box::new(bad_ch),
+            EgressProtector::new(None),
+            MobileConfig {
+                network_id: "0123456789abcdef0123456789abcdef".into(),
+                ca_public: "not-valid-hex".into(),
+                ..MobileConfig::default()
+            },
+            Vec::new(),
+            "127.0.0.1:0",
+        )
+        .is_err(),
+        "malformed CA config must fail closed instead of silently disabling cert checks"
+    );
+
+    // 3. Regression check (#6): off-path bogus HandshakeResp must not abort A's handshake.
+    attacker_sock.send_to(&[1u8, 0u8], addr_a).await.unwrap();
+
+    // First outbound packet on A triggers real over-the-wire PQNoise IK HandshakeInit -> B responds with HandshakeResp.
+    let mut trigger_pkt = vec![0u8; 48];
+    trigger_pkt[0] = 0x60;
+    trigger_pkt[24] = 0xfd;
+    ctrl_a.send_inbound(&trigger_pkt).await.unwrap();
+
+    // Wait for both A and B to reach PQNoise_IK + ML-KEM-768 established state.
+    let mut established = false;
+    for _ in 0..30 {
+        let a_ok = handle_a
+            .stats()
+            .peers
+            .iter()
+            .any(|p| p.pq_kyber_state == PQ_STATE_PQNOISE);
+        let b_ok = handle_b
+            .stats()
+            .peers
+            .iter()
+            .any(|p| p.pq_kyber_state == PQ_STATE_PQNOISE);
+        if a_ok && b_ok {
+            established = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        established,
+        "both engines must complete real over-the-wire PQNoise IK handshake (A={:?}, B={:?}, addr_a={addr_a})",
+        handle_a.stats().peers,
+        handle_b.stats().peers,
+    );
+
+    // Now exchange bidirectional encrypted IPv6 data packets over the established yipd-framed PQNoise session!
+    let msg_a_to_b = b"\x60\x00\x00\x00hello-from-A-over-pqnoise-ik";
+    ctrl_a.send_inbound(msg_a_to_b).await.unwrap();
+    let recv_at_b = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_b.recv_outbound())
+        .await
+        .expect("timeout waiting for A->B PQNoise data")
+        .expect("A->B payload");
+    assert_eq!(recv_at_b, msg_a_to_b);
+
+    let msg_b_to_a = b"\x60\x00\x00\x00reply-from-B-over-pqnoise-ik";
+    ctrl_b.send_inbound(msg_b_to_a).await.unwrap();
+    let recv_at_a = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_a.recv_outbound())
+        .await
+        .expect("timeout waiting for B->A PQNoise data")
+        .expect("B->A payload");
+    assert_eq!(recv_at_a, msg_b_to_a);
+
+    handle_a.stop();
+    handle_b.stop();
+}
+
+#[tokio::test]
+async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_core::mobile::engine::PQ_STATE_PQNOISE;
+    use yip_core::mobile::handshake::WireHandshake;
+    use yip_core::mobile::rendezvous::{decode, encode, RendezvousMessage};
+    use yip_membership::cert::{cert_signing_body, Cert};
+    use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+    let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ca_priv = [0x44u8; 32];
+    let ca_pub = SigningKey::from_bytes(&ca_priv).verifying_key().to_bytes();
+    let net_bytes = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
+    ];
+    let sign_cert = |member_pub: [u8; 32], sign_pub: [u8; 32]| -> Vec<u8> {
+        let mut c = Cert {
+            version: 1,
+            network_id: net_bytes,
+            member_pubkey: member_pub,
+            member_sign_pubkey: sign_pub,
+            tags: Vec::new(),
+            not_before: 0,
+            not_after: u64::MAX / 2,
+            ca_sig: [0u8; 64],
+        };
+        let body = cert_signing_body(&c);
+        c.ca_sig = SigningKey::from_bytes(&ca_priv).sign(&body).to_bytes();
+        let mut out = Vec::new();
+        c.encode(&mut out);
+        out
+    };
+
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+
+    let local_kp = yip_crypto::generate_keypair();
+    let local_sign_priv = [0x55u8; 32];
+    let local_sign_pub = SigningKey::from_bytes(&local_sign_priv)
+        .verifying_key()
+        .to_bytes();
+    let local_cert = sign_cert(local_kp.public, local_sign_pub);
+
+    let (ch, mut ctrl) = MockPacketChannel::pair(16);
+    let engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(ch),
+        EgressProtector::new(None),
+        MobileConfig {
+            network_id: to_hex(&net_bytes),
+            endpoint: relay_addr.to_string(),
+            local_private: to_hex(&local_kp.private),
+            local_public: to_hex(&local_kp.public),
+            cert: to_hex(&local_cert),
+            member_sign_private: to_hex(&local_sign_priv),
+            ca_public: to_hex(&ca_pub),
+            keepalive_interval_secs: 0,
+            ..MobileConfig::default()
+        },
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("create CA-backed engine");
+    let handle = engine.start();
+
+    let mut rbuf = [0u8; 4096];
+    let (_, client_addr) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        relay.recv_from(&mut rbuf),
+    )
+    .await
+    .expect("register timeout")
+    .unwrap();
+
+    // Add remote peer via NetmapDelta with valid CA cert (port 0 -> relay-only).
+    let remote_kp = yip_crypto::generate_keypair();
+    let remote_sign_pub = [0x66u8; 32];
+    let remote_cert = sign_cert(remote_kp.public, remote_sign_pub);
+    let remote_node = yip_membership::node_id(&remote_kp.public);
+    handle.apply_netmap_delta(NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: "remote".into(),
+            public_key: to_hex(&remote_kp.public),
+            sign_pubkey: to_hex(&remote_sign_pub),
+            pq_public_key: None,
+            name: Some("remote".into()),
+            ipv4: None,
+            ipv6: "fd00::99/128".into(),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            endpoint: None,
+            cert_hex: Some(to_hex(&remote_cert)),
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    // Drain the Lookup packet emitted by apply_netmap_delta before testing RelayDeliver.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        relay.recv_from(&mut rbuf),
+    )
+    .await;
+
+    // 1. Forged HandshakeInit (empty cert in CA-backed mesh) via RelayDeliver must be rejected!
+    let (_bad_pending, bad_init_dgs) = WireHandshake::start_initiator(
+        &remote_kp.private,
+        &handle.local_public_key(),
+        handle.local_pq_ek(),
+        b"", // missing cert -> fail closed!
+        1,
+    )
+    .unwrap();
+    let mut deliver_buf = Vec::new();
+    encode(
+        &RendezvousMessage::RelayDeliver {
+            src: remote_node,
+            payload: bad_init_dgs[0].clone(),
+        },
+        &mut deliver_buf,
+    );
+    relay.send_to(&deliver_buf, client_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            relay.recv_from(&mut rbuf)
+        )
+        .await
+        .is_err(),
+        "forged/uncertified HandshakeInit must not receive a HandshakeResp"
+    );
+
+    // 2. Valid HandshakeInit with CA-signed remote_cert via RelayDeliver -> engine replies with HandshakeResp via RelaySend!
+    let (remote_pending, good_init_dgs) = WireHandshake::start_initiator(
+        &remote_kp.private,
+        &handle.local_public_key(),
+        handle.local_pq_ek(),
+        &remote_cert,
+        2,
+    )
+    .unwrap();
+    deliver_buf.clear();
+    encode(
+        &RendezvousMessage::RelayDeliver {
+            src: remote_node,
+            payload: good_init_dgs[0].clone(),
+        },
+        &mut deliver_buf,
+    );
+    relay.send_to(&deliver_buf, client_addr).await.unwrap();
+
+    let (rn, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        relay.recv_from(&mut rbuf),
+    )
+    .await
+    .expect("timeout waiting for relayed HandshakeResp")
+    .unwrap();
+    let resp_payload = match decode(&rbuf[..rn]).expect("decode RelaySend") {
+        RendezvousMessage::RelaySend { dst, payload, .. } => {
+            assert_eq!(dst, remote_node);
+            payload
+        }
+        other => panic!("expected RelaySend(HandshakeResp), got {other:?}"),
+    };
+    let (mut remote_sess, engine_cert_reply) = remote_pending
+        .complete_initiator(&resp_payload)
+        .expect("remote completes relayed handshake");
+    assert_eq!(engine_cert_reply, local_cert);
+
+    // Verify engine stats show PQNoise_IK + ML-KEM-768 and relayed data decrypts cleanly!
+    assert!(handle
+        .stats()
+        .peers
+        .iter()
+        .any(|p| p.pq_kyber_state == PQ_STATE_PQNOISE));
+    let sealed = remote_sess
+        .seal_yipd_data(b"\x60\x00\x00\x00relayed-ca-pqnoise")
+        .unwrap();
+    deliver_buf.clear();
+    encode(
+        &RendezvousMessage::RelayDeliver {
+            src: remote_node,
+            payload: sealed,
+        },
+        &mut deliver_buf,
+    );
+    relay.send_to(&deliver_buf, client_addr).await.unwrap();
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl.recv_outbound())
+        .await
+        .expect("timeout waiting for relayed PQNoise data")
+        .unwrap();
+    assert_eq!(delivered, b"\x60\x00\x00\x00relayed-ca-pqnoise");
+
+    // 3. Regression check (#4): replaying the exact same HandshakeInit must be rejected by TAI64N gate!
+    let prev_replays = handle.stats().replay_drops;
+    deliver_buf.clear();
+    encode(
+        &RendezvousMessage::RelayDeliver {
+            src: remote_node,
+            payload: good_init_dgs[0].clone(),
+        },
+        &mut deliver_buf,
+    );
+    relay.send_to(&deliver_buf, client_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            relay.recv_from(&mut rbuf)
+        )
+        .await
+        .is_err(),
+        "replayed HandshakeInit must not trigger a second HandshakeResp"
+    );
+    assert!(
+        handle.stats().replay_drops > prev_replays,
+        "replayed HandshakeInit must increment replay_drops"
+    );
+
+    handle.stop();
+}
