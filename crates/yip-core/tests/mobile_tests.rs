@@ -2216,7 +2216,7 @@ async fn test_two_mobile_engines_complete_direct_pqnoise_ik_handshake_and_exchan
     let handle_a = engine_a.start();
     let handle_b = engine_b.start();
 
-    // Teach A about B's static public key, ML-KEM-768 encapsulation key, and direct endpoint.
+    // Teach A about B and B about A (pre-session static-key allowlist in non-CA mode).
     handle_a.apply_netmap_delta(NetmapDelta {
         rev: 1,
         full_snapshot: true,
@@ -2240,7 +2240,73 @@ async fn test_two_mobile_engines_complete_direct_pqnoise_ik_handshake_and_exchan
         keepalive: false,
         relays: None,
     });
+    handle_b.apply_netmap_delta(NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: "node-a".into(),
+            public_key: to_hex(&handle_a.local_public_key()),
+            sign_pubkey: "00".repeat(32),
+            pq_public_key: Some(to_hex(handle_a.local_pq_ek())),
+            name: Some("node-a".into()),
+            ipv4: None,
+            ipv6: "fd00::1/128".into(),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            endpoint: Some(addr_a.to_string()),
+            cert_hex: None,
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    });
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    // 1. Regression check (#1): legacy PacketHeader MAC'd with all-zero [0u8; 32] key must be rejected!
+    let attacker_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let forged_hdr = PacketHeader {
+        packet_type: PACKET_TYPE_DATA,
+        flags: 0,
+        epoch: 1,
+        nonce: 1,
+        sender_id: [0u8; 8],
+        payload_len: 12,
+    };
+    let forged_zero_pkt = encode_packet(&[0u8; 32], &forged_hdr, b"forged-injct");
+    attacker_sock
+        .send_to(&forged_zero_pkt, addr_b)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(80), ctrl_b.recv_outbound())
+            .await
+            .is_err(),
+        "legacy packet MAC'd with all-zero key must never be injected into TUN"
+    );
+
+    // 2. Regression check (#5): malformed CA config must fail closed at engine creation.
+    let (bad_ch, _bad_ctrl) = MockPacketChannel::pair(4);
+    assert!(
+        MobileTunnelEngine::with_bind_addr_str(
+            Box::new(bad_ch),
+            EgressProtector::new(None),
+            MobileConfig {
+                network_id: "0123456789abcdef0123456789abcdef".into(),
+                ca_public: "not-valid-hex".into(),
+                ..MobileConfig::default()
+            },
+            Vec::new(),
+            "127.0.0.1:0",
+        )
+        .is_err(),
+        "malformed CA config must fail closed instead of silently disabling cert checks"
+    );
+
+    // 3. Regression check (#6): off-path bogus HandshakeResp must not abort A's handshake.
+    attacker_sock.send_to(&[1u8, 0u8], addr_a).await.unwrap();
 
     // First outbound packet on A triggers real over-the-wire PQNoise IK HandshakeInit -> B responds with HandshakeResp.
     let mut trigger_pkt = vec![0u8; 48];
@@ -2495,6 +2561,31 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
         .expect("timeout waiting for relayed PQNoise data")
         .unwrap();
     assert_eq!(delivered, b"\x60\x00\x00\x00relayed-ca-pqnoise");
+
+    // 3. Regression check (#4): replaying the exact same HandshakeInit must be rejected by TAI64N gate!
+    let prev_replays = handle.stats().replay_drops;
+    deliver_buf.clear();
+    encode(
+        &RendezvousMessage::RelayDeliver {
+            src: remote_node,
+            payload: good_init_dgs[0].clone(),
+        },
+        &mut deliver_buf,
+    );
+    relay.send_to(&deliver_buf, client_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            relay.recv_from(&mut rbuf)
+        )
+        .await
+        .is_err(),
+        "replayed HandshakeInit must not trigger a second HandshakeResp"
+    );
+    assert!(
+        handle.stats().replay_drops > prev_replays,
+        "replayed HandshakeInit must increment replay_drops"
+    );
 
     handle.stop();
 }

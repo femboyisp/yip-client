@@ -64,21 +64,39 @@ pub fn derive_wire_keys(channel_binding: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
     (auth, hp)
 }
 
-/// Derive a deterministic 64-bit `conn_tag` from the Noise channel binding hash.
-pub fn derive_conn_tag(channel_binding: &[u8; 32]) -> u64 {
-    let digest = blake3::derive_key("yip wire conn tag", channel_binding);
+/// Derive the 64-bit `conn_tag` from `(auth_key, hp_key)`, byte-identical to
+/// `yipd`'s `conn_tag_from_keys` (`u64::from_be_bytes(auth_key[..8])`).
+pub fn conn_tag_from_keys(auth_key: &[u8; 16], _hp_key: &[u8; 16]) -> u64 {
     u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        auth_key[0],
+        auth_key[1],
+        auth_key[2],
+        auth_key[3],
+        auth_key[4],
+        auth_key[5],
+        auth_key[6],
+        auth_key[7],
     ])
 }
 
 /// Current wall-clock timestamp encoded as a 12-byte TAI64N label (8-byte BE secs + 4-byte BE nanos).
 pub fn now_tai64n() -> [u8; TAI64N_LEN] {
+    now_tai64n_minus(0)
+}
+
+/// Wall-clock TAI64N timestamp minus `sub_secs` (clamped at TAI64 epoch `1 << 62`),
+/// used for the responder's anti-replay `boot_floor_ts`.
+pub fn now_tai64n_minus(sub_secs: u64) -> [u8; TAI64N_LEN] {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = (1u64 << 62).saturating_add(dur.as_secs());
-    let nanos = dur.subsec_nanos();
+    let min_secs = 1u64 << 62;
+    let raw_secs = min_secs.saturating_add(dur.as_secs());
+    let (secs, nanos) = if raw_secs.saturating_sub(sub_secs) < min_secs {
+        (min_secs, 0u32)
+    } else {
+        (raw_secs - sub_secs, dur.subsec_nanos())
+    };
     let mut out = [0u8; TAI64N_LEN];
     out[..8].copy_from_slice(&secs.to_be_bytes());
     out[8..].copy_from_slice(&nanos.to_be_bytes());
@@ -173,21 +191,39 @@ impl WireHandshake {
 
     /// Consume `[HandshakeResp] || msg2` and produce the established [`YipWireSession`]
     /// along with the responder's application payload (optional cert bytes).
+    ///
+    /// On error, returns `(self, YipError)` so the caller can keep the in-flight handshake
+    /// intact against spoofed/corrupted responses (preventing off-path DoS).
     pub fn complete_initiator(
         mut self,
         resp_pkt: &[u8],
-    ) -> Result<(YipWireSession, Vec<u8>), YipError> {
-        if resp_pkt.is_empty() || resp_pkt[0] != YipPacketType::HandshakeResp as u8 {
-            return Err(YipError::Crypto(
-                "expected HandshakeResp packet".to_string(),
+    ) -> Result<(YipWireSession, Vec<u8>), (Self, YipError)> {
+        if resp_pkt.len() < 1 + yip_crypto::FLIGHT_2_BASE_LEN
+            || resp_pkt[0] != YipPacketType::HandshakeResp as u8
+        {
+            return Err((
+                self,
+                YipError::Crypto("expected valid HandshakeResp packet".to_string()),
             ));
         }
-        let resp_payload = self
-            .handshake
-            .read_message(&resp_pkt[1..])
-            .map_err(|e| YipError::Crypto(format!("PQNoise read msg2 failed: {e}")))?;
-        let session = YipWireSession::from_yip_handshake(self.handshake)?;
-        Ok((session, resp_payload))
+        let resp_payload = match self.handshake.read_message(&resp_pkt[1..]) {
+            Ok(p) => p,
+            Err(e) => {
+                return Err((
+                    self,
+                    YipError::Crypto(format!("PQNoise read msg2 failed: {e}")),
+                ));
+            }
+        };
+        match YipWireSession::from_yip_handshake(self.handshake) {
+            Ok(session) => Ok((session, resp_payload)),
+            Err(e) => {
+                // Handshake was consumed by into_session; cannot recover, return dummy error
+                // via panic-free path (into_session only fails if handshake wasn't finished,
+                // which cannot happen after read_message succeeded).
+                unreachable!("into_session after read_message failed: {e}")
+            }
+        }
     }
 
     /// Infer the KEM parameter set from a `HandshakeInit` flight length and complete
@@ -316,6 +352,14 @@ mod tests {
 
         let reply = resp_sess.seal_yipd_data(b"pong yipd").expect("seal reply");
         assert_eq!(init_sess.open_yipd_data(&reply).unwrap(), b"pong yipd");
+
+        // Verify conn_tag matches yipd's conn_tag_from_keys(auth_key, hp_key) formula
+        let auth_key = [0x11u8; 16];
+        let hp_key = [0x22u8; 16];
+        assert_eq!(
+            conn_tag_from_keys(&auth_key, &hp_key),
+            u64::from_be_bytes([0x11; 8])
+        );
     }
 
     #[test]

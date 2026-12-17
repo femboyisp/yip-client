@@ -5,14 +5,17 @@
 //! `yip-transport` (`RttEstimator`).
 
 use crate::errors::YipError;
-use crate::mobile::handshake::{derive_conn_tag, derive_wire_keys, YipPacketType};
+use crate::mobile::handshake::{conn_tag_from_keys, derive_wire_keys, YipPacketType};
 use yip_crypto::session::{Session, SessionPair};
 use yip_crypto::{Handshake, InitiatorHandshake, PqKemAlgorithm, ResponderHandshake};
+use yip_transport::fec::SINGLE_SYMBOL_PAYLOAD_ID;
 use yip_transport::RttEstimator;
 use yip_wire::{Codec, Frame, FrameRef};
 
 /// Flag bit marking a `yip-wire` data frame carrying a `Session::seal` payload.
 pub const WIRE_FLAG_DATA: u8 = 0x01;
+/// `yipd` `FlowClass::Default` flags byte (`wire_glue::class_to_flags`).
+pub const YIPD_FLAG_DEFAULT_CLASS: u8 = 0x02;
 
 /// Responder key material for [`YipWireSession::establish_pqnoise_pair`].
 pub struct PqNoiseResponderKeys<'a> {
@@ -76,7 +79,7 @@ impl YipWireSession {
     pub fn from_yip_handshake(handshake: Handshake) -> Result<Self, YipError> {
         let channel_binding = handshake.channel_binding();
         let (auth_key, hp_key) = derive_wire_keys(&channel_binding);
-        let conn_tag = derive_conn_tag(&channel_binding);
+        let conn_tag = conn_tag_from_keys(&auth_key, &hp_key);
         let session = handshake
             .into_session()
             .map_err(|e| YipError::Crypto(format!("Handshake into_session failed: {e}")))?;
@@ -226,8 +229,8 @@ impl YipWireSession {
         let frame = Frame {
             conn_tag: self.conn_tag,
             object_id,
-            payload_id: [0, 0, 0, 1],
-            flags: WIRE_FLAG_DATA,
+            payload_id: SINGLE_SYMBOL_PAYLOAD_ID,
+            flags: YIPD_FLAG_DEFAULT_CLASS,
             payload,
         };
         let mut out =
@@ -254,11 +257,13 @@ impl YipWireSession {
                 "Wire payload missing counter/object_size".to_string(),
             ));
         }
-        let counter = u64::from_be_bytes(
+        let wire_counter = u64::from_be_bytes(
             frame.payload[..8]
                 .try_into()
                 .map_err(|_| YipError::Crypto("Invalid counter slice".to_string()))?,
         );
+        // Bit 63 carries the yipd key-rotation phase bit; mask to extract the 63-bit counter.
+        let counter = wire_counter & !(1u64 << 63);
         let ciphertext = &frame.payload[12..];
         self.session
             .open(counter, ciphertext)
