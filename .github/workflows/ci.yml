@@ -39,19 +39,22 @@ jobs:
         run: cargo llvm-cov -p yip-core --locked --fail-under-lines 90
 
   supply-chain:
-    name: Supply Chain (cargo audit)
+    name: Supply Chain (cargo audit & cargo deny)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install cargo-audit
+      - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit
+          tool: cargo-audit,cargo-deny
 
       - name: Audit Cargo.lock (vulnerabilities and yanked crates)
         run: cargo audit --deny yanked
+
+      - name: Check dependencies with cargo-deny
+        run: cargo deny check
 
   frontend-and-e2e:
     name: Frontend (Check, Build & Playwright E2E)
