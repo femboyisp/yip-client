@@ -7,7 +7,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::windows::named_pipe::ClientOptions;
 #[cfg(unix)]
 use tokio::net::UnixStream;
-use yip_proto::control::{TelemetryFrame, VersionRange, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+pub use yip_proto::control::TelemetryFrame;
+use yip_proto::control::{VersionRange, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
 pub const DEFAULT_RUN_SOCKET: &str = "/run/yipd/yip.sock";
 pub const DEFAULT_TMP_SOCKET: &str = "/tmp/yipd.sock";

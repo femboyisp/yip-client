@@ -855,10 +855,11 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
     relay_b.send_to(&deliver_buf, client_addr).await.unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    // 3. Inject an outbound IPv6 mesh packet -> engine forwards RelaySend via shared Relay B!
+    // 3. Inject an outbound IPv6 mesh packet to valid_peer (fd00::10) -> engine forwards RelaySend via shared Relay B!
     let mut ipv6_pkt = vec![0u8; 48];
     ipv6_pkt[0] = 0x60;
     ipv6_pkt[24] = 0xfd;
+    ipv6_pkt[39] = 0x10;
     controller.send_inbound(&ipv6_pkt).await.unwrap();
 
     let mut got_relay_send = false;

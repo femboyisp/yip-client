@@ -83,16 +83,10 @@ pub fn resolve_relay_uri(raw: &str) -> Option<SocketAddr> {
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
         return is_valid_relay_addr(addr, None).then_some(addr);
     }
-    trimmed.to_socket_addrs().ok().and_then(|mut addrs| {
-        let all: Vec<SocketAddr> = addrs
-            .by_ref()
-            .filter(|a| is_valid_relay_addr(*a, None))
-            .collect();
-        all.iter()
-            .copied()
-            .find(|a| a.is_ipv4())
-            .or_else(|| all.into_iter().next())
-    })
+    trimmed
+        .to_socket_addrs()
+        .ok()
+        .and_then(|addrs| addrs.into_iter().find(|a| is_valid_relay_addr(*a, None)))
 }
 
 /// Async non-blocking relay URI resolver for use inside Tokio tasks.
@@ -108,12 +102,8 @@ pub async fn resolve_relay_uri_async(raw: &str) -> Option<SocketAddr> {
         return is_valid_relay_addr(addr, None).then_some(addr);
     }
     let addrs = tokio::net::lookup_host(trimmed).await.ok()?;
-    let valid: Vec<SocketAddr> = addrs.filter(|a| is_valid_relay_addr(*a, None)).collect();
-    valid
-        .iter()
-        .copied()
-        .find(|a| a.is_ipv4())
-        .or_else(|| valid.into_iter().next())
+    // Respect OS RFC 6724 ordering so IPv6-only and dual-stack underlays work natively (#88).
+    addrs.into_iter().find(|a| is_valid_relay_addr(*a, None))
 }
 
 impl RelaySet {

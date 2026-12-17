@@ -200,6 +200,18 @@ impl MobileVpnBridge {
             control_node_id: profile.control_node_id.clone().unwrap_or_default(),
             control_sign_private: profile.control_sign_private_hex.clone().unwrap_or_default(),
             relays: profile.relays.clone(),
+            split_include_cidrs: profile
+                .split_tunnel
+                .as_ref()
+                .filter(|st| st.enabled && matches!(st.mode, yip_core::profile::SplitMode::Include))
+                .map(|st| st.cidrs.clone())
+                .unwrap_or_default(),
+            split_exclude_cidrs: profile
+                .split_tunnel
+                .as_ref()
+                .filter(|st| st.enabled && matches!(st.mode, yip_core::profile::SplitMode::Exclude))
+                .map(|st| st.cidrs.clone())
+                .unwrap_or_default(),
             ..MobileConfig::default()
         };
 
@@ -245,6 +257,18 @@ impl MobileVpnBridge {
             control_node_id: profile.control_node_id.clone().unwrap_or_default(),
             control_sign_private: profile.control_sign_private_hex.clone().unwrap_or_default(),
             relays: profile.relays.clone(),
+            split_include_cidrs: profile
+                .split_tunnel
+                .as_ref()
+                .filter(|st| st.enabled && matches!(st.mode, yip_core::profile::SplitMode::Include))
+                .map(|st| st.cidrs.clone())
+                .unwrap_or_default(),
+            split_exclude_cidrs: profile
+                .split_tunnel
+                .as_ref()
+                .filter(|st| st.enabled && matches!(st.mode, yip_core::profile::SplitMode::Exclude))
+                .map(|st| st.cidrs.clone())
+                .unwrap_or_default(),
             ..MobileConfig::default()
         };
 

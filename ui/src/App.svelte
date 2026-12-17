@@ -12,6 +12,7 @@
     renewCertificate,
     updateSplitTunnelConfig,
     updateDaitaConfig,
+    subscribeTelemetry,
     type DaemonStatus,
     type Profile,
     type PeerInfo,
@@ -150,6 +151,10 @@
 
   onMount(() => {
     let timer: number;
+    let destroyed = false;
+    let unlistenTelemetry: (() => void) | null = null;
+    let lastStreamMs = 0;
+    let lastStatusRefreshMs = 0;
 
     async function init() {
       try {
@@ -159,16 +164,53 @@
           activeProfileId = loadedProfiles[0].id;
         }
         await refreshData();
+        lastStatusRefreshMs = Date.now();
+        const unlisten = await subscribeTelemetry((frame) => {
+          const now = Date.now();
+          lastStreamMs = now;
+          const totalMbps = Math.round((frame.down_mbps + frame.up_mbps) * 10) / 10;
+          telemetry = {
+            ...telemetry,
+            down_mbps: frame.down_mbps,
+            up_mbps: frame.up_mbps,
+            avg_rtt_ms: frame.avg_rtt_ms,
+            fec_recovery_rate: frame.fec_recovery_rate,
+            sparkline_samples: [...telemetry.sparkline_samples.slice(-29), totalMbps],
+          };
+          if (Array.isArray(frame.peers)) {
+            peers = frame.peers;
+          }
+          // If daemon just came online or status/cert is >15s old, refresh status & certInfo.
+          if (!status.connected || now - lastStatusRefreshMs >= 15000) {
+            lastStatusRefreshMs = now;
+            void refreshData();
+          }
+        });
+        if (destroyed) {
+          unlisten();
+        } else {
+          unlistenTelemetry = unlisten;
+        }
       } catch (e) {
         console.warn('Init error', e);
       }
     }
 
     init();
-    timer = window.setInterval(refreshData, 1000);
+    timer = window.setInterval(() => {
+      // Skip 1s poll when yipd `subscribe` frames are arriving live (#88).
+      if (Date.now() - lastStreamMs >= 3000) {
+        lastStatusRefreshMs = Date.now();
+        refreshData();
+      }
+    }, 1000);
 
     return () => {
+      destroyed = true;
       clearInterval(timer);
+      if (unlistenTelemetry) {
+        unlistenTelemetry();
+      }
     };
   });
 </script>
