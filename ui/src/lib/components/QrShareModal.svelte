@@ -52,7 +52,7 @@
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${profile.name}.yipnet`;
+    a.download = `${profile.name}.conf`;
     a.click();
     URL.revokeObjectURL(url);
   }
