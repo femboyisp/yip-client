@@ -2823,3 +2823,383 @@ async fn test_ipv6_underlay_netmap_lpm_routing_and_split_tunnel_filtering() {
 
     handle.stop();
 }
+
+#[tokio::test]
+async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_core::mobile::engine::PQ_STATE_PQNOISE;
+    use yip_core::mobile::parse_mobile_ticket;
+    use yip_membership::cert::{cert_signing_body, Cert};
+    use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+    let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+
+    // Trusted mesh CA vs. untrusted rogue CA
+    let ca_priv = [0x61u8; 32];
+    let ca_pub = SigningKey::from_bytes(&ca_priv).verifying_key().to_bytes();
+    let rogue_ca_priv = [0x62u8; 32];
+    let net_bytes = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
+        0x01,
+    ];
+    let net_hex = to_hex(&net_bytes);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let issue_cert =
+        |signer_priv: &[u8; 32], member_pub: [u8; 32], sign_pub: [u8; 32]| -> Vec<u8> {
+            let mut cert = Cert {
+                version: 1,
+                network_id: net_bytes,
+                member_pubkey: member_pub,
+                member_sign_pubkey: sign_pub,
+                not_before: now_secs.saturating_sub(60),
+                not_after: now_secs + 3600,
+                tags: Vec::new(),
+                ca_sig: [0u8; 64],
+            };
+            let body = cert_signing_body(&cert);
+            cert.ca_sig = SigningKey::from_bytes(signer_priv).sign(&body).to_bytes();
+            let mut out = Vec::new();
+            cert.encode(&mut out);
+            out
+        };
+
+    // 1. Spin up a CA-enforcing fake exit gateway (real PQNoise IK + ML-KEM-768 responder).
+    let gw_kp = yip_crypto::generate_keypair();
+    let gw_sign_priv = [0x71u8; 32];
+    let gw_sign_pub = SigningKey::from_bytes(&gw_sign_priv)
+        .verifying_key()
+        .to_bytes();
+    let gw_cert = issue_cert(&ca_priv, gw_kp.public, gw_sign_pub);
+
+    let (gw_ch, mut gw_ctrl) = MockPacketChannel::pair(32);
+    let gw_engine = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(gw_ch),
+        EgressProtector::new(None),
+        MobileConfig {
+            overlay_ipv6: "fd00:7969:70::1".into(),
+            route_mode: "MeshOnly".into(),
+            network_id: net_hex.clone(),
+            ca_public: to_hex(&ca_pub),
+            cert: to_hex(&gw_cert),
+            local_private: to_hex(&gw_kp.private),
+            local_public: to_hex(&gw_kp.public),
+            member_sign_private: to_hex(&gw_sign_priv),
+            keepalive_interval_secs: 0,
+            ..MobileConfig::default()
+        },
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("create fake exit gateway");
+    let gw_addr = gw_engine.local_addr().unwrap();
+    let gw_handle = gw_engine.start();
+    let gw_pq_ek_hex = to_hex(gw_handle.local_pq_ek());
+    let gw_node = yip_membership::node_id(&gw_kp.public);
+    let mut gw_pid = [0u8; 8];
+    gw_pid.copy_from_slice(&gw_node[..8]);
+
+    // 2. Verify ticket parsing preserves explicit exit gateway endpoint + keys (#63).
+    let exit_uri = format!(
+        "yip://connect?name=ExitMesh&network_id={net_hex}&route_mode=ExitNode&exit_gateway={gw_addr}&exit_gateway_public_key={}&exit_gateway_pq_public_key={gw_pq_ek_hex}",
+        to_hex(&gw_kp.public)
+    );
+    let parsed_profile: yip_core::profile::Profile =
+        serde_json::from_str(&parse_mobile_ticket(&exit_uri).expect("parse exit URI"))
+            .expect("decode profile");
+    assert_eq!(
+        parsed_profile.exit_gateway_endpoint.as_deref(),
+        Some(gw_addr.to_string().as_str())
+    );
+    assert_eq!(
+        parsed_profile.exit_gateway_public_key.as_deref(),
+        Some(to_hex(&gw_kp.public).as_str())
+    );
+    assert_eq!(
+        parsed_profile.exit_gateway_pq_public_key.as_deref(),
+        Some(gw_pq_ek_hex.as_str())
+    );
+
+    // 3. Malformed explicit exit gateway config must fail closed.
+    let (bad_ch, _bad_ctrl) = MockPacketChannel::pair(4);
+    assert!(
+        MobileTunnelEngine::with_bind_addr_str(
+            Box::new(bad_ch),
+            EgressProtector::new(None),
+            MobileConfig {
+                route_mode: "ExitNode".into(),
+                exit_gateway_endpoint: gw_addr.to_string(),
+                exit_gateway_public_key: "not-hex".into(),
+                exit_gateway_pq_public_key: gw_pq_ek_hex.clone(),
+                ..MobileConfig::default()
+            },
+            Vec::new(),
+            "127.0.0.1:0",
+        )
+        .is_err(),
+        "malformed exit_gateway_public_key must fail closed"
+    );
+
+    let make_v4 = |dst: [u8; 4], payload: &[u8]| {
+        let mut p = vec![0u8; 20];
+        p[0] = 0x45;
+        p[12..16].copy_from_slice(&[10, 0, 0, 9]);
+        p[16..20].copy_from_slice(&dst);
+        p.extend_from_slice(payload);
+        p
+    };
+    let make_v6 = |dst: std::net::Ipv6Addr, payload: &[u8]| {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x60;
+        p[24..40].copy_from_slice(&dst.octets());
+        p.extend_from_slice(payload);
+        p
+    };
+
+    // 4. Rogue client (cert signed by wrong CA) MUST be rejected by the exit gateway!
+    let rogue_kp = yip_crypto::generate_keypair();
+    let rogue_sign_priv = [0x72u8; 32];
+    let rogue_sign_pub = SigningKey::from_bytes(&rogue_sign_priv)
+        .verifying_key()
+        .to_bytes();
+    let rogue_cert = issue_cert(&rogue_ca_priv, rogue_kp.public, rogue_sign_pub);
+
+    let (rogue_ch, rogue_ctrl) = MockPacketChannel::pair(16);
+    let rogue_handle = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(rogue_ch),
+        EgressProtector::new(None),
+        MobileConfig {
+            overlay_ipv6: "fd00:7969:70::99".into(),
+            route_mode: "ExitNode".into(),
+            network_id: net_hex.clone(),
+            cert: to_hex(&rogue_cert),
+            local_private: to_hex(&rogue_kp.private),
+            local_public: to_hex(&rogue_kp.public),
+            member_sign_private: to_hex(&rogue_sign_priv),
+            exit_gateway_endpoint: gw_addr.to_string(),
+            exit_gateway_public_key: to_hex(&gw_kp.public),
+            exit_gateway_pq_public_key: gw_pq_ek_hex.clone(),
+            keepalive_interval_secs: 0,
+            ..MobileConfig::default()
+        },
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("create rogue client")
+    .start();
+
+    rogue_ctrl
+        .send_inbound(&make_v4([1, 1, 1, 1], b"unauth-exit-probe"))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            gw_ctrl.recv_outbound(),
+        )
+        .await
+        .is_err(),
+        "exit gateway must reject client without a valid CA-signed cert"
+    );
+    assert!(
+        rogue_handle.peer_session_info(gw_pid).is_none(),
+        "rogue client must never establish a session with the exit gateway"
+    );
+    rogue_handle.stop();
+
+    // 5. Authorized client with valid CA-signed member cert completes PQNoise IK handshake with
+    //    the exit gateway and exchanges encrypted IPv4 + IPv6 internet traffic in both directions.
+    let cli_kp = yip_crypto::generate_keypair();
+    let cli_sign_priv = [0x73u8; 32];
+    let cli_sign_pub = SigningKey::from_bytes(&cli_sign_priv)
+        .verifying_key()
+        .to_bytes();
+    let cli_cert = issue_cert(&ca_priv, cli_kp.public, cli_sign_pub);
+    let cli_node = yip_membership::node_id(&cli_kp.public);
+    let mut cli_pid = [0u8; 8];
+    cli_pid.copy_from_slice(&cli_node[..8]);
+
+    let (cli_ch, mut cli_ctrl) = MockPacketChannel::pair(32);
+    let cli_handle = MobileTunnelEngine::with_bind_addr_str(
+        Box::new(cli_ch),
+        EgressProtector::new(None),
+        MobileConfig {
+            overlay_ipv6: "fd00:7969:70::2".into(),
+            route_mode: "ExitNode".into(),
+            network_id: net_hex.clone(),
+            ca_public: to_hex(&ca_pub),
+            cert: to_hex(&cli_cert),
+            local_private: to_hex(&cli_kp.private),
+            local_public: to_hex(&cli_kp.public),
+            member_sign_private: to_hex(&cli_sign_priv),
+            exit_gateway_endpoint: gw_addr.to_string(),
+            exit_gateway_public_key: to_hex(&gw_kp.public),
+            exit_gateway_pq_public_key: gw_pq_ek_hex.clone(),
+            keepalive_interval_secs: 0,
+            ..MobileConfig::default()
+        },
+        Vec::new(),
+        "127.0.0.1:0",
+    )
+    .expect("create authorized exit client")
+    .start();
+
+    // First outbound internet packet initiates PQNoise IK + ML-KEM-768 handshake with exit gateway.
+    cli_ctrl
+        .send_inbound(&make_v4([1, 1, 1, 1], b"dns-trigger"))
+        .await
+        .unwrap();
+
+    let mut established = false;
+    for _ in 0..40 {
+        if cli_handle.peer_session_info(gw_pid).is_some()
+            && gw_handle.peer_session_info(cli_pid).is_some()
+        {
+            established = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        established,
+        "authorized client and exit gateway must establish PQNoise IK session"
+    );
+    assert!(cli_handle
+        .stats()
+        .peers
+        .iter()
+        .any(|p| p.pq_kyber_state == PQ_STATE_PQNOISE));
+
+    let (gen1_cli, tag1_cli) = cli_handle.peer_session_info(gw_pid).unwrap();
+    let (gen1_gw, tag1_gw) = gw_handle.peer_session_info(cli_pid).unwrap();
+    assert_eq!(gen1_cli, 1);
+    assert_eq!(gen1_gw, 1);
+    assert_eq!(tag1_cli, tag1_gw);
+
+    // Send IPv4 (1.1.1.1) and IPv6 (2606:4700:4700::1111) traffic client -> exit gateway.
+    let v4_req = make_v4([1, 1, 1, 1], b"exit-v4-gen1");
+    cli_ctrl.send_inbound(&v4_req).await.unwrap();
+    let gw_rx_v4 = tokio::time::timeout(std::time::Duration::from_secs(2), gw_ctrl.recv_outbound())
+        .await
+        .expect("timeout waiting for exit v4")
+        .expect("exit v4 payload");
+    assert_eq!(gw_rx_v4, v4_req);
+
+    let v6_req = make_v6("2606:4700:4700::1111".parse().unwrap(), b"exit-v6-gen1");
+    cli_ctrl.send_inbound(&v6_req).await.unwrap();
+    let gw_rx_v6 = tokio::time::timeout(std::time::Duration::from_secs(2), gw_ctrl.recv_outbound())
+        .await
+        .expect("timeout waiting for exit v6")
+        .expect("exit v6 payload");
+    assert_eq!(gw_rx_v6, v6_req);
+
+    // Gateway sends encrypted return traffic back to client over the same per-session keys.
+    let v4_resp = make_v4([10, 0, 0, 9], b"exit-reply-gen1");
+    gw_ctrl.send_inbound(&v4_resp).await.unwrap();
+    let cli_rx = tokio::time::timeout(std::time::Duration::from_secs(2), cli_ctrl.recv_outbound())
+        .await
+        .expect("timeout waiting for gateway reply")
+        .expect("gateway reply payload");
+    assert_eq!(cli_rx, v4_resp);
+
+    // 6. Key rotation on rekey (#63): trigger rekey_peer, verify fresh session keys & conn_tag!
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    cli_handle.rekey_peer(gw_pid);
+
+    let mut rotated = false;
+    for _ in 0..40 {
+        if let (Some((g_c, _)), Some((g_g, _))) = (
+            cli_handle.peer_session_info(gw_pid),
+            gw_handle.peer_session_info(cli_pid),
+        ) {
+            if g_c >= 2 && g_g >= 2 {
+                rotated = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(rotated, "rekey_peer must rotate PQNoise IK session keys");
+
+    let (gen2_cli, tag2_cli) = cli_handle.peer_session_info(gw_pid).unwrap();
+    let (gen2_gw, tag2_gw) = gw_handle.peer_session_info(cli_pid).unwrap();
+    assert_eq!(gen2_cli, 2);
+    assert_eq!(gen2_gw, 2);
+    assert_eq!(tag2_cli, tag2_gw);
+    assert_ne!(
+        tag2_cli, tag1_cli,
+        "rekey must derive fresh per-session keys (distinct conn_tag)"
+    );
+
+    // Exchange encrypted traffic in both directions under the rotated generation-2 keys.
+    let v4_gen2 = make_v4([8, 8, 8, 8], b"exit-v4-gen2-rotated");
+    cli_ctrl.send_inbound(&v4_gen2).await.unwrap();
+    let gw_rx_gen2 =
+        tokio::time::timeout(std::time::Duration::from_secs(2), gw_ctrl.recv_outbound())
+            .await
+            .expect("timeout waiting for post-rekey v4")
+            .expect("post-rekey v4 payload");
+    assert_eq!(gw_rx_gen2, v4_gen2);
+
+    let v4_reply_gen2 = make_v4([10, 0, 0, 9], b"exit-reply-gen2-rotated");
+    gw_ctrl.send_inbound(&v4_reply_gen2).await.unwrap();
+    let cli_rx_gen2 =
+        tokio::time::timeout(std::time::Duration::from_secs(2), cli_ctrl.recv_outbound())
+            .await
+            .expect("timeout waiting for post-rekey reply")
+            .expect("post-rekey reply payload");
+    assert_eq!(cli_rx_gen2, v4_reply_gen2);
+
+    // 7. Full netmap snapshot preserves explicit exit gateway while adding a mesh peer (LPM /128 beats /0).
+    let mesh_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mesh_kp = yip_crypto::generate_keypair();
+    let mesh_cert = issue_cert(&ca_priv, mesh_kp.public, [0x74u8; 32]);
+    cli_handle.apply_netmap_delta(NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: Some("10.0.0.9/32".into()),
+        self_ipv6: Some("fd00::9/128".into()),
+        upsert_peers: vec![CtrlPeer {
+            node_id: "mesh-peer".into(),
+            public_key: to_hex(&mesh_kp.public),
+            sign_pubkey: "74".repeat(32),
+            pq_public_key: Some(gw_pq_ek_hex.clone()),
+            name: Some("mesh-peer".into()),
+            ipv4: None,
+            ipv6: "fd00::55/128".into(),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            endpoint: Some(mesh_sock.local_addr().unwrap().to_string()),
+            cert_hex: Some(to_hex(&mesh_cert)),
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    // Mesh destination fd00::55 routes to mesh_sock (LPM /128 beats exit gateway /0).
+    let mesh_pkt = make_v6("fd00::55".parse().unwrap(), b"mesh-direct");
+    cli_ctrl.send_inbound(&mesh_pkt).await.unwrap();
+    let mut rbuf = [0u8; 4096];
+    let (nm, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        mesh_sock.recv_from(&mut rbuf),
+    )
+    .await
+    .expect("mesh /128 must route to mesh peer instead of exit gateway")
+    .unwrap();
+    assert_eq!(rbuf[0], 0); // HandshakeInit
+    assert!(nm > 1000);
+
+    // Trigger rekey_all() as well to cover broadcast rekey path.
+    cli_handle.rekey_all();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    cli_handle.stop();
+    gw_handle.stop();
+}

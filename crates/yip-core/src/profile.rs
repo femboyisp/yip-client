@@ -619,6 +619,15 @@ pub struct Profile {
     /// Ordered relay URIs (`[primary, secondary]`) assigned by `yip-ctrl` (#89).
     #[serde(default)]
     pub relays: Vec<String>,
+    /// Explicit exit-gateway UDP endpoint (`host:port` or `[ipv6]:port`) for `ExitNode` mode (#63).
+    #[serde(default)]
+    pub exit_gateway_endpoint: Option<String>,
+    /// Hex-encoded 32-byte X25519 static public key of the exit gateway (#63).
+    #[serde(default)]
+    pub exit_gateway_public_key: Option<String>,
+    /// Hex-encoded ML-KEM-768 encapsulation key of the exit gateway (#63).
+    #[serde(default)]
+    pub exit_gateway_pq_public_key: Option<String>,
     #[serde(default)]
     pub fec_config: Option<FecConfig>,
     #[serde(default)]
@@ -662,6 +671,9 @@ impl Profile {
             control_node_id: None,
             control_sign_private_hex: None,
             relays: Vec::new(),
+            exit_gateway_endpoint: None,
+            exit_gateway_public_key: None,
+            exit_gateway_pq_public_key: None,
             mnemonic_backup: None,
             crypto_workers: 0,
             created_at: "2026-10-27T20:00:00Z".to_string(),

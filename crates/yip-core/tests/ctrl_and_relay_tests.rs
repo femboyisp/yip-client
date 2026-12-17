@@ -82,6 +82,9 @@ fn key_free_ctrl_ticket_uri_parses_without_private_keys() {
         obf_psk: Some("psk-secret".into()),
         control_url: Some("http://127.0.0.1:8080".into()),
         control_ticket: Some("ticket-secret".into()),
+        exit_gateway_endpoint: None,
+        exit_gateway_public_key: None,
+        exit_gateway_pq_public_key: None,
     };
     let tdbg = format!("{tkt:?}");
     assert!(!tdbg.contains("secret"));

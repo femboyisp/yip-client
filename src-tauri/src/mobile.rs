@@ -173,7 +173,23 @@ impl MobileVpnBridge {
     /// Builds and serializes the iOS provider configuration JSON.
     pub fn build_ios_provider_config(&self, profile: &Profile) -> Result<String, String> {
         let peers = resolve_profile_peers(profile)?;
-        let route_mode_str = resolve_route_mode(&profile.route_mode);
+        let has_exit_gw = profile
+            .exit_gateway_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && profile
+                .exit_gateway_public_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && profile
+                .exit_gateway_pq_public_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let route_mode_str = if profile.route_mode == RouteMode::ExitNode && has_exit_gw {
+            "exit".to_string()
+        } else {
+            resolve_route_mode(&profile.route_mode)
+        };
         let overlay_ipv6 = derive_overlay_ipv6(profile);
 
         let config = MobileConfig {
@@ -211,6 +227,12 @@ impl MobileVpnBridge {
                 .as_ref()
                 .filter(|st| st.enabled && matches!(st.mode, yip_core::profile::SplitMode::Exclude))
                 .map(|st| st.cidrs.clone())
+                .unwrap_or_default(),
+            exit_gateway_endpoint: profile.exit_gateway_endpoint.clone().unwrap_or_default(),
+            exit_gateway_public_key: profile.exit_gateway_public_key.clone().unwrap_or_default(),
+            exit_gateway_pq_public_key: profile
+                .exit_gateway_pq_public_key
+                .clone()
                 .unwrap_or_default(),
             ..MobileConfig::default()
         };
@@ -230,7 +252,23 @@ impl MobileVpnBridge {
         self.disconnect_mobile()?;
 
         let peers = resolve_profile_peers(profile)?;
-        let route_mode_str = resolve_route_mode(&profile.route_mode);
+        let has_exit_gw = profile
+            .exit_gateway_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && profile
+                .exit_gateway_public_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && profile
+                .exit_gateway_pq_public_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let route_mode_str = if profile.route_mode == RouteMode::ExitNode && has_exit_gw {
+            "exit".to_string()
+        } else {
+            resolve_route_mode(&profile.route_mode)
+        };
         let overlay_ipv6 = derive_overlay_ipv6(profile);
 
         let config = MobileConfig {
@@ -268,6 +306,12 @@ impl MobileVpnBridge {
                 .as_ref()
                 .filter(|st| st.enabled && matches!(st.mode, yip_core::profile::SplitMode::Exclude))
                 .map(|st| st.cidrs.clone())
+                .unwrap_or_default(),
+            exit_gateway_endpoint: profile.exit_gateway_endpoint.clone().unwrap_or_default(),
+            exit_gateway_public_key: profile.exit_gateway_public_key.clone().unwrap_or_default(),
+            exit_gateway_pq_public_key: profile
+                .exit_gateway_pq_public_key
+                .clone()
                 .unwrap_or_default(),
             ..MobileConfig::default()
         };
