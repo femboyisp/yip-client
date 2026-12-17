@@ -778,7 +778,7 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
     .expect("create CA-backed engine");
     let handle = engine.start();
 
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 4096];
     let (_, client_addr) =
         tokio::time::timeout(Duration::from_secs(2), relay_b.recv_from(&mut buf))
             .await
