@@ -538,6 +538,32 @@ impl AppState {
         Ok(updated)
     }
 
+    pub fn rename_profile_device_inner(
+        &self,
+        profile_id: &str,
+        device_name: &str,
+    ) -> Result<Profile, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let updated = store
+            .update_device_name(profile_id, device_name)
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn set_profile_mdns_inner(
+        &self,
+        profile_id: &str,
+        enabled: bool,
+    ) -> Result<Profile, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let updated = store
+            .set_mdns_enabled(profile_id, enabled)
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
     pub async fn resolve_dns_query_inner(
         &self,
         query: &str,
@@ -1003,6 +1029,24 @@ pub async fn update_dns_config(
     config: MagicDnsConfig,
 ) -> Result<Profile, String> {
     state.update_dns_config_inner(&profile_id, config)
+}
+
+#[tauri::command]
+pub async fn rename_profile_device(
+    state: State<'_, AppState>,
+    profile_id: String,
+    device_name: String,
+) -> Result<Profile, String> {
+    state.rename_profile_device_inner(&profile_id, &device_name)
+}
+
+#[tauri::command]
+pub async fn set_profile_mdns(
+    state: State<'_, AppState>,
+    profile_id: String,
+    enabled: bool,
+) -> Result<Profile, String> {
+    state.set_profile_mdns_inner(&profile_id, enabled)
 }
 
 #[tauri::command]
