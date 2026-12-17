@@ -84,14 +84,21 @@ pub struct MobileConfig {
     /// CIDRs explicitly excluded (bypassed) from the tunnel (#88).
     #[serde(default)]
     pub split_exclude_cidrs: Vec<String>,
+    /// Explicit exit-gateway UDP endpoint (`host:port` or `[ipv6]:port`) for `ExitNode` mode (#63).
+    #[serde(default)]
+    pub exit_gateway_endpoint: String,
+    /// Hex-encoded 32-byte X25519 static public key of the exit gateway (#63).
+    #[serde(default)]
+    pub exit_gateway_public_key: String,
+    /// Hex-encoded ML-KEM-768 encapsulation key of the exit gateway (#63).
+    #[serde(default)]
+    pub exit_gateway_pq_public_key: String,
 }
 
 impl Default for MobileConfig {
     fn default() -> Self {
         Self {
             overlay_ipv6: "fd00:7969:70::1".to_string(),
-            // Mesh-only: a config without `route_mode` must never send all
-            // traffic to an exit gateway (none exists yet, see femboyisp/yip#298).
             route_mode: "MeshOnly".to_string(),
             mtu: 1420,
             keepalive_interval_secs: 25,
@@ -113,17 +120,39 @@ impl Default for MobileConfig {
             relays: Vec::new(),
             split_include_cidrs: Vec::new(),
             split_exclude_cidrs: Vec::new(),
+            exit_gateway_endpoint: String::new(),
+            exit_gateway_public_key: String::new(),
+            exit_gateway_pq_public_key: String::new(),
         }
     }
 }
 
 impl MobileConfig {
-    /// Exit (full tunnel) routing is not available: no exit gateway exists yet
-    /// (femboyisp/yip#298), and sending all traffic towards one would
-    /// blackhole it. Any exit alias (`vpn`, `ExitNode`, `exit`, ...) becomes
-    /// `MeshOnly`.
+    /// Returns true when an explicit cert-authenticated exit gateway (endpoint + static X25519
+    /// public key + ML-KEM encapsulation key) is configured (#63).
+    pub fn has_explicit_exit_gateway(&self) -> bool {
+        !self.exit_gateway_endpoint.trim().is_empty()
+            && !self.exit_gateway_public_key.trim().is_empty()
+            && !self.exit_gateway_pq_public_key.trim().is_empty()
+    }
+
+    /// Returns true when any explicit exit-gateway field is populated (including partial configs
+    /// that must reach engine validation and fail closed).
+    pub fn has_any_exit_gateway_field(&self) -> bool {
+        !self.exit_gateway_endpoint.trim().is_empty()
+            || !self.exit_gateway_public_key.trim().is_empty()
+            || !self.exit_gateway_pq_public_key.trim().is_empty()
+    }
+
+    /// Coerces exit (full tunnel) routing to `MeshOnly` when neither an explicit exit gateway
+    /// nor a `yip-ctrl` netmap (`control_url`) is configured, preventing traffic from being
+    /// blackholed while still allowing netmap-sourced exit gateways and fail-closed validation
+    /// of partial explicit exit-gateway configs (#63).
     pub fn without_exit_mode(mut self) -> Self {
-        if engine::is_exit_node_mode(&self.route_mode) {
+        if engine::is_exit_node_mode(&self.route_mode)
+            && !self.has_any_exit_gateway_field()
+            && self.control_url.trim().is_empty()
+        {
             self.route_mode = "MeshOnly".to_string();
         }
         self
@@ -186,6 +215,15 @@ pub struct NetworkTicket {
     /// One-time or multi-use enrollment ticket for `POST /v1/enroll` (#75).
     #[serde(default)]
     pub control_ticket: Option<String>,
+    /// Explicit exit-gateway UDP endpoint (`host:port` or `[ipv6]:port`) (#63).
+    #[serde(default, alias = "exit_gateway")]
+    pub exit_gateway_endpoint: Option<String>,
+    /// Hex-encoded 32-byte X25519 static public key of the exit gateway (#63).
+    #[serde(default)]
+    pub exit_gateway_public_key: Option<String>,
+    /// Hex-encoded ML-KEM-768 encapsulation key of the exit gateway (#63).
+    #[serde(default)]
+    pub exit_gateway_pq_public_key: Option<String>,
 }
 
 impl std::fmt::Debug for NetworkTicket {
@@ -252,6 +290,9 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
             let mut ip_param = None;
             let mut ctrl_url_param = None;
             let mut ctrl_ticket_param = None;
+            let mut exit_gw_ep_param = None;
+            let mut exit_gw_pk_param = None;
+            let mut exit_gw_pq_param = None;
 
             for (k, v) in parsed_url.query_pairs() {
                 match k.to_ascii_lowercase().as_str() {
@@ -262,6 +303,15 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     "endpoint" => endpoint_param = Some(v.to_string()),
                     "ctrl" | "control_url" => ctrl_url_param = Some(v.to_string()),
                     "control_ticket" | "enroll_ticket" => ctrl_ticket_param = Some(v.to_string()),
+                    "exit_gateway" | "exit_gateway_endpoint" => {
+                        exit_gw_ep_param = Some(v.to_string())
+                    }
+                    "exit_gateway_public_key" | "exit_gateway_pk" => {
+                        exit_gw_pk_param = Some(v.to_string())
+                    }
+                    "exit_gateway_pq_public_key" | "exit_gateway_pq" => {
+                        exit_gw_pq_param = Some(v.to_string())
+                    }
                     "ip" | "overlay_ipv6" | "overlay_ip" | "overlayip" => {
                         ip_param = Some(v.to_string())
                     }
@@ -305,6 +355,9 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     obf_psk: None,
                     control_url: ctrl_url_param,
                     control_ticket: ctrl_ticket_param,
+                    exit_gateway_endpoint: exit_gw_ep_param,
+                    exit_gateway_public_key: exit_gw_pk_param,
+                    exit_gateway_pq_public_key: exit_gw_pq_param,
                 };
                 serde_json::to_string(&ticket)
                     .map_err(|e| format!("Failed to serialize parsed ticket: {e}"))?
@@ -371,6 +424,9 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     profile.obf_psk_hex = trim_opt(ticket.obf_psk);
     profile.control_url = trim_opt(ticket.control_url);
     profile.control_ticket = trim_opt(ticket.control_ticket);
+    profile.exit_gateway_endpoint = trim_opt(ticket.exit_gateway_endpoint);
+    profile.exit_gateway_public_key = trim_opt(ticket.exit_gateway_public_key);
+    profile.exit_gateway_pq_public_key = trim_opt(ticket.exit_gateway_pq_public_key);
 
     serde_json::to_string(&profile).map_err(|e| format!("Failed to serialize profile: {e}"))
 }

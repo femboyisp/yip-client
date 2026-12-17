@@ -53,12 +53,53 @@ pub struct NetmapRoutingTable {
     pub self_ipv6: Option<String>,
     self_v4_addr: Option<IpAddr>,
     self_v6_addr: Option<IpAddr>,
+    allow_exit_routes: bool,
+    explicit_exit_gateway: Option<[u8; 8]>,
     routes_by_peer: HashMap<[u8; 8], Vec<RouteEntry>>,
 }
 
 impl NetmapRoutingTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a routing table that optionally permits default exit routes (`0.0.0.0/0`, `::/0`)
+    /// when `ExitNode` mode is active (#63).
+    pub fn with_exit_routes(allow_exit_routes: bool) -> Self {
+        Self {
+            allow_exit_routes,
+            ..Self::default()
+        }
+    }
+
+    /// Registers an authenticated exit gateway as the default (`0.0.0.0/0`, `::/0`) route owner.
+    /// Specific overlay host (`/32`, `/128`) and subnet routes always take precedence via LPM.
+    pub fn set_exit_gateway(&mut self, peer_id: [u8; 8]) {
+        if !self.allow_exit_routes {
+            return;
+        }
+        self.explicit_exit_gateway = Some(peer_id);
+        let entries = self.routes_by_peer.entry(peer_id).or_default();
+        let default_v4 = RouteEntry {
+            net: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 0,
+            raw: "0.0.0.0/0".to_string(),
+            peer_id,
+            is_overlay_host: false,
+        };
+        let default_v6 = RouteEntry {
+            net: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            prefix: 0,
+            raw: "::/0".to_string(),
+            peer_id,
+            is_overlay_host: false,
+        };
+        if !entries.contains(&default_v4) {
+            entries.push(default_v4);
+        }
+        if !entries.contains(&default_v6) {
+            entries.push(default_v6);
+        }
     }
 
     /// Updates local self IPv4/IPv6 overlay assignments from a `NetmapDelta`.
@@ -95,12 +136,14 @@ impl NetmapRoutingTable {
     ///
     /// Enforces:
     /// - Address-family match (`ipv4`/`routes_v4` must be IPv4; `ipv6`/`routes_v6` must be IPv6).
-    /// - Rejects default routes (`0.0.0.0/0`, `::/0`) to prevent exit-node bypass.
+    /// - Rejects default routes (`0.0.0.0/0`, `::/0`) unless `allow_exit_routes` is enabled.
     /// - Rejects host routes targeting our own `self_ipv4`/`self_ipv6`.
+    /// - Preserves default routes for an explicit ticket-configured exit gateway.
     pub fn upsert_peer(&mut self, peer_id: [u8; 8], peer: &CtrlPeer) {
         let mut entries = Vec::new();
         let self_v4 = self.self_v4_addr;
         let self_v6 = self.self_v6_addr;
+        let allow_exit_routes = self.allow_exit_routes;
 
         let mut push_cidr = |raw: &str, expect_v4: bool, is_overlay_host: bool| {
             let trimmed = raw.trim();
@@ -113,8 +156,8 @@ impl NetmapRoutingTable {
             if net.is_ipv4() != expect_v4 {
                 return;
             }
-            // Reject default routes (0.0.0.0/0, ::/0) while exit-node mode is disabled.
-            if prefix == 0 {
+            // Reject default routes (0.0.0.0/0, ::/0) unless ExitNode mode is active (#63).
+            if prefix == 0 && (!allow_exit_routes || is_overlay_host) {
                 return;
             }
             let canon = canonical_net(net, prefix);
@@ -155,6 +198,12 @@ impl NetmapRoutingTable {
             self.routes_by_peer.remove(&peer_id);
         } else {
             self.routes_by_peer.insert(peer_id, entries);
+        }
+
+        // Preserve default exit routes for an explicit ticket-configured exit gateway
+        // even when a netmap update upserts that peer without repeating /0 routes (#63).
+        if self.allow_exit_routes && self.explicit_exit_gateway == Some(peer_id) {
+            self.set_exit_gateway(peer_id);
         }
     }
 
@@ -454,5 +503,113 @@ mod tests {
         // Default MeshOnly with no excludes allows all
         let mesh_only = SplitTunnelPolicy::from_config("mesh_only", &[], &[]);
         assert!(mesh_only.should_tunnel_packet(&make_ipv4_pkt([1, 1, 1, 1])));
+    }
+
+    #[test]
+    fn exit_node_routing_allows_default_routes_with_lpm_precedence() {
+        let mut tbl = NetmapRoutingTable::with_exit_routes(true);
+        let pid_gw = [0xeeu8; 8];
+        let pid_mesh = [0x22u8; 8];
+
+        // Explicit exit gateway registers 0.0.0.0/0 and ::/0.
+        tbl.set_exit_gateway(pid_gw);
+        // Mesh peer owns fd00::2/128 and 10.0.0.2/32.
+        tbl.upsert_peer(
+            pid_mesh,
+            &CtrlPeer {
+                node_id: "mesh".into(),
+                public_key: "22".repeat(32),
+                sign_pubkey: "00".repeat(32),
+                pq_public_key: None,
+                name: Some("mesh".into()),
+                ipv4: Some("10.0.0.2/32".into()),
+                ipv6: "fd00::2/128".into(),
+                routes_v4: Vec::new(),
+                routes_v6: Vec::new(),
+                endpoint: None,
+                cert_hex: None,
+                online: true,
+            },
+        );
+
+        // Specific overlay host beats exit gateway /0
+        assert_eq!(
+            tbl.lookup_packet(&make_ipv4_pkt([10, 0, 0, 2])),
+            Some(pid_mesh)
+        );
+        let mesh_v6: std::net::Ipv6Addr = "fd00::2".parse().unwrap();
+        assert_eq!(
+            tbl.lookup_packet(&make_ipv6_pkt(mesh_v6.octets())),
+            Some(pid_mesh)
+        );
+        // Public IPv4 & IPv6 fall through to exit gateway /0
+        assert_eq!(
+            tbl.lookup_packet(&make_ipv4_pkt([1, 1, 1, 1])),
+            Some(pid_gw)
+        );
+        let pub_v6: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        assert_eq!(
+            tbl.lookup_packet(&make_ipv6_pkt(pub_v6.octets())),
+            Some(pid_gw)
+        );
+        assert!(tbl.all_routes_v4().contains(&"0.0.0.0/0".to_string()));
+        assert!(tbl.all_routes_v6().contains(&"::/0".to_string()));
+
+        // Upserting the explicit exit gateway via netmap without /0 routes MUST preserve its /0 routes.
+        tbl.upsert_peer(
+            pid_gw,
+            &CtrlPeer {
+                node_id: "gw".into(),
+                public_key: "ee".repeat(32),
+                sign_pubkey: "00".repeat(32),
+                pq_public_key: None,
+                name: Some("gw".into()),
+                ipv4: Some("10.0.0.1/32".into()),
+                ipv6: "fd00::1/128".into(),
+                routes_v4: Vec::new(),
+                routes_v6: Vec::new(),
+                endpoint: None,
+                cert_hex: None,
+                online: true,
+            },
+        );
+        assert_eq!(
+            tbl.lookup_packet(&make_ipv4_pkt([1, 1, 1, 1])),
+            Some(pid_gw),
+            "netmap upsert of explicit exit gateway without /0 must preserve default route"
+        );
+        assert_eq!(
+            tbl.lookup_packet(&make_ipv6_pkt(pub_v6.octets())),
+            Some(pid_gw),
+            "netmap upsert of explicit exit gateway without ::/0 must preserve default route"
+        );
+
+        // Netmap peer advertising 0.0.0.0/0 & ::/0 is accepted in ExitNode mode.
+        let mut netmap_exit = NetmapRoutingTable::with_exit_routes(true);
+        netmap_exit.upsert_peer(
+            pid_gw,
+            &CtrlPeer {
+                node_id: "gw".into(),
+                public_key: "ee".repeat(32),
+                sign_pubkey: "00".repeat(32),
+                pq_public_key: None,
+                name: Some("gw".into()),
+                ipv4: Some("10.0.0.1/32".into()),
+                ipv6: "fd00::1/128".into(),
+                routes_v4: vec!["0.0.0.0/0".into()],
+                routes_v6: vec!["::/0".into()],
+                endpoint: None,
+                cert_hex: None,
+                online: true,
+            },
+        );
+        assert_eq!(
+            netmap_exit.lookup_packet(&make_ipv4_pkt([8, 8, 8, 8])),
+            Some(pid_gw)
+        );
+        assert_eq!(
+            netmap_exit.lookup_packet(&make_ipv6_pkt(pub_v6.octets())),
+            Some(pid_gw)
+        );
     }
 }

@@ -84,14 +84,41 @@ pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, Strin
     Ok(peers)
 }
 
-/// Resolves route mode string for mobile configuration.
+/// Resolves route mode string for mobile configuration when no exit gateway or netmap is configured.
 pub fn resolve_route_mode(route_mode: &RouteMode) -> String {
     match route_mode {
-        // No exit gateway exists yet (femboyisp/yip#298): exit profiles
-        // connect mesh-only instead of sending all traffic into the tunnel.
+        // Without an explicit exit gateway or netmap control plane, connect mesh-only
+        // so full-tunnel traffic is never blackholed (#63).
         RouteMode::ExitNode => "mesh".to_string(),
         RouteMode::SplitTunnel => "split".to_string(),
         RouteMode::MeshOnly => "mesh".to_string(),
+    }
+}
+
+/// Resolves the effective mobile route mode for a full `Profile`, preserving `"exit"` when
+/// an explicit exit gateway (including partial configs that must fail closed) or a `yip-ctrl`
+/// netmap (`control_url`) is configured (#63).
+fn resolve_profile_route_mode(profile: &Profile) -> String {
+    let has_exit_source = profile
+        .exit_gateway_endpoint
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || profile
+            .exit_gateway_public_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || profile
+            .exit_gateway_pq_public_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || profile
+            .control_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if profile.route_mode == RouteMode::ExitNode && has_exit_source {
+        "exit".to_string()
+    } else {
+        resolve_route_mode(&profile.route_mode)
     }
 }
 
@@ -173,7 +200,7 @@ impl MobileVpnBridge {
     /// Builds and serializes the iOS provider configuration JSON.
     pub fn build_ios_provider_config(&self, profile: &Profile) -> Result<String, String> {
         let peers = resolve_profile_peers(profile)?;
-        let route_mode_str = resolve_route_mode(&profile.route_mode);
+        let route_mode_str = resolve_profile_route_mode(profile);
         let overlay_ipv6 = derive_overlay_ipv6(profile);
 
         let config = MobileConfig {
@@ -211,6 +238,12 @@ impl MobileVpnBridge {
                 .as_ref()
                 .filter(|st| st.enabled && matches!(st.mode, yip_core::profile::SplitMode::Exclude))
                 .map(|st| st.cidrs.clone())
+                .unwrap_or_default(),
+            exit_gateway_endpoint: profile.exit_gateway_endpoint.clone().unwrap_or_default(),
+            exit_gateway_public_key: profile.exit_gateway_public_key.clone().unwrap_or_default(),
+            exit_gateway_pq_public_key: profile
+                .exit_gateway_pq_public_key
+                .clone()
                 .unwrap_or_default(),
             ..MobileConfig::default()
         };
@@ -230,7 +263,7 @@ impl MobileVpnBridge {
         self.disconnect_mobile()?;
 
         let peers = resolve_profile_peers(profile)?;
-        let route_mode_str = resolve_route_mode(&profile.route_mode);
+        let route_mode_str = resolve_profile_route_mode(profile);
         let overlay_ipv6 = derive_overlay_ipv6(profile);
 
         let config = MobileConfig {
@@ -268,6 +301,12 @@ impl MobileVpnBridge {
                 .as_ref()
                 .filter(|st| st.enabled && matches!(st.mode, yip_core::profile::SplitMode::Exclude))
                 .map(|st| st.cidrs.clone())
+                .unwrap_or_default(),
+            exit_gateway_endpoint: profile.exit_gateway_endpoint.clone().unwrap_or_default(),
+            exit_gateway_public_key: profile.exit_gateway_public_key.clone().unwrap_or_default(),
+            exit_gateway_pq_public_key: profile
+                .exit_gateway_pq_public_key
+                .clone()
                 .unwrap_or_default(),
             ..MobileConfig::default()
         };
