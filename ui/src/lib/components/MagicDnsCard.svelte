@@ -4,6 +4,9 @@
     getDnsConfig,
     updateDnsConfig,
     resolveDnsQuery,
+    renameProfileDevice,
+    setProfileMdns,
+    sanitizeDnsLabel,
     type MagicDnsConfig,
     type DohProvider,
     type DnsResolutionResult,
@@ -37,6 +40,43 @@
   let resolving = $state(false);
   let queryResult = $state<DnsResolutionResult | null>(null);
   let errorMessage = $state<string | null>(null);
+  let deviceNameInput = $state('device');
+  let mdnsEnabled = $state(false);
+  let savingDeviceName = $state(false);
+
+  $effect(() => {
+    deviceNameInput = activeProfile?.device_name ?? 'device';
+    mdnsEnabled = activeProfile?.mdns_enabled ?? activeProfile?.magic_dns?.mdns_enabled ?? false;
+  });
+
+  async function handleSaveDeviceName() {
+    if (!activeProfile?.id) return;
+    savingDeviceName = true;
+    errorMessage = null;
+    try {
+      const updated = await renameProfileDevice(activeProfile.id, deviceNameInput);
+      deviceNameInput = updated.device_name ?? sanitizeDnsLabel(deviceNameInput);
+      onupdate?.(updated);
+    } catch (e) {
+      errorMessage = `Failed to rename device: ${e}`;
+    } finally {
+      savingDeviceName = false;
+    }
+  }
+
+  async function toggleMdns() {
+    const next = !mdnsEnabled;
+    mdnsEnabled = next;
+    if (activeProfile?.id) {
+      try {
+        const updated = await setProfileMdns(activeProfile.id, next);
+        onupdate?.(updated);
+      } catch (e) {
+        mdnsEnabled = !next;
+        errorMessage = `Failed to toggle mDNS: ${e}`;
+      }
+    }
+  }
 
   async function loadConfig() {
     try {
@@ -171,6 +211,43 @@
           : 'bg-black border-neutral-700 text-neutral-400 hover:border-neutral-500'}"
       >
         {config.route_all_dns ? 'LEAK SHIELD ACTIVE' : 'ROUTE ALL DNS'}
+      </button>
+
+      <button
+        type="button"
+        onclick={toggleMdns}
+        class="px-3 py-1.5 rounded font-mono text-xs font-semibold uppercase tracking-wider transition-all border {mdnsEnabled
+          ? 'bg-optimalGreen/10 border-optimalGreen text-optimalGreen'
+          : 'bg-black border-neutral-700 text-neutral-400 hover:border-neutral-500'}"
+      >
+        {mdnsEnabled ? 'MDNS ON' : 'MDNS OFF'}
+      </button>
+    </div>
+  </div>
+
+  <!-- Device Name & Mesh FQDN Identity (#64) -->
+  <div class="mt-4 p-3 bg-black border border-cardBorder rounded font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <div class="space-y-0.5">
+      <div class="text-[11px] text-neutral-400 uppercase tracking-wider">DEVICE MESH NAME</div>
+      <div class="text-xs text-optimalGreen">
+        {sanitizeDnsLabel(deviceNameInput)}.{sanitizeDnsLabel(activeProfile?.name ?? activeProfile?.network_id ?? 'mesh')}.yip
+      </div>
+    </div>
+    <div class="flex items-center gap-2">
+      <input
+        type="text"
+        bind:value={deviceNameInput}
+        maxlength="63"
+        placeholder="my-laptop"
+        class="bg-neutral-950 border border-cardBorder rounded px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-neonOrange"
+      />
+      <button
+        type="button"
+        disabled={savingDeviceName || !activeProfile?.id}
+        onclick={handleSaveDeviceName}
+        class="px-3 py-1.5 rounded font-mono text-xs font-semibold uppercase tracking-wider border border-neonOrange/60 bg-neonOrange/10 text-neonOrange hover:bg-neonOrange/20 disabled:opacity-40"
+      >
+        {savingDeviceName ? 'SAVING...' : 'RENAME'}
       </button>
     </div>
   </div>

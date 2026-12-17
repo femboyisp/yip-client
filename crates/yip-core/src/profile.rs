@@ -628,6 +628,12 @@ pub struct Profile {
     /// Hex-encoded ML-KEM-768 encapsulation key of the exit gateway (#63).
     #[serde(default)]
     pub exit_gateway_pq_public_key: Option<String>,
+    /// Sanitized DNS-label device name advertised at enrolment and in peer lists (#64).
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// Per-network opt-in mesh mDNS discovery toggle (off by default, #64).
+    #[serde(default)]
+    pub mdns_enabled: bool,
     #[serde(default)]
     pub fec_config: Option<FecConfig>,
     #[serde(default)]
@@ -674,6 +680,8 @@ impl Profile {
             exit_gateway_endpoint: None,
             exit_gateway_public_key: None,
             exit_gateway_pq_public_key: None,
+            device_name: Some(crate::dns::default_device_name()),
+            mdns_enabled: false,
             mnemonic_backup: None,
             crypto_workers: 0,
             created_at: "2026-10-27T20:00:00Z".to_string(),

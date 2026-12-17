@@ -538,6 +538,42 @@ impl AppState {
         Ok(updated)
     }
 
+    pub fn rename_profile_device_inner(
+        &self,
+        profile_id: &str,
+        device_name: &str,
+    ) -> Result<Profile, String> {
+        let sanitized = yip_core::dns::sanitize_dns_label(device_name);
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let mut profile = store
+            .get(profile_id)
+            .cloned()
+            .ok_or_else(|| format!("Profile '{profile_id}' not found"))?;
+        profile.device_name = Some(sanitized);
+        store.add(profile.clone()).map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+        Ok(profile)
+    }
+
+    pub fn set_profile_mdns_inner(
+        &self,
+        profile_id: &str,
+        enabled: bool,
+    ) -> Result<Profile, String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let mut profile = store
+            .get(profile_id)
+            .cloned()
+            .ok_or_else(|| format!("Profile '{profile_id}' not found"))?;
+        profile.mdns_enabled = enabled;
+        if let Some(ref mut dns) = profile.magic_dns {
+            dns.mdns_enabled = enabled;
+        }
+        store.add(profile.clone()).map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+        Ok(profile)
+    }
+
     pub async fn resolve_dns_query_inner(
         &self,
         query: &str,
@@ -1003,6 +1039,24 @@ pub async fn update_dns_config(
     config: MagicDnsConfig,
 ) -> Result<Profile, String> {
     state.update_dns_config_inner(&profile_id, config)
+}
+
+#[tauri::command]
+pub async fn rename_profile_device(
+    state: State<'_, AppState>,
+    profile_id: String,
+    device_name: String,
+) -> Result<Profile, String> {
+    state.rename_profile_device_inner(&profile_id, &device_name)
+}
+
+#[tauri::command]
+pub async fn set_profile_mdns(
+    state: State<'_, AppState>,
+    profile_id: String,
+    enabled: bool,
+) -> Result<Profile, String> {
+    state.set_profile_mdns_inner(&profile_id, enabled)
 }
 
 #[tauri::command]

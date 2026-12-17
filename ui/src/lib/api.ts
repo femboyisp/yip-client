@@ -264,6 +264,7 @@ export interface MagicDnsConfig {
   upstreams: UpstreamDns[];
   doh_provider: DohProvider;
   route_all_dns: boolean;
+  mdns_enabled?: boolean;
   records: DnsRecord[];
 }
 
@@ -296,6 +297,8 @@ export interface Profile {
   updated_at?: string;
   mnemonic_backup?: MnemonicBackupStatus | null;
   crypto_workers?: number;
+  device_name?: string | null;
+  mdns_enabled?: boolean;
 }
 
 export interface MnemonicGenerationResult {
@@ -1611,6 +1614,43 @@ export async function updateDnsConfig(
   mockDnsConfig = { ...config };
   const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
   prof.magic_dns = { ...config };
+  return { ...prof };
+}
+
+export function sanitizeDnsLabel(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 63)
+    .replace(/-+$/g, '');
+  return cleaned || 'device';
+}
+
+export async function renameProfileDevice(
+  profileId: string,
+  deviceName: string
+): Promise<Profile> {
+  if (isTauriEnvironment()) {
+    return await invoke<Profile>('rename_profile_device', { profileId, deviceName });
+  }
+  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
+  prof.device_name = sanitizeDnsLabel(deviceName);
+  return { ...prof };
+}
+
+export async function setProfileMdns(
+  profileId: string,
+  enabled: boolean
+): Promise<Profile> {
+  if (isTauriEnvironment()) {
+    return await invoke<Profile>('set_profile_mdns', { profileId, enabled });
+  }
+  const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
+  prof.mdns_enabled = enabled;
+  if (prof.magic_dns) {
+    prof.magic_dns = { ...prof.magic_dns, mdns_enabled: enabled };
+  }
   return { ...prof };
 }
 

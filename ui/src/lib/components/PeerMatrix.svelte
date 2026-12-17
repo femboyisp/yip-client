@@ -55,8 +55,8 @@
         {:else}
           {#each peers as peer (peer.ip)}
             <tr class="hover:bg-neutral-950/60 transition-colors">
-              <!-- Alias -->
-              <td class="py-2.5 px-3 text-neutral-200 font-medium whitespace-nowrap">
+              <!-- Device Name (address shown on hover & subtitle per #64) -->
+              <td class="py-2.5 px-3 text-neutral-200 font-medium whitespace-nowrap" title={peer.ip}>
                 <div class="flex items-center gap-2">
                   <span class="w-1.5 h-1.5 rounded-full {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
                   <span>{peer.name}</span>

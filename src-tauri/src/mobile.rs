@@ -245,6 +245,12 @@ impl MobileVpnBridge {
                 .exit_gateway_pq_public_key
                 .clone()
                 .unwrap_or_default(),
+            device_name: profile
+                .device_name
+                .as_deref()
+                .map(yip_core::dns::sanitize_dns_label)
+                .unwrap_or_else(yip_core::dns::default_device_name),
+            mdns_enabled: profile.mdns_enabled,
             ..MobileConfig::default()
         };
 
@@ -308,6 +314,12 @@ impl MobileVpnBridge {
                 .exit_gateway_pq_public_key
                 .clone()
                 .unwrap_or_default(),
+            device_name: profile
+                .device_name
+                .as_deref()
+                .map(yip_core::dns::sanitize_dns_label)
+                .unwrap_or_else(yip_core::dns::default_device_name),
+            mdns_enabled: profile.mdns_enabled,
             ..MobileConfig::default()
         };
 

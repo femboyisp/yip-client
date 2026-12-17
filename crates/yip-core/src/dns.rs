@@ -2,6 +2,149 @@ use crate::errors::YipError;
 use crate::ipc::PeerInfo;
 use serde::{Deserialize, Serialize};
 
+/// Maximum length of a single RFC 1035 / RFC 1123 DNS label.
+pub const MAX_DNS_LABEL_LEN: usize = 63;
+
+/// Sanitizes an arbitrary user or OS hostname into a valid RFC 1123 lowercase DNS label
+/// (`[a-z0-9-]`, max 63 chars, no leading/trailing hyphens, consecutive separators collapsed).
+/// Falls back to `"device"` when the input contains no ASCII alphanumeric characters (#64).
+pub fn sanitize_dns_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_DNS_LABEL_LEN));
+    let mut prev_hyphen = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            if out.len() >= MAX_DNS_LABEL_LEN {
+                break;
+            }
+            out.push(lower);
+            prev_hyphen = false;
+        } else if !out.is_empty() && !prev_hyphen && out.len() < MAX_DNS_LABEL_LEN {
+            out.push('-');
+            prev_hyphen = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "device".to_string()
+    } else {
+        out
+    }
+}
+
+/// Returns a sanitized default device name derived from the host environment
+/// (`HOSTNAME` / `COMPUTERNAME`), falling back to `"device"` (#64).
+pub fn default_device_name() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_default();
+    sanitize_dns_label(&raw)
+}
+
+/// Builds the per-network mesh DNS suffix `<network>.yip` (#64, femboyisp/yip#383).
+pub fn mesh_dns_suffix(network: &str) -> String {
+    format!("{}.yip", sanitize_dns_label(network))
+}
+
+/// Builds the mesh FQDN `<device>.<network>.yip` (#64, femboyisp/yip#383).
+pub fn peer_fqdn(device_name: &str, network: &str) -> String {
+    format!(
+        "{}.{}",
+        sanitize_dns_label(device_name),
+        mesh_dns_suffix(network)
+    )
+}
+
+/// Android `VpnService.Builder` split-DNS configuration for `<network>.yip` (#64).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct AndroidVpnDnsConfig {
+    pub dns_servers: Vec<String>,
+    pub search_domains: Vec<String>,
+    pub match_suffix: String,
+}
+
+/// Apple `NEDNSSettings` split-DNS configuration (`matchDomains = ["<network>.yip"]`) (#64).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct AppleNeDnsConfig {
+    pub servers: Vec<String>,
+    pub match_domains: Vec<String>,
+    pub search_domains: Vec<String>,
+}
+
+/// Linux `systemd-resolved` per-link split-DNS configuration (`~<network>.yip`) (#64, #54).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct LinuxResolvedDnsConfig {
+    pub link: String,
+    pub dns_servers: Vec<String>,
+    pub routing_domains: Vec<String>,
+    pub mdns: bool,
+}
+
+/// Windows NRPT rule configuration for `.<network>.yip` (#64).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct WindowsNrptDnsConfig {
+    pub namespace: String,
+    pub name_servers: Vec<String>,
+}
+
+fn clean_dns_servers(resolver_ips: &[String]) -> Vec<String> {
+    resolver_ips
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Builds Android `VpnService.Builder` DNS settings routing `<network>.yip` to the mesh resolver.
+pub fn build_android_dns_config(network: &str, resolver_ips: &[String]) -> AndroidVpnDnsConfig {
+    let suffix = mesh_dns_suffix(network);
+    AndroidVpnDnsConfig {
+        dns_servers: clean_dns_servers(resolver_ips),
+        search_domains: vec![suffix.clone()],
+        match_suffix: suffix,
+    }
+}
+
+/// Builds Apple `NEDNSSettings` with `matchDomains = ["<network>.yip"]`.
+pub fn build_apple_dns_config(network: &str, resolver_ips: &[String]) -> AppleNeDnsConfig {
+    let suffix = mesh_dns_suffix(network);
+    AppleNeDnsConfig {
+        servers: clean_dns_servers(resolver_ips),
+        match_domains: vec![suffix.clone()],
+        search_domains: vec![suffix],
+    }
+}
+
+/// Builds Linux `systemd-resolved` per-link split-DNS settings (`~<network>.yip`) and mDNS flag.
+pub fn build_linux_resolved_dns_config(
+    link: &str,
+    network: &str,
+    resolver_ips: &[String],
+    mdns: bool,
+) -> LinuxResolvedDnsConfig {
+    let suffix = mesh_dns_suffix(network);
+    LinuxResolvedDnsConfig {
+        link: link.trim().to_string(),
+        dns_servers: clean_dns_servers(resolver_ips),
+        routing_domains: vec![format!("~{suffix}")],
+        mdns,
+    }
+}
+
+/// Builds a Windows NRPT rule scoping `.<network>.yip` to the mesh resolver.
+pub fn build_windows_nrpt_dns_config(
+    network: &str,
+    resolver_ips: &[String],
+) -> WindowsNrptDnsConfig {
+    let suffix = mesh_dns_suffix(network);
+    WindowsNrptDnsConfig {
+        namespace: format!(".{suffix}"),
+        name_servers: clean_dns_servers(resolver_ips),
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DnsProtocol {
     #[default]
@@ -86,6 +229,9 @@ pub struct MagicDnsConfig {
     pub doh_provider: DohProvider,
     #[serde(default = "default_true")]
     pub route_all_dns: bool,
+    /// Opt-in per-network mesh mDNS discovery (off by default, mirroring yipd #383 / #64).
+    #[serde(default)]
+    pub mdns_enabled: bool,
     #[serde(default = "default_records")]
     pub records: Vec<DnsRecord>,
 }
@@ -143,6 +289,7 @@ impl Default for MagicDnsConfig {
             upstreams: default_upstreams(),
             doh_provider: DohProvider::default(),
             route_all_dns: true,
+            mdns_enabled: false,
             records: default_records(),
         }
     }
@@ -214,18 +361,16 @@ impl MagicDnsConfig {
                 }
             }
 
-            // 2. Peer name resolution in overlay mesh
-            let base_name = if clean.ends_with(&format!(".{}", self.magic_domain)) {
-                clean
-                    .strip_suffix(&format!(".{}", self.magic_domain))
-                    .unwrap_or(&clean)
-            } else {
-                &clean
-            };
+            // 2. Peer name resolution in overlay mesh (supports <peer>, <peer>.<magic_domain>,
+            //    and <peer>.<network>.<magic_domain> per #64 / femboyisp/yip#383).
+            let suffix = format!(".{}", self.magic_domain);
+            let stripped = clean.strip_suffix(&suffix).unwrap_or(&clean);
+            let first_label = stripped.split('.').next().unwrap_or(stripped);
 
             for peer in peers {
                 let peer_name = peer.name.to_lowercase();
-                if base_name == peer_name {
+                let peer_label = sanitize_dns_label(&peer.name);
+                if stripped == peer_name || first_label == peer_name || first_label == peer_label {
                     return DnsResolutionResult {
                         query: query.to_string(),
                         resolved_ips: vec![peer.ip.clone()],
@@ -264,5 +409,78 @@ impl MagicDnsConfig {
             dnssec_authenticated: true,
             authority: format!("encrypted-upstream:{}", self.doh_provider.endpoint_url()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_dns_label_handles_case_punctuation_length_and_empty() {
+        assert_eq!(
+            sanitize_dns_label("Zoa's MacBook Pro!"),
+            "zoa-s-macbook-pro"
+        );
+        assert_eq!(sanitize_dns_label("  ---My_Phone---  "), "my-phone");
+        assert_eq!(sanitize_dns_label("node01.local"), "node01-local");
+        assert_eq!(sanitize_dns_label("!!!"), "device");
+        assert_eq!(sanitize_dns_label(""), "device");
+        let long = "A".repeat(100);
+        let sanitized = sanitize_dns_label(&long);
+        assert_eq!(sanitized.len(), MAX_DNS_LABEL_LEN);
+        assert!(sanitized.chars().all(|c| c == 'a'));
+        assert!(!default_device_name().is_empty());
+        assert_eq!(mesh_dns_suffix("Femboy Mesh"), "femboy-mesh.yip");
+        assert_eq!(
+            peer_fqdn("Zoa's Phone", "Femboy Mesh"),
+            "zoa-s-phone.femboy-mesh.yip"
+        );
+    }
+
+    #[test]
+    fn per_platform_dns_builders_produce_expected_match_domains() {
+        let resolvers = vec![
+            " fd00::53 ".to_string(),
+            "".to_string(),
+            "100.100.100.100".to_string(),
+        ];
+
+        let android = build_android_dns_config("Home Mesh", &resolvers);
+        assert_eq!(android.match_suffix, "home-mesh.yip");
+        assert_eq!(android.search_domains, vec!["home-mesh.yip"]);
+        assert_eq!(android.dns_servers, vec!["fd00::53", "100.100.100.100"]);
+
+        let apple = build_apple_dns_config("Home Mesh", &resolvers);
+        assert_eq!(apple.match_domains, vec!["home-mesh.yip"]);
+        assert_eq!(apple.search_domains, vec!["home-mesh.yip"]);
+        assert_eq!(apple.servers, vec!["fd00::53", "100.100.100.100"]);
+
+        let linux = build_linux_resolved_dns_config(" yip0 ", "Home Mesh", &resolvers, false);
+        assert_eq!(linux.link, "yip0");
+        assert_eq!(linux.routing_domains, vec!["~home-mesh.yip"]);
+        assert!(!linux.mdns);
+
+        let linux_mdns = build_linux_resolved_dns_config("yip0", "Home Mesh", &resolvers, true);
+        assert!(linux_mdns.mdns);
+
+        let win = build_windows_nrpt_dns_config("Home Mesh", &resolvers);
+        assert_eq!(win.namespace, ".home-mesh.yip");
+        assert_eq!(win.name_servers, vec!["fd00::53", "100.100.100.100"]);
+    }
+
+    #[test]
+    fn magic_dns_resolves_device_network_yip_fqdn_and_defaults_mdns_off() {
+        let cfg = MagicDnsConfig::default();
+        assert!(!cfg.mdns_enabled);
+        let peer = PeerInfo {
+            name: "Zoa Laptop".to_string(),
+            ip: "fd00::42".to_string(),
+            rtt_ms: 4.5,
+            ..PeerInfo::default()
+        };
+        let res = cfg.resolve_query("zoa-laptop.home-mesh.yip", &[peer]);
+        assert_eq!(res.resolved_ips, vec!["fd00::42"]);
+        assert_eq!(res.resolver_type, "MagicDNS Peer Direct");
     }
 }
