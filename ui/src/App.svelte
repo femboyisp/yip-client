@@ -149,6 +149,15 @@
     await refreshData();
   }
 
+  async function handleEditProfile(profile: Profile) {
+    await saveProfile(profile);
+    profiles = await listProfiles();
+    if (status.connected && profile.id === activeProfileId) {
+      await connectProfile(profile.id);
+    }
+    await refreshData();
+  }
+
   onMount(() => {
     let timer: number;
     let destroyed = false;
@@ -225,6 +234,7 @@
     avgRttMs={telemetry.avg_rtt_ms}
     onselect={handleSelectProfile}
     onadd={handleAddProfile}
+    onedit={handleEditProfile}
   />
 
   <!-- Main View Area -->
