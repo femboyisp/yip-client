@@ -173,7 +173,7 @@ fun SettingsScreen(
             onScanQr = onScanQrClick,
             onImportFile = {
                 onImportFileClick()
-                Toast.makeText(context, "Select a .yipnet network profile file", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Select a .conf network profile file", Toast.LENGTH_SHORT).show()
             },
             onBackupMnemonic = { showMnemonicSheet = true }
         )
@@ -768,7 +768,7 @@ private fun NetworkActionsCard(
             ActionItemRow(
                 icon = Icons.Filled.FileOpen,
                 iconColor = ConnectedGreen,
-                title = "Import .yipnet File",
+                title = "Import .conf File",
                 subtitle = "Load signed network configuration from disk",
                 onClick = onImportFile
             )

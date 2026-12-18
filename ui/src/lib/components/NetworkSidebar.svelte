@@ -17,6 +17,7 @@
     avgRttMs?: number;
     onselect: (id: string) => void;
     onadd: (profile: Profile) => void;
+    onedit?: (profile: Profile) => void;
   }
 
   let {
@@ -27,12 +28,16 @@
     avgRttMs = 0,
     onselect,
     onadd,
+    onedit,
   }: Props = $props();
 
   let showModal = $state(false);
+  let editingProfile = $state<Profile | null>(null);
   let sharingProfile = $state<Profile | null>(null);
   let enrollTab = $state<'manual' | 'import'>('manual');
   let showTraySettings = $state(false);
+  let newEndpoint = $state('');
+  let newAssignedIp = $state('');
 
   let trayPrefs = $state<TrayPreferences>({
     close_to_tray: true,
@@ -74,10 +79,7 @@
   // Manual Form State
   let newName = $state('');
   let newNetworkId = $state('');
-  // Full Tunnel (ExitNode) is not offered: no exit gateway exists yet (femboyisp/yip#298).
-  let newRouteMode = $state<'MeshOnly' | 'SplitTunnel'>('MeshOnly');
-  const EXIT_UNAVAILABLE_NOTE =
-    'Full Tunnel is not available yet: no exit gateway exists. This network connects mesh-only.';
+  let newRouteMode = $state<Profile['route_mode']>('MeshOnly');
 
   // Import Ticket State
   let rawTicketInput = $state('');
@@ -92,8 +94,24 @@
   let cameraStream: MediaStream | null = null;
   let scanIntervalId: number | null = null;
 
+  function resetManualForm() {
+    editingProfile = null;
+    newName = '';
+    newNetworkId = '';
+    newRouteMode = 'MeshOnly';
+    newEndpoint = '';
+    newAssignedIp = '';
+  }
+
+  function openCreateModal() {
+    resetManualForm();
+    enrollTab = 'manual';
+    showModal = true;
+  }
+
   function closeModal() {
     stopCamera();
+    resetManualForm();
     showModal = false;
   }
 
@@ -172,22 +190,47 @@
     };
   });
 
+  function openEditModal(profile: Profile) {
+    editingProfile = profile;
+    enrollTab = 'manual';
+    newName = profile.name;
+    newNetworkId = profile.network_id;
+    newRouteMode = profile.route_mode;
+    newEndpoint = profile.endpoint ?? '';
+    newAssignedIp = profile.assigned_ip ?? '';
+    showModal = true;
+  }
+
   function handleCreate(e: Event) {
     e.preventDefault();
     if (!newName.trim() || !newNetworkId.trim()) return;
 
-    const newProfile: Profile = {
-      id: `prof-${Date.now()}`,
-      name: newName.trim(),
-      network_id: newNetworkId.trim(),
-      route_mode: newRouteMode,
-    };
+    const trimmedEndpoint = newEndpoint.trim();
+    const trimmedIp = newAssignedIp.trim();
+    const savedProfile: Profile = editingProfile
+      ? {
+          ...editingProfile,
+          name: newName.trim(),
+          network_id: newNetworkId.trim(),
+          route_mode: newRouteMode,
+          endpoint: trimmedEndpoint || undefined,
+          assigned_ip: trimmedIp || undefined,
+        }
+      : {
+          id: `prof-${Date.now()}`,
+          name: newName.trim(),
+          network_id: newNetworkId.trim(),
+          route_mode: newRouteMode,
+          endpoint: trimmedEndpoint || undefined,
+          assigned_ip: trimmedIp || undefined,
+        };
 
-    onadd(newProfile);
-    newName = '';
-    newNetworkId = '';
-    newRouteMode = 'MeshOnly';
-    showModal = false;
+    if (editingProfile && onedit) {
+      onedit(savedProfile);
+    } else {
+      onadd(savedProfile);
+    }
+    closeModal();
   }
 
   function handleTicketInput(val: string) {
@@ -226,8 +269,13 @@
     if (!input.files || input.files.length === 0) return;
     const file = input.files[0];
 
-    // If it is a text / .yipnet / json file:
-    if (file.name.endsWith('.yipnet') || file.type === 'application/json' || file.type === 'text/plain') {
+    // If it is a text / .conf / legacy .yipnet / json file (#46):
+    if (
+      file.name.endsWith('.conf') ||
+      file.name.endsWith('.yipnet') ||
+      file.type === 'application/json' ||
+      file.type === 'text/plain'
+    ) {
       const text = await file.text();
       handleTicketInput(text);
       return;
@@ -307,7 +355,7 @@
                 <span class="font-semibold truncate {isActive ? 'text-neonOrange' : 'text-neutral-300'}">
                   {profile.name}
                 </span>
-                <div class="flex items-center gap-1.5">
+                <div class="flex items-center gap-1.5 group-hover:opacity-0 group-focus-within:opacity-0 transition-opacity">
                   {#if isActive && connected}
                     <span class="w-1.5 h-1.5 rounded-full bg-optimalGreen glow-green"></span>
                   {/if}
@@ -317,11 +365,8 @@
               <div class="flex items-center justify-between text-[10px] text-neutral-500">
                 <span class="truncate max-w-[85px]">{profile.network_id}</span>
                 {#if profile.route_mode === 'ExitNode'}
-                  <span
-                    class="uppercase tracking-wider px-1 rounded bg-black border border-neonOrange/50 text-[9px] text-neonOrange"
-                    title={EXIT_UNAVAILABLE_NOTE}
-                  >
-                    MESH (EXIT N/A)
+                  <span class="uppercase tracking-wider px-1 rounded bg-black border border-neonOrange/50 text-[9px] text-neonOrange">
+                    EXIT
                   </span>
                 {:else}
                   <span class="uppercase tracking-wider px-1 rounded bg-black border border-cardBorder text-[9px] text-neutral-400">
@@ -329,6 +374,23 @@
                   </span>
                 {/if}
               </div>
+            </button>
+
+            <!-- Quick Edit Config button (#46) -->
+            <button
+              type="button"
+              title="Edit Network Config"
+              aria-label="Edit Network Config"
+              onclick={(e) => {
+                e.stopPropagation();
+                openEditModal(profile);
+              }}
+              class="absolute top-2 right-8 p-1 rounded bg-black/80 border border-cardBorder hover:border-neonOrange text-neutral-400 hover:text-neonOrange opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 transition-opacity cursor-pointer z-10"
+            >
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+              </svg>
             </button>
 
             <!-- Quick Share QR button -->
@@ -340,7 +402,7 @@
                 e.stopPropagation();
                 sharingProfile = profile;
               }}
-              class="absolute top-2 right-2 p-1 rounded bg-black/80 border border-cardBorder hover:border-neonOrange text-neutral-400 hover:text-neonOrange opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer z-10"
+              class="absolute top-2 right-2 p-1 rounded bg-black/80 border border-cardBorder hover:border-neonOrange text-neutral-400 hover:text-neonOrange opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 transition-opacity cursor-pointer z-10"
             >
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="3" width="7" height="7"></rect>
@@ -417,7 +479,7 @@
   <!-- Bottom Action Button: + Join Network -->
   <div class="pt-4 border-t border-cardBorder mt-4">
     <button
-      onclick={() => (showModal = true)}
+      onclick={openCreateModal}
       class="w-full py-2 px-3 rounded font-mono text-xs uppercase tracking-wider font-semibold border border-dashed border-neutral-700 hover:border-neonOrange text-neutral-300 hover:text-neonOrange bg-black/60 hover:bg-neonOrange/5 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
     >
       <span class="text-neonOrange font-bold">+</span>
@@ -433,7 +495,7 @@
       <div class="flex items-center justify-between border-b border-cardBorder pb-2.5">
         <h3 class="text-xs font-bold tracking-widest text-neutral-200 uppercase flex items-center gap-2">
           <span class="w-1.5 h-1.5 bg-neonOrange rounded-full"></span>
-          ENROLL MESH NETWORK
+          {editingProfile ? 'EDIT NETWORK CONFIG' : 'ENROLL MESH NETWORK'}
         </h3>
         <button
           onclick={closeModal}
@@ -447,27 +509,29 @@
         </button>
       </div>
 
-      <!-- Tab Switcher -->
-      <div class="flex border-b border-cardBorder text-[10px] uppercase tracking-wider">
-        <button
-          type="button"
-          onclick={() => switchTab('manual')}
-          class="flex-1 py-1.5 text-center font-semibold transition-colors cursor-pointer {enrollTab === 'manual'
-            ? 'text-neonOrange border-b-2 border-neonOrange bg-neonOrange/5'
-            : 'text-neutral-500 hover:text-neutral-300'}"
-        >
-          Manual Setup
-        </button>
-        <button
-          type="button"
-          onclick={() => switchTab('import')}
-          class="flex-1 py-1.5 text-center font-semibold transition-colors cursor-pointer {enrollTab === 'import'
-            ? 'text-neonOrange border-b-2 border-neonOrange bg-neonOrange/5'
-            : 'text-neutral-500 hover:text-neutral-300'}"
-        >
-          Import / Scan QR
-        </button>
-      </div>
+      <!-- Tab Switcher (hidden while editing an existing profile) -->
+      {#if !editingProfile}
+        <div class="flex border-b border-cardBorder text-[10px] uppercase tracking-wider">
+          <button
+            type="button"
+            onclick={() => switchTab('manual')}
+            class="flex-1 py-1.5 text-center font-semibold transition-colors cursor-pointer {enrollTab === 'manual'
+              ? 'text-neonOrange border-b-2 border-neonOrange bg-neonOrange/5'
+              : 'text-neutral-500 hover:text-neutral-300'}"
+          >
+            Manual Setup
+          </button>
+          <button
+            type="button"
+            onclick={() => switchTab('import')}
+            class="flex-1 py-1.5 text-center font-semibold transition-colors cursor-pointer {enrollTab === 'import'
+              ? 'text-neonOrange border-b-2 border-neonOrange bg-neonOrange/5'
+              : 'text-neutral-500 hover:text-neutral-300'}"
+          >
+            Import / Scan QR
+          </button>
+        </div>
+      {/if}
 
       {#if enrollTab === 'manual'}
         <form onsubmit={handleCreate} class="space-y-3 text-xs">
@@ -502,7 +566,30 @@
             >
               <option value="MeshOnly">Mesh Only (P2P Overlay)</option>
               <option value="SplitTunnel">Split Tunnel</option>
+              <option value="ExitNode">Exit Node (Full Tunnel)</option>
             </select>
+          </div>
+
+          <div>
+            <label for="endpoint-input" class="block text-[10px] uppercase text-neutral-500 mb-1">Endpoint (Optional)</label>
+            <input
+              id="endpoint-input"
+              type="text"
+              bind:value={newEndpoint}
+              placeholder="relay.example.com:4444"
+              class="w-full bg-black border border-cardBorder rounded px-2.5 py-1.5 text-neutral-200 focus:outline-none focus:border-neonOrange text-xs"
+            />
+          </div>
+
+          <div>
+            <label for="assigned-ip-input" class="block text-[10px] uppercase text-neutral-500 mb-1">Assigned Overlay IP (Optional)</label>
+            <input
+              id="assigned-ip-input"
+              type="text"
+              bind:value={newAssignedIp}
+              placeholder="fd00:7969:70::1"
+              class="w-full bg-black border border-cardBorder rounded px-2.5 py-1.5 text-neutral-200 focus:outline-none focus:border-neonOrange text-xs"
+            />
           </div>
 
           <div class="flex items-center justify-end gap-2 pt-2">
@@ -517,7 +604,7 @@
               type="submit"
               class="px-4 py-1.5 rounded bg-neonOrange text-black font-bold hover:bg-neonOrangeGlow text-xs uppercase glow-orange cursor-pointer"
             >
-              Save Network
+              {editingProfile ? 'Update Config' : 'Save Network'}
             </button>
           </div>
         </form>
@@ -598,7 +685,7 @@
             <label class="border border-dashed border-cardBorder hover:border-neonOrange rounded p-3 text-center cursor-pointer block bg-black/40 transition-colors">
               <input
                 type="file"
-                accept=".yipnet,application/json,image/*"
+                accept=".conf,.yipnet,application/json,image/*"
                 onchange={handleFileUpload}
                 class="hidden"
               />
@@ -608,7 +695,7 @@
                   <polyline points="17 8 12 3 7 8"></polyline>
                   <line x1="12" y1="3" x2="12" y2="15"></line>
                 </svg>
-                <span>Select .yipnet file or QR image</span>
+                <span>Select .conf file or QR image</span>
               </span>
             </label>
           </div>
@@ -622,9 +709,6 @@
               <div class="text-neutral-300">Name: <span class="font-bold text-white">{decodedTicket.name}</span></div>
               <div class="text-neutral-300 truncate">Network: <span class="text-neonOrange">{decodedTicket.network_id}</span></div>
               <div class="text-neutral-300">Mode: <span class="uppercase font-semibold">{decodedTicket.route_mode}</span></div>
-              {#if decodedTicket.route_mode === 'ExitNode'}
-                <div class="text-neonOrange">{EXIT_UNAVAILABLE_NOTE}</div>
-              {/if}
             </div>
           {/if}
 

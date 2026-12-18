@@ -443,10 +443,10 @@ public struct SettingsView: View {
             actionRow(
                 icon: "doc.text",
                 iconColor: .connectedGreen,
-                title: "Import .yipnet File",
+                title: "Import .conf File",
                 subtitle: "Load signed network configuration from disk",
                 action: {
-                    showToast("Select a .yipnet network profile file")
+                    showToast("Select a .conf network profile file")
                 }
             )
 
