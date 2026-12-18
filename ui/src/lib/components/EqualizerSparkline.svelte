@@ -10,76 +10,101 @@
 
   interface Props {
     telemetry: TelemetrySnapshot;
+    fecSamples?: number[];
     connected: boolean;
     activeProfile?: Profile;
-    onupdateprofile?: (updated: Profile) => void;
+    onupdateprofile?: (updated: Profile) => void | Promise<void>;
   }
 
-  let { telemetry, connected, activeProfile, onupdateprofile }: Props = $props();
+  let {
+    telemetry,
+    fecSamples = Array(30).fill(0),
+    connected,
+    activeProfile,
+    onupdateprofile,
+  }: Props = $props();
 
-  let fecHistory = $state<number[]>(Array(30).fill(0));
   let savingControl = $state(false);
+  let controlError = $state<string | null>(null);
 
-  // Append 1 Hz FEC recovery samples into the rolling 30-sample window (#53).
-  $effect(() => {
-    const rate = Math.max(0, Math.min(100, telemetry.fec_recovery_rate ?? 0));
-    fecHistory = [...fecHistory.slice(-29), rate];
-  });
-
-  const maxThroughput = $derived(
-    Math.max(10, ...telemetry.sparkline_samples.map((v) => (Number.isFinite(v) ? v : 0)))
+  const safeFecRate = $derived(
+    Number.isFinite(telemetry.fec_recovery_rate)
+      ? Math.max(0, Math.min(100, telemetry.fec_recovery_rate))
+      : 0
   );
 
-  const currentDaitaMode = $derived<DaitaMode>(
-    activeProfile?.daita_config?.mode ?? (activeProfile?.daita_enabled ? 'Conservative' : 'Off')
+  const actualPeak = $derived(
+    Math.max(0, ...telemetry.sparkline_samples.map((v) => (Number.isFinite(v) ? v : 0)))
+  );
+  const maxThroughput = $derived(Math.max(10, actualPeak));
+
+  function normalizeDaitaMode(mode: DaitaMode | undefined, enabled?: boolean): 'Off' | 'Conservative' | 'Aggressive' {
+    switch (mode) {
+      case 'Off':
+      case 'Disabled':
+        return 'Off';
+      case 'Aggressive':
+      case 'MaxResilience':
+        return 'Aggressive';
+      case 'Conservative':
+      case 'LowOverhead':
+      case 'Balanced':
+        return 'Conservative';
+      default:
+        return enabled ? 'Conservative' : 'Off';
+    }
+  }
+
+  const currentDaitaMode = $derived<'Off' | 'Conservative' | 'Aggressive'>(
+    normalizeDaitaMode(activeProfile?.daita_config?.mode, activeProfile?.daita_enabled)
   );
   const currentRouteMode = $derived<Profile['route_mode']>(activeProfile?.route_mode ?? 'MeshOnly');
-  const killSwitchOn = $derived<boolean>(activeProfile?.magic_dns?.route_all_dns ?? true);
+  const dnsShieldOn = $derived<boolean>(activeProfile?.magic_dns?.route_all_dns ?? true);
 
   async function setRouteMode(mode: Profile['route_mode']) {
     if (!activeProfile || savingControl || mode === currentRouteMode) return;
     savingControl = true;
+    controlError = null;
     try {
       const updated: Profile = { ...activeProfile, route_mode: mode };
       await saveProfile(updated);
-      onupdateprofile?.(updated);
+      await onupdateprofile?.(updated);
     } catch (e) {
-      console.warn('Failed to switch route mode:', e);
+      controlError = e instanceof Error ? e.message : String(e);
     } finally {
       savingControl = false;
     }
   }
 
   async function setDaitaMode(mode: 'Off' | 'Conservative' | 'Aggressive') {
-    if (!activeProfile || savingControl) return;
+    if (!activeProfile || savingControl || mode === currentDaitaMode) return;
     savingControl = true;
+    controlError = null;
     try {
-      const base = activeProfile.daita_config ?? {
+      const preset = {
         mode,
         padding_enabled: mode !== 'Off',
         cover_traffic_enabled: mode !== 'Off',
-        custom_buckets: [],
         cover_interval_ms: mode === 'Aggressive' ? 150 : mode === 'Conservative' ? 500 : null,
         max_burst_packets: mode === 'Aggressive' ? 4 : mode === 'Conservative' ? 2 : 0,
         max_jitter_ms: mode === 'Aggressive' ? 4 : mode === 'Conservative' ? 2 : 0,
       };
       const updated = await updateDaitaConfig(activeProfile.id, {
-        ...base,
-        mode,
-        padding_enabled: mode !== 'Off',
-        cover_traffic_enabled: mode !== 'Off',
+        custom_buckets: activeProfile.daita_config?.custom_buckets ?? [],
+        ...preset,
       });
-      onupdateprofile?.(updated);
+      await onupdateprofile?.(updated);
     } catch (e) {
-      console.warn('Failed to update anti-DPI mode:', e);
+      controlError = e instanceof Error ? e.message : String(e);
     } finally {
       savingControl = false;
     }
   }
 
-  async function toggleKillSwitch() {
+  async function toggleDnsShield() {
     if (!activeProfile || savingControl) return;
     savingControl = true;
+    controlError = null;
     try {
       const base = activeProfile.magic_dns ?? {
         enabled: true,
@@ -92,11 +117,11 @@
       };
       const updated = await updateDnsConfig(activeProfile.id, {
         ...base,
-        route_all_dns: !killSwitchOn,
+        route_all_dns: !dnsShieldOn,
       });
-      onupdateprofile?.(updated);
+      await onupdateprofile?.(updated);
     } catch (e) {
-      console.warn('Failed to toggle kill-switch:', e);
+      controlError = e instanceof Error ? e.message : String(e);
     } finally {
       savingControl = false;
     }
@@ -138,7 +163,7 @@
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">FEC RECOVERED:</span>
         <span class="font-semibold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-          {connected ? `${telemetry.fec_recovery_rate.toFixed(1)}%` : '0.0%'}
+          {connected ? `${safeFecRate.toFixed(1)}%` : '0.0%'}
         </span>
       </div>
     </div>
@@ -150,7 +175,7 @@
     <div class="relative bg-black border border-cardBorder rounded p-3 overflow-hidden">
       <div class="text-[10px] font-mono text-neutral-500 uppercase mb-2 flex justify-between">
         <span>THROUGHPUT (MBPS)</span>
-        <span class="text-neutral-400">PEAK {maxThroughput.toFixed(1)} Mbps</span>
+        <span class="text-neutral-400">PEAK {actualPeak.toFixed(1)} Mbps</span>
       </div>
       <div class="relative flex items-end justify-between gap-1 h-20">
         {#each telemetry.sparkline_samples as sample, idx (idx)}
@@ -170,10 +195,10 @@
     <div class="relative bg-black border border-cardBorder rounded p-3 overflow-hidden">
       <div class="text-[10px] font-mono text-neutral-500 uppercase mb-2 flex justify-between">
         <span>FEC RECOVERY RATE (1 HZ)</span>
-        <span class="text-optimalGreen">{connected ? `${telemetry.fec_recovery_rate.toFixed(1)}%` : 'IDLE'}</span>
+        <span class="text-optimalGreen">{connected ? `${safeFecRate.toFixed(1)}%` : 'IDLE'}</span>
       </div>
       <div class="relative flex items-end justify-between gap-1 h-20">
-        {#each fecHistory as sample, idx (idx)}
+        {#each fecSamples as sample, idx (idx)}
           <div class="flex-1 flex flex-col items-center h-full justify-end">
             <div
               class="w-full rounded-t-[1px] transition-all duration-300 {connected
@@ -225,13 +250,19 @@
       <button
         type="button"
         disabled={savingControl}
-        onclick={toggleKillSwitch}
-        class="px-2.5 py-1 rounded border uppercase transition-colors cursor-pointer {killSwitchOn
+        onclick={toggleDnsShield}
+        title="Route all DNS queries through the encrypted tunnel (DNS Leak Shield)"
+        class="px-2.5 py-1 rounded border uppercase transition-colors cursor-pointer {dnsShieldOn
           ? 'border-neonOrange bg-neonOrange/15 text-neonOrange font-bold'
           : 'border-cardBorder bg-black text-neutral-400 hover:border-neutral-600'}"
       >
-        KILL SWITCH: {killSwitchOn ? 'ON' : 'OFF'}
+        DNS SHIELD: {dnsShieldOn ? 'ON' : 'OFF'}
       </button>
     </div>
+    {#if controlError}
+      <div class="text-[10px] font-mono text-red-400 pt-1">
+        Failed to apply setting: {controlError}
+      </div>
+    {/if}
   {/if}
 </div>
