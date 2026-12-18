@@ -51,6 +51,12 @@
     profiles.find((p) => p.id === activeProfileId) ?? profiles[0]
   );
 
+  let fecSamples = $state<number[]>(Array(30).fill(0));
+
+  function clampFec(raw: number | undefined): number {
+    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0;
+  }
+
   let telemetry = $state<TelemetrySnapshot>({
     down_mbps: 24.8,
     up_mbps: 6.2,
@@ -74,6 +80,9 @@
       peers = newPeers;
       telemetry = newTelemetry;
       certInfo = newCert;
+      if (newStatus.connected) {
+        fecSamples = [...fecSamples.slice(-29), clampFec(newTelemetry.fec_recovery_rate)];
+      }
     } catch (e) {
       console.warn('Failed to poll telemetry or status (daemon offline):', e);
       status = {
@@ -186,6 +195,7 @@
             fec_recovery_rate: frame.fec_recovery_rate,
             sparkline_samples: [...telemetry.sparkline_samples.slice(-29), totalMbps],
           };
+          fecSamples = [...fecSamples.slice(-29), clampFec(frame.fec_recovery_rate)];
           if (Array.isArray(frame.peers)) {
             peers = frame.peers;
           }
@@ -271,10 +281,20 @@
       <!-- 2. Node certificate as reported by yipd -->
       <CertificateStatusCard {certInfo} onrenew={handleRenewCertificate} />
 
-      <!-- 3. Equalizer Sparkline & Telemetry -->
+      <!-- 3. Equalizer Sparkline, Live FEC Graph & Quick Toggles (#53) -->
       <EqualizerSparkline
         {telemetry}
+        {fecSamples}
         connected={status.connected}
+        {activeProfile}
+        onupdateprofile={async (updated) => {
+          const prev = profiles.find((p) => p.id === updated.id);
+          profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
+          if (status.connected && prev && prev.route_mode !== updated.route_mode) {
+            await connectProfile(updated.id);
+            await refreshData();
+          }
+        }}
       />
 
       <!-- 4. Mesh Diagnostics & Telemetry Jitter Engine -->

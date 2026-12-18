@@ -122,12 +122,14 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.goto('/');
 
     // Check Telemetry & Equalizer Sparkline section
-    await expect(page.getByText('THROUGHPUT & TELEMETRY')).toBeVisible();
+    await expect(page.getByText('THROUGHPUT, LOSS & FEC TELEMETRY')).toBeVisible();
     await expect(page.getByText('DOWN:')).toBeVisible();
     await expect(page.getByText('UP:')).toBeVisible();
     await expect(page.getByText('RTT:', { exact: true })).toBeVisible();
-    await expect(page.getByText('FEC:')).toBeVisible();
-    await expect(page.getByText('DAITA: NOT APPLIED')).toBeVisible();
+    await expect(page.getByText('FEC RECOVERED:')).toBeVisible();
+    await expect(page.getByText('FEC RECOVERY RATE (1 HZ)')).toBeVisible();
+    await expect(page.getByText('ANTI-DPI:')).toBeVisible();
+    await expect(page.getByText(/DNS SHIELD:/)).toBeVisible();
 
     // Check Active Mesh Peers Matrix
     await expect(page.getByText('ACTIVE MESH PEERS')).toBeVisible();
@@ -312,7 +314,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // Check Efficiency Status
     await expect(page.getByText('RECOVERY EFFICIENCY:')).toBeVisible();
-    await expect(page.getByText('100.0%')).toBeVisible();
+    await expect(page.getByText('RECOVERY EFFICIENCY:').locator('..').getByText('100.0%')).toBeVisible();
   });
 
   test('11. Active Overlay Routing Table: collapsible route view, next hops, DERP/P2P badges, and MTU margins', async ({ page }) => {
