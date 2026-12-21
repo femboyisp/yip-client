@@ -120,7 +120,7 @@ pub fn build_tray_menu<R: Runtime>(
 pub fn update_tray<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
 
-    let connected = state.client.socket_path().exists();
+    let connected = state.tunnel_state() == yip_core::tunnel::TunnelState::Connected;
     let (active, profiles, prefs, avg_rtt) = {
         let store = match state.profiles.lock() {
             Ok(s) => s,

@@ -422,6 +422,17 @@ pub trait StateGuard: Send + Sync {
 /// A file (profiles, yipd config) that must not change.
 pub struct FileGuard {
     pub path: PathBuf,
+    /// Who must own the file's directory for a restore to be written there.
+    pub trusted_owner: u32,
+}
+
+impl FileGuard {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            trusted_owner: TRUSTED_DIR_OWNER,
+        }
+    }
 }
 
 impl StateGuard for FileGuard {
@@ -441,7 +452,11 @@ impl StateGuard for FileGuard {
         if std::fs::read(&self.path).ok().as_deref() == Some(snapshot) {
             return Ok(GuardAction::Unchanged);
         }
-        atomic_write(&self.path, snapshot)?;
+        let meta = FileMeta::of(&self.path).unwrap_or(FileMeta {
+            mode: 0o600,
+            owner: None,
+        });
+        secure_replace(&self.path, snapshot, meta, self.trusted_owner)?;
         Ok(GuardAction::Restored)
     }
 }
@@ -650,6 +665,8 @@ pub struct UpgradePlan {
     /// Send a datagram to each previously established peer while waiting.
     pub nudge: bool,
     pub guards: Vec<Box<dyn StateGuard>>,
+    /// Who must own the daemon binary's directory ([`TRUSTED_DIR_OWNER`]).
+    pub trusted_owner: u32,
 }
 
 impl UpgradePlan {
@@ -662,6 +679,7 @@ impl UpgradePlan {
             poll_interval: Duration::from_millis(50),
             nudge: true,
             guards: Vec::new(),
+            trusted_owner: TRUSTED_DIR_OWNER,
         }
     }
 }
@@ -733,35 +751,182 @@ pub fn backup_path(target: &Path) -> PathBuf {
     sibling(target, ".yip-prev")
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<(), YipError> {
-    use std::io::Write;
-    let tmp = sibling(path, ".yip-tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+/// The owner a directory must have before the coordinator (running as root)
+/// writes into it: root. Tests use their own uid.
+pub const TRUSTED_DIR_OWNER: u32 = 0;
+
+/// Refuse a directory that someone other than `owner` could plant files in:
+/// owned by another uid, or group/world-writable.
+#[cfg(unix)]
+pub fn check_dir_trusted(dir: &Path, owner: u32) -> Result<(), YipError> {
+    use std::os::unix::fs::MetadataExt;
+    let real =
+        std::fs::canonicalize(dir).map_err(|e| YipError::Io(format!("{}: {e}", dir.display())))?;
+    let m = std::fs::metadata(&real)?;
+    if !m.is_dir() {
+        return Err(YipError::Io(format!(
+            "{} is not a directory",
+            real.display()
+        )));
     }
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    if m.uid() != owner {
+        return Err(YipError::Io(format!(
+            "refusing to write in {}: owned by uid {}, not {owner}",
+            real.display(),
+            m.uid()
+        )));
     }
-    std::fs::rename(&tmp, path)?;
+    if m.mode() & 0o022 != 0 {
+        return Err(YipError::Io(format!(
+            "refusing to write in {}: it is group- or world-writable ({:o})",
+            real.display(),
+            m.mode() & 0o777
+        )));
+    }
     Ok(())
 }
 
-/// Copy `src` next to `dst`, make it executable, and rename it over `dst`.
-fn install_binary(src: &Path, dst: &Path) -> Result<(), YipError> {
-    let staged = sibling(dst, ".yip-new");
-    std::fs::copy(src, &staged)
-        .map_err(|e| YipError::Io(format!("staging {}: {e}", src.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::File::open(&staged)?.sync_all()?;
-    std::fs::rename(&staged, dst)
-        .map_err(|e| YipError::Io(format!("swapping in {}: {e}", dst.display())))?;
+/// Windows: no POSIX owner/mode to check; the ACLs of the install
+/// directories are the system's.
+#[cfg(not(unix))]
+pub fn check_dir_trusted(_dir: &Path, _owner: u32) -> Result<(), YipError> {
     Ok(())
+}
+
+fn random_suffix() -> String {
+    let mut b = [0u8; 8];
+    let _ = getrandom::fill(&mut b);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let mixed = blake3::hash(&[&b[..], &t.to_le_bytes()].concat());
+    crate::certificate::hex_encode(&mixed.as_bytes()[..8])
+}
+
+/// Create a new, empty, owner-only file at `path`: never an existing file,
+/// never through a symlink.
+#[cfg(unix)]
+fn open_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Final permissions and owner for [`secure_replace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMeta {
+    pub mode: u32,
+    /// `(uid, gid)`; `None` keeps the writer's.
+    pub owner: Option<(u32, u32)>,
+}
+
+impl FileMeta {
+    /// The mode and owner of the file at `path`, if it exists.
+    #[cfg(unix)]
+    pub fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).ok()?;
+        m.is_file().then(|| Self {
+            mode: m.mode() & 0o7777,
+            owner: Some((m.uid(), m.gid())),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn of(path: &Path) -> Option<Self> {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|_| Self {
+                mode: 0o644,
+                owner: None,
+            })
+    }
+}
+
+/// Replace `path` with `data` atomically and safely when running as root in
+/// a directory that must belong to `trusted_owner`:
+/// the directory is checked (owner, not group/world-writable); the data goes
+/// to a randomly named temp file opened `O_CREAT|O_EXCL|O_NOFOLLOW` with mode
+/// 0600; owner and final mode are set on the descriptor before any data is
+/// written; the file is fsynced, renamed over `path` (replacing a symlink
+/// there rather than following it), and the directory is fsynced.
+pub fn secure_replace(
+    path: &Path,
+    data: &[u8],
+    meta: FileMeta,
+    trusted_owner: u32,
+) -> Result<(), YipError> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .ok_or_else(|| YipError::Io(format!("{} has no file name", path.display())))?
+        .to_string_lossy()
+        .into_owned();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    check_dir_trusted(&parent, trusted_owner)?;
+    let dir = std::fs::canonicalize(&parent)?;
+    let tmp = dir.join(format!(".{name}.yip-{}.tmp", random_suffix()));
+    let f = open_new_private(&tmp)
+        .map_err(|e| YipError::Io(format!("creating {}: {e}", tmp.display())))?;
+    let result = (|| -> Result<(), YipError> {
+        let mut f = f;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some((uid, gid)) = meta.owner {
+                std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+            }
+            // fchmod after fchown: chown clears set-id bits.
+            f.set_permissions(std::fs::Permissions::from_mode(meta.mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join(&name))?;
+        #[cfg(unix)]
+        std::fs::File::open(&dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Install `src` as `dst` (executable, owned like the binary it replaces).
+fn install_binary(src: &Path, dst: &Path, trusted_owner: u32) -> Result<(), YipError> {
+    let data =
+        std::fs::read(src).map_err(|e| YipError::Io(format!("reading {}: {e}", src.display())))?;
+    let meta = FileMeta::of(dst)
+        .map(|m| FileMeta {
+            mode: 0o755,
+            owner: m.owner,
+        })
+        .unwrap_or(FileMeta {
+            mode: 0o755,
+            owner: None,
+        });
+    secure_replace(dst, &data, meta, trusted_owner)
+        .map_err(|e| YipError::Io(format!("swapping in {}: {e}", dst.display())))
 }
 
 fn package_install(
@@ -927,6 +1092,9 @@ pub async fn run_upgrade(
             plan.target.display()
         )));
     }
+    if let Some(dir) = plan.target.parent().filter(|d| !d.as_os_str().is_empty()) {
+        check_dir_trusted(dir, plan.trusted_owner)?;
+    }
     let _lock = take_lock(&plan.target)?;
 
     // Preflight: the new daemon must at least run.
@@ -967,11 +1135,16 @@ pub async fn run_upgrade(
 
     // Back up the running binary next to it (same filesystem: rename-safe).
     let backup = backup_path(&plan.target);
-    std::fs::copy(&plan.target, &backup)
+    let current = std::fs::read(&plan.target)?;
+    let meta = FileMeta::of(&plan.target).unwrap_or(FileMeta {
+        mode: 0o755,
+        owner: None,
+    });
+    secure_replace(&backup, &current, meta, plan.trusted_owner)
         .map_err(|e| YipError::Io(format!("backing up {}: {e}", plan.target.display())))?;
 
     let install = match &plan.source {
-        UpgradeSource::Binary(new) => install_binary(new, &plan.target),
+        UpgradeSource::Binary(new) => install_binary(new, &plan.target, plan.trusted_owner),
         UpgradeSource::Package { path, .. } => package_install(runner, path, false),
     };
     let to_version = match &plan.source {
@@ -1074,7 +1247,7 @@ async fn rollback(
             rollback: Some(prev),
             ..
         } => package_install(runner, prev, true).map_err(|e| e.to_string())?,
-        _ => install_binary(backup, &plan.target).map_err(|e| e.to_string())?,
+        _ => install_binary(backup, &plan.target, plan.trusted_owner).map_err(|e| e.to_string())?,
     }
     let restarted_at = Instant::now();
     plan.backend.restart(runner).map_err(|e| e.to_string())?;
@@ -1182,12 +1355,20 @@ mod tests {
         runner_with(restarts.clone(), Box::new(|_, _| None))
     }
 
+    /// The uid owning `p` (a tempdir: ours), trusted in place of root.
+    fn me(p: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).unwrap().uid()
+    }
+
     fn binary_plan(target: &Path, new: PathBuf) -> UpgradePlan {
-        UpgradePlan::new(
+        let mut plan = UpgradePlan::new(
             ServiceBackend::systemd("yipd"),
             UpgradeSource::Binary(new),
             target.to_path_buf(),
-        )
+        );
+        plan.trusted_owner = me(target.parent().unwrap());
+        plan
     }
 
     #[tokio::test]
@@ -1207,9 +1388,11 @@ mod tests {
         let mut plan = binary_plan(&target, new);
         plan.guards.push(Box::new(FileGuard {
             path: profiles.clone(),
+            trusted_owner: me(dir.path()),
         }));
         plan.guards.push(Box::new(FileGuard {
             path: dir.path().join("absent"),
+            trusted_owner: me(dir.path()),
         }));
 
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
@@ -1406,6 +1589,7 @@ mod tests {
             },
             target.clone(),
         );
+        plan.trusted_owner = me(dir.path());
         plan.health_timeout = Duration::from_millis(150);
         plan.poll_interval = Duration::from_millis(10);
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
@@ -1443,7 +1627,7 @@ mod tests {
             vec![Some(snap("0.2.1", 0, &[]))],
         );
         let r = runner(&restarts);
-        let plan = UpgradePlan::new(
+        let mut plan = UpgradePlan::new(
             ServiceBackend::systemd("yipd"),
             UpgradeSource::Package {
                 path: pkg,
@@ -1451,6 +1635,7 @@ mod tests {
             },
             target.clone(),
         );
+        plan.trusted_owner = me(dir.path());
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
         match report.outcome {
             UpgradeOutcome::RolledBack { reason } => {
@@ -1466,7 +1651,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("yipd.sock");
         let _mock = crate::mock::start_mock_yipd(sock.clone()).await.unwrap();
-        let client = IpcClient::new(sock);
+        // The mock runs as us: trust our uid as well as root.
+        let client = IpcClient::new(sock)
+            .with_trust(crate::control::DaemonTrust::root_only().with_uid(me(dir.path())));
         let s = DaemonProbe::snapshot(&client).await.unwrap();
         assert!(s.ok);
         assert_eq!(s.peers.len(), 2);
@@ -1485,7 +1672,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(doc["device"], "yip0");
-        let gone = IpcClient::new(dir.path().join("none.sock"));
+        let gone = IpcClient::new(dir.path().join("none.sock"))
+            .with_trust(crate::control::DaemonTrust::root_only().with_uid(me(dir.path())));
         assert!(DaemonProbe::snapshot(&gone).await.is_err());
     }
 
@@ -1658,7 +1846,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("profiles.json");
         std::fs::write(&p, b"before").unwrap();
-        let g = FileGuard { path: p.clone() };
+        let g = FileGuard {
+            path: p.clone(),
+            trusted_owner: me(dir.path()),
+        };
         let snap = g.capture().unwrap().unwrap();
         std::fs::write(&p, b"clobbered").unwrap();
         assert_eq!(
@@ -1862,6 +2053,158 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert_eq!(report.guards[0].action, GuardAction::Unchanged);
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+    }
+
+    #[test]
+    fn secure_replace_refuses_untrusted_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let owner = me(dir.path());
+        let p = dir.path().join("f");
+        let meta = FileMeta {
+            mode: 0o600,
+            owner: None,
+        };
+        // Someone else's directory.
+        let e = secure_replace(&p, b"x", meta, owner.wrapping_add(1)).unwrap_err();
+        assert!(e.to_string().contains("owned by uid"), "{e}");
+        // Group/world-writable directory.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = secure_replace(&p, b"x", meta, owner).unwrap_err();
+        assert!(e.to_string().contains("world-writable"), "{e}");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        secure_replace(&p, b"x", meta, owner).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
+        assert!(check_dir_trusted(&dir.path().join("nope"), owner).is_err());
+        assert!(check_dir_trusted(&p, owner).is_err());
+    }
+
+    #[test]
+    fn temp_files_never_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"precious").unwrap();
+        // A pre-planted symlink at the temp path is refused, not followed.
+        let link = dir.path().join(".planted.tmp");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(open_new_private(&link).is_err());
+        // A dangling symlink too (O_EXCL|O_NOFOLLOW: no create through it).
+        let dangling = dir.path().join(".dangling.tmp");
+        std::os::unix::fs::symlink(dir.path().join("created-through-link"), &dangling).unwrap();
+        assert!(open_new_private(&dangling).is_err());
+        assert!(!dir.path().join("created-through-link").exists());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"precious");
+
+        // A symlink at the destination is replaced, its target untouched.
+        let dest = dir.path().join("profiles.json");
+        std::os::unix::fs::symlink(&outside, &dest).unwrap();
+        let meta = FileMeta {
+            mode: 0o600,
+            owner: None,
+        };
+        secure_replace(&dest, b"restored", meta, me(dir.path())).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"precious");
+        assert!(std::fs::symlink_metadata(&dest).unwrap().is_file());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"restored");
+        // No temp files are left behind.
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".yip-"))
+            .collect();
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn modes_are_never_wider_than_final() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join(".fresh");
+        let f = open_new_private(&fresh).unwrap();
+        let created = f.metadata().unwrap().mode() & 0o7777;
+        assert_eq!(created, 0o600);
+        drop(f);
+        for final_mode in [0o600, 0o640, 0o644, 0o700, 0o755] {
+            // The temp file starts owner-only: no bit outside the final mode.
+            assert_eq!(created & !final_mode, 0, "{final_mode:o}");
+            let p = dir.path().join(format!("f{final_mode:o}"));
+            let m = std::fs::metadata(dir.path()).unwrap();
+            let meta = FileMeta {
+                mode: final_mode,
+                owner: Some((m.uid(), m.gid())),
+            };
+            secure_replace(&p, b"data", meta, me(dir.path())).unwrap();
+            let got = std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(got, final_mode);
+            assert_eq!(FileMeta::of(&p).unwrap().mode, final_mode);
+        }
+        // A restore keeps the file's own mode (0600 config stays 0600).
+        let cfg = dir.path().join("yipd.conf");
+        std::fs::write(&cfg, b"a").unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let g = FileGuard {
+            path: cfg.clone(),
+            trusted_owner: me(dir.path()),
+        };
+        let snap = g.capture().unwrap().unwrap();
+        std::fs::write(&cfg, b"b").unwrap();
+        assert_eq!(
+            g.ensure(&snap, Instant::now()).unwrap(),
+            GuardAction::Restored
+        );
+        assert_eq!(
+            std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(FileMeta::of(&dir.path().join("none")).is_none());
+        assert_eq!(FileGuard::new("/x").trusted_owner, TRUSTED_DIR_OWNER);
+    }
+
+    #[tokio::test]
+    async fn upgrade_refuses_an_untrusted_target_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.2.1");
+        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let probe = FakeProbe::new(&restarts, None, vec![None]);
+        let mut plan = binary_plan(&target, new);
+        plan.trusted_owner = me(dir.path()).wrapping_add(1);
+        let e = run_upgrade(&plan, &runner(&restarts), &probe)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("refusing to write"), "{e}");
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+    }
+
+    /// A control socket the trust rules reject (here: served by a non-root
+    /// user) never counts as healthy: the upgrade is rolled back.
+    #[tokio::test]
+    async fn untrusted_control_socket_means_rollback_not_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        if me(dir.path()) == 0 {
+            return; // as root the mock would be a trusted server
+        }
+        let sock = dir.path().join("yipd.sock");
+        let _mock = crate::mock::start_mock_yipd(sock.clone()).await.unwrap();
+        let client = IpcClient::new(sock); // trusts root only
+        let e = DaemonProbe::snapshot(&client).await.unwrap_err();
+        assert!(e.to_string().to_lowercase().contains("uid"), "{e}");
+
+        let target = script(dir.path(), "yipd", "0.2.1");
+        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let mut plan = binary_plan(&target, new);
+        plan.health_timeout = Duration::from_millis(200);
+        let report = run_upgrade(&plan, &runner(&restarts), &client)
+            .await
+            .unwrap();
+        assert!(!report.succeeded(), "{report:?}");
+        assert!(matches!(
+            report.outcome,
+            UpgradeOutcome::RollbackFailed { .. } | UpgradeOutcome::RolledBack { .. }
+        ));
         assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
     }
 }

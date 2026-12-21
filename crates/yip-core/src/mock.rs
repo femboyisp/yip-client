@@ -128,9 +128,12 @@ impl MockYipd {
                             "status" => serde_json::json!({
                                 "status": "ok",
                                 "ok": true,
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "peers_count": 2,
+                                "uptime_secs": 0,
                                 "connected": conn.load(Ordering::SeqCst),
                                 "overlay_ip": if conn.load(Ordering::SeqCst) { Some("fd00:yip:4f9a::2a") } else { None },
-                                "node_addr": if conn.load(Ordering::SeqCst) { Some("fd00:yip:4f9a::2a") } else { None },
+                                "node_addr": "fd00:yip:4f9a::2a",
                                 "device": "yip0",
                                 "network_id": "e4f892a0b1c2d3e4",
                                 "active_kem": "ML-KEM-768 (FIPS 203)"

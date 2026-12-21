@@ -1,23 +1,89 @@
 #![deny(unsafe_code)]
 
-//! Shared tunnel lifecycle state machine across desktop and mobile targets.
+//! The tunnel lifecycle state machine every platform shares.
+//!
+//! There are five states ([`TunnelState`]) and five events ([`TunnelEvent`]).
+//! [`TunnelState::on`] is the whole transition table: an event either moves
+//! the tunnel to a new state or is refused with an [`InvalidTransition`],
+//! which leaves the state as it was.
+//!
+//! ```text
+//!                  Connect                Established
+//!  Disconnected ───────────▶ Connecting ─────────────▶ Connected
+//!       ▲  ▲                     │                      │    ▲
+//!       │  │ Disconnect          │ Fail        LinkLost │    │ Established
+//!       │  │ (from any state)    ▼                      ▼    │
+//!       │  └──────────────── Error ◀──── Fail ──── Reconnecting
+//!       │                      │
+//!       └──────────────────────┘  Connect (retry) goes back to Connecting
+//! ```
+//!
+//! On the desktop the state follows the app's link to the local `yipd`
+//! (see [`crate::control::DaemonLink`]); on mobile it follows the in-app
+//! engine.
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 
-/// Canonical tunnel connection state shared by every platform.
+/// The tunnel's lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "state", content = "detail", rename_all = "snake_case")]
 pub enum TunnelState {
+    /// Not connected, and not trying to be.
     #[default]
     Disconnected,
+    /// The first connection attempt is in progress.
     Connecting,
+    /// Up: on the desktop, the app has a live control link to `yipd`.
     Connected,
+    /// Was up, lost the link, and is retrying.
     Reconnecting,
+    /// Stopped on a failure that retrying will not fix by itself, with a
+    /// message for the user (for example: not in the `yip` group).
     Error(String),
 }
 
+/// What happened, as input to the state machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", content = "detail", rename_all = "snake_case")]
+pub enum TunnelEvent {
+    /// The user (or auto-connect) asked to connect.
+    Connect,
+    /// The connection is up.
+    Established,
+    /// A working connection dropped; a retry follows.
+    LinkLost,
+    /// The attempt failed for a reason that needs the user.
+    Fail(String),
+    /// The user asked to disconnect, or the client is shutting down.
+    Disconnect,
+}
+
+impl TunnelEvent {
+    /// The event's name, as logs and errors spell it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Established => "established",
+            Self::LinkLost => "link_lost",
+            Self::Fail(_) => "fail",
+            Self::Disconnect => "disconnect",
+        }
+    }
+}
+
+/// An event the current state does not accept.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("tunnel cannot take `{event}` while {from}")]
+pub struct InvalidTransition {
+    /// The state name the event arrived in.
+    pub from: &'static str,
+    /// The refused event's name.
+    pub event: &'static str,
+}
+
 impl TunnelState {
+    /// The state's name (`"connecting"`, ...), as the UI and logs spell it.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Disconnected => "disconnected",
@@ -28,17 +94,42 @@ impl TunnelState {
         }
     }
 
+    /// Whether the tunnel is up or trying to be.
     pub fn is_active(&self) -> bool {
         matches!(
             self,
             Self::Connecting | Self::Connected | Self::Reconnecting
         )
     }
+
+    /// The transition table: the state `event` leads to from `self`.
+    pub fn on(&self, event: &TunnelEvent) -> Result<TunnelState, InvalidTransition> {
+        use TunnelEvent as E;
+        use TunnelState as S;
+        let next = match (self, event) {
+            (S::Disconnected | S::Error(_), E::Connect) => S::Connecting,
+            (S::Connecting | S::Reconnecting, E::Established) => S::Connected,
+            (S::Connected, E::LinkLost) => S::Reconnecting,
+            (S::Connecting | S::Connected | S::Reconnecting, E::Fail(reason)) => {
+                S::Error(reason.clone())
+            }
+            (_, E::Disconnect) => S::Disconnected,
+            _ => {
+                return Err(InvalidTransition {
+                    from: self.as_str(),
+                    event: event.as_str(),
+                })
+            }
+        };
+        Ok(next)
+    }
 }
 
+/// Called with the new state after every transition that changed it.
 pub type StateCallback = Arc<dyn Fn(&TunnelState) + Send + Sync>;
 
-/// Thread-safe tunnel state machine with transition validation and observer callbacks.
+/// A thread-safe [`TunnelState`] that only moves along the table in
+/// [`TunnelState::on`] and tells subscribers about each change.
 #[derive(Clone, Default)]
 pub struct TunnelStateMachine {
     state: Arc<RwLock<TunnelState>>,
@@ -55,50 +146,78 @@ impl std::fmt::Debug for TunnelStateMachine {
 }
 
 impl TunnelStateMachine {
+    /// A machine in [`TunnelState::Disconnected`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// The current state.
     pub fn state(&self) -> TunnelState {
-        self.state.read().expect("tunnel state lock").clone()
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
+    /// Call `cb` after every state change.
     pub fn subscribe(&self, cb: StateCallback) {
-        self.listeners.write().expect("listeners lock").push(cb);
+        self.listeners
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(cb);
     }
 
-    pub fn transition(&self, next: TunnelState) {
-        {
-            let mut guard = self.state.write().expect("tunnel state lock");
+    /// Feed `event` to the machine. Returns the new state, or the refusal;
+    /// a refused event changes nothing. Subscribers hear about the change
+    /// only if the state is different (a `Disconnect` while disconnected is
+    /// accepted silently).
+    pub fn apply(&self, event: TunnelEvent) -> Result<TunnelState, InvalidTransition> {
+        let next = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = guard.on(&event)?;
             if *guard == next {
-                return;
+                return Ok(next);
             }
             *guard = next.clone();
-        }
-        let listeners = self.listeners.read().expect("listeners lock");
+            next
+        };
+        let listeners = self
+            .listeners
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for cb in listeners.iter() {
             cb(&next);
         }
+        Ok(next)
     }
 
-    pub fn begin_connect(&self) {
-        self.transition(TunnelState::Connecting);
+    /// [`TunnelEvent::Connect`].
+    pub fn begin_connect(&self) -> Result<TunnelState, InvalidTransition> {
+        self.apply(TunnelEvent::Connect)
     }
 
-    pub fn mark_connected(&self) {
-        self.transition(TunnelState::Connected);
+    /// [`TunnelEvent::Established`].
+    pub fn mark_connected(&self) -> Result<TunnelState, InvalidTransition> {
+        self.apply(TunnelEvent::Established)
     }
 
-    pub fn mark_reconnecting(&self) {
-        self.transition(TunnelState::Reconnecting);
+    /// [`TunnelEvent::LinkLost`].
+    pub fn mark_reconnecting(&self) -> Result<TunnelState, InvalidTransition> {
+        self.apply(TunnelEvent::LinkLost)
     }
 
-    pub fn fail(&self, reason: impl Into<String>) {
-        self.transition(TunnelState::Error(reason.into()));
+    /// [`TunnelEvent::Fail`].
+    pub fn fail(&self, reason: impl Into<String>) -> Result<TunnelState, InvalidTransition> {
+        self.apply(TunnelEvent::Fail(reason.into()))
     }
 
-    pub fn disconnect(&self) {
-        self.transition(TunnelState::Disconnected);
+    /// [`TunnelEvent::Disconnect`]; always accepted.
+    pub fn disconnect(&self) -> TunnelState {
+        self.apply(TunnelEvent::Disconnect)
+            .unwrap_or(TunnelState::Disconnected)
     }
 }
 
@@ -107,44 +226,133 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn all_states() -> Vec<TunnelState> {
+        vec![
+            TunnelState::Disconnected,
+            TunnelState::Connecting,
+            TunnelState::Connected,
+            TunnelState::Reconnecting,
+            TunnelState::Error("boom".into()),
+        ]
+    }
+
+    fn all_events() -> Vec<TunnelEvent> {
+        vec![
+            TunnelEvent::Connect,
+            TunnelEvent::Established,
+            TunnelEvent::LinkLost,
+            TunnelEvent::Fail("why".into()),
+            TunnelEvent::Disconnect,
+        ]
+    }
+
+    /// Every (state, event) pair, against the table written out by hand.
     #[test]
-    fn test_tunnel_state_machine_transitions_and_callbacks() {
+    fn transition_table_is_exactly_this() {
+        use TunnelState as S;
+        let expect = |s: &S, e: &TunnelEvent| -> Option<S> {
+            match (s.as_str(), e.as_str()) {
+                ("disconnected", "connect") | ("error", "connect") => Some(S::Connecting),
+                ("connecting", "established") | ("reconnecting", "established") => {
+                    Some(S::Connected)
+                }
+                ("connected", "link_lost") => Some(S::Reconnecting),
+                ("connecting", "fail") | ("connected", "fail") | ("reconnecting", "fail") => {
+                    Some(S::Error("why".into()))
+                }
+                (_, "disconnect") => Some(S::Disconnected),
+                _ => None,
+            }
+        };
+        let mut accepted = 0;
+        for s in all_states() {
+            for e in all_events() {
+                match (s.on(&e), expect(&s, &e)) {
+                    (Ok(got), Some(want)) => {
+                        assert_eq!(got, want, "{} + {}", s.as_str(), e.as_str());
+                        accepted += 1;
+                    }
+                    (Err(err), None) => {
+                        assert_eq!(err.from, s.as_str());
+                        assert_eq!(err.event, e.as_str());
+                        assert!(err.to_string().contains(e.as_str()));
+                    }
+                    (got, want) => panic!(
+                        "{} + {}: got {got:?}, want {want:?}",
+                        s.as_str(),
+                        e.as_str()
+                    ),
+                }
+            }
+        }
+        assert_eq!(accepted, 2 + 2 + 1 + 3 + 5);
+    }
+
+    #[test]
+    fn refused_events_change_nothing_and_notify_nobody() {
         let sm = TunnelStateMachine::new();
-        assert_eq!(sm.state(), TunnelState::Disconnected);
-        assert!(!sm.state().is_active());
-
         let count = Arc::new(AtomicUsize::new(0));
-        let count_clone = Arc::clone(&count);
+        let c = Arc::clone(&count);
         sm.subscribe(Arc::new(move |_| {
-            count_clone.fetch_add(1, Ordering::SeqCst);
+            c.fetch_add(1, Ordering::SeqCst);
         }));
-
-        sm.begin_connect();
-        assert_eq!(sm.state(), TunnelState::Connecting);
-        assert!(sm.state().is_active());
-        assert_eq!(sm.state().as_str(), "connecting");
-
-        // Duplicate transition is a no-op for callbacks
-        sm.begin_connect();
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-
-        sm.mark_connected();
-        assert_eq!(sm.state(), TunnelState::Connected);
-        assert_eq!(sm.state().as_str(), "connected");
-
-        sm.mark_reconnecting();
-        assert_eq!(sm.state(), TunnelState::Reconnecting);
-        assert!(sm.state().is_active());
-        assert_eq!(sm.state().as_str(), "reconnecting");
-
-        sm.fail("handshake timeout");
-        assert_eq!(sm.state(), TunnelState::Error("handshake timeout".into()));
-        assert!(!sm.state().is_active());
-        assert_eq!(sm.state().as_str(), "error");
-
-        sm.disconnect();
+        assert!(sm.mark_connected().is_err());
+        assert!(sm.mark_reconnecting().is_err());
+        assert!(sm.fail("x").is_err());
         assert_eq!(sm.state(), TunnelState::Disconnected);
-        assert_eq!(sm.state().as_str(), "disconnected");
-        assert_eq!(count.load(Ordering::SeqCst), 5);
+        // Disconnect while disconnected: accepted, but no change to report.
+        assert_eq!(sm.disconnect(), TunnelState::Disconnected);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        sm.begin_connect().unwrap();
+        assert!(sm.begin_connect().is_err(), "already connecting");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_full_lifecycle_notifies_each_change() {
+        let sm = TunnelStateMachine::new();
+        let seen = Arc::new(RwLock::new(Vec::new()));
+        let s2 = Arc::clone(&seen);
+        sm.subscribe(Arc::new(move |s| s2.write().unwrap().push(s.as_str())));
+
+        assert!(!sm.state().is_active());
+        sm.begin_connect().unwrap();
+        assert!(sm.state().is_active());
+        sm.mark_connected().unwrap();
+        sm.mark_reconnecting().unwrap();
+        assert!(sm.state().is_active());
+        sm.mark_connected().unwrap();
+        sm.mark_reconnecting().unwrap();
+        assert_eq!(
+            sm.fail("handshake timeout").unwrap(),
+            TunnelState::Error("handshake timeout".into())
+        );
+        assert!(!sm.state().is_active());
+        sm.begin_connect().unwrap();
+        sm.disconnect();
+        assert_eq!(
+            *seen.read().unwrap(),
+            [
+                "connecting",
+                "connected",
+                "reconnecting",
+                "connected",
+                "reconnecting",
+                "error",
+                "connecting",
+                "disconnected"
+            ]
+        );
+        assert!(format!("{sm:?}").contains("Disconnected"));
+    }
+
+    #[test]
+    fn states_and_events_serialize_for_the_ui() {
+        let json = serde_json::to_string(&TunnelState::Error("no".into())).unwrap();
+        assert_eq!(json, r#"{"state":"error","detail":"no"}"#);
+        let json = serde_json::to_string(&TunnelState::Connected).unwrap();
+        assert_eq!(json, r#"{"state":"connected"}"#);
+        let back: TunnelEvent = serde_json::from_str(r#"{"event":"fail","detail":"x"}"#).unwrap();
+        assert_eq!(back, TunnelEvent::Fail("x".into()));
     }
 }

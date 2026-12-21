@@ -1,7 +1,6 @@
 <script lang="ts">
   import {
     exportDiagnostics,
-    negotiateHybridHandshake,
     setCryptoWorkers,
     HERO_BENCHMARK_MATRIX_2GBPS,
     type TelemetrySnapshot,
@@ -18,9 +17,6 @@
   let showRouteTable = $state(true);
   let showBenchmarkMatrix = $state(true);
   let copiedDiagnostics = $state(false);
-  let rekeying = $state(false);
-  let rekeySuccess = $state(false);
-  let lastFingerprint = $state<string | null>(null);
   let selectedKem = $state<'ML-KEM-768' | 'ML-KEM-1024' | 'ML-KEM-512'>('ML-KEM-768');
   let cryptoWorkers = $state<number>(4);
 
@@ -29,20 +25,6 @@
       cryptoWorkers = telemetry.crypto_workers;
     }
   });
-
-  async function handleTriggerRekey() {
-    try {
-      rekeying = true;
-      const res = await negotiateHybridHandshake(selectedKem);
-      lastFingerprint = res.session_fingerprint;
-      rekeySuccess = true;
-      setTimeout(() => (rekeySuccess = false), 2500);
-    } catch (e) {
-      console.warn('Failed to negotiate hybrid rekey:', e);
-    } finally {
-      rekeying = false;
-    }
-  }
 
   async function handleUpdateWorkers(val: number) {
     cryptoWorkers = val;
@@ -287,7 +269,7 @@
       <div class="flex items-center gap-2">
         <span class="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
         <span class="text-[11px] font-semibold text-neutral-200 uppercase tracking-wider">
-          POST-QUANTUM HYBRID KEY EXCHANGE (ML-KEM-768 / X25519) - LOCAL SIMULATION
+          POST-QUANTUM HYBRID KEY EXCHANGE (ML-KEM-768 / X25519) - PARAMETER REFERENCE
         </span>
         <span class="text-[9px] px-1.5 py-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-300 font-bold uppercase">
           {selectedKem === 'ML-KEM-1024' ? 'FIPS 203 LEVEL 5' : selectedKem === 'ML-KEM-512' ? 'FIPS 203 LEVEL 1' : 'FIPS 203 LEVEL 3'}
@@ -317,29 +299,13 @@
           <option value={8}>Crypto Workers: 8 (High-BDP)</option>
         </select>
 
-        <button
-          type="button"
-          onclick={handleTriggerRekey}
-          disabled={rekeying}
-          class="px-2.5 py-1 rounded border border-indigo-500/50 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 text-[10px] uppercase font-bold tracking-wider transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-        >
-          {#if rekeying}
-            <span class="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-ping"></span>
-            <span>NEGOTIATING...</span>
-          {:else if rekeySuccess}
-            <span class="w-1.5 h-1.5 rounded-full bg-optimalGreen"></span>
-            <span>REKEY COMPLETE!</span>
-          {:else}
-            <span>TEST HYBRID REKEY</span>
-          {/if}
-        </button>
       </div>
     </div>
 
     <!-- PQC Metrics Grid -->
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
       <div class="bg-neutral-950/80 border border-cardBorder p-2 rounded">
-        <div class="text-[9px] text-neutral-500 uppercase tracking-wider">ACTIVE KEM</div>
+        <div class="text-[9px] text-neutral-500 uppercase tracking-wider">KEM</div>
         <div class="text-xs font-bold text-indigo-300">
           {selectedKem} (FIPS 203)
         </div>
@@ -367,13 +333,6 @@
       </div>
     </div>
 
-    {#if lastFingerprint}
-      <div class="text-[10px] text-neutral-400 flex items-center gap-2 pt-1 border-t border-neutral-900">
-        <span class="text-neutral-500">ACTIVE SESSION FINGERPRINT:</span>
-        <span class="text-neutral-200 font-bold">{lastFingerprint}</span>
-        <span class="text-optimalGreen text-[9px]">● QUANTUM RESISTANT</span>
-      </div>
-    {/if}
   </div>
 
   <!-- Panel 4: Active Routing Table (Collapsible) -->

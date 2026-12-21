@@ -130,12 +130,43 @@ fn backend(a: &Args) -> Result<Option<ServiceBackend>, String> {
     })
 }
 
+/// The value of the first `key=` (or alias) line of a yipd config.
+fn config_value(config: &Path, keys: &[&str]) -> Option<String> {
+    std::fs::read_to_string(config)
+        .ok()?
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            keys.contains(&k.trim())
+                .then(|| v.trim().trim_matches(['"', '\'']).to_string())
+        })
+        .filter(|v| !v.is_empty())
+}
+
 /// `device=` from the yipd config: the tunnel link whose DNS must survive.
 fn config_device(config: &Path) -> Option<String> {
-    std::fs::read_to_string(config).ok()?.lines().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        (k.trim() == "device").then(|| v.trim().trim_matches(['"', '\'']).to_string())
-    })
+    config_value(config, &["device"])
+}
+
+fn config_path(a: &Args) -> PathBuf {
+    a.config
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/etc/yip/yipd.conf"))
+}
+
+/// The control socket: `--socket`, else yipd's own `control_socket=`, else
+/// the trusted default (`$YIP_SOCKET` or /run/yipd/yip.sock; never /tmp).
+/// Whatever the path, the client only talks to a socket owned and served by
+/// root (or `$YIP_DAEMON_UID`): an untrusted socket fails the health check.
+fn control_client(a: &Args) -> IpcClient {
+    let path = a
+        .socket
+        .clone()
+        .or_else(|| {
+            config_value(&config_path(a), &["control_socket", "control"]).map(PathBuf::from)
+        })
+        .unwrap_or_else(IpcClient::default_socket_path);
+    IpcClient::new(path)
 }
 
 async fn doctor_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
@@ -191,20 +222,15 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
         },
         _ => unreachable!("checked in parse_args"),
     };
-    let config = a
-        .config
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("/etc/yip/yipd.conf"));
+    let config = config_path(a);
     let mut plan = UpgradePlan::new(backend, source, target);
     if let Some(ms) = a.health_timeout_ms {
         plan.health_timeout = Duration::from_millis(ms);
     }
     plan.nudge = !a.no_nudge;
-    plan.guards.push(Box::new(FileGuard {
-        path: config.clone(),
-    }));
+    plan.guards.push(Box::new(FileGuard::new(config.clone())));
     for p in a.profiles.iter().chain(&a.guard_files) {
-        plan.guards.push(Box::new(FileGuard { path: p.clone() }));
+        plan.guards.push(Box::new(FileGuard::new(p.clone())));
     }
     let link = a
         .dns_link
@@ -276,11 +302,7 @@ async fn main() {
             std::process::exit(64);
         }
     };
-    let client = IpcClient::new(
-        args.socket
-            .clone()
-            .unwrap_or_else(IpcClient::default_socket_path),
-    );
+    let client = control_client(&args);
     let res = match args.command.as_str() {
         "doctor" => doctor_cmd(&args, &client).await,
         _ => upgrade_cmd(&args, &client).await,
@@ -371,5 +393,26 @@ mod tests {
         std::fs::write(&p, "local_public=x\ndevice = \"yip7\"\n").unwrap();
         assert_eq!(config_device(&p).as_deref(), Some("yip7"));
         assert_eq!(config_device(&d.path().join("none")), None);
+    }
+
+    #[test]
+    fn control_socket_comes_from_flag_then_config_never_tmp() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("yipd.conf");
+        std::fs::write(&cfg, "device=yip0\ncontrol_socket=/run/yipd/custom.sock\n").unwrap();
+        let conf = cfg.to_string_lossy().to_string();
+        let a = parse_args(&argv(&format!("doctor --config {conf}"))).unwrap();
+        assert_eq!(
+            control_client(&a).socket_path(),
+            Path::new("/run/yipd/custom.sock")
+        );
+        let a = parse_args(&argv(&format!(
+            "doctor --config {conf} --socket /run/x.sock"
+        )))
+        .unwrap();
+        assert_eq!(control_client(&a).socket_path(), Path::new("/run/x.sock"));
+        std::fs::write(&cfg, "device=yip0\n").unwrap();
+        let a = parse_args(&argv(&format!("doctor --config {conf}"))).unwrap();
+        assert!(!control_client(&a).socket_path().starts_with("/tmp"));
     }
 }

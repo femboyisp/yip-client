@@ -6,7 +6,7 @@ use yip_core::audit::{
     AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, WiresharkDissectorExporter,
 };
 use yip_core::certificate::hex_encode;
-use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
+use yip_core::control::{DaemonLink, LinkOptions, LinkUpdate};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
@@ -23,6 +23,7 @@ use yip_core::telemetry::{
     build_mesh_topology, simulate_fec_recovery, FecSimulationResult, MeshTopologyGraph,
     TelemetryEngine, TelemetrySnapshot,
 };
+use yip_core::tunnel::{TunnelState, TunnelStateMachine};
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DaitaShapingResult {
@@ -104,6 +105,20 @@ pub struct AppState {
     pub tray_prefs: Mutex<TrayPreferences>,
     pub audit_store: Mutex<CryptoAuditStore>,
     pub mobile_bridge: Arc<MobileVpnBridge>,
+    /// The desktop's tunnel state: the app's link to yipd (see
+    /// [`DaemonLink`]). Mobile keeps its own in the engine.
+    pub tunnel: TunnelStateMachine,
+    link: Mutex<Option<RunningLink>>,
+    link_sink: Mutex<Option<LinkSink>>,
+}
+
+/// Receives each status and telemetry frame the yipd link reads.
+pub type LinkSink = Arc<dyn Fn(LinkUpdate) + Send + Sync>;
+
+/// A running [`DaemonLink`]: how to stop it, and its task.
+struct RunningLink {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tauri::async_runtime::JoinHandle<()>,
 }
 
 impl AppState {
@@ -127,7 +142,73 @@ impl AppState {
             tray_prefs: Mutex::new(TrayPreferences::default()),
             audit_store: Mutex::new(audit_store),
             mobile_bridge,
+            tunnel: TunnelStateMachine::new(),
+            link: Mutex::new(None),
+            link_sink: Mutex::new(None),
         }
+    }
+
+    /// Where the yipd link sends status and telemetry frames.
+    pub fn set_link_sink(&self, sink: LinkSink) {
+        if let Ok(mut s) = self.link_sink.lock() {
+            *s = Some(sink);
+        }
+    }
+
+    /// The tunnel state the UI shows.
+    pub fn tunnel_state(&self) -> TunnelState {
+        if self.mobile_bridge.is_mobile() {
+            return match self.mobile_bridge.get_mobile_status() {
+                Ok(s) if s.connected => TunnelState::Connected,
+                _ => TunnelState::Disconnected,
+            };
+        }
+        self.tunnel.state()
+    }
+
+    /// Desktop: start watching yipd over its control socket, unless a link
+    /// is already up or trying. Progress and failures (not running, not in
+    /// the `yip` group, ...) arrive as tunnel states.
+    pub fn attach_daemon(&self) {
+        if self.mobile_bridge.is_mobile() || self.tunnel.state().is_active() {
+            return;
+        }
+        let Ok(mut slot) = self.link.lock() else {
+            return;
+        };
+        if let Some(old) = slot.take() {
+            // Finished (the state is not active), or stopping: make sure it
+            // can no longer touch the state machine.
+            old.task.abort();
+        }
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let link = DaemonLink::new(
+            self.client.control_client(),
+            self.tunnel.clone(),
+            LinkOptions::default(),
+        );
+        let sink = self.link_sink.lock().ok().and_then(|s| s.clone());
+        let task = tauri::async_runtime::spawn(async move {
+            let _ = link
+                .run(stop_rx, move |update| {
+                    if let Some(sink) = &sink {
+                        sink(update);
+                    }
+                })
+                .await;
+        });
+        *slot = Some(RunningLink { stop, task });
+    }
+
+    /// Desktop: stop watching yipd. The tunnel keeps running under yipd.
+    pub fn detach_daemon(&self) {
+        if let Ok(mut slot) = self.link.lock() {
+            if let Some(running) = slot.take() {
+                let _ = running.stop.send(true);
+                running.task.abort();
+            }
+        }
+        self.tunnel.disconnect();
     }
 
     pub fn tray_preferences(&self) -> TrayPreferences {
@@ -148,7 +229,11 @@ impl AppState {
         if self.mobile_bridge.is_mobile() {
             self.mobile_bridge.get_mobile_status()
         } else {
-            self.client.status().await.map_err(|e| e.to_string())
+            // `connected` means the app's link to yipd is up, not only that
+            // yipd answers: after a detach the UI must not claim a link.
+            let mut status = self.client.status().await.map_err(|e| e.to_string())?;
+            status.connected = status.connected && self.tunnel.state() == TunnelState::Connected;
+            Ok(status)
         }
     }
 
@@ -167,8 +252,11 @@ impl AppState {
             }
             Ok(())
         } else {
-            // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
-            // Verify yipd is reachable and mark the profile active in the UI store.
+            // yipd owns the tunnel and has no `connect` command: connecting
+            // attaches the app to yipd. The status check returns at once with
+            // the reason (not running, not in the `yip` group, ...) while the
+            // link reports the same through the tunnel state.
+            self.attach_daemon();
             let _ = self.client.status().await.map_err(|e| e.to_string())?;
             if let Ok(mut store) = self.profiles.lock() {
                 let _ = store.set_active(Some(profile_id.to_string()));
@@ -185,10 +273,13 @@ impl AppState {
             }
             Ok(())
         } else {
-            Err(
-                "yipd does not support disconnecting over IPC; stop the yipd service via your system service manager"
-                    .to_string(),
-            )
+            // Detach the app from yipd. yipd has no `disconnect` command; the
+            // tunnel keeps running under its service manager.
+            self.detach_daemon();
+            if let Ok(mut store) = self.profiles.lock() {
+                let _ = store.set_active(None);
+            }
+            Ok(())
         }
     }
 
@@ -271,28 +362,6 @@ impl AppState {
             .cert_renew()
             .await
             .map_err(|e| format!("Certificate renewal not available from yipd: {e}"))
-    }
-
-    pub fn negotiate_hybrid_handshake_inner(
-        &self,
-        preferred_kem: Option<&str>,
-    ) -> Result<HybridHandshakeResult, String> {
-        let kem = match preferred_kem {
-            Some("ML-KEM-512") => KemAlgorithm::MlKem512,
-            Some("ML-KEM-1024") => KemAlgorithm::MlKem1024,
-            _ => KemAlgorithm::MlKem768,
-        };
-
-        let (init, pending) =
-            HybridHandshakeNegotiator::initiate(kem).map_err(|e| e.to_string())?;
-        let (resp, _peer_key) =
-            HybridHandshakeNegotiator::respond(&init).map_err(|e| e.to_string())?;
-        let result =
-            HybridHandshakeNegotiator::complete(pending, &resp).map_err(|e| e.to_string())?;
-
-        // Both sides of this handshake run in-process: it is a local
-        // simulation, so it does not change the reported session state.
-        Ok(result)
     }
 
     pub fn get_split_tunnel_config_inner(
@@ -826,6 +895,11 @@ impl AppState {
 }
 
 #[tauri::command]
+pub fn get_tunnel_state(state: State<'_, AppState>) -> TunnelState {
+    state.tunnel_state()
+}
+
+#[tauri::command]
 pub async fn get_status(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
     state.get_status_inner().await
 }
@@ -878,14 +952,6 @@ pub async fn check_certificate(state: State<'_, AppState>) -> Result<Certificate
 #[tauri::command]
 pub async fn renew_certificate(state: State<'_, AppState>) -> Result<DaemonCertRenew, String> {
     state.renew_certificate_inner().await
-}
-
-#[tauri::command]
-pub async fn negotiate_hybrid_handshake(
-    preferred_kem: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<HybridHandshakeResult, String> {
-    state.negotiate_hybrid_handshake_inner(preferred_kem.as_deref())
 }
 
 #[tauri::command]
@@ -1214,6 +1280,19 @@ pub fn get_windows_service_status() -> yip_core::windows::WindowsServiceStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trust the test user to serve sockets: tests are not root.
+    fn test_trust() -> yip_core::control::DaemonTrust {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dir = tempfile::tempdir().unwrap();
+            let uid = std::fs::metadata(dir.path()).unwrap().uid();
+            yip_core::control::DaemonTrust::root_only().with_uid(uid)
+        }
+        #[cfg(not(unix))]
+        yip_core::control::DaemonTrust::root_only()
+    }
     use tempfile::tempdir;
     use yip_core::mock::MockYipd;
     use yip_core::profile::RouteMode;
@@ -1251,20 +1330,39 @@ mod tests {
 
         let mock = MockYipd::bind(&socket_path).await.unwrap();
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
 
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
         let state = AppState::new(client, profiles, telemetry, keyring);
 
-        // 1. Initial status (a running yipd daemon is active)
+        // 1. Before attaching, yipd answers but the app has no link.
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
         let status = state.get_status_inner().await.unwrap();
-        assert!(status.connected);
+        assert!(!status.connected);
         assert_eq!(status.overlay_ip.as_deref(), Some("fd00:yip:4f9a::2a"));
 
-        // 2. Connect checks daemon reachability and activates the profile
+        // 2. Connect attaches the app to yipd and activates the profile
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f = Arc::clone(&frames);
+        state.set_link_sink(Arc::new(move |u| {
+            if matches!(u, LinkUpdate::Telemetry(_)) {
+                f.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
         state.connect_profile_inner("prof-1").await.unwrap();
+        for _ in 0..200 {
+            if state.tunnel_state() == TunnelState::Connected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.tunnel_state(), TunnelState::Connected);
+        assert!(frames.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        // Attaching again while attached changes nothing.
+        state.attach_daemon();
+        assert_eq!(state.tunnel_state(), TunnelState::Connected);
         let status = state.get_status_inner().await.unwrap();
         assert!(status.connected);
         assert_eq!(status.overlay_ip.as_deref(), Some("fd00:yip:4f9a::2a"));
@@ -1274,9 +1372,20 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0].name, "core-relay-us-east");
 
-        // 4. Desktop disconnect explains yipd is managed by the OS service manager
-        let disc_err = state.disconnect_inner().await.unwrap_err();
-        assert!(disc_err.contains("service manager"));
+        // 4. Desktop disconnect detaches the app; yipd keeps the tunnel.
+        state.disconnect_inner().await.unwrap();
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
+        assert!(!state.get_status_inner().await.unwrap().connected);
+        // And attaching again works.
+        state.attach_daemon();
+        for _ in 0..200 {
+            if state.tunnel_state() == TunnelState::Connected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.tunnel_state(), TunnelState::Connected);
+        state.detach_daemon();
 
         // 5. Profile management
         let prof = Profile::new(
@@ -1326,20 +1435,6 @@ mod tests {
 
         let renew = state.renew_certificate_inner().await.unwrap();
         assert_eq!(renew.message, "certificate renewal started");
-
-        // 8. Hybrid Post-Quantum Handshake Negotiation
-        let hs_768 = state
-            .negotiate_hybrid_handshake_inner(Some("ML-KEM-768"))
-            .unwrap();
-        assert_eq!(hs_768.negotiated_kem, KemAlgorithm::MlKem768);
-        assert_eq!(hs_768.security_bits, 320);
-        assert!(!hs_768.session_fingerprint.is_empty());
-
-        let hs_512 = state
-            .negotiate_hybrid_handshake_inner(Some("ML-KEM-512"))
-            .unwrap();
-        assert_eq!(hs_512.negotiated_kem, KemAlgorithm::MlKem512);
-        assert_eq!(hs_512.security_bits, 256);
 
         // 9. System Tray Preferences & Tooltip Formatting
         let default_prefs = state.tray_preferences();
@@ -1626,7 +1721,7 @@ mod tests {
         let profile_path = dir.path().join("profiles.json");
         let _mock = MockYipd::bind(&socket_path).await.unwrap();
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -1713,7 +1808,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -1794,7 +1889,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -1895,7 +1990,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());

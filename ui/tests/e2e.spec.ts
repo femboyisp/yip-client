@@ -393,7 +393,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
 
-  test('20. Post-Quantum KEM & Hybrid Handshake: renders ML-KEM-768 status, peer KEM badges, and executes hybrid rekey', async ({ page }) => {
+  test('20. Post-Quantum KEM: renders ML-KEM-768 status, peer KEM badges, and the KEM parameter reference', async ({ page }) => {
     await page.goto('/');
 
     // 1. Verify ML-KEM-768 badge in Hero Card
@@ -409,17 +409,10 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('320 BITS (HYBRID)')).toBeVisible();
     await expect(page.getByText('1,184B EK / 1,088B CT')).toBeVisible();
 
-    // 4. Test manual hybrid rekey button
-    const rekeyBtn = page.getByRole('button', { name: 'TEST HYBRID REKEY' });
-    await expect(rekeyBtn).toBeVisible();
-    await rekeyBtn.click();
+    // 4. No in-app handshake: the only handshakes are yipd's (#52).
+    await expect(page.getByRole('button', { name: 'TEST HYBRID REKEY' })).toHaveCount(0);
 
-    // 5. Confirm rekey completed and fingerprint is displayed
-    await expect(page.getByText('REKEY COMPLETE!')).toBeVisible();
-    await expect(page.getByText('ACTIVE SESSION FINGERPRINT:')).toBeVisible();
-    await expect(page.getByText('● QUANTUM RESISTANT')).toBeVisible();
-
-    // 6. Strict Zero-Emoji Rule check
+    // 5. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();
