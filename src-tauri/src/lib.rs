@@ -239,6 +239,8 @@ pub fn run() {
             commands::get_ios_app_group_path,
             commands::derive_node_ipv6,
             commands::set_crypto_workers,
+            commands::rename_profile_device,
+            commands::set_profile_mdns,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

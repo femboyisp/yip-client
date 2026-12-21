@@ -93,6 +93,12 @@ pub struct MobileConfig {
     /// Hex-encoded ML-KEM-768 encapsulation key of the exit gateway (#63).
     #[serde(default)]
     pub exit_gateway_pq_public_key: String,
+    /// Sanitized DNS-label device name for mesh identity & DNS (#64).
+    #[serde(default)]
+    pub device_name: String,
+    /// Per-network opt-in mesh mDNS discovery toggle (off by default, #64).
+    #[serde(default)]
+    pub mdns_enabled: bool,
 }
 
 impl Default for MobileConfig {
@@ -123,6 +129,8 @@ impl Default for MobileConfig {
             exit_gateway_endpoint: String::new(),
             exit_gateway_public_key: String::new(),
             exit_gateway_pq_public_key: String::new(),
+            device_name: String::new(),
+            mdns_enabled: false,
         }
     }
 }

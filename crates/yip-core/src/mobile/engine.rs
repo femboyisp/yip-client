@@ -81,6 +81,8 @@ struct PeerRuntimeState {
     last_handshake_secs: Option<u64>,
     rtt_ms: f64,
     pq_state: String,
+    /// Human-readable / DNS-sanitized device name learned from `CtrlPeer.name` (#64).
+    peer_name: Option<String>,
     seen_relays: Vec<SocketAddr>,
 }
 
@@ -1537,6 +1539,12 @@ impl MobileTunnelEngine {
                                 if let Some(ek) = peer_pq_ek {
                                     entry.remote_pq_ek = Some(ek);
                                 }
+                                entry.peer_name = peer
+                                    .name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(crate::dns::sanitize_dns_label);
                             }
                             for rdv_addr in relay_set.all_addrs() {
                                 let mut lookup_buf = Vec::with_capacity(24);
@@ -2424,13 +2432,17 @@ impl MobileTunnelHandle {
                             .map(|r| r.pq_state.clone())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| PQ_STATE_UNKNOWN.to_string());
+                        let alias = rt
+                            .and_then(|r| r.peer_name.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("peer-{}", &id_hex[..alias_len]));
                         MobilePeerSummary {
                             id: id_hex.clone(),
                             endpoint: p.endpoint.to_string(),
                             rtt_ms,
                             handshake_secs_ago,
                             pq_kyber_state,
-                            alias: format!("peer-{}", &id_hex[..alias_len]),
+                            alias,
                         }
                     })
                     .collect()

@@ -199,6 +199,8 @@ fn test_profile_and_route_mode_serde() {
         exit_gateway_endpoint: None,
         exit_gateway_public_key: None,
         exit_gateway_pq_public_key: None,
+        device_name: Some("test-device".into()),
+        mdns_enabled: false,
         fec_config: None,
         magic_dns: None,
         mnemonic_backup: None,
