@@ -1129,7 +1129,23 @@ pub async fn run_upgrade(
     let from_version = binary_version(runner, &plan.target);
 
     // Baseline: what has to come back.
-    let baseline = probe.snapshot().await.ok().filter(|s| s.ok);
+    // A running daemon we cannot vouch for (untrusted or unreachable socket,
+    // refused command) would leave nothing to compare against: refuse before
+    // touching anything rather than upgrade blind.
+    let baseline = match probe.snapshot().await {
+        Ok(s) if s.ok => Some(s),
+        other if plan.backend.is_active(runner) => {
+            let why = match other {
+                Err(e) => e.to_string(),
+                Ok(_) => "status did not report ok".to_string(),
+            };
+            return Err(YipError::Ipc(format!(
+                "{} is running but its control socket gave no trusted health baseline: {why}",
+                plan.backend.name()
+            )));
+        }
+        _ => None,
+    };
     let mut snapshots = Vec::new();
     for (i, g) in plan.guards.iter().enumerate() {
         if let Some(s) = g.capture()? {
@@ -2199,16 +2215,30 @@ mod tests {
         let target = script(dir.path(), "yipd", "0.2.1");
         let new = script(dir.path(), "yipd-new", "0.3.0");
         let restarts = Arc::new(AtomicUsize::new(0));
-        let mut plan = binary_plan(&target, new);
-        plan.health_timeout = Duration::from_millis(200);
-        let report = run_upgrade(&plan, &runner(&restarts), &client)
+        let plan = binary_plan(&target, new);
+        // The service is running (the fake `systemctl is-active` succeeds):
+        // refused before any swap or restart.
+        let e = run_upgrade(&plan, &runner(&restarts), &client)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(e.to_string().contains("no trusted health baseline"), "{e}");
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+        assert!(!backup_path(&target).exists());
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+
+        // With the service down there is no baseline to keep; after the
+        // restart the untrusted socket still never counts as healthy.
+        let stopped = runner_with(
+            restarts.clone(),
+            Box::new(|prog, args| {
+                (prog == "systemctl" && args[0] == "is-active")
+                    .then(|| CmdOutput::failed(3, "inactive"))
+            }),
+        );
+        let mut plan = plan;
+        plan.health_timeout = Duration::from_millis(200);
+        let report = run_upgrade(&plan, &stopped, &client).await.unwrap();
         assert!(!report.succeeded(), "{report:?}");
-        assert!(matches!(
-            report.outcome,
-            UpgradeOutcome::RollbackFailed { .. } | UpgradeOutcome::RolledBack { .. }
-        ));
         assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
     }
 }
