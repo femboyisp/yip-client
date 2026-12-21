@@ -1217,10 +1217,15 @@ mod tests {
 
     /// Trust the test user to serve sockets: tests are not root.
     fn test_trust() -> yip_core::control::DaemonTrust {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let uid = std::fs::metadata(dir.path()).unwrap().uid();
-        yip_core::control::DaemonTrust::root_only().with_uid(uid)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dir = tempfile::tempdir().unwrap();
+            let uid = std::fs::metadata(dir.path()).unwrap().uid();
+            yip_core::control::DaemonTrust::root_only().with_uid(uid)
+        }
+        #[cfg(not(unix))]
+        yip_core::control::DaemonTrust::root_only()
     }
     use tempfile::tempdir;
     use yip_core::mock::MockYipd;

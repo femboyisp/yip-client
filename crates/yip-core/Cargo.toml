@@ -34,6 +34,16 @@ yip-rendezvous = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c3
 yip-transport = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
 yip-wire = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
 
+[target.'cfg(windows)'.dependencies]
+# Who serves yipd's named pipe (control::trust).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

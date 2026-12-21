@@ -62,7 +62,7 @@ mod link;
 mod trust;
 
 pub use link::{DaemonLink, LinkOptions, LinkUpdate};
-pub use trust::{DaemonTrust, DAEMON_UID_ENV};
+pub use trust::{DaemonTrust, DAEMON_SID_ENV, DAEMON_UID_ENV, LOCAL_SYSTEM_SID, YIPD_SERVICE_SID};
 
 use std::path::{Path, PathBuf};
 
@@ -387,7 +387,6 @@ pub(crate) async fn open(
     }
     #[cfg(windows)]
     {
-        let _ = trust;
         use tokio::net::windows::named_pipe::ClientOptions;
         const ERROR_PIPE_BUSY: i32 = 231;
         let mut attempts = 0u8;
@@ -401,6 +400,7 @@ pub(crate) async fn open(
                 Err(e) => return Err(ControlError::from_connect(path, &e)),
             }
         };
+        trust.check_pipe_server(path, trust::pipe_server_sid(&pipe))?;
         let (r, w) = tokio::io::split(pipe);
         Ok((Box::new(r), Box::new(w)))
     }
@@ -629,4 +629,6 @@ impl TelemetryStream {
 }
 
 #[cfg(test)]
+mod sid_tests;
+#[cfg(all(test, unix))]
 mod tests;
