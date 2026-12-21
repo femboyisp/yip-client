@@ -6,7 +6,6 @@ use yip_core::audit::{
     AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, WiresharkDissectorExporter,
 };
 use yip_core::certificate::hex_encode;
-use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
@@ -271,28 +270,6 @@ impl AppState {
             .cert_renew()
             .await
             .map_err(|e| format!("Certificate renewal not available from yipd: {e}"))
-    }
-
-    pub fn negotiate_hybrid_handshake_inner(
-        &self,
-        preferred_kem: Option<&str>,
-    ) -> Result<HybridHandshakeResult, String> {
-        let kem = match preferred_kem {
-            Some("ML-KEM-512") => KemAlgorithm::MlKem512,
-            Some("ML-KEM-1024") => KemAlgorithm::MlKem1024,
-            _ => KemAlgorithm::MlKem768,
-        };
-
-        let (init, pending) =
-            HybridHandshakeNegotiator::initiate(kem).map_err(|e| e.to_string())?;
-        let (resp, _peer_key) =
-            HybridHandshakeNegotiator::respond(&init).map_err(|e| e.to_string())?;
-        let result =
-            HybridHandshakeNegotiator::complete(pending, &resp).map_err(|e| e.to_string())?;
-
-        // Both sides of this handshake run in-process: it is a local
-        // simulation, so it does not change the reported session state.
-        Ok(result)
     }
 
     pub fn get_split_tunnel_config_inner(
@@ -881,14 +858,6 @@ pub async fn renew_certificate(state: State<'_, AppState>) -> Result<DaemonCertR
 }
 
 #[tauri::command]
-pub async fn negotiate_hybrid_handshake(
-    preferred_kem: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<HybridHandshakeResult, String> {
-    state.negotiate_hybrid_handshake_inner(preferred_kem.as_deref())
-}
-
-#[tauri::command]
 pub fn get_tray_preferences(state: State<'_, AppState>) -> TrayPreferences {
     state.tray_preferences()
 }
@@ -1339,20 +1308,6 @@ mod tests {
 
         let renew = state.renew_certificate_inner().await.unwrap();
         assert_eq!(renew.message, "certificate renewal started");
-
-        // 8. Hybrid Post-Quantum Handshake Negotiation
-        let hs_768 = state
-            .negotiate_hybrid_handshake_inner(Some("ML-KEM-768"))
-            .unwrap();
-        assert_eq!(hs_768.negotiated_kem, KemAlgorithm::MlKem768);
-        assert_eq!(hs_768.security_bits, 320);
-        assert!(!hs_768.session_fingerprint.is_empty());
-
-        let hs_512 = state
-            .negotiate_hybrid_handshake_inner(Some("ML-KEM-512"))
-            .unwrap();
-        assert_eq!(hs_512.negotiated_kem, KemAlgorithm::MlKem512);
-        assert_eq!(hs_512.security_bits, 256);
 
         // 9. System Tray Preferences & Tooltip Formatting
         let default_prefs = state.tray_preferences();

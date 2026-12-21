@@ -203,7 +203,6 @@ pub fn run() {
             commands::check_certificate,
             commands::get_windows_service_status,
             commands::renew_certificate,
-            commands::negotiate_hybrid_handshake,
             commands::get_tray_preferences,
             commands::set_tray_preferences,
             commands::update_tray_menu,

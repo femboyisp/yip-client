@@ -76,7 +76,7 @@ Standardized under NIST FIPS 203:
 Every handshake combines:
 - Classical X25519 ECDH shared secret (32 bytes).
 - ML-KEM post-quantum shared secret (32 bytes).
-- Total hybrid secret material: 64 bytes (`HYBRID_SHARED_SECRET_LEN`).
+- Total hybrid secret material: 64 bytes, mixed by `yip-crypto` (`yipd` runs every handshake; yip-core has no handshake of its own).
 - Derivation function: derived through BLAKE3 into ChaCha20-Poly1305 symmetric session keys.
 
 ### 2.4 BLAKE3 Self-Certifying IPv6 Overlay Addressing

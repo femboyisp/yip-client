@@ -20,13 +20,6 @@ export interface PeerInfo {
   pqc_hybrid?: boolean;
 }
 
-export interface HybridHandshakeResult {
-  negotiated_kem: 'ML-KEM-768' | 'ML-KEM-1024' | 'ML-KEM-512' | string;
-  session_key: number[];
-  session_fingerprint: string;
-  security_bits: number;
-}
-
 export interface TrayPreferences {
   close_to_tray: boolean;
   start_minimized: boolean;
@@ -1044,35 +1037,6 @@ export const HERO_BENCHMARK_MATRIX_2GBPS: BenchmarkContender[] = [
     app_loss_at_5pct_loss_pct: 7.1,
   },
 ];
-
-export async function negotiateHybridHandshake(
-  preferredKem?: 'ML-KEM-768' | 'ML-KEM-1024' | 'ML-KEM-512' | string
-): Promise<HybridHandshakeResult> {
-  if (isTauriEnvironment()) {
-    return await invoke<HybridHandshakeResult>('negotiate_hybrid_handshake', {
-      preferredKem,
-    });
-  }
-
-  const algo =
-    preferredKem === 'ML-KEM-512'
-      ? 'ML-KEM-512'
-      : preferredKem === 'ML-KEM-1024'
-      ? 'ML-KEM-1024'
-      : 'ML-KEM-768';
-  return {
-    negotiated_kem: algo,
-    session_key: Array.from({ length: 32 }, (_, i) => (i * 7 + 13) % 256),
-    session_fingerprint:
-      algo === 'ML-KEM-1024'
-        ? '9c2f1a8e...5e4d'
-        : algo === 'ML-KEM-768'
-        ? '7a8f9c0e...3d2b'
-        : '4b1e8a9c...f0e1',
-    security_bits:
-      algo === 'ML-KEM-1024' ? 384 : algo === 'ML-KEM-768' ? 320 : 256,
-  };
-}
 
 export async function setCryptoWorkers(workers: number): Promise<void> {
   if (isTauriEnvironment()) {

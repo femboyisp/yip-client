@@ -1,8 +1,7 @@
 use yip_core::crypto::{
-    derive_overlay_ipv6, node_addr, verify_addr, HandshakeResponseMessage,
-    HybridHandshakeNegotiator, KemAlgorithm, MLKEM1024_CIPHERTEXT_LEN, MLKEM1024_EK_LEN,
-    MLKEM768_CIPHERTEXT_LEN, MLKEM768_EK_LEN, MLKEM_SHARED_SECRET_LEN, PROTOCOL_NAME,
-    PROTOCOL_NAME_MLKEM1024, PROTOCOL_NAME_MLKEM512, PROTOCOL_NAME_MLKEM768,
+    derive_overlay_ipv6, node_addr, verify_addr, KemAlgorithm, MLKEM1024_CIPHERTEXT_LEN,
+    MLKEM1024_EK_LEN, MLKEM768_CIPHERTEXT_LEN, MLKEM768_EK_LEN, MLKEM_SHARED_SECRET_LEN,
+    PROTOCOL_NAME, PROTOCOL_NAME_MLKEM1024, PROTOCOL_NAME_MLKEM512, PROTOCOL_NAME_MLKEM768,
 };
 
 #[test]
@@ -74,53 +73,4 @@ fn test_kem_algorithm_metadata_and_serde() {
         let pq: yip_crypto::PqKemAlgorithm = algo.into();
         assert_eq!(KemAlgorithm::from(pq), algo);
     }
-}
-
-#[test]
-fn test_hybrid_wire_handshake_all_kem_algorithms() {
-    for kem in [
-        KemAlgorithm::MlKem512,
-        KemAlgorithm::MlKem768,
-        KemAlgorithm::MlKem1024,
-    ] {
-        let (init_msg, pending) =
-            HybridHandshakeNegotiator::initiate(kem).expect("initiator start");
-        assert_eq!(init_msg.kem_algorithm, kem);
-        assert_eq!(init_msg.pq_encaps_key.len(), kem.ek_len());
-
-        let (resp_msg, _) = HybridHandshakeNegotiator::respond(&init_msg).expect("responder");
-        assert_eq!(resp_msg.negotiated_kem, kem);
-        assert_eq!(resp_msg.pq_ciphertext.len(), kem.ct_len());
-
-        let result = HybridHandshakeNegotiator::complete(pending, &resp_msg).expect("complete");
-        assert_eq!(result.negotiated_kem, kem);
-        assert_eq!(result.security_bits, kem.total_security_bits());
-        assert_ne!(result.session_key, [0u8; 32]);
-    }
-}
-
-#[test]
-fn test_hybrid_wire_handshake_error_handling() {
-    let (mut init_msg, _) =
-        HybridHandshakeNegotiator::initiate(KemAlgorithm::MlKem768).expect("initiate");
-    init_msg.pq_encaps_key.truncate(10);
-    assert!(HybridHandshakeNegotiator::respond(&init_msg).is_err());
-
-    let (_init_msg, pending) =
-        HybridHandshakeNegotiator::initiate(KemAlgorithm::MlKem768).expect("initiate");
-    let mismatch_resp = HandshakeResponseMessage {
-        negotiated_kem: KemAlgorithm::MlKem512,
-        x25519_public: [0u8; 32],
-        pq_ciphertext: vec![0u8; KemAlgorithm::MlKem512.ct_len()],
-    };
-    assert!(HybridHandshakeNegotiator::complete(pending, &mismatch_resp).is_err());
-
-    let (_init_msg, pending2) =
-        HybridHandshakeNegotiator::initiate(KemAlgorithm::MlKem768).expect("initiate");
-    let bad_len_resp = HandshakeResponseMessage {
-        negotiated_kem: KemAlgorithm::MlKem768,
-        x25519_public: [0u8; 32],
-        pq_ciphertext: vec![0u8; 10],
-    };
-    assert!(HybridHandshakeNegotiator::complete(pending2, &bad_len_resp).is_err());
 }
