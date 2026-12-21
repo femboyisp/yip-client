@@ -62,7 +62,10 @@ mod link;
 mod trust;
 
 pub use link::{DaemonLink, LinkOptions, LinkUpdate};
-pub use trust::{DaemonTrust, DAEMON_SID_ENV, DAEMON_UID_ENV, LOCAL_SYSTEM_SID, YIPD_SERVICE_SID};
+pub use trust::{
+    DaemonTrust, PipeServer, ADMINISTRATORS_SID, DAEMON_SID_ENV, DAEMON_UID_ENV, LOCAL_SYSTEM_SID,
+    YIPD_SERVICE_SID,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -400,7 +403,7 @@ pub(crate) async fn open(
                 Err(e) => return Err(ControlError::from_connect(path, &e)),
             }
         };
-        trust.check_pipe_server(path, trust::pipe_server_sid(&pipe))?;
+        trust.check_pipe(path, &trust::pipe_server(&pipe))?;
         let (r, w) = tokio::io::split(pipe);
         Ok((Box::new(r), Box::new(w)))
     }

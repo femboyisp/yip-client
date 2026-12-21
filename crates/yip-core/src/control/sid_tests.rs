@@ -64,11 +64,81 @@ fn the_service_sid_is_derived_from_the_name() {
     assert_eq!(YIPD_SERVICE_SID.split('-').count(), 3 + 5 + 1);
 }
 
-/// A pipe this test serves runs as the test's own user: not trusted by
-/// default, trusted once that SID is configured.
+fn server(owner: &str, before: u32, after: u32, user: &str) -> PipeServer {
+    PipeServer {
+        owner_sid: Ok(owner.into()),
+        pid_before: Ok(before),
+        pid_after: Ok(after),
+        user_sid: Ok(user.into()),
+    }
+}
+
+fn reason(r: Result<(), ControlError>) -> String {
+    match r.unwrap_err() {
+        ControlError::Untrusted { reason, .. } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_pipe_owned_and_served_by_yipd_is_trusted() {
+    let trust = DaemonTrust::root_only();
+    let p = Path::new(PIPE);
+    // LocalSystem's objects are owned by Administrators by default.
+    for owner in [ADMINISTRATORS_SID, LOCAL_SYSTEM_SID, YIPD_SERVICE_SID] {
+        assert!(trust
+            .check_pipe(p, &server(owner, 7, 7, LOCAL_SYSTEM_SID))
+            .is_ok());
+    }
+    assert!(trust
+        .check_pipe(p, &server(YIPD_SERVICE_SID, 7, 7, YIPD_SERVICE_SID))
+        .is_ok());
+    // Administrators may own the pipe but is not a trusted server user.
+    assert!(!trust.admits_sid(ADMINISTRATORS_SID));
+    assert!(trust.admits_pipe_owner(ADMINISTRATORS_SID));
+}
+
+#[test]
+fn a_pipe_owned_by_another_user_is_refused() {
+    let trust = DaemonTrust::root_only();
+    let p = Path::new(PIPE);
+    let r = reason(trust.check_pipe(p, &server(SOMEONE, 7, 7, LOCAL_SYSTEM_SID)));
+    assert!(r.contains("owned by") && r.contains(SOMEONE), "{r}");
+    let mut s = server(ADMINISTRATORS_SID, 7, 7, LOCAL_SYSTEM_SID);
+    s.owner_sid = Err("GetSecurityInfo: access denied".into());
+    let r = reason(trust.check_pipe(p, &s));
+    assert!(r.contains("owner") && r.contains("access denied"), "{r}");
+}
+
+/// The PID read before and after opening the process must agree, so the
+/// token checked is the pipe server's, not a process that reused its PID.
+#[test]
+fn a_server_pid_that_changes_is_refused() {
+    let trust = DaemonTrust::root_only();
+    let p = Path::new(PIPE);
+    let r = reason(trust.check_pipe(p, &server(ADMINISTRATORS_SID, 7, 8, LOCAL_SYSTEM_SID)));
+    assert!(r.contains("pid 7, then 8"), "{r}");
+    let mut s = server(ADMINISTRATORS_SID, 7, 7, LOCAL_SYSTEM_SID);
+    s.pid_after = Err("GetNamedPipeServerProcessId: broken pipe".into());
+    assert!(reason(trust.check_pipe(p, &s)).contains("broken pipe"));
+    let mut s = server(ADMINISTRATORS_SID, 7, 7, LOCAL_SYSTEM_SID);
+    s.pid_before = Err("no pid".into());
+    assert!(reason(trust.check_pipe(p, &s)).contains("no pid"));
+}
+
+#[test]
+fn a_trusted_owner_with_an_untrusted_server_user_is_refused() {
+    let trust = DaemonTrust::root_only();
+    let r = reason(trust.check_pipe(Path::new(PIPE), &server(ADMINISTRATORS_SID, 7, 7, SOMEONE)));
+    assert!(r.contains("runs as") && r.contains(SOMEONE), "{r}");
+}
+
+/// A pipe this test serves is owned by, and served as, the test's user
+/// (or Administrators when elevated): not trusted by default, trusted
+/// once that user's SID is configured.
 #[cfg(windows)]
 #[tokio::test]
-async fn a_live_pipe_reports_its_server() {
+async fn a_live_pipe_reports_its_owner_and_server() {
     use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
     let name = format!(r"\\.\pipe\yip-trust-test-{}", std::process::id());
     let _server = ServerOptions::new()
@@ -76,14 +146,20 @@ async fn a_live_pipe_reports_its_server() {
         .create(&name)
         .unwrap();
     let client = ClientOptions::new().open(&name).unwrap();
-    let sid = super::trust::pipe_server_sid(&client).unwrap();
-    assert!(sid.starts_with("S-1-"), "{sid}");
+    let info = super::trust::pipe_server(&client);
+    let user = info.user_sid.clone().unwrap();
+    assert!(user.starts_with("S-1-"), "{user}");
+    let owner = info.owner_sid.clone().unwrap();
+    assert!(owner.starts_with("S-1-"), "{owner}");
+    assert_eq!(info.pid_before, Ok(std::process::id()));
+    assert_eq!(info.pid_after, Ok(std::process::id()));
     let p = Path::new(&name);
-    let refused = DaemonTrust::root_only().check_pipe_server(p, Ok(sid.clone()));
     // CI may run as SYSTEM; otherwise our own user is refused.
-    assert_eq!(refused.is_ok(), sid == LOCAL_SYSTEM_SID);
-    assert!(DaemonTrust::root_only()
-        .with_sid(&sid)
-        .check_pipe_server(p, Ok(sid))
-        .is_ok());
+    assert_eq!(
+        DaemonTrust::root_only().check_pipe(p, &info).is_ok(),
+        user == LOCAL_SYSTEM_SID
+    );
+    let mine = DaemonTrust::root_only().with_sid(&user);
+    assert!(mine.admits_pipe_owner(&owner), "owner {owner}, user {user}");
+    assert!(mine.check_pipe(p, &info).is_ok());
 }

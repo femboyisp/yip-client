@@ -15,13 +15,25 @@
 //! matters, since the path checks race with the connection; the path
 //! checks give a clearer error and catch a planted socket early.
 //!
-//! On Windows the same rule applies to the named pipe: after opening it,
-//! the client looks up the user SID the serving process runs as
-//! (`GetNamedPipeServerProcessId`, `OpenProcessToken`, `TokenUser`) and
-//! requires LocalSystem (`S-1-5-18`), the virtual service account
-//! `NT SERVICE\yipd` ([`YIPD_SERVICE_SID`]), or the SID in
-//! `$YIP_DAEMON_SID`. A process that creates the pipe before `yipd` starts
-//! therefore cannot pose as it.
+//! On Windows the same rule applies to the named pipe, checked two ways
+//! after opening it ([`DaemonTrust::check_pipe`]):
+//!
+//! 1. The pipe object's owner (`GetSecurityInfo`, `SE_KERNEL_OBJECT`,
+//!    `OWNER_SECURITY_INFORMATION`) must be a trusted SID or
+//!    `BUILTIN\Administrators` (`S-1-5-32-544`), which is the default owner
+//!    of objects a LocalSystem service creates. A non-elevated process
+//!    cannot create an object owned by either. This reads the object
+//!    itself, so there is no process lookup to race.
+//! 2. The serving process's user (`GetNamedPipeServerProcessId`,
+//!    `OpenProcess`, `OpenProcessToken`, `TokenUser`) must be trusted. The
+//!    server PID is read before and after the token, while the process is
+//!    open, and must not change: an open process handle keeps its PID from
+//!    being reused, so the token read belongs to the pipe's server.
+//!
+//! Trusted SIDs are LocalSystem (`S-1-5-18`), the virtual service account
+//! `NT SERVICE\yipd` ([`YIPD_SERVICE_SID`]), and `$YIP_DAEMON_SID`. A
+//! process that creates the pipe before `yipd` starts therefore cannot pose
+//! as it.
 
 use std::path::Path;
 
@@ -33,6 +45,24 @@ pub const DAEMON_UID_ENV: &str = "YIP_DAEMON_UID";
 pub const DAEMON_SID_ENV: &str = "YIP_DAEMON_SID";
 /// Windows LocalSystem.
 pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+/// `BUILTIN\Administrators`: the default owner of objects that
+/// LocalSystem creates, so a trusted pipe owner (not a trusted user).
+pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+
+/// What the client learned about a named pipe's server; each part is the
+/// value or why the OS would not give it. [`DaemonTrust::check_pipe`]
+/// decides on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeServer {
+    /// The pipe object's owner SID.
+    pub owner_sid: Result<String, String>,
+    /// The server PID before opening the process.
+    pub pid_before: Result<u32, String>,
+    /// The server PID after the token was read.
+    pub pid_after: Result<u32, String>,
+    /// The user SID in the server process's token.
+    pub user_sid: Result<String, String>,
+}
 /// The virtual service account `NT SERVICE\yipd`: `S-1-5-80-` and the
 /// SHA-1 of the upper-cased UTF-16LE service name as five little-endian
 /// `u32`s, so it is the same on every machine.
@@ -99,6 +129,47 @@ impl DaemonTrust {
     /// case-insensitively, as Windows prints them upper-case.
     pub fn admits_sid(&self, sid: &str) -> bool {
         self.sids.iter().any(|s| s.eq_ignore_ascii_case(sid))
+    }
+
+    /// Whether `sid` may own the pipe object: a trusted SID, or
+    /// [`ADMINISTRATORS_SID`].
+    pub fn admits_pipe_owner(&self, sid: &str) -> bool {
+        self.admits_sid(sid) || sid.eq_ignore_ascii_case(ADMINISTRATORS_SID)
+    }
+
+    /// The whole Windows decision: owner, a stable server PID, then the
+    /// server's user. See the module docs.
+    pub fn check_pipe(&self, path: &Path, server: &PipeServer) -> Result<(), ControlError> {
+        let untrusted = |reason| ControlError::Untrusted {
+            path: path.display().to_string(),
+            reason,
+        };
+        match &server.owner_sid {
+            Ok(sid) if self.admits_pipe_owner(sid) => {}
+            Ok(sid) => {
+                return Err(untrusted(format!(
+                    "the pipe is owned by {sid}, not by yipd ({}, or {ADMINISTRATORS_SID})",
+                    self.sids.join(", ")
+                )))
+            }
+            Err(why) => {
+                return Err(untrusted(format!(
+                    "could not read the pipe's owner ({why})"
+                )))
+            }
+        }
+        match (&server.pid_before, &server.pid_after) {
+            (Ok(a), Ok(b)) if a == b => {}
+            (Ok(a), Ok(b)) => {
+                return Err(untrusted(format!(
+                    "the pipe's server process changed while it was checked (pid {a}, then {b})"
+                )))
+            }
+            (Err(why), _) | (_, Err(why)) => {
+                return Err(untrusted(format!("could not tell who serves it ({why})")))
+            }
+        }
+        self.check_pipe_server(path, server.user_sid.clone())
     }
 
     /// Check the user SID of the process serving the pipe, or why it could
@@ -213,16 +284,19 @@ impl DaemonTrust {
     }
 }
 
-/// The user SID of the process serving a named pipe.
+/// What the OS says about the server of `pipe` (see [`PipeServer`]).
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(crate) fn pipe_server_sid(
-    pipe: &impl std::os::windows::io::AsRawHandle,
-) -> Result<String, String> {
+pub(crate) fn pipe_server(pipe: &impl std::os::windows::io::AsRawHandle) -> PipeServer {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_QUERY, TOKEN_USER,
+    };
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -238,56 +312,124 @@ pub(crate) fn pipe_server_sid(
             }
         }
     }
-    let os_err = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
-
-    let mut pid = 0u32;
-    // SAFETY: `pipe` is an open pipe handle for the duration of the call,
-    // and `pid` is a valid out-pointer.
-    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
-        return Err(os_err("GetNamedPipeServerProcessId"));
-    }
-    // SAFETY: plain call; a null result is checked.
-    let process = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
-    if process.0.is_null() {
-        return Err(os_err("OpenProcess"));
-    }
-    let mut token = Owned(null_mut());
-    // SAFETY: `process` is open; `token.0` is a valid out-pointer.
-    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token.0) } == 0 {
-        return Err(os_err("OpenProcessToken"));
-    }
-    let mut len = 0u32;
-    // SAFETY: a size query: no buffer, `len` receives the size needed.
-    unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut len) };
-    if len == 0 {
-        return Err(os_err("GetTokenInformation"));
-    }
-    // u64 words keep the TOKEN_USER (pointer-aligned) aligned.
-    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-    // SAFETY: `buf` holds at least `len` bytes.
-    if unsafe { GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) }
-        == 0
-    {
-        return Err(os_err("GetTokenInformation"));
-    }
-    // SAFETY: GetTokenInformation(TokenUser) filled `buf` with a TOKEN_USER
-    // whose SID points into `buf`, which outlives this borrow.
-    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-    let mut wide: *mut u16 = null_mut();
-    // SAFETY: the SID is valid (above); `wide` is a valid out-pointer.
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut wide) } == 0 {
-        return Err(os_err("ConvertSidToStringSidW"));
-    }
-    // SAFETY: ConvertSidToStringSidW returned a NUL-terminated string that
-    // stays valid until the LocalFree below.
-    let sid = unsafe {
-        let mut n = 0;
-        while *wide.add(n) != 0 {
-            n += 1;
+    /// Frees a LocalAlloc'd block on every path out.
+    struct Local(*mut core::ffi::c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: memory the OS allocated for this function, freed once.
+                unsafe { LocalFree(self.0) };
+            }
         }
-        String::from_utf16_lossy(std::slice::from_raw_parts(wide, n))
+    }
+    fn os_err(what: &str) -> String {
+        format!("{what}: {}", std::io::Error::last_os_error())
+    }
+    /// `sid` as `S-1-...`.
+    fn sid_string(sid: PSID) -> Result<String, String> {
+        let mut wide: *mut u16 = null_mut();
+        // SAFETY: `sid` is a valid SID for the call; `wide` is an out-pointer.
+        if unsafe { ConvertSidToStringSidW(sid, &mut wide) } == 0 {
+            return Err(os_err("ConvertSidToStringSidW"));
+        }
+        let _free = Local(wide.cast());
+        // SAFETY: a NUL-terminated string, valid until `_free` drops.
+        Ok(unsafe {
+            let mut n = 0;
+            while *wide.add(n) != 0 {
+                n += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(wide, n))
+        })
+    }
+    fn server_pid(handle: HANDLE) -> Result<u32, String> {
+        let mut pid = 0u32;
+        // SAFETY: `handle` is an open pipe; `pid` is a valid out-pointer.
+        if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0 {
+            Err(os_err("GetNamedPipeServerProcessId"))
+        } else {
+            Ok(pid)
+        }
+    }
+    /// The user SID of process `pid`, and the server PID read again while
+    /// that process is still open.
+    fn token_user(handle: HANDLE, pid: u32) -> Result<(String, Result<u32, String>), String> {
+        // SAFETY: plain call; a null result is checked.
+        let process = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+        if process.0.is_null() {
+            return Err(os_err("OpenProcess"));
+        }
+        let mut token = Owned(null_mut());
+        // SAFETY: `process` is open; `token.0` is a valid out-pointer.
+        if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token.0) } == 0 {
+            return Err(os_err("OpenProcessToken"));
+        }
+        let mut len = 0u32;
+        // SAFETY: a size query: no buffer, `len` receives the size needed.
+        unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut len) };
+        if len == 0 {
+            return Err(os_err("GetTokenInformation"));
+        }
+        // u64 words keep the TOKEN_USER (pointer-aligned) aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: `buf` holds at least `len` bytes.
+        if unsafe {
+            GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
+        } == 0
+        {
+            return Err(os_err("GetTokenInformation"));
+        }
+        // SAFETY: GetTokenInformation(TokenUser) filled `buf` with a
+        // TOKEN_USER whose SID points into `buf`, which outlives this borrow.
+        let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+        let sid = sid_string(user.User.Sid);
+        drop(token);
+        // `process` is still open, so this PID cannot name a process that
+        // reused it.
+        let after = server_pid(handle);
+        drop(process);
+        Ok((sid?, after))
+    }
+
+    let handle = pipe.as_raw_handle();
+
+    // 1. The pipe object's owner.
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `handle` is an open pipe; the out-pointers are valid; the
+    // owner SID points into `sd`, which `_sd` frees after use.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
     };
-    // SAFETY: frees the string ConvertSidToStringSidW allocated, once.
-    unsafe { LocalFree(wide.cast()) };
-    Ok(sid)
+    let _sd = Local(sd);
+    let owner_sid = if rc != 0 {
+        Err(format!(
+            "GetSecurityInfo: {}",
+            std::io::Error::from_raw_os_error(rc as i32)
+        ))
+    } else {
+        sid_string(owner)
+    };
+
+    // 2. The server's user, bracketed by two PID reads.
+    let pid_before = server_pid(handle);
+    let (user_sid, pid_after) = match pid_before.clone().and_then(|pid| token_user(handle, pid)) {
+        Ok((sid, after)) => (Ok(sid), after),
+        Err(e) => (Err(e.clone()), Err(e)),
+    };
+    PipeServer {
+        owner_sid,
+        pid_before,
+        pid_after,
+        user_sid,
+    }
 }
