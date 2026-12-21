@@ -69,13 +69,11 @@ impl FakeResolved {
 }
 
 async fn connect(fake: FakeResolved, path: &str) -> (Connection, Connection) {
-    let (a, b) = tokio::net::UnixStream::pair().unwrap();
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let server = Builder::unix_stream(a)
         .server(Guid::generate())
-        .unwrap()
         .p2p()
         .serve_at(path, fake)
-        .unwrap()
         .build();
     let client = Builder::unix_stream(b).p2p().build();
     tokio::try_join!(server, client).unwrap()

@@ -104,6 +104,7 @@ jobs:
           DEB=$(ls target/release/bundle/deb/*.deb | head -1)
           dpkg-deb -I "$DEB" | grep -E '^ Depends:.*yip \(>= 0\.3\.0\).*nftables'
           dpkg-deb -c "$DEB" | grep -q './usr/bin/yip-netguard'
+          dpkg-deb -c "$DEB" | grep -q './usr/libexec/yip-netguard/yip-netguard-user'
           dpkg-deb -c "$DEB" | grep -q 'polkit-1/actions/com.femboyisp.yip.netguard.policy'
           dpkg-deb -c "$DEB" | grep -q 'yip-netguard-restore.service'
           RPM=$(ls target/release/bundle/rpm/*.rpm | head -1)

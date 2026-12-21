@@ -62,6 +62,7 @@ jobs:
             | jq -r 'select(.executable != null and .target.name == "netns") | .executable')
           sudo env YIP_NETGUARD_NETNS=1 "$BIN" --test-threads=1 --nocapture
 
+  supply-chain:
     name: Supply Chain (cargo audit & cargo deny)
     runs-on: ubuntu-latest
     steps:

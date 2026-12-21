@@ -46,6 +46,7 @@ mod linux {
     use yip_netguard::dns::{self, resolvconf, resolved, Backend, DnsState, SplitDnsConfig};
     use yip_netguard::killswitch::{ipv6_available, KillSwitch};
     use yip_netguard::nft::{self, KillSwitchConfig};
+    use yip_netguard::policy;
     use yip_netguard::runner::SystemRunner;
     use yip_netguard::state::{StateStore, DEFAULT_STATE_DIR};
     use yip_netguard::{NetguardError, Result};
@@ -93,13 +94,32 @@ mod linux {
         ))
     }
 
+    /// Applies the restricted policy when a non-root user came in through
+    /// the yip-group helper copy (see `yip_netguard::policy`).
+    fn enforce_policy(cmd: &Command) -> Result<()> {
+        let pkexec_uid = std::env::var("PKEXEC_UID").ok();
+        let exe = std::env::current_exe().ok();
+        let exe_name = exe
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str());
+        if policy::is_restricted(pkexec_uid.as_deref(), exe_name) {
+            let yipd =
+                policy::load_yipd_facts(&env_path("YIP_NETGUARD_YIPD_CONF", policy::YIPD_CONF));
+            policy::check_restricted(cmd, &yipd, policy::probe_link)?;
+        }
+        Ok(())
+    }
+
     const YIPD_MANAGED: &str = "yipd manages OS DNS itself; nothing to do";
 
     pub fn run(argv: &[String]) -> Result<String> {
         let runner = SystemRunner;
         let ks = KillSwitch::new(&runner, ipv6_available());
         let store = store();
-        match parse(argv)? {
+        let cmd = parse(argv)?;
+        enforce_policy(&cmd)?;
+        match cmd {
             Command::Print(cfg) => Ok(nft::arm_script(&cfg)),
             Command::Arm(cfg) => {
                 let report = ks.arm(&cfg)?;

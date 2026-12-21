@@ -24,6 +24,7 @@ pub mod dns;
 pub mod errors;
 pub mod killswitch;
 pub mod nft;
+pub mod policy;
 pub mod routing;
 pub mod runner;
 pub mod state;

@@ -32,6 +32,7 @@ do_build() {
 do_install() {
 	vbin target/${RUST_TARGET}/release/yip-app yip
 	vbin target/${RUST_TARGET}/release/yip-netguard
+	vinstall target/${RUST_TARGET}/release/yip-netguard 755 usr/libexec/yip-netguard yip-netguard-user
 	vinstall packaging/linux/com.femboyisp.yip.netguard.policy 644 usr/share/polkit-1/actions
 	vinstall packaging/linux/50-yip-netguard.rules 644 usr/share/polkit-1/rules.d
 	vinstall packaging/linux/yip.desktop 644 usr/share/applications

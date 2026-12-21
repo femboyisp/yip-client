@@ -236,9 +236,9 @@ mod bus {
     pub fn to_message(call: &Call) -> Result<Message> {
         with_body!(call, |m, b| {
             Message::method_call(PATH, m)
-                .and_then(|x| x.destination(DESTINATION))
-                .and_then(|x| x.interface(INTERFACE))
-                .and_then(|x| x.build(b))
+                .destination(DESTINATION)
+                .interface(INTERFACE)
+                .build(b)
                 .map_err(dbus_err)
         })
     }

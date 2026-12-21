@@ -358,6 +358,12 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
         "10.231.0.9:4500",
         "--exit-node",
     ];
+    // Never arm in the root namespace: that would cut the host's network.
+    assert_eq!(
+        ns_must(&client, &["ip", "netns", "identify"]).trim(),
+        client,
+        "the helper must run inside the test namespace"
+    );
     let o = lab.helper(&arm);
     assert!(o.ok, "arm failed: {}", o.stderr);
     let st = lab.status();
