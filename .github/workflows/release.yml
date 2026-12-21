@@ -124,12 +124,19 @@ jobs:
 
           # Void Linux: the xbps-src template with this release's version and
           # source checksum filled in.
-          VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-$(jq -r .version src-tauri/tauri.conf.json)}"
-          SRC_SHA=$(curl -fsSL --retry 3 "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${VERSION}.tar.gz" | sha256sum | cut -d' ' -f1 || true)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION=$(jq -r .version src-tauri/tauri.conf.json)
+          fi
+          SRC_SHA=FILL_IN
+          if curl -fsSL --retry 3 -o "${RUNNER_TEMP}/src.tar.gz" \
+              "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${VERSION}.tar.gz"; then
+            SRC_SHA=$(sha256sum "${RUNNER_TEMP}/src.tar.gz" | cut -d' ' -f1)
+          fi
           mkdir -p void-template/yip-client
           cp -r packaging/void/yip-client/. void-template/yip-client/
-          sed -i "s/@@VERSION@@/${VERSION}/; s/@@SHA256@@/${SRC_SHA:-FILL_IN}/" void-template/yip-client/template
+          sed -i "s/@@VERSION@@/${VERSION}/; s/@@SHA256@@/${SRC_SHA}/" void-template/yip-client/template
           tar -czf dist-release/yip-client-void-template.tar.gz -C void-template yip-client
 
           # Generate SHA256 checksums

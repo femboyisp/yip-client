@@ -13,9 +13,13 @@
 //! A restricted caller may:
 //! * arm the kill switch on yipd's tunnel only, with the default fwmark,
 //!   table, rule priority and DHCP exception;
-//! * apply mesh DNS on yipd's tunnel only, to servers inside the mesh
-//!   (`fd00::/8`, port 53) or to yipd's configured stub address, for `.yip`
-//!   routing domains only, with backend auto-detection and no `--route-all`;
+//! * apply mesh DNS on yipd's tunnel only, to yipd's own configured stub
+//!   address (`dns_listen`) only, for `.yip` routing domains only, with no
+//!   `--route-all` or `--backend`, and only when the detected backend is
+//!   systemd-resolved. That is the one backend with per-link routing-only
+//!   domains. With NetworkManager's default plugin or the resolv.conf
+//!   fallback, the server would become the resolver for every name on the
+//!   host, so those need the admin action (see [`check_restricted_backend`]);
 //! * disarm, revert, and read status.
 //!
 //! yipd's tunnel name and stub address come from yipd's own config
@@ -26,7 +30,7 @@
 use crate::cli::Command;
 use crate::nft::{DEFAULT_FWMARK, DEFAULT_ROUTE_TABLE, DEFAULT_RULE_PRIORITY};
 use crate::{validate, NetguardError, Result};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
 
 /// yipd's config file.
@@ -110,11 +114,28 @@ pub fn probe_link(link: &str) -> LinkFacts {
     }
 }
 
-/// Whether the caller must be restricted: started by pkexec for a non-root
-/// user through the yip-group helper copy.
+/// File name of the admin helper copy (polkit action with `auth_admin`).
+pub const ADMIN_HELPER_NAME: &str = "yip-netguard";
+
+/// Whether the caller must be restricted. Fails closed: every pkexec caller
+/// that is not root is restricted, unless this is the admin copy, whose
+/// polkit action always requires an administrator.
 pub fn is_restricted(pkexec_uid: Option<&str>, exe_name: Option<&str>) -> bool {
     let non_root_pkexec = matches!(pkexec_uid, Some(uid) if uid.trim() != "0");
-    non_root_pkexec && exe_name == Some(USER_HELPER_NAME)
+    non_root_pkexec && exe_name != Some(ADMIN_HELPER_NAME)
+}
+
+/// The backend check for restricted callers, run after detection: only
+/// systemd-resolved confines the mesh server to the `.yip` routing domains.
+pub fn check_restricted_backend(backend: crate::dns::Backend) -> Result<()> {
+    match backend {
+        crate::dns::Backend::Resolved => Ok(()),
+        other => Err(deny(format!(
+            "the {} DNS backend cannot limit the mesh server to .yip names; \
+             it would become the resolver for every name on this host",
+            other.as_str()
+        ))),
+    }
 }
 
 fn deny(why: impl Into<String>) -> NetguardError {
@@ -144,13 +165,6 @@ fn check_link(
         return Err(deny(format!("{what} {link:?} is not a TUN device")));
     }
     Ok(())
-}
-
-fn in_mesh(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V6(v6) => v6.octets()[0] == 0xfd,
-        IpAddr::V4(_) => false,
-    }
 }
 
 fn mesh_domain(d: &str) -> bool {
@@ -212,12 +226,15 @@ pub fn check_restricted(
             if servers.is_empty() {
                 return Err(deny("no --server given"));
             }
+            let Some(stub) = yipd.dns_listen else {
+                return Err(deny(
+                    "yipd's config sets no dns_listen, so there is no trusted stub address",
+                ));
+            };
             for s in servers {
-                let stub = yipd.dns_listen == Some(*s);
-                let mesh = in_mesh(s.ip()) && s.port() == crate::dns::DNS_PORT;
-                if !(stub || mesh) {
+                if *s != stub {
                     return Err(deny(format!(
-                        "DNS server {s} is neither in the mesh (fd00::/8, port 53) nor yipd's stub"
+                        "DNS server {s} is not yipd's stub resolver {stub}"
                     )));
                 }
             }
@@ -281,11 +298,15 @@ mod tests {
     }
 
     #[test]
-    fn restriction_applies_only_to_non_root_pkexec_user_helper() {
+    fn restriction_is_fail_closed_for_non_root_pkexec() {
         assert!(is_restricted(Some("1000"), Some(USER_HELPER_NAME)));
         assert!(!is_restricted(Some("0"), Some(USER_HELPER_NAME)));
         assert!(!is_restricted(None, Some(USER_HELPER_NAME)));
-        assert!(!is_restricted(Some("1000"), Some("yip-netguard")));
+        // The admin copy is reached only through auth_admin.
+        assert!(!is_restricted(Some("1000"), Some(ADMIN_HELPER_NAME)));
+        // Any other name (packaging drift, a copy) is restricted.
+        assert!(is_restricted(Some("1000"), Some("yip-netguard-copy")));
+        assert!(is_restricted(Some("1000"), None));
     }
 
     #[test]
@@ -295,9 +316,7 @@ mod tests {
         ));
         assert!(allowed("killswitch disarm"));
         assert!(allowed("killswitch status"));
-        assert!(allowed(
-            "dns apply --link yip0 --server [fd12:3456::53]:53 --domain home.yip"
-        ));
+        // yipd's own stub (dns_listen) is the only allowed server.
         assert!(allowed(
             "dns apply --link yip0 --server [::1]:5353 --domain home.yip"
         ));
@@ -308,7 +327,7 @@ mod tests {
     fn restricted_refuses_other_links() {
         assert!(!allowed("killswitch arm --tunnel eth0"));
         assert!(!allowed(
-            "dns apply --link eth0 --server [fd00::1]:53 --domain a.yip"
+            "dns apply --link eth0 --server [::1]:5353 --domain a.yip"
         ));
         // Right name, but not a TUN device (someone else's interface).
         let not_tun = |_: &str| LinkFacts {
@@ -320,7 +339,7 @@ mod tests {
         let absent = |_: &str| LinkFacts::default();
         assert!(check_restricted(&cmd("killswitch arm --tunnel yip0"), &yipd(), absent).is_ok());
         assert!(check_restricted(
-            &cmd("dns apply --link yip0 --server [fd00::1]:53 --domain a.yip"),
+            &cmd("dns apply --link yip0 --server [::1]:5353 --domain a.yip"),
             &yipd(),
             absent
         )
@@ -328,25 +347,48 @@ mod tests {
     }
 
     #[test]
-    fn restricted_refuses_out_of_mesh_servers_and_domains() {
+    fn restricted_refuses_non_stub_servers_and_foreign_domains() {
         for line in [
             "dns apply --link yip0 --server 1.1.1.1:53 --domain home.yip",
             "dns apply --link yip0 --server 10.7.0.1:53 --domain home.yip",
             "dns apply --link yip0 --server [2001:db8::1]:53 --domain home.yip",
-            "dns apply --link yip0 --server [fd00::1]:5353 --domain home.yip",
             "dns apply --link yip0 --server [::1]:53 --domain home.yip",
-            "dns apply --link yip0 --server [fd00::1]:53 --domain bank.example",
-            "dns apply --link yip0 --server [fd00::1]:53 --domain home.yip --domain evil.com",
+            // Mesh members that are not yipd's own stub.
+            "dns apply --link yip0 --server [fd00::1]:53 --domain home.yip",
+            "dns apply --link yip0 --server [fd12:3456::53]:53 --domain home.yip",
+            "dns apply --link yip0 --server [::1]:5353 --server [fd00::1]:53 --domain home.yip",
+            "dns apply --link yip0 --server [::1]:5353 --domain bank.example",
+            "dns apply --link yip0 --server [::1]:5353 --domain home.yip --domain evil.com",
         ] {
             assert!(!allowed(line), "{line}");
         }
     }
 
     #[test]
+    fn stub_is_required_and_only_resolved_is_allowed() {
+        let no_stub = YipdFacts {
+            dns_listen: None,
+            ..yipd()
+        };
+        assert!(check_restricted(
+            &cmd("dns apply --link yip0 --server [::1]:5353 --domain a.yip"),
+            &no_stub,
+            tun
+        )
+        .is_err());
+        use crate::dns::Backend;
+        assert!(check_restricted_backend(Backend::Resolved).is_ok());
+        let err = check_restricted_backend(Backend::ResolvConf).unwrap_err();
+        assert!(err.to_string().contains("every name"), "{err}");
+        assert!(err.to_string().contains("administrator"), "{err}");
+        assert!(check_restricted_backend(Backend::NetworkManager).is_err());
+    }
+
+    #[test]
     fn restricted_refuses_admin_only_options() {
         for line in [
-            "dns apply --link yip0 --server [fd00::1]:53 --domain a.yip --route-all",
-            "dns apply --link yip0 --server [fd00::1]:53 --domain a.yip --backend resolv-conf",
+            "dns apply --link yip0 --server [::1]:5353 --domain a.yip --route-all",
+            "dns apply --link yip0 --server [::1]:5353 --domain a.yip --backend resolv-conf",
             "dns apply --link yip0 --yipd-status {}",
             "killswitch arm --tunnel yip0 --fwmark 0x1",
             "killswitch arm --tunnel yip0 --table 100",
@@ -357,7 +399,7 @@ mod tests {
             assert!(!allowed(line), "{line}");
         }
         let err = check_restricted(
-            &cmd("dns apply --link yip0 --server [fd00::1]:53 --domain a.yip --route-all"),
+            &cmd("dns apply --link yip0 --server [::1]:5353 --domain a.yip --route-all"),
             &yipd(),
             tun,
         )
@@ -366,10 +408,12 @@ mod tests {
     }
 
     #[test]
-    fn root_is_not_restricted() {
-        // Root (no pkexec, or pkexec as uid 0) skips the policy entirely; the
-        // same commands that are refused above are accepted by the parser.
+    fn root_and_admin_are_not_restricted() {
+        // Root (no pkexec, or pkexec as uid 0) and the admin copy skip the
+        // policy; the commands refused above parse fine for them.
         assert!(!is_restricted(None, Some(USER_HELPER_NAME)));
+        assert!(!is_restricted(Some("0"), Some("anything")));
+        assert!(!is_restricted(Some("1000"), Some(ADMIN_HELPER_NAME)));
         assert!(matches!(
             cmd("dns apply --link eth0 --server 1.1.1.1:53 --domain a.example --route-all"),
             Command::DnsApply { .. }

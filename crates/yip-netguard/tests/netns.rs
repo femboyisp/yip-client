@@ -465,6 +465,36 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
         .starts_with("error"));
     assert!(!lab.received("rearmed-leak"));
 
+    // yipd comes back: until the GUI re-arms, exit traffic still fails
+    // closed (the exit route died with the old tunnel); after re-arming it
+    // enters the new tunnel again.
+    let _ = std::fs::remove_file(dir.join("tun.log.ready"));
+    cleanup.children.push(ns_spawn(
+        &client,
+        &[
+            "python3",
+            dir.join("fake_yipd.py").to_str().unwrap(),
+            lab.tun_log.to_str().unwrap(),
+        ],
+    ));
+    wait_for("restarted fake yipd", || dir.join("tun.log.ready").exists());
+    assert!(lab
+        .probe("udp", "198.51.100.2", 9, "before-rearm")
+        .starts_with("error"));
+    assert!(!lab.tunnel_saw("198.51.100.2"));
+    let o = lab.helper(&arm);
+    assert!(o.ok, "re-arm after restart failed: {}", o.stderr);
+    assert!(!o.stderr.contains("exit route"), "{}", o.stderr);
+    assert_eq!(lab.probe("udp", "198.51.100.3", 9, "after-rearm"), "sent");
+    assert!(
+        lab.tunnel_saw("198.51.100.3"),
+        "exit traffic enters the restarted tunnel"
+    );
+    assert!(lab
+        .probe("udp", "10.231.0.1", 8080, "restarted-leak")
+        .starts_with("error"));
+    assert!(!lab.received("restarted-leak"));
+
     // Disarm restores normal egress and removes everything.
     let o = lab.helper(&["killswitch", "disarm"]);
     assert!(o.ok, "disarm failed: {}", o.stderr);

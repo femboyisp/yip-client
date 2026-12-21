@@ -145,6 +145,11 @@ fn run_helper(_args: &[String], _admin: bool) -> Result<String, String> {
     Err("the yip-netguard kill switch and split DNS are Linux-only".into())
 }
 
+/// Whether the restricted helper refused a request that the admin helper may run.
+pub fn needs_admin(err: &str) -> bool {
+    err.contains("needs administrator authentication")
+}
+
 fn json_or_null(out: String) -> serde_json::Value {
     serde_json::from_str(&out).unwrap_or(serde_json::Value::Null)
 }
@@ -188,7 +193,13 @@ pub async fn netguard_dns_apply(
     route_all: bool,
 ) -> Result<serde_json::Value, String> {
     match dns_apply_args(&link, &servers, yipd_status.as_deref(), &domains, route_all)? {
-        Some(args) => blocking(args, route_all).await,
+        Some(args) => match blocking(args.clone(), route_all).await {
+            // The yip-group helper only covers resolved split DNS with yipd's
+            // own stub. Anything wider (resolv.conf or NetworkManager
+            // fallback) needs an administrator, so ask polkit for one.
+            Err(e) if !route_all && needs_admin(&e) => blocking(args, true).await,
+            other => other,
+        },
         None => Ok(serde_json::json!({ "skipped": "yipd manages OS DNS itself" })),
     }
 }
@@ -273,6 +284,14 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn admin_fallback_detection() {
+        assert!(needs_admin("yip-netguard: unsupported: the resolv-conf DNS backend cannot limit ... (needs administrator authentication: run /usr/bin/yip-netguard)"));
+        assert!(!needs_admin(
+            "Error executing command as another user: Not authorized"
+        ));
     }
 
     #[test]

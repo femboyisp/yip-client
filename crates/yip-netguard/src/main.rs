@@ -96,19 +96,20 @@ mod linux {
 
     /// Applies the restricted policy when a non-root user came in through
     /// the yip-group helper copy (see `yip_netguard::policy`).
-    fn enforce_policy(cmd: &Command) -> Result<()> {
+    fn enforce_policy(cmd: &Command) -> Result<bool> {
         let pkexec_uid = std::env::var("PKEXEC_UID").ok();
         let exe = std::env::current_exe().ok();
         let exe_name = exe
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str());
-        if policy::is_restricted(pkexec_uid.as_deref(), exe_name) {
+        let restricted = policy::is_restricted(pkexec_uid.as_deref(), exe_name);
+        if restricted {
             let yipd =
                 policy::load_yipd_facts(&env_path("YIP_NETGUARD_YIPD_CONF", policy::YIPD_CONF));
             policy::check_restricted(cmd, &yipd, policy::probe_link)?;
         }
-        Ok(())
+        Ok(restricted)
     }
 
     const YIPD_MANAGED: &str = "yipd manages OS DNS itself; nothing to do";
@@ -118,7 +119,7 @@ mod linux {
         let ks = KillSwitch::new(&runner, ipv6_available());
         let store = store();
         let cmd = parse(argv)?;
-        enforce_policy(&cmd)?;
+        let restricted = enforce_policy(&cmd)?;
         match cmd {
             Command::Print(cfg) => Ok(nft::arm_script(&cfg)),
             Command::Arm(cfg) => {
@@ -187,12 +188,15 @@ mod linux {
                     route_all,
                 }
                 .validated()?;
-                // Undo a previous apply first, possibly on another backend.
-                revert_dns(&store)?;
                 let backend = match backend {
                     Some(b) => b,
                     None => detect_backend()?,
                 };
+                if restricted {
+                    policy::check_restricted_backend(backend)?;
+                }
+                // Undo a previous apply first, possibly on another backend.
+                revert_dns(&store)?;
                 let mut st = DnsState {
                     backend,
                     link: cfg.link.clone(),

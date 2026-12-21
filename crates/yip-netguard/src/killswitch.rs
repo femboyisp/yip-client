@@ -76,6 +76,11 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         self.runner
             .run_checked("nft", &args(&["-f", "-"]), Some(&nft::arm_script(&cfg)))?;
         let mut warnings = Vec::new();
+        if cfg.underlay.is_empty() {
+            warnings.push(
+                "no underlay endpoints: yipd cannot reach its peers or rendezvous until the kill switch is re-armed with them".into(),
+            );
+        }
         for fam in self.families() {
             self.delete_rules(&cfg, fam)?;
             for cmd in routing::arm_commands(&cfg, fam) {
@@ -358,6 +363,16 @@ mod tests {
         let st = KillSwitch::new(&r, false).status(&cfg()).unwrap();
         assert_eq!(st, KillSwitchStatus::default());
         assert!(!st.armed());
+    }
+
+    #[test]
+    fn arm_without_underlay_warns() {
+        let r = runner_with_dupes(0);
+        let report = KillSwitch::new(&r, false)
+            .arm(&KillSwitchConfig::new("yip0"))
+            .unwrap();
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("no underlay"));
     }
 
     #[test]
