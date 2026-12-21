@@ -7,7 +7,7 @@
 
 Official **desktop and mobile client applications** for the **[yip](https://github.com/femboyisp/yip)** post-quantum mesh VPN 
 
-- **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Connects to the `yipd` background service over UNIX domain sockets (`/run/yipd/yip.sock`) or Windows Named Pipes (`\\.\pipe\yipd`) to manage profiles, peers, crypto workers, DNS, and live telemetry.
+- **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Talks to the local `yipd` service over its versioned control socket (`/run/yipd/yip.sock`, or `\\.\pipe\yipd` on Windows), using yip's own crates. yipd runs the tunnel; the app shows its state, peers, and live telemetry.
 - **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment, `yip-rendezvous` peer discovery, `MeshOnly` / `SplitTunnel` routing, and configurable DNS.
 
 For the underlying VPN daemon (`yipd`), FEC engine, AF_XDP datapath, and benchmarks, see **[femboyisp/yip](https://github.com/femboyisp/yip)**.
@@ -44,15 +44,17 @@ Visit `http://localhost:5173`.
 #### With Mock Daemon (No root or kernel TUN required)
 ```bash
 # Terminal 1: Start mock yipd IPC fixture
-cargo run -p yip-core --example mock_yipd
+YIP_SOCKET=~/.yip/yipd.sock cargo run -p yip-core --example mock_yipd
 
-# Terminal 2: Launch Tauri desktop client
-npm --prefix ui run tauri dev
+# Terminal 2: Launch Tauri desktop client. The app only trusts a socket
+# served by root, so name the mock and your own uid explicitly.
+YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) npm --prefix ui run tauri dev
 ```
 
-#### With Live `yipd` (`femboyisp/yip` v0.2.1)
+#### With Live `yipd` (yip main, 0.3.0)
 ```bash
 sudo systemctl start yipd
+sudo usermod -aG yip $USER   # read access to the control socket; log out and back in
 cargo run -p yip-app
 ```
 
@@ -69,15 +71,38 @@ cargo run -p yip-app
 
 ---
 
-## Daemon IPC Protocol
+## Desktop and `yipd`
 
-The desktop client communicates with `yipd` over `/run/yipd/yip.sock` (Unix) or `\\.\pipe\yipd` (Windows) using JSON-Lines:
+`yipd` owns the tunnel (TUN device, handshakes, FEC). The desktop app runs no data plane: it talks to `yipd` over its local control socket with `yip_core::control`, which uses yipd's own typed request and response types (`yip_proto::control`, control protocol v1, femboyisp/yip#369).
+
+- **Socket:** `/run/yipd/yip.sock` (yipd's root-owned runtime directory), or `\\.\pipe\yipd` on Windows. You can override it with `YIP_SOCKET`. There is no `/tmp` or home-directory fallback.
+- **Who serves it:** before the first byte, the client checks that the server is yipd.
+  - On Unix, the socket and its directory must be owned by root (or `YIP_DAEMON_UID`) and not world-writable, and the server's uid (`SO_PEERCRED`) must be root (or `YIP_DAEMON_UID`).
+  - On Windows, the pipe's owner must be LocalSystem, `NT SERVICE\yipd`, `YIP_DAEMON_SID` or Administrators, and the server process must run as LocalSystem, `NT SERVICE\yipd` or `YIP_DAEMON_SID`. The server PID is re-checked while its process is open.
+
+  Anything else is refused as possibly impersonating yipd.
+- **Wire:** one JSON object per line. The first request is `hello` with the version range. Then come typed commands (`status`, `list_peers`, `subscribe`, ...), and `subscribe` streams telemetry frames.
+- **Roles:** yipd grants each caller a role from its uid and groups.
+
+  | role | held by (default) | covers |
+  |---|---|---|
+  | read | group `yip` | `status`, `list_peers`, `subscribe`, `cert_status`, `get_*` |
+  | operate | group `yip-operators` | `set_split_tunnel`, `set_fec_config`, `set_daita_config`, `get_crypto_status`, `ping_peer`, `trace_path` |
+  | admin | root, yipd's own user | `add_peer`, `remove_peer`, `cert_renew`, `trigger_rekey`, `reload`, `create_ticket` |
+
+  The socket is `0660 root:yip`. A user outside `yip` gets **"Permission denied ... Add your user to the `yip` group (`sudo usermod -aG yip $USER`), then log out and back in."** A command above your role names the role it needs.
+- **Tunnel state:** the app shows one state machine (`yip_core::tunnel`), driven by `control::DaemonLink`.
+  - **Connecting:** socket, `hello`, `status`.
+  - **Connected:** the telemetry stream is up.
+  - **Reconnecting:** yipd restarted; the app retries with backoff.
+  - **Error:** with the reason and the fix.
+  - **Disconnected:** detached.
+
+  yipd has no connect or disconnect command, so **Connect** attaches the app to yipd and **Disconnect** detaches it. The tunnel keeps running under the yipd service (`sudo systemctl stop yipd` stops it).
 
 ```bash
-echo '{"cmd":"status"}' | nc -U /run/yipd/yip.sock
-echo '{"cmd":"connect","profile":"prod-mesh"}' | nc -U /run/yipd/yip.sock
-echo '{"cmd":"list_peers"}' | nc -U /run/yipd/yip.sock
-echo '{"cmd":"set_crypto_workers","crypto_workers":8}' | nc -U /run/yipd/yip.sock
+# What the app sends, by hand (as a member of `yip`):
+printf '%s\n' '{"cmd":"hello","min_version":1,"max_version":1}' '{"cmd":"status"}' | nc -U /run/yipd/yip.sock
 ```
 
 ---
@@ -87,7 +112,7 @@ echo '{"cmd":"set_crypto_workers","crypto_workers":8}' | nc -U /run/yipd/yip.soc
 ```text
 yip-client/
 ├── crates/
-│   └── yip-core/              # Shared Rust client core, IPC, crypto, mobile FFI/JNI, Windows Wintun/SCM
+│   └── yip-core/              # Shared core on the yip crates: yipd control client, tunnel state machine, devices, mobile FFI/JNI
 ├── src-tauri/                 # Tauri v2 desktop backend & system tray
 ├── ui/                        # Desktop frontend (Svelte 5 + Tailwind CSS + Playwright E2E)
 ├── android/                   # Native Android Kotlin/Compose app + YipVpnService
@@ -106,6 +131,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 npm --prefix ui run check
 npm --prefix ui run test:e2e
+YIPD_BIN=~/.cache/yipd-e2e/bin/yipd scripts/netns-yipd-e2e.sh   # desktop vs a stock yipd (sudo)
 swift test --package-path gen/apple/YipShared
 cd android && ./gradlew testDebugUnitTest
 ```
@@ -117,5 +143,6 @@ cd android && ./gradlew testDebugUnitTest
 - [User & CLI Client Guide](docs/client-guide.md)
 - [Architecture & Protocol Specification](docs/architecture.md)
 - [Developer & Testing Guide](docs/development.md)
+- [Changelog](CHANGELOG.md)
 
 Licensed under the GNU Affero General Public License v3.0 or later ([LICENSE](LICENSE)).
