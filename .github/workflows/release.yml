@@ -68,7 +68,7 @@ jobs:
         run: cd ui && npm run test:e2e
 
   build-linux-bundles:
-    name: Build Linux Desktop Packages (.deb, AppImage, tar.gz)
+    name: Build Linux Desktop Packages (.deb, .rpm, AppImage, Void template, tar.gz)
     needs: verify
     runs-on: ubuntu-latest
     steps:
@@ -78,7 +78,7 @@ jobs:
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libfuse2
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libfuse2 rpm jq
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -93,18 +93,43 @@ jobs:
       - name: Install UI Dependencies
         run: cd ui && npm ci
 
-      - name: Build Tauri Desktop Packages (.deb, AppImage)
-        run: npx --prefix ui tauri build --bundles deb,appimage
+      - name: Build and stage the yip-netguard helper (kill switch and split DNS, #54)
+        run: ./packaging/linux/stage-helper.sh
+
+      - name: Build Tauri Desktop Packages (.deb, .rpm, AppImage)
+        run: npx --prefix ui tauri build --bundles deb,rpm,appimage
+
+      - name: Check package contents and dependencies
+        run: |
+          DEB=$(ls target/release/bundle/deb/*.deb | head -1)
+          dpkg-deb -I "$DEB" | grep -E '^ Depends:.*yip \(>= 0\.3\.0\).*nftables'
+          dpkg-deb -c "$DEB" | grep -q './usr/bin/yip-netguard'
+          dpkg-deb -c "$DEB" | grep -q 'polkit-1/actions/com.femboyisp.yip.netguard.policy'
+          dpkg-deb -c "$DEB" | grep -q 'yip-netguard-restore.service'
+          RPM=$(ls target/release/bundle/rpm/*.rpm | head -1)
+          rpm -qpR "$RPM" | grep -E '^nftables'
+          rpm -qpl "$RPM" | grep -q '/usr/bin/yip-netguard'
 
       - name: Prepare Standalone Tarball & Checksums
         run: |
           mkdir -p dist-release
-          cp target/release/bundle/deb/*.deb dist-release/ || true
-          cp target/release/bundle/appimage/*.AppImage dist-release/ || true
+          cp target/release/bundle/deb/*.deb dist-release/
+          cp target/release/bundle/rpm/*.rpm dist-release/
+          cp target/release/bundle/appimage/*.AppImage dist-release/
 
           # Create standalone binary archive
           TARBALL_NAME="yip-linux-x86_64.tar.gz"
-          tar -czf "dist-release/${TARBALL_NAME}" -C target/release yip-app
+          tar -czf "dist-release/${TARBALL_NAME}" -C target/release yip-app yip-netguard
+
+          # Void Linux: the xbps-src template with this release's version and
+          # source checksum filled in.
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION:-$(jq -r .version src-tauri/tauri.conf.json)}"
+          SRC_SHA=$(curl -fsSL --retry 3 "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${VERSION}.tar.gz" | sha256sum | cut -d' ' -f1 || true)
+          mkdir -p void-template/yip-client
+          cp -r packaging/void/yip-client/. void-template/yip-client/
+          sed -i "s/@@VERSION@@/${VERSION}/; s/@@SHA256@@/${SRC_SHA:-FILL_IN}/" void-template/yip-client/template
+          tar -czf dist-release/yip-client-void-template.tar.gz -C void-template yip-client
 
           # Generate SHA256 checksums
           cd dist-release
@@ -118,6 +143,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist-release/*.deb
+            dist-release/*.rpm
             dist-release/*.AppImage
             dist-release/*.tar.gz
             dist-release/SHA256SUMS.txt

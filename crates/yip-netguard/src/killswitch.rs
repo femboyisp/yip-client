@@ -184,8 +184,7 @@ mod tests {
     use super::*;
     use crate::runner::{Output, RecordingRunner};
     use crate::NetguardError;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     fn cfg() -> KillSwitchConfig {
         KillSwitchConfig {
@@ -197,14 +196,12 @@ mod tests {
     /// `ip rule del` succeeds `dupes` times per priority, then fails like the
     /// kernel does once nothing matches.
     fn runner_with_dupes(dupes: usize) -> RecordingRunner {
-        let left = Arc::new(AtomicUsize::new(dupes * 4));
+        let left = Arc::new(Mutex::new(dupes * 4));
         RecordingRunner::new(move |inv| {
-            let line = inv.line();
-            if line.contains("rule del") {
-                if left
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok()
-                {
+            if inv.line().contains("rule del") {
+                let mut n = left.lock().unwrap();
+                if *n > 0 {
+                    *n -= 1;
                     Output::ok("")
                 } else {
                     Output::fail(2, "RTNETLINK answers: No such file or directory")

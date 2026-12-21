@@ -4840,6 +4840,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "yip-core",
+ "yip-netguard",
 ]
 
 [[package]]

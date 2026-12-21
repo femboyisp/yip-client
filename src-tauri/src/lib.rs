@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod mobile;
+pub mod netguard;
 #[cfg(desktop)]
 pub mod tray;
 
@@ -241,6 +242,11 @@ pub fn run() {
             commands::set_crypto_workers,
             commands::rename_profile_device,
             commands::set_profile_mdns,
+            netguard::netguard_killswitch_status,
+            netguard::netguard_killswitch_arm,
+            netguard::netguard_killswitch_disarm,
+            netguard::netguard_dns_apply,
+            netguard::netguard_dns_revert,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

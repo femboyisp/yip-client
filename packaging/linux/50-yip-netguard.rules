@@ -1,0 +1,9 @@
+// Members of the yip group already control yipd over its control socket;
+// let them arm the kill switch and set mesh DNS from an active local session
+// without a password. Everyone else authenticates as an administrator.
+polkit.addRule(function (action, subject) {
+    if (action.id == "com.femboyisp.yip.netguard" &&
+        subject.local && subject.active && subject.isInGroup("yip")) {
+        return polkit.Result.YES;
+    }
+});

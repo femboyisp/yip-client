@@ -40,10 +40,49 @@
     "copyright": "2026 femboyisp",
     "linux": {
       "deb": {
-        "section": "net"
+        "section": "net",
+        "depends": [
+          "yip (>= 0.3.0)",
+          "nftables",
+          "iproute2",
+          "pkexec | policykit-1"
+        ],
+        "recommends": [
+          "systemd-resolved"
+        ],
+        "files": {
+          "/usr/bin/yip-netguard": "../packaging/linux/build/yip-netguard",
+          "/usr/share/polkit-1/actions/com.femboyisp.yip.netguard.policy": "../packaging/linux/com.femboyisp.yip.netguard.policy",
+          "/usr/share/polkit-1/rules.d/50-yip-netguard.rules": "../packaging/linux/50-yip-netguard.rules",
+          "/usr/lib/systemd/system/yip-netguard-restore.service": "../packaging/linux/yip-netguard-restore.service"
+        },
+        "postInstallScript": "../packaging/linux/postinst.sh",
+        "preRemoveScript": "../packaging/linux/prerm.sh"
+      },
+      "rpm": {
+        "depends": [
+          "yip >= 0.3.0",
+          "nftables",
+          "iproute",
+          "polkit"
+        ],
+        "recommends": [
+          "systemd-resolved"
+        ],
+        "files": {
+          "/usr/bin/yip-netguard": "../packaging/linux/build/yip-netguard",
+          "/usr/share/polkit-1/actions/com.femboyisp.yip.netguard.policy": "../packaging/linux/com.femboyisp.yip.netguard.policy",
+          "/usr/share/polkit-1/rules.d/50-yip-netguard.rules": "../packaging/linux/50-yip-netguard.rules",
+          "/usr/lib/systemd/system/yip-netguard-restore.service": "../packaging/linux/yip-netguard-restore.service"
+        },
+        "postInstallScript": "../packaging/linux/postinst.sh",
+        "preRemoveScript": "../packaging/linux/prerm.sh"
       },
       "appimage": {
-        "bundleMediaFramework": false
+        "bundleMediaFramework": false,
+        "files": {
+          "/usr/bin/yip-netguard": "../packaging/linux/build/yip-netguard"
+        }
       }
     },
     "icon": [

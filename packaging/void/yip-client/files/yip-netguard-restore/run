@@ -1,0 +1,5 @@
+#!/bin/sh
+# Re-arm the yip kill switch at boot if it was armed before (no-op otherwise).
+exec 2>&1
+yip-netguard killswitch restore
+exec pause

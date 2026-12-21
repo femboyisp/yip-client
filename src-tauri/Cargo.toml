@@ -20,6 +20,7 @@ serde_json = "1.0"
 tokio = { version = "1.43", features = ["full"] }
 blake3 = "1.5"
 yip-core = { path = "../crates/yip-core" }
+yip-netguard = { path = "../crates/yip-netguard" }
 
 [dev-dependencies]
 tempfile = "3.17"

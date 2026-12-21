@@ -1,0 +1,17 @@
+[Unit]
+Description=Re-arm the yip kill switch at boot
+Documentation=https://github.com/femboyisp/yip-client/issues/54
+# Block leaks before any interface comes up.
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target
+Wants=network-pre.target
+ConditionPathExists=/var/lib/yip-netguard/killswitch.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/yip-netguard killswitch restore
+
+[Install]
+WantedBy=multi-user.target
