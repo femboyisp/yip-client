@@ -22,6 +22,17 @@ enum Step {
 
 use Step::*;
 
+/// Trust the test user to serve sockets: tests are not root.
+fn me() -> DaemonTrust {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    DaemonTrust::root_only().with_uid(std::fs::metadata(dir.path()).unwrap().uid())
+}
+
+fn client(path: &Path) -> ControlClient {
+    ControlClient::new(path).with_trust(me())
+}
+
 fn hello_ok() -> String {
     serde_json::to_string(&ControlResponse::Hello {
         ok: true,
@@ -130,7 +141,7 @@ async fn hello_then_status_decodes_the_node() {
             Send(status_ok()),
         ]],
     );
-    let client = ControlClient::new(&path);
+    let client = client(&path);
     assert_eq!(client.path(), path);
     let st = client.status().await.unwrap();
     assert_eq!(st.node_addr, "fd79:6970::1");
@@ -155,7 +166,7 @@ async fn one_connection_carries_several_requests() {
             Send(peers),
         ]],
     );
-    let mut conn = ControlClient::new(&path).connect().await.unwrap();
+    let mut conn = client(&path).connect().await.unwrap();
     assert_eq!(conn.version(), 1);
     assert!(format!("{conn:?}").contains("version: 1"));
     conn.status().await.unwrap();
@@ -191,7 +202,7 @@ async fn list_peers_and_a_wrong_reply() {
             ],
         ],
     );
-    let client = ControlClient::new(&path);
+    let client = client(&path);
     assert!(client.list_peers().await.unwrap().is_empty());
     let err = client.list_peers().await.unwrap_err();
     assert!(matches!(err, ControlError::Protocol(ref m) if m.contains("list_peers")));
@@ -202,7 +213,7 @@ async fn list_peers_and_a_wrong_reply() {
 #[tokio::test]
 async fn a_missing_socket_means_yipd_is_not_running() {
     let (_d, path) = sock();
-    let err = ControlClient::new(&path).status().await.unwrap_err();
+    let err = client(&path).status().await.unwrap_err();
     assert_eq!(
         err,
         ControlError::NotRunning {
@@ -218,7 +229,7 @@ async fn a_missing_socket_means_yipd_is_not_running() {
 async fn a_socket_nobody_listens_on_means_not_running() {
     let (_d, path) = sock();
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-    let err = ControlClient::new(&path).connect().await.unwrap_err();
+    let err = client(&path).connect().await.unwrap_err();
     assert!(matches!(err, ControlError::NotRunning { .. }), "{err:?}");
 }
 
@@ -233,7 +244,7 @@ async fn eacces_means_join_the_yip_group() {
     let (_d, path) = sock();
     let _l = UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let err = ControlClient::new(&path).connect().await.unwrap_err();
+    let err = client(&path).connect().await.unwrap_err();
     assert_eq!(
         err,
         ControlError::PermissionDenied {
@@ -265,7 +276,7 @@ async fn no_role_at_all_is_forbidden_for_reading() {
             "permission denied: no control role (control_read, control_operate, control_admin) includes you",
         ))]],
     );
-    let err = ControlClient::new(&path).connect().await.unwrap_err();
+    let err = client(&path).connect().await.unwrap_err();
     assert_eq!(err.needed_role(), Some(ControlTier::Read));
     assert!(err.is_permission());
     let msg = err.to_string();
@@ -294,7 +305,7 @@ async fn a_command_above_the_role_says_which_role() {
             script("trigger_rekey", "admin"),
         ],
     );
-    let client = ControlClient::new(&path);
+    let client = client(&path);
     let err = client
         .request(&ControlCmd::GetCryptoStatus { peer: None })
         .await
@@ -320,7 +331,7 @@ async fn version_mismatch_is_typed() {
     }))
     .unwrap();
     serve(&path, vec![vec![Expect("hello"), Send(line)]]);
-    let err = ControlClient::new(&path).connect().await.unwrap_err();
+    let err = client(&path).connect().await.unwrap_err();
     match &err {
         ControlError::UnsupportedVersion { supported, message } => {
             assert_eq!(*supported, Some(VersionRange::SUPPORTED));
@@ -352,7 +363,7 @@ async fn a_pre_v1_daemon_runs_at_version_0() {
             ],
         ],
     );
-    let client = ControlClient::new(&path);
+    let client = client(&path);
     let mut conn = client.connect().await.unwrap();
     assert_eq!(conn.version(), 0);
     conn.status().await.unwrap();
@@ -393,7 +404,7 @@ async fn busy_shutting_down_and_failures_map_to_their_variants() {
             ],
         ],
     );
-    let client = ControlClient::new(&path);
+    let client = client(&path);
     let rekey = ControlCmd::TriggerRekey { peer: "p".into() };
     let err = client.connect().await.unwrap_err();
     assert_eq!(err, ControlError::Busy);
@@ -431,7 +442,7 @@ async fn garbage_and_hangups_are_protocol_and_io_errors() {
             vec![Expect("hello"), Send(ack("hi"))],
         ],
     );
-    let client = ControlClient::new(&path);
+    let client = client(&path);
     assert!(matches!(
         client.connect().await.unwrap_err(),
         ControlError::Protocol(_)
@@ -475,7 +486,7 @@ async fn subscribe_streams_frames_until_yipd_closes() {
             ],
         ],
     );
-    let client = ControlClient::new(&path);
+    let client = client(&path);
     let mut s = client.subscribe(5, true).await.unwrap();
     assert_eq!(s.next_frame().await.unwrap().unwrap().seq, 0);
     assert_eq!(s.next_frame().await.unwrap().unwrap().seq, 1);
@@ -529,7 +540,7 @@ async fn a_refused_subscription_and_a_broken_stream() {
             ],
         ],
     );
-    let client = ControlClient::new(&path);
+    let client = client(&path);
     assert!(matches!(
         client.subscribe(1000, true).await.unwrap_err(),
         ControlError::Failed {
@@ -586,8 +597,7 @@ fn the_default_path_honours_the_environment() {
         Path::new("/tmp/yip-test-explicit.sock")
     );
     std::env::remove_var("YIP_SOCKET");
-    let p = ControlClient::default_path();
-    assert!(p.to_string_lossy().ends_with(".sock"), "{p:?}");
+    assert_eq!(ControlClient::default_path(), Path::new(DEFAULT_SOCKET));
 }
 
 // ---- DaemonLink ----
@@ -651,7 +661,7 @@ async fn the_link_follows_yipd_through_a_restart() {
     let states = recorder(&machine);
     let updates = Arc::new(Mutex::new(Vec::new()));
     let u = Arc::clone(&updates);
-    let link = DaemonLink::new(ControlClient::new(&path), machine.clone(), opts());
+    let link = DaemonLink::new(client(&path), machine.clone(), opts());
     assert_eq!(link.machine().state(), TunnelState::Disconnected);
     let (stop_tx, stop_rx) = watch::channel(false);
     let task = tokio::spawn(link.run(stop_rx, move |up| {
@@ -697,7 +707,7 @@ async fn the_link_follows_yipd_through_a_restart() {
 async fn no_daemon_on_the_first_attempt_is_an_error_to_show() {
     let (_d, path) = sock();
     let machine = TunnelStateMachine::new();
-    let link = DaemonLink::new(ControlClient::new(&path), machine.clone(), opts());
+    let link = DaemonLink::new(client(&path), machine.clone(), opts());
     let (_stop_tx, stop_rx) = watch::channel(false);
     let err = link.run(stop_rx, |_| {}).await.unwrap_err();
     assert!(matches!(err, ControlError::NotRunning { .. }));
@@ -722,7 +732,7 @@ async fn losing_the_role_while_reconnecting_stops_with_the_reason() {
     );
     let machine = TunnelStateMachine::new();
     let states = recorder(&machine);
-    let link = DaemonLink::new(ControlClient::new(&path), machine.clone(), opts());
+    let link = DaemonLink::new(client(&path), machine.clone(), opts());
     let (_stop_tx, stop_rx) = watch::channel(false);
     let err = link.run(stop_rx, |_| {}).await.unwrap_err();
     assert!(err.is_permission());
@@ -737,7 +747,7 @@ async fn a_link_already_running_is_refused_and_stop_works_while_waiting() {
     let (_d, path) = sock();
     serve(&path, vec![session(0, 200)]);
     let machine = TunnelStateMachine::new();
-    let link = DaemonLink::new(ControlClient::new(&path), machine.clone(), opts());
+    let link = DaemonLink::new(client(&path), machine.clone(), opts());
     let second = link.clone();
     let (stop_tx, stop_rx) = watch::channel(false);
     let task = tokio::spawn(link.run(stop_rx.clone(), |_| {}));
@@ -754,4 +764,110 @@ async fn a_link_already_running_is_refused_and_stop_works_while_waiting() {
     drop(stop_tx);
     task.await.unwrap().unwrap();
     assert_eq!(machine.state(), TunnelState::Disconnected);
+}
+
+// ---- Who serves the socket ----
+
+/// A socket owned by a uid that is neither root nor yipd's (tests run as
+/// an ordinary user, so "yipd's uid" is injected) is refused before the
+/// client sends a byte.
+#[tokio::test]
+async fn a_socket_from_another_user_is_refused() {
+    let (_d, path) = sock();
+    let seen = serve(&path, vec![vec![Expect("hello"), Send(hello_ok())]]);
+    let not_me = DaemonTrust::root_only().with_uid(4_242_424);
+    let err = ControlClient::new(&path)
+        .with_trust(not_me)
+        .connect()
+        .await
+        .unwrap_err();
+    match &err {
+        ControlError::Untrusted { reason, .. } => {
+            assert!(reason.contains("owned by uid"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!err.is_transient());
+    assert!(err.to_string().contains("impersonating yipd"), "{err}");
+    assert!(err.to_string().contains("YIP_DAEMON_UID"), "{err}");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+#[tokio::test]
+async fn a_world_writable_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, path) = sock();
+    serve(&path, vec![vec![Expect("hello"), Send(hello_ok())]]);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let err = client(&path).connect().await.unwrap_err();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    match err {
+        ControlError::Untrusted { reason, .. } => {
+            assert!(
+                reason.contains("directory") && reason.contains("world-writable"),
+                "{reason}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_world_writable_socket_or_a_plain_file_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, path) = sock();
+    let _l = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(matches!(
+        client(&path).connect().await.unwrap_err(),
+        ControlError::Untrusted { ref reason, .. } if reason.contains("socket is world-writable")
+    ));
+    let (_d2, file) = sock();
+    std::fs::write(&file, b"not a socket").unwrap();
+    assert!(matches!(
+        client(&file).connect().await.unwrap_err(),
+        ControlError::Untrusted { ref reason, .. } if reason.contains("not a socket")
+    ));
+}
+
+/// The check after `connect`: the serving process's uid (`SO_PEERCRED`).
+#[test]
+fn the_peer_must_run_as_a_trusted_uid() {
+    let trust = DaemonTrust::root_only().with_uid(990);
+    let p = Path::new("/run/yipd/yip.sock");
+    assert!(trust.check_peer(p, Some(0)).is_ok());
+    assert!(trust.check_peer(p, Some(990)).is_ok());
+    match trust.check_peer(p, Some(1000)).unwrap_err() {
+        ControlError::Untrusted { reason, path } => {
+            assert!(reason.contains("runs as uid 1000"), "{reason}");
+            assert!(reason.contains("0, 990"), "{reason}");
+            assert_eq!(path, "/run/yipd/yip.sock");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(trust.check_peer(p, None).is_err());
+    assert_eq!(trust.uids(), [0, 990]);
+    assert_eq!(trust.clone().with_uid(990).uids(), [0, 990]);
+}
+
+/// The happy path checks the real peer: the stand-in runs as the test
+/// user, whom `me()` trusts, and root alone does not.
+#[tokio::test]
+async fn the_live_peer_credential_is_checked() {
+    let (_d, path) = sock();
+    serve(&path, vec![vec![Expect("hello"), Send(hello_ok())]]);
+    assert!(client(&path).connect().await.is_ok());
+    assert_eq!(client(&path).trust(), &me());
+}
+
+#[test]
+fn the_daemon_uid_comes_from_the_environment() {
+    std::env::set_var(DAEMON_UID_ENV, "977");
+    assert!(DaemonTrust::from_env().admits(977));
+    assert!(DaemonTrust::default().admits(0));
+    std::env::set_var(DAEMON_UID_ENV, "not a number");
+    assert_eq!(DaemonTrust::from_env(), DaemonTrust::root_only());
+    std::env::remove_var(DAEMON_UID_ENV);
+    assert!(!DaemonTrust::from_env().admits(977));
 }

@@ -2,6 +2,10 @@
 //!
 //! Run with:
 //!   cargo run -p yip-core --example mock_yipd
+//!
+//! The app only trusts a control socket served by root (or
+//! `$YIP_DAEMON_UID`), so point it at the mock with
+//!   YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u)
 
 use std::path::PathBuf;
 use yip_core::mock::MockYipd;

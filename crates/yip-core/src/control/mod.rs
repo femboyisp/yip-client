@@ -59,8 +59,10 @@
 //! ```
 
 mod link;
+mod trust;
 
 pub use link::{DaemonLink, LinkOptions, LinkUpdate};
+pub use trust::{DaemonTrust, DAEMON_UID_ENV};
 
 use std::path::{Path, PathBuf};
 
@@ -73,10 +75,12 @@ pub use yip_proto::control::{
 };
 pub use yip_proto::peer::PeerStats;
 
-/// Where `yipd` binds its control socket by default on Linux and macOS.
+/// Where `yipd` binds its control socket on Linux and macOS: in its
+/// root-owned runtime directory (`RuntimeDirectory=yipd`).
+///
+/// There is deliberately no fallback to `/tmp`: any local user can bind a
+/// socket there and pose as `yipd`.
 pub const DEFAULT_SOCKET: &str = "/run/yipd/yip.sock";
-/// Where `yipd` binds it when `/run/yipd` is not available.
-pub const FALLBACK_SOCKET: &str = "/tmp/yipd.sock";
 /// `yipd`'s named pipe on Windows.
 pub const DEFAULT_WINDOWS_PIPE: &str = r"\\.\pipe\yipd";
 /// The group whose members may open the socket and hold the read role.
@@ -143,6 +147,14 @@ pub enum ControlError {
     /// The connection failed or dropped.
     #[error("Lost the connection to yipd: {0}")]
     Io(String),
+
+    /// The socket is not provably `yipd`'s (wrong owner, world-writable
+    /// directory, or served by another user), so the client refused it.
+    #[error(
+        "Refusing the control socket {path}: {reason}. Another user may be impersonating yipd. If yipd runs as a non-root service user, set {}=<its uid>.",
+        trust::DAEMON_UID_ENV
+    )]
+    Untrusted { path: String, reason: String },
 }
 
 fn forbidden_message(needed: ControlTier, message: &str) -> String {
@@ -264,6 +276,7 @@ type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlClient {
     path: PathBuf,
+    trust: DaemonTrust,
 }
 
 impl Default for ControlClient {
@@ -273,35 +286,34 @@ impl Default for ControlClient {
 }
 
 impl ControlClient {
-    /// A client for the socket (Windows: named pipe) at `path`.
+    /// A client for the socket (Windows: named pipe) at `path`, trusting
+    /// the uids in [`DaemonTrust::default`] to serve it.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            trust: DaemonTrust::default(),
+        }
     }
 
-    /// The socket to use when none is configured, in the order `yipd`
-    /// itself binds them: `$YIP_SOCKET` (or `$YIPD_SOCKET`), then
-    /// [`DEFAULT_SOCKET`] or [`FALLBACK_SOCKET`], whichever exists, then
-    /// `~/.yip/yipd.sock`; [`DEFAULT_SOCKET`] if none does. On Windows,
-    /// [`DEFAULT_WINDOWS_PIPE`] unless the variable is set.
+    /// Trust these uids, not the default ones, to serve the socket.
+    pub fn with_trust(mut self, trust: DaemonTrust) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// The socket to use when none is configured: `$YIP_SOCKET` (or
+    /// `$YIPD_SOCKET`) if set, else [`DEFAULT_SOCKET`]; on Windows,
+    /// [`DEFAULT_WINDOWS_PIPE`]. A path from the environment is checked
+    /// like any other (see [`DaemonTrust`]).
     pub fn default_path() -> PathBuf {
         if let Ok(p) = std::env::var("YIP_SOCKET").or_else(|_| std::env::var("YIPD_SOCKET")) {
             return PathBuf::from(p);
         }
         if cfg!(windows) {
-            return PathBuf::from(DEFAULT_WINDOWS_PIPE);
+            PathBuf::from(DEFAULT_WINDOWS_PIPE)
+        } else {
+            PathBuf::from(DEFAULT_SOCKET)
         }
-        for p in [DEFAULT_SOCKET, FALLBACK_SOCKET] {
-            if Path::new(p).exists() {
-                return PathBuf::from(p);
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let user = PathBuf::from(home).join(".yip/yipd.sock");
-            if user.exists() {
-                return user;
-            }
-        }
-        PathBuf::from(DEFAULT_SOCKET)
     }
 
     /// The socket this client opens.
@@ -309,9 +321,14 @@ impl ControlClient {
         &self.path
     }
 
+    /// The uids this client trusts to serve the socket.
+    pub fn trust(&self) -> &DaemonTrust {
+        &self.trust
+    }
+
     /// Open a connection and negotiate the protocol version (`hello`).
     pub async fn connect(&self) -> Result<ControlConnection, ControlError> {
-        let (reader, writer) = self.open().await?;
+        let (reader, writer) = open(&self.path, &self.trust).await?;
         let mut conn = ControlConnection {
             lines: BufReader::new(reader).lines(),
             writer,
@@ -349,34 +366,43 @@ impl ControlClient {
     ) -> Result<TelemetryStream, ControlError> {
         self.connect().await?.subscribe(interval_ms, peers).await
     }
+}
 
-    async fn open(&self) -> Result<(Box<dyn AsyncRead + Unpin + Send>, Writer), ControlError> {
-        #[cfg(unix)]
-        {
-            let stream = tokio::net::UnixStream::connect(&self.path)
-                .await
-                .map_err(|e| ControlError::from_connect(&self.path, &e))?;
-            let (r, w) = stream.into_split();
-            Ok((Box::new(r), Box::new(w)))
-        }
-        #[cfg(windows)]
-        {
-            use tokio::net::windows::named_pipe::ClientOptions;
-            const ERROR_PIPE_BUSY: i32 = 231;
-            let mut attempts = 0u8;
-            let pipe = loop {
-                match ClientOptions::new().open(&self.path) {
-                    Ok(client) => break client,
-                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
-                        attempts += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
-                    Err(e) => return Err(ControlError::from_connect(&self.path, &e)),
+/// Open the control socket at `path`, after checking that `trust` admits
+/// whoever owns and serves it. Shared with [`crate::ipc::IpcClient`].
+pub(crate) async fn open(
+    path: &Path,
+    trust: &DaemonTrust,
+) -> Result<(Box<dyn AsyncRead + Unpin + Send>, Writer), ControlError> {
+    #[cfg(unix)]
+    {
+        trust.check_path(path)?;
+        let stream = tokio::net::UnixStream::connect(path)
+            .await
+            .map_err(|e| ControlError::from_connect(path, &e))?;
+        let peer = stream.peer_cred().ok().map(|c| c.uid());
+        trust.check_peer(path, peer)?;
+        let (r, w) = stream.into_split();
+        Ok((Box::new(r), Box::new(w)))
+    }
+    #[cfg(windows)]
+    {
+        let _ = trust;
+        use tokio::net::windows::named_pipe::ClientOptions;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let mut attempts = 0u8;
+        let pipe = loop {
+            match ClientOptions::new().open(path) {
+                Ok(client) => break client,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
-            };
-            let (r, w) = tokio::io::split(pipe);
-            Ok((Box::new(r), Box::new(w)))
-        }
+                Err(e) => return Err(ControlError::from_connect(path, &e)),
+            }
+        };
+        let (r, w) = tokio::io::split(pipe);
+        Ok((Box::new(r), Box::new(w)))
     }
 }
 

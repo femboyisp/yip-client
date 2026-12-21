@@ -9,13 +9,21 @@ use yip_core::ipc::{DaemonStatus, IpcClient, PeerInfo};
 use yip_core::mock::MockYipd;
 use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
 
+/// Trust the test user to serve sockets: tests are not root.
+fn trusted(path: impl Into<std::path::PathBuf>) -> IpcClient {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempdir().unwrap();
+    let uid = std::fs::metadata(dir.path()).unwrap().uid();
+    IpcClient::new(path).with_trust(yip_core::control::DaemonTrust::root_only().with_uid(uid))
+}
+
 #[tokio::test]
 async fn test_ipc_client_connection_lifecycle() {
     let dir = tempdir().unwrap();
     let socket_path = dir.path().join("yipd.sock");
     let mock = MockYipd::bind(&socket_path).await.unwrap();
 
-    let client = IpcClient::new(socket_path.clone());
+    let client = trusted(socket_path.clone());
     assert_eq!(client.socket_path(), socket_path.as_path());
 
     // 1. Negotiate hello v1
@@ -100,7 +108,7 @@ async fn test_ipc_client_connection_lifecycle() {
 
 #[tokio::test]
 async fn test_ipc_client_nonexistent_socket_fails() {
-    let client = IpcClient::new(PathBuf::from("/nonexistent/yipd.sock"));
+    let client = trusted(PathBuf::from("/nonexistent/yipd.sock"));
     let err = client.status().await.unwrap_err();
     match err {
         YipError::Ipc(msg) => assert!(msg.contains("yipd is not running"), "{msg}"),
@@ -121,7 +129,7 @@ async fn test_ipc_client_server_error_response() {
         }
     });
 
-    let client = IpcClient::new(&socket_path);
+    let client = trusted(&socket_path);
     let err = client.status().await.unwrap_err();
     match err {
         YipError::Ipc(msg) => assert_eq!(msg, "profile not found"),
@@ -142,7 +150,7 @@ async fn test_ipc_client_server_error_default_message() {
         }
     });
 
-    let client = IpcClient::new(&socket_path);
+    let client = trusted(&socket_path);
     let err = client.status().await.unwrap_err();
     match err {
         YipError::Ipc(msg) => assert_eq!(msg, "unknown error"),
@@ -163,7 +171,7 @@ async fn test_ipc_client_invalid_json_response() {
         }
     });
 
-    let client = IpcClient::new(&socket_path);
+    let client = trusted(&socket_path);
     let err = client.status().await.unwrap_err();
     match err {
         YipError::Ipc(msg) => assert!(msg.contains("Invalid response JSON")),
@@ -186,7 +194,7 @@ async fn test_ipc_client_empty_response_eof() {
         }
     });
 
-    let client = IpcClient::new(&socket_path);
+    let client = trusted(&socket_path);
     let err = client.status().await.unwrap_err();
     match err {
         YipError::Ipc(msg) => assert_eq!(msg, "Empty response from yipd"),
@@ -203,7 +211,7 @@ async fn test_ipc_client_list_peers_invalid_peers_format() {
         b"{\"status\":\"ok\",\"peers\":{\"not\":\"a list\"}}\n",
     );
 
-    let client = IpcClient::new(&socket_path);
+    let client = trusted(&socket_path);
     let err = client.list_peers().await.unwrap_err();
     match err {
         YipError::Ipc(msg) => assert!(msg.contains("Failed to parse peers")),
@@ -241,7 +249,7 @@ fn test_ipc_types_serde_and_debug() {
     assert_eq!(peer, deserialized_peer);
     assert_eq!(format!("{peer:?}"), format!("{deserialized_peer:?}"));
 
-    let client = IpcClient::new("/tmp/test.sock");
+    let client = trusted("/tmp/test.sock");
     assert!(format!("{client:?}").contains("IpcClient"));
     let cloned_client = client.clone();
     assert_eq!(cloned_client.socket_path(), client.socket_path());
@@ -632,7 +640,7 @@ async fn test_ipc_get_crypto_status_and_trigger_rekey() {
     let socket_path = dir.path().join("yipd_crypto.sock");
     let _mock = MockYipd::bind(&socket_path).await.unwrap();
 
-    let client = IpcClient::new(socket_path);
+    let client = trusted(socket_path);
 
     // Query all crypto sessions
     let sessions = client
@@ -732,7 +740,7 @@ async fn test_ipc_client_ok_false_responses() {
         }
     });
 
-    let client = IpcClient::new(sock_path.to_str().unwrap());
+    let client = trusted(sock_path.to_str().unwrap());
     let err = client.status().await.expect_err("expected error");
     assert_eq!(err.to_string(), "IPC error: custom daemon failure");
     let _ = server_task.await;
@@ -750,7 +758,7 @@ async fn test_ipc_client_ok_false_responses() {
         }
     });
 
-    let client2 = IpcClient::new(sock_path2.to_str().unwrap());
+    let client2 = trusted(sock_path2.to_str().unwrap());
     let err2 = client2.status().await.expect_err("expected error");
     assert_eq!(err2.to_string(), "IPC error: msg daemon failure");
     let _ = server_task2.await;
@@ -759,7 +767,7 @@ async fn test_ipc_client_ok_false_responses() {
     let sock_path3 = dir.path().join("mock_error3.sock");
     serve_once(&sock_path3, b"{\"ok\": false}\n");
 
-    let client3 = IpcClient::new(sock_path3.to_str().unwrap());
+    let client3 = trusted(sock_path3.to_str().unwrap());
     let err3 = client3.status().await.expect_err("expected error");
     assert_eq!(err3.to_string(), "IPC error: daemon error");
 }
@@ -783,7 +791,7 @@ async fn test_ipc_client_yipd_status_schema() {
         br#"{"ok":true,"node_addr":"fd00:yip:4f9a::1","device":"yip0","uptime_secs":120,"peers":3,"active_kem":"ML-KEM-768 (FIPS 203)"}"#,
     );
 
-    let client = IpcClient::new(&sock_path);
+    let client = trusted(&sock_path);
     let status = client.status().await.unwrap();
     assert!(status.connected);
     assert_eq!(status.overlay_ip.as_deref(), Some("fd00:yip:4f9a::1"));
@@ -799,7 +807,7 @@ async fn test_ipc_client_yipd_list_peers_schema() {
         br#"{"ok":true,"peers":[{"public_key":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","node_addr":"fd00:yip:4f9a::2","endpoint":"198.51.100.1:443","state":"Established","rx_bytes":4096,"tx_bytes":8192,"rtt_ms":14.5}]}"#,
     );
 
-    let client = IpcClient::new(&sock_path);
+    let client = trusted(&sock_path);
     let peers = client.list_peers().await.unwrap();
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].name, "peer-01234567");
@@ -864,7 +872,7 @@ async fn test_ipc_client_extended_coverage() {
         }
     });
 
-    let client = IpcClient::new(&sock_path);
+    let client = trusted(&sock_path);
 
     // Test get_crypto_status with peer filter
     let status_res = client
@@ -907,7 +915,7 @@ async fn test_ipc_client_cert_status_and_renew() {
     let dir = tempdir().unwrap();
     let socket_path = dir.path().join("yipd.sock");
     let _mock = MockYipd::bind(&socket_path).await.unwrap();
-    let client = IpcClient::new(socket_path);
+    let client = trusted(socket_path);
 
     let status = client.cert_status().await.expect("cert_status");
     assert_eq!(status.not_before, 1_700_000_000);
@@ -956,7 +964,7 @@ async fn test_ipc_client_cert_commands_surface_refusals_and_bad_replies() {
         &refused,
         b"{\"ok\":false,\"error\":\"cert_renew needs the admin grant\",\"code\":\"forbidden\"}\n",
     );
-    match IpcClient::new(&refused).cert_renew().await.unwrap_err() {
+    match trusted(&refused).cert_renew().await.unwrap_err() {
         // The typed refusal: which role, how to get it, and yipd's words.
         YipError::Ipc(msg) => {
             assert!(msg.contains("needs yipd's admin role"), "{msg}");
@@ -968,23 +976,19 @@ async fn test_ipc_client_cert_commands_surface_refusals_and_bad_replies() {
     // An older yipd without the command answers with an error.
     let unknown = dir.path().join("unknown.sock");
     serve_once(&unknown, b"{\"ok\":false,\"error\":\"unknown command\"}\n");
-    assert!(IpcClient::new(&unknown).cert_status().await.is_err());
+    assert!(trusted(&unknown).cert_status().await.is_err());
 
     // A reply without the certificate fields is rejected, not defaulted.
     let malformed = dir.path().join("malformed.sock");
     serve_once(&malformed, b"{\"ok\":true}\n");
-    match IpcClient::new(&malformed).cert_status().await.unwrap_err() {
+    match trusted(&malformed).cert_status().await.unwrap_err() {
         YipError::Ipc(msg) => assert!(msg.contains("Invalid cert_status response")),
         other => panic!("expected YipError::Ipc, got {other:?}"),
     }
 
     let malformed_renew = dir.path().join("malformed-renew.sock");
     serve_once(&malformed_renew, b"{\"ok\":true,\"renewed\":\"yes\"}\n");
-    match IpcClient::new(&malformed_renew)
-        .cert_renew()
-        .await
-        .unwrap_err()
-    {
+    match trusted(&malformed_renew).cert_renew().await.unwrap_err() {
         YipError::Ipc(msg) => assert!(msg.contains("Invalid cert_renew response")),
         other => panic!("expected YipError::Ipc, got {other:?}"),
     }
@@ -1024,7 +1028,7 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
         }
     });
 
-    let client = IpcClient::new(&legacy);
+    let client = trusted(&legacy);
     // `status` still works via v0 fallback.
     let st = client.status().await.expect("legacy status fallback");
     assert!(st.connected);
@@ -1049,7 +1053,7 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
                 .await;
         }
     });
-    let future_err = IpcClient::new(&future).status().await.unwrap_err();
+    let future_err = trusted(&future).status().await.unwrap_err();
     assert!(future_err
         .to_string()
         .contains("no control protocol version in common"));
@@ -1058,7 +1062,7 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
     // and TelemetrySubscription Debug + EOF + daemon error frame.
     let mock_path = dir.path().join("split_excl.sock");
     let _mock = MockYipd::bind(&mock_path).await.unwrap();
-    let mc = IpcClient::new(&mock_path);
+    let mc = trusted(&mock_path);
     mc.set_split_tunnel(&yip_core::profile::SplitTunnelConfig {
         enabled: false,
         mode: yip_core::profile::SplitMode::Exclude,
@@ -1074,7 +1078,7 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
 
     let bad_split = dir.path().join("bad_split.sock");
     serve_once(&bad_split, b"{\"ok\":true,\"enabled\":\"nope\"}\n");
-    assert!(IpcClient::new(&bad_split).get_split_tunnel().await.is_err());
+    assert!(trusted(&bad_split).get_split_tunnel().await.is_err());
 
     let sub_err_sock = dir.path().join("sub_err.sock");
     let sub_listener = UnixListener::bind(&sub_err_sock).unwrap();
@@ -1095,10 +1099,7 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
                 .await;
         }
     });
-    let mut err_sub = IpcClient::new(&sub_err_sock)
-        .subscribe(500, true)
-        .await
-        .unwrap();
+    let mut err_sub = trusted(&sub_err_sock).subscribe(500, true).await.unwrap();
     let frame_err = err_sub.next_frame().await.unwrap_err();
     assert!(frame_err.to_string().contains("stream aborted"));
     // EOF on next_frame returns Ok(None).

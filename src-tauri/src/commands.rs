@@ -1214,6 +1214,14 @@ pub fn get_windows_service_status() -> yip_core::windows::WindowsServiceStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trust the test user to serve sockets: tests are not root.
+    fn test_trust() -> yip_core::control::DaemonTrust {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        yip_core::control::DaemonTrust::root_only().with_uid(uid)
+    }
     use tempfile::tempdir;
     use yip_core::mock::MockYipd;
     use yip_core::profile::RouteMode;
@@ -1251,7 +1259,7 @@ mod tests {
 
         let mock = MockYipd::bind(&socket_path).await.unwrap();
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
 
@@ -1626,7 +1634,7 @@ mod tests {
         let profile_path = dir.path().join("profiles.json");
         let _mock = MockYipd::bind(&socket_path).await.unwrap();
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -1713,7 +1721,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -1794,7 +1802,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -1895,7 +1903,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());

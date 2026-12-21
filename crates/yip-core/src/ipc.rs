@@ -11,18 +11,11 @@ use crate::profile::{SplitMode, SplitTunnelConfig};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-#[cfg(windows)]
-use tokio::net::windows::named_pipe::ClientOptions;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 pub use yip_proto::control::TelemetryFrame;
 use yip_proto::control::{VersionRange, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
-use crate::control::{ControlCmd, ControlError, ControlTier};
-pub use crate::control::{
-    DEFAULT_SOCKET as DEFAULT_RUN_SOCKET, DEFAULT_WINDOWS_PIPE,
-    FALLBACK_SOCKET as DEFAULT_TMP_SOCKET,
-};
+use crate::control::{ControlCmd, ControlError, ControlTier, DaemonTrust};
+pub use crate::control::{DEFAULT_SOCKET as DEFAULT_RUN_SOCKET, DEFAULT_WINDOWS_PIPE};
 
 /// The [`YipError`] for a refusal line from `yipd` answering `cmd`: the
 /// typed [`ControlError`] text for permission, version and load refusals
@@ -282,6 +275,7 @@ impl TelemetrySubscription {
 #[derive(Debug, Clone)]
 pub struct IpcClient {
     socket_path: PathBuf,
+    trust: DaemonTrust,
 }
 
 impl Default for IpcClient {
@@ -297,10 +291,19 @@ impl IpcClient {
     }
 
     /// Create a new `IpcClient` targeting the given UNIX socket path.
+    /// Like [`ControlClient::new`](crate::control::ControlClient::new), it
+    /// trusts [`DaemonTrust::default`] to serve the socket.
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            trust: DaemonTrust::default(),
         }
+    }
+
+    /// Trust these uids, not the default ones, to serve the socket.
+    pub fn with_trust(mut self, trust: DaemonTrust) -> Self {
+        self.trust = trust;
+        self
     }
 
     /// Returns the socket path this client connects to.
@@ -317,33 +320,7 @@ impl IpcClient {
         ),
         YipError,
     > {
-        #[cfg(unix)]
-        {
-            let stream = UnixStream::connect(&self.socket_path)
-                .await
-                .map_err(|e| YipError::from(ControlError::from_connect(&self.socket_path, &e)))?;
-            let (reader, writer) = stream.into_split();
-            Ok((Box::new(reader), Box::new(writer)))
-        }
-        #[cfg(windows)]
-        {
-            const ERROR_PIPE_BUSY: i32 = 231;
-            let mut attempts = 0u8;
-            let pipe = loop {
-                match ClientOptions::new().open(&self.socket_path) {
-                    Ok(client) => break client,
-                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
-                        attempts += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
-                    Err(e) => {
-                        return Err(ControlError::from_connect(&self.socket_path, &e).into());
-                    }
-                }
-            };
-            let (reader, writer) = tokio::io::split(pipe);
-            Ok((Box::new(reader), Box::new(writer)))
-        }
+        Ok(crate::control::open(&self.socket_path, &self.trust).await?)
     }
 
     /// Negotiate control protocol v1 (`hello`) on an already-open stream.
