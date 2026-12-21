@@ -117,8 +117,6 @@ pub fn run() {
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
     let socket_path = IpcClient::default_socket_path();
-    #[cfg(desktop)]
-    let sub_socket_path = socket_path.clone();
     let profile_path = std::env::var("YIP_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(format!("{home}/.config/yip/profiles.json")));
@@ -138,30 +136,25 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let _ = tray::setup_tray(app.handle());
-                // Stream normalized telemetry frames from yipd `subscribe` to the Status UI (#88).
+                // One link to yipd drives the tunnel state (#52) and streams
+                // normalized telemetry frames to the Status UI (#88).
+                let state = app.state::<AppState>();
+                let state_app = app.handle().clone();
+                state.tunnel.subscribe(Arc::new(move |s| {
+                    let _ = state_app.emit("tunnel-state", s);
+                }));
                 let stream_app = app.handle().clone();
-                let stream_sock = sub_socket_path.clone();
-                tauri::async_runtime::spawn(async move {
-                    let ipc = IpcClient::new(stream_sock);
-                    let mut backoff_ms: u64 = 500;
-                    let mut prev_bytes: Option<(u64, u64, std::time::Instant)> = None;
-                    loop {
-                        let mut got_frame = false;
-                        if let Ok(mut sub) = ipc.subscribe(1000, true).await {
-                            while let Ok(Some(frame)) = sub.next_frame().await {
-                                got_frame = true;
-                                backoff_ms = 500;
-                                let ev = normalize_telemetry_frame(&frame, &mut prev_bytes);
-                                let _ = stream_app.emit("yip-telemetry", &ev);
-                            }
-                        }
-                        if !got_frame {
-                            prev_bytes = None;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                        backoff_ms = (backoff_ms * 2).min(5_000);
+                let prev_bytes = std::sync::Mutex::new(None);
+                state.set_link_sink(Arc::new(move |update| {
+                    if let yip_core::control::LinkUpdate::Telemetry(frame) = update {
+                        let Ok(mut prev) = prev_bytes.lock() else {
+                            return;
+                        };
+                        let ev = normalize_telemetry_frame(&frame, &mut prev);
+                        let _ = stream_app.emit("yip-telemetry", &ev);
                     }
-                });
+                }));
+                state.attach_daemon();
             }
 
             if let Some(window) = app.get_webview_window("main") {
@@ -192,6 +185,7 @@ pub fn run() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
+            commands::get_tunnel_state,
             commands::connect_profile,
             commands::disconnect,
             commands::list_profiles,

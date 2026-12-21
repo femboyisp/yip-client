@@ -311,6 +311,12 @@ impl IpcClient {
         &self.socket_path
     }
 
+    /// A typed [`ControlClient`](crate::control::ControlClient) for the same
+    /// socket, with the same trust settings.
+    pub fn control_client(&self) -> crate::control::ControlClient {
+        crate::control::ControlClient::new(&self.socket_path).with_trust(self.trust.clone())
+    }
+
     async fn connect_io(
         &self,
     ) -> Result<
