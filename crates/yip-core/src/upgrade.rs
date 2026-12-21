@@ -120,8 +120,13 @@ impl ServiceBackend {
             }
             Self::OpenRc { service, .. } => runner.run("rc-service", &[service, "restart"])?,
             Self::Runit { service_dir } => {
+                // `sv restart` blocks until the service looks up (7 s by
+                // default) and fails on a crash-looping build, delaying the
+                // rollback; the health check is the judge. Want it up, then
+                // TERM it: runsv restarts it at once.
                 let dir = service_dir.to_string_lossy();
-                runner.run("sv", &["restart", &dir])?
+                runner.run("sv", &["up", &dir])?.into_result("sv up")?;
+                runner.run("sv", &["term", &dir])?
             }
         };
         out.into_result(&format!("restart {}", self.name()))
@@ -1814,9 +1819,8 @@ mod tests {
                 "rc-service yipd status",
             ]
         );
-        assert!(r
-            .calls()
-            .contains(&"sv restart /etc/service/yipd".to_string()));
+        assert!(r.calls().contains(&"sv up /etc/service/yipd".to_string()));
+        assert!(r.calls().contains(&"sv term /etc/service/yipd".to_string()));
         // Missing runit/OpenRC logs and run scripts are reported, not panics.
         assert!(rn.logs(&r, 5).is_err());
         assert!(rc.logs(&r, 5).is_err());
