@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/yip-core",
+    "crates/yip-netguard",
     "src-tauri",
 ]
 resolver = "2"

@@ -1,0 +1,373 @@
+//! Kill-switch configuration and the nftables ruleset generated from it.
+//!
+//! The ruleset lives in its own `inet yip_killswitch` table so it never
+//! touches the distribution firewall. It is applied as one `nft -f`
+//! transaction that creates, deletes and recreates the table, so arming is
+//! atomic and idempotent. The table belongs to the kernel, not to a process
+//! (no `flags owner`), so it stays in force after `yipd` or the GUI exits.
+//!
+//! Chains:
+//! * `mark_underlay` (`type route hook output`): marks packets to the
+//!   underlay (peer and rendezvous `ip:port` pairs) with the kill-switch
+//!   fwmark. A mark change in a route chain makes the kernel reroute the
+//!   packet, and the `not fwmark` `ip rule` from [`crate::routing`] then
+//!   sends it through the main table to the physical uplink instead of into
+//!   the tunnel. That is the exit-node loop prevention, and it works without
+//!   yipd setting `SO_MARK` itself.
+//! * `output` (`type filter`, policy drop): accepts loopback, the tunnel
+//!   interface, the underlay set, DHCP and the ICMPv6 needed to keep IPv6
+//!   neighbours working. Everything else is counted and dropped.
+//! * `forward` (`type filter`, policy drop): only forwards traffic to or from
+//!   the tunnel, so containers and VMs behind this host cannot leak either.
+
+use crate::{validate, NetguardError, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
+
+/// nftables table family.
+pub const TABLE_FAMILY: &str = "inet";
+/// nftables table name.
+pub const TABLE_NAME: &str = "yip_killswitch";
+/// Default fwmark for underlay packets (`0x7969`, "yi").
+pub const DEFAULT_FWMARK: u32 = 0x7969;
+/// Default policy routing table for non-underlay traffic.
+pub const DEFAULT_ROUTE_TABLE: u32 = 0x7969;
+/// Default priority of the first of the two `ip rule`s; the second uses `+ 1`.
+pub const DEFAULT_RULE_PRIORITY: u32 = 31080;
+
+fn default_true() -> bool {
+    true
+}
+fn default_fwmark() -> u32 {
+    DEFAULT_FWMARK
+}
+fn default_route_table() -> u32 {
+    DEFAULT_ROUTE_TABLE
+}
+fn default_rule_priority() -> u32 {
+    DEFAULT_RULE_PRIORITY
+}
+
+/// What the kill switch allows. Everything not listed is blocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillSwitchConfig {
+    /// The tunnel interface yipd creates (normally `yip0`).
+    pub tunnel_ifname: String,
+    /// Underlay endpoints (peers and rendezvous) that may be reached outside
+    /// the tunnel, on both UDP and TCP.
+    #[serde(default)]
+    pub underlay: Vec<SocketAddr>,
+    /// Route the default route through the tunnel (exit-node mode). Without
+    /// it the policy table only holds an `unreachable` default.
+    #[serde(default)]
+    pub exit_node: bool,
+    /// Allow DHCPv4 (68 to 67) and DHCPv6 (546 to 547) so leases keep renewing.
+    #[serde(default = "default_true")]
+    pub allow_dhcp: bool,
+    /// fwmark given to underlay packets.
+    #[serde(default = "default_fwmark")]
+    pub fwmark: u32,
+    /// Policy routing table used for unmarked traffic.
+    #[serde(default = "default_route_table")]
+    pub route_table: u32,
+    /// Priority of the `suppress_prefixlength 0` rule; the fwmark rule uses `+ 1`.
+    #[serde(default = "default_rule_priority")]
+    pub rule_priority: u32,
+}
+
+impl KillSwitchConfig {
+    /// A configuration for `tunnel_ifname` with default marks and no underlay.
+    pub fn new(tunnel_ifname: impl Into<String>) -> Self {
+        Self {
+            tunnel_ifname: tunnel_ifname.into(),
+            underlay: Vec::new(),
+            exit_node: false,
+            allow_dhcp: true,
+            fwmark: DEFAULT_FWMARK,
+            route_table: DEFAULT_ROUTE_TABLE,
+            rule_priority: DEFAULT_RULE_PRIORITY,
+        }
+    }
+
+    /// Checks every field and returns a normalised copy: IPv4-mapped IPv6
+    /// endpoints become IPv4, and endpoints are sorted and deduplicated.
+    pub fn validated(&self) -> Result<Self> {
+        validate::ifname(&self.tunnel_ifname)?;
+        if self.fwmark == 0 {
+            return Err(NetguardError::invalid("fwmark", "0"));
+        }
+        if matches!(self.route_table, 0 | 253..=255) {
+            return Err(NetguardError::invalid(
+                "route table",
+                self.route_table.to_string(),
+            ));
+        }
+        // 0 is the local table rule and 32766/32767 are main/default.
+        if self.rule_priority == 0 || self.rule_priority >= 32765 {
+            return Err(NetguardError::invalid(
+                "rule priority",
+                self.rule_priority.to_string(),
+            ));
+        }
+        let mut set = BTreeSet::new();
+        for ep in &self.underlay {
+            set.insert(normalise_endpoint(*ep)?);
+        }
+        Ok(Self {
+            underlay: set.into_iter().collect(),
+            ..self.clone()
+        })
+    }
+}
+
+fn normalise_endpoint(ep: SocketAddr) -> Result<SocketAddr> {
+    let ip = match ep.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    if ep.port() == 0 || ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
+        return Err(NetguardError::invalid("underlay endpoint", ep.to_string()));
+    }
+    Ok(SocketAddr::new(ip, ep.port()))
+}
+
+fn elements<'a>(eps: impl Iterator<Item = &'a SocketAddr>) -> Option<String> {
+    let items: Vec<String> = eps.map(|e| format!("{} . {}", e.ip(), e.port())).collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(items.join(", "))
+    }
+}
+
+/// The `nft -f` script that (re)creates the kill-switch table atomically.
+/// `cfg` must come from [`KillSwitchConfig::validated`].
+pub fn arm_script(cfg: &KillSwitchConfig) -> String {
+    let tun = &cfg.tunnel_ifname;
+    let mark = cfg.fwmark;
+    let v4 = elements(cfg.underlay.iter().filter(|e| e.is_ipv4()));
+    let v6 = elements(cfg.underlay.iter().filter(|e| e.is_ipv6()));
+
+    let mut s = String::new();
+    // `add` + `delete` + full definition in one transaction: atomic and
+    // idempotent on every nft version, unlike `destroy table`.
+    let _ = writeln!(s, "add table {TABLE_FAMILY} {TABLE_NAME}");
+    let _ = writeln!(s, "delete table {TABLE_FAMILY} {TABLE_NAME}");
+    let _ = writeln!(s, "table {TABLE_FAMILY} {TABLE_NAME} {{");
+    for (name, ty, elems) in [
+        ("underlay4", "ipv4_addr", &v4),
+        ("underlay6", "ipv6_addr", &v6),
+    ] {
+        let _ = writeln!(s, "\tset {name} {{");
+        let _ = writeln!(s, "\t\ttype {ty} . inet_service");
+        if let Some(e) = elems {
+            let _ = writeln!(s, "\t\telements = {{ {e} }}");
+        }
+        let _ = writeln!(s, "\t}}");
+    }
+
+    // Named counters, defined before the rules that reference them.
+    let _ = writeln!(s, "\tcounter blocked_output {{ }}");
+    let _ = writeln!(s, "\tcounter blocked_forward {{ }}");
+    let _ = writeln!(s, "\tchain mark_underlay {{");
+    let _ = writeln!(
+        s,
+        "\t\ttype route hook output priority mangle; policy accept;"
+    );
+    let _ = writeln!(
+        s,
+        "\t\tmeta l4proto {{ tcp, udp }} ip daddr . th dport @underlay4 meta mark set {mark:#x}"
+    );
+    let _ = writeln!(
+        s,
+        "\t\tmeta l4proto {{ tcp, udp }} ip6 daddr . th dport @underlay6 meta mark set {mark:#x}"
+    );
+    let _ = writeln!(s, "\t}}");
+
+    let _ = writeln!(s, "\tchain output {{");
+    let _ = writeln!(
+        s,
+        "\t\ttype filter hook output priority filter - 10; policy drop;"
+    );
+    let _ = writeln!(s, "\t\toifname \"lo\" accept");
+    let _ = writeln!(s, "\t\toifname \"{tun}\" accept");
+    let _ = writeln!(
+        s,
+        "\t\tmeta l4proto {{ tcp, udp }} ip daddr . th dport @underlay4 accept"
+    );
+    let _ = writeln!(
+        s,
+        "\t\tmeta l4proto {{ tcp, udp }} ip6 daddr . th dport @underlay6 accept"
+    );
+    if cfg.allow_dhcp {
+        let _ = writeln!(s, "\t\tudp sport 68 udp dport 67 accept");
+        let _ = writeln!(
+            s,
+            "\t\tmeta nfproto ipv6 udp sport 546 udp dport 547 accept"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\t\ticmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld2-listener-report }} accept"
+    );
+    let _ = writeln!(s, "\t\tcounter name blocked_output drop");
+    let _ = writeln!(s, "\t}}");
+
+    let _ = writeln!(s, "\tchain forward {{");
+    let _ = writeln!(
+        s,
+        "\t\ttype filter hook forward priority filter - 10; policy drop;"
+    );
+    let _ = writeln!(s, "\t\toifname \"{tun}\" accept");
+    let _ = writeln!(s, "\t\tiifname \"{tun}\" accept");
+    let _ = writeln!(s, "\t\tcounter name blocked_forward drop");
+    let _ = writeln!(s, "\t}}");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// The `nft -f` script that removes the table, whether or not it exists.
+pub fn disarm_script() -> String {
+    format!("add table {TABLE_FAMILY} {TABLE_NAME}\ndelete table {TABLE_FAMILY} {TABLE_NAME}\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> KillSwitchConfig {
+        KillSwitchConfig {
+            underlay: vec![
+                "203.0.113.7:4500".parse().unwrap(),
+                "[2001:db8::5]:443".parse().unwrap(),
+                "203.0.113.7:4500".parse().unwrap(),
+                "[::ffff:198.51.100.2]:3478".parse().unwrap(),
+            ],
+            ..KillSwitchConfig::new("yip0")
+        }
+        .validated()
+        .unwrap()
+    }
+
+    #[test]
+    fn validation_dedups_sorts_and_unmaps() {
+        let c = cfg();
+        let eps: Vec<String> = c.underlay.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            eps,
+            vec!["198.51.100.2:3478", "203.0.113.7:4500", "[2001:db8::5]:443"]
+        );
+    }
+
+    #[test]
+    fn validation_rejects_bad_fields() {
+        let base = KillSwitchConfig::new("yip0");
+        let bad = [
+            KillSwitchConfig {
+                tunnel_ifname: "yip0\" accept".into(),
+                ..base.clone()
+            },
+            KillSwitchConfig {
+                fwmark: 0,
+                ..base.clone()
+            },
+            KillSwitchConfig {
+                route_table: 254,
+                ..base.clone()
+            },
+            KillSwitchConfig {
+                route_table: 0,
+                ..base.clone()
+            },
+            KillSwitchConfig {
+                rule_priority: 0,
+                ..base.clone()
+            },
+            KillSwitchConfig {
+                rule_priority: 32765,
+                ..base.clone()
+            },
+        ];
+        for c in bad {
+            assert!(c.validated().is_err(), "{c:?}");
+        }
+        for ep in [
+            "0.0.0.0:1",
+            "1.2.3.4:0",
+            "224.0.0.1:5",
+            "127.0.0.1:53",
+            "[::]:1",
+            "[ff02::1]:5",
+        ] {
+            let c = KillSwitchConfig {
+                underlay: vec![ep.parse().unwrap()],
+                ..base.clone()
+            };
+            assert!(c.validated().is_err(), "{ep}");
+        }
+    }
+
+    #[test]
+    fn arm_script_is_atomic_and_complete() {
+        let s = arm_script(&cfg());
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines[0], "add table inet yip_killswitch");
+        assert_eq!(lines[1], "delete table inet yip_killswitch");
+        assert_eq!(lines[2], "table inet yip_killswitch {");
+        assert!(s.contains("elements = { 198.51.100.2 . 3478, 203.0.113.7 . 4500 }"));
+        assert!(s.contains("elements = { 2001:db8::5 . 443 }"));
+        assert!(s.contains("type route hook output priority mangle; policy accept;"));
+        assert!(s.contains("ip daddr . th dport @underlay4 meta mark set 0x7969"));
+        assert!(s.contains("type filter hook output priority filter - 10; policy drop;"));
+        assert!(s.contains("oifname \"lo\" accept"));
+        assert!(s.contains("oifname \"yip0\" accept"));
+        assert!(s.contains("udp sport 68 udp dport 67 accept"));
+        assert!(s.contains("udp sport 546 udp dport 547 accept"));
+        assert!(s.contains("nd-neighbor-solicit"));
+        assert!(s.contains("type filter hook forward priority filter - 10; policy drop;"));
+        assert!(s.contains("iifname \"yip0\" accept"));
+        // Counters are declared before the rules that use them.
+        assert!(
+            s.find("counter blocked_output {").unwrap()
+                < s.find("counter name blocked_output").unwrap()
+        );
+        // Never tie the table to a process: it must survive yipd and the GUI.
+        assert!(!s.contains("owner"));
+        // Never let established connections that predate arming keep leaking.
+        assert!(!s.contains("established"));
+        assert!(s.trim_end().ends_with('}'));
+        assert_eq!(s.matches('{').count(), s.matches('}').count());
+    }
+
+    #[test]
+    fn arm_script_without_underlay_or_dhcp() {
+        let c = KillSwitchConfig {
+            allow_dhcp: false,
+            fwmark: 0xabc,
+            ..KillSwitchConfig::new("tun9")
+        }
+        .validated()
+        .unwrap();
+        let s = arm_script(&c);
+        assert!(!s.contains("elements"));
+        assert!(!s.contains("sport 68"));
+        assert!(s.contains("meta mark set 0xabc"));
+        assert!(s.contains("oifname \"tun9\" accept"));
+    }
+
+    #[test]
+    fn disarm_script_is_idempotent_form() {
+        assert_eq!(
+            disarm_script(),
+            "add table inet yip_killswitch\ndelete table inet yip_killswitch\n"
+        );
+    }
+
+    #[test]
+    fn config_serde_defaults() {
+        let c: KillSwitchConfig = serde_json::from_str(r#"{"tunnel_ifname":"yip0"}"#).unwrap();
+        assert_eq!(c, KillSwitchConfig::new("yip0"));
+    }
+}

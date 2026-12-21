@@ -1,0 +1,200 @@
+//! Policy routing for the kill switch, as `ip` argument lists.
+//!
+//! Per address family:
+//! * `ip rule add table main suppress_prefixlength 0 priority P`: specific
+//!   routes in `main` (the LAN, the mesh prefix on the tunnel) still apply,
+//!   but its default route does not.
+//! * `ip rule add not fwmark M table T priority P+1`: everything that the
+//!   `mark_underlay` chain did not mark goes to table `T`.
+//! * Table `T` holds `unreachable default` at the worst metric, plus
+//!   `default dev <tunnel>` in exit-node mode. When yipd exits and its tunnel
+//!   disappears, the kernel drops that route but the `unreachable` one
+//!   stays, so traffic fails fast instead of falling back to `main`.
+//!
+//! Marked underlay packets skip rule P+1 and reach the physical uplink
+//! through `main`, so they never loop into the tunnel.
+
+use crate::nft::KillSwitchConfig;
+
+/// Metric for the fallback `unreachable default` route (worse than any real one).
+pub const UNREACHABLE_METRIC: u32 = 4_278_198_272;
+
+/// An address family flag for `ip`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// IPv4 (`-4`).
+    V4,
+    /// IPv6 (`-6`).
+    V6,
+}
+
+impl Family {
+    /// The `ip` flag.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::V4 => "-4",
+            Self::V6 => "-6",
+        }
+    }
+}
+
+fn v(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// The two rule priorities the kill switch owns.
+pub fn priorities(cfg: &KillSwitchConfig) -> [u32; 2] {
+    [cfg.rule_priority, cfg.rule_priority + 1]
+}
+
+/// `ip` argument lists that delete one of our rules; run each until it fails
+/// to remove duplicates left by older runs.
+pub fn rule_delete(cfg: &KillSwitchConfig, fam: Family) -> Vec<Vec<String>> {
+    priorities(cfg)
+        .iter()
+        .map(|p| v(&[fam.flag(), "rule", "del", "priority", &p.to_string()]))
+        .collect()
+}
+
+/// `ip` argument lists that install the routes and rules for one family.
+/// Run [`rule_delete`] first so the rules are not duplicated.
+pub fn arm_commands(cfg: &KillSwitchConfig, fam: Family) -> Vec<Vec<String>> {
+    let table = cfg.route_table.to_string();
+    let [p_suppress, p_mark] = priorities(cfg);
+    vec![
+        v(&[
+            fam.flag(),
+            "route",
+            "replace",
+            "unreachable",
+            "default",
+            "table",
+            &table,
+            "metric",
+            &UNREACHABLE_METRIC.to_string(),
+        ]),
+        v(&[
+            fam.flag(),
+            "rule",
+            "add",
+            "table",
+            "main",
+            "suppress_prefixlength",
+            "0",
+            "priority",
+            &p_suppress.to_string(),
+        ]),
+        v(&[
+            fam.flag(),
+            "rule",
+            "add",
+            "not",
+            "fwmark",
+            &format!("{:#x}", cfg.fwmark),
+            "table",
+            &table,
+            "priority",
+            &p_mark.to_string(),
+        ]),
+    ]
+}
+
+/// The exit-node default route through the tunnel for one family. It only
+/// succeeds while the tunnel interface exists.
+pub fn exit_route(cfg: &KillSwitchConfig, fam: Family) -> Vec<String> {
+    v(&[
+        fam.flag(),
+        "route",
+        "replace",
+        "default",
+        "dev",
+        &cfg.tunnel_ifname,
+        "table",
+        &cfg.route_table.to_string(),
+    ])
+}
+
+/// Flushes the kill-switch routing table for one family.
+pub fn flush_table(cfg: &KillSwitchConfig, fam: Family) -> Vec<String> {
+    v(&[
+        fam.flag(),
+        "route",
+        "flush",
+        "table",
+        &cfg.route_table.to_string(),
+    ])
+}
+
+/// Lists rules for one family, to check which of ours are installed.
+pub fn rule_show(fam: Family) -> Vec<String> {
+    v(&[fam.flag(), "rule", "show"])
+}
+
+/// Whether `ip rule show` output contains the rule at `priority`.
+pub fn has_rule(show_output: &str, priority: u32) -> bool {
+    let prefix = format!("{priority}:");
+    show_output
+        .lines()
+        .any(|l| l.trim_start().starts_with(&prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn join(c: &[String]) -> String {
+        c.join(" ")
+    }
+
+    #[test]
+    fn arm_commands_v4() {
+        let cfg = KillSwitchConfig::new("yip0");
+        let cmds: Vec<String> = arm_commands(&cfg, Family::V4)
+            .iter()
+            .map(|c| join(c))
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                "-4 route replace unreachable default table 31081 metric 4278198272",
+                "-4 rule add table main suppress_prefixlength 0 priority 31080",
+                "-4 rule add not fwmark 0x7969 table 31081 priority 31081",
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_exit_and_flush_v6() {
+        let cfg = KillSwitchConfig {
+            route_table: 100,
+            rule_priority: 200,
+            ..KillSwitchConfig::new("yip1")
+        };
+        let del: Vec<String> = rule_delete(&cfg, Family::V6)
+            .iter()
+            .map(|c| join(c))
+            .collect();
+        assert_eq!(
+            del,
+            vec!["-6 rule del priority 200", "-6 rule del priority 201"]
+        );
+        assert_eq!(
+            join(&exit_route(&cfg, Family::V6)),
+            "-6 route replace default dev yip1 table 100"
+        );
+        assert_eq!(
+            join(&flush_table(&cfg, Family::V6)),
+            "-6 route flush table 100"
+        );
+        assert_eq!(join(&rule_show(Family::V6)), "-6 rule show");
+    }
+
+    #[test]
+    fn has_rule_parses_ip_rule_show() {
+        let out = "0:\tfrom all lookup local\n31080:\tfrom all lookup main suppress_prefixlength 0\n31081:\tnot from all fwmark 0x7969 lookup 31081\n32766:\tfrom all lookup main\n";
+        assert!(has_rule(out, 31080));
+        assert!(has_rule(out, 31081));
+        assert!(!has_rule(out, 3108));
+        assert!(!has_rule(out, 200));
+    }
+}
