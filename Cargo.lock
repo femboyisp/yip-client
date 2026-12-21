@@ -4754,10 +4754,12 @@ dependencies = [
  "bip39",
  "blake3",
  "ed25519-dalek",
+ "flate2",
  "getrandom 0.4.3",
  "jni",
  "keyring",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "socket2",
@@ -4795,6 +4797,16 @@ source = "git+https://github.com/femboyisp/yip.git?rev=efc707cd321296db79be90843
 dependencies = [
  "blake3",
  "ed25519-dalek",
+]
+
+[[package]]
+name = "yip-ops"
+version = "0.2.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "yip-core",
 ]
 
 [[package]]

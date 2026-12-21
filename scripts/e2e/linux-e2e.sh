@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# Linux end-to-end test for the desktop/server client (#60).
+#
+# Two yipd nodes joined by a veth pair:
+#   node A: the node under test, supervised by systemd (CI, from the packaged
+#           unit) or runit (BACKEND=runit, for hosts without systemd);
+#   node B: a plain yipd in its own network namespace.
+# Steps: connect, roam (change A's underlay address), arm a kill switch, set
+# per-link DNS, upgrade A with `yipc upgrade` (good binary, then a broken one
+# that must be rolled back, then the package), and take a `yipc doctor`
+# bundle. Asserts the < 5 s upgrade budget, that B never sees a packet from A
+# outside the tunnel, that DNS and the kill switch survive, and that no secret
+# reaches the bundle.
+#
+# Run as root. Inputs (environment):
+#   YIPC        path to the yipc binary (required)
+#   YIPD_DEB    yip .deb to install (systemd mode); or
+#   YIPD_BIN    yipd binary to use (runit mode)
+#   YIPD_NEW    yipd to upgrade to (default: a copy of the installed one)
+#   BACKEND     systemd (default) or runit
+#   A_NS        netns for node A; empty (default) runs it in the root netns
+#   WORK        scratch directory (default: mktemp)
+set -euo pipefail
+
+BACKEND=${BACKEND:-systemd}
+A_NS=${A_NS-}
+B_NS=${B_NS:-yipe2e-b}
+VA=${VA:-yipe2e-va}
+VB=${VB:-yipe2e-vb}
+A_DEV=${A_DEV:-yip0}
+B_DEV=${B_DEV:-yipe2e-b0}
+A_IP=10.231.0.1
+A_IP_ROAM=10.231.0.11
+B_IP=10.231.0.2
+PORT=4433
+KS_TABLE="inet yip_killswitch"
+BUDGET_MS=5000
+: "${YIPC:?set YIPC to the yipc binary}"
+YIPC=$(readlink -f "$YIPC")
+WORK=${WORK:-$(mktemp -d /tmp/yip-e2e.XXXXXX)}
+mkdir -p "$WORK"
+WORK=$(readlink -f "$WORK")
+B_PID=""
+RUNSV_PID=""
+PROBE_PID=""
+
+log() { printf '\n=== %s\n' "$*"; }
+fail() { printf 'E2E FAIL: %s\n' "$*" >&2; exit 1; }
+ina() { if [ -n "$A_NS" ]; then ip netns exec "$A_NS" "$@"; else "$@"; fi; }
+inb() { ip netns exec "$B_NS" "$@"; }
+
+cleanup() {
+    set +e
+    log "cleanup"
+    [ -n "$PROBE_PID" ] && kill "$PROBE_PID" 2>/dev/null
+    [ -n "$B_PID" ] && kill "$B_PID" 2>/dev/null
+    if [ "$BACKEND" = systemd ]; then
+        systemctl stop yipd 2>/dev/null
+    elif [ -n "$RUNSV_PID" ]; then
+        sv force-stop "$WORK/sv/yipd" >/dev/null 2>&1
+        kill "$RUNSV_PID" 2>/dev/null
+    fi
+    ina nft delete table $KS_TABLE 2>/dev/null
+    ip netns del "$B_NS" 2>/dev/null
+    if [ -n "$A_NS" ]; then ip netns del "$A_NS" 2>/dev/null; else ip link del "$VA" 2>/dev/null; fi
+    wait 2>/dev/null
+    return 0
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+log "install yipd ($BACKEND)"
+if [ "$BACKEND" = systemd ]; then
+    : "${YIPD_DEB:?set YIPD_DEB to the yip .deb}"
+    dpkg -i "$YIPD_DEB"
+    TARGET=$(systemctl show -p ExecStart --value yipd | sed -n 's/.*path=\([^ ;]*\).*/\1/p')
+    [ -x "$TARGET" ] || fail "packaged yipd unit has no executable ExecStart ($TARGET)"
+    A_CONF=/etc/yip/yipd.conf
+    A_SOCK=/run/yipd/yip.sock
+else
+    : "${YIPD_BIN:?set YIPD_BIN to a yipd binary}"
+    TARGET=$WORK/bin/yipd
+    mkdir -p "$WORK/bin"
+    cp "$YIPD_BIN" "$TARGET"
+    chmod 0755 "$TARGET"
+    A_CONF=$WORK/a.conf
+    A_SOCK=$WORK/a.sock
+fi
+"$TARGET" --version
+B_BIN=$WORK/yipd-b
+cp "$TARGET" "$B_BIN"
+
+# ---------------------------------------------------------------------------
+log "network: A ($A_IP${A_NS:+ in netns $A_NS}) <-> B ($B_IP in netns $B_NS)"
+ip netns add "$B_NS"
+ip link add "$VA" type veth peer name "$VB"
+ip link set "$VB" netns "$B_NS"
+if [ -n "$A_NS" ]; then
+    ip netns add "$A_NS"
+    ip link set "$VA" netns "$A_NS"
+    ina ip link set lo up
+fi
+# Make-before-break roaming needs the new address to survive the old one's removal.
+ina sysctl -qw "net.ipv4.conf.$VA.promote_secondaries=1"
+ina ip addr add "$A_IP/24" dev "$VA"
+ina ip link set "$VA" up
+inb ip addr add "$B_IP/24" dev "$VB"
+inb ip link set "$VB" up
+inb ip link set lo up
+
+KA=$("$TARGET" --genkey)
+KB=$("$TARGET" --genkey)
+key() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+A_PRIV=$(key "$KA" private)
+B_PRIV=$(key "$KB" private)
+A_OVL=$("$TARGET" --addr "$(key "$KA" public)")
+B_OVL=$("$TARGET" --addr "$(key "$KB" public)")
+
+cat > "$A_CONF" <<EOF
+local_private=$A_PRIV
+local_public=$(key "$KA" public)
+listen=0.0.0.0:$PORT
+device=$A_DEV
+control_socket=$A_SOCK
+[peer]
+public_key=$(key "$KB" public)
+pq_public_key=$(key "$KB" pq_public)
+endpoint=$B_IP:$PORT
+alias=node-b
+EOF
+chmod 0600 "$A_CONF"
+cat > "$WORK/b.conf" <<EOF
+local_private=$B_PRIV
+local_public=$(key "$KB" public)
+listen=$B_IP:$PORT
+device=$B_DEV
+control_socket=$WORK/b.sock
+[peer]
+public_key=$(key "$KA" public)
+pq_public_key=$(key "$KA" pq_public)
+endpoint=$A_IP:$PORT
+alias=node-a
+EOF
+
+# B counts every packet from A that is not the tunnel's UDP: the leak meter.
+inb nft -f - <<EOF
+table inet yip_e2e_leak {
+    counter leaks { }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        ip saddr 10.231.0.0/24 udp dport $PORT accept
+        ip saddr 10.231.0.0/24 counter name leaks
+    }
+}
+EOF
+leaks() { inb nft list counter inet yip_e2e_leak leaks | sed -n 's/.*packets \([0-9]*\).*/\1/p'; }
+
+# ---------------------------------------------------------------------------
+log "start nodes"
+inb "$B_BIN" "$WORK/b.conf" > "$WORK/b.log" 2>&1 &
+B_PID=$!
+if [ "$BACKEND" = systemd ]; then
+    systemctl start yipd
+    SVC_ARGS=(--backend systemd)
+else
+    mkdir -p "$WORK/sv/yipd"
+    if [ -n "$A_NS" ]; then
+        printf '#!/bin/sh\nexec 2>&1\nexec ip netns exec %s %s %s\n' "$A_NS" "$TARGET" "$A_CONF" > "$WORK/sv/yipd/run"
+    else
+        printf '#!/bin/sh\nexec 2>&1\nexec %s %s\n' "$TARGET" "$A_CONF" > "$WORK/sv/yipd/run"
+    fi
+    chmod 0755 "$WORK/sv/yipd/run"
+    runsv "$WORK/sv/yipd" > "$WORK/a.log" 2>&1 &
+    RUNSV_PID=$!
+    SVC_ARGS=(--backend runit --service-dir "$WORK/sv/yipd")
+fi
+
+wait_ping() { # runner target: until the overlay answers (max ~10 s)
+    local runner=$1 target=$2 i
+    for i in $(seq 1 50); do
+        $runner ping -c1 -W1 "$target" >/dev/null 2>&1 && return 0
+        sleep 0.2
+    done
+    return 1
+}
+wait_ping ina "$B_OVL" || fail "A cannot reach B over the tunnel"
+wait_ping inb "$A_OVL" || fail "B cannot reach A over the tunnel"
+echo "connected: A $A_OVL <-> B $B_OVL"
+
+# ---------------------------------------------------------------------------
+log "roam: A's underlay $A_IP -> $A_IP_ROAM"
+ina ip addr add "$A_IP_ROAM/24" dev "$VA"
+ina ip addr del "$A_IP/24" dev "$VA"
+wait_ping ina "$B_OVL" || fail "A lost B after roaming"
+wait_ping inb "$A_OVL" || fail "B lost A after roaming"
+B_SEES=$(printf '{"cmd":"list_peers"}\n' | socat - "UNIX-CONNECT:$WORK/b.sock" | grep -o '"endpoint":"[^"]*"' || true)
+echo "B now sees A at $B_SEES"
+case "$B_SEES" in *"$A_IP_ROAM:$PORT"*) ;; *) fail "B did not learn A's new endpoint ($B_SEES)";; esac
+
+# ---------------------------------------------------------------------------
+log "arm the kill switch on A (only the tunnel's UDP may reach the underlay)"
+ina nft -f - <<EOF
+table $KS_TABLE {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        ip daddr 10.231.0.0/24 udp dport $PORT accept
+        ip daddr 10.231.0.0/24 counter drop
+    }
+}
+EOF
+# Count leaks from here on (startup ICMP before arming is not a leak).
+inb nft reset counter inet yip_e2e_leak leaks >/dev/null
+if ina ping -c1 -W1 "$B_IP" >/dev/null 2>&1; then fail "kill switch armed but plaintext ping to $B_IP got through"; fi
+wait_ping ina "$B_OVL" || fail "tunnel down with kill switch armed"
+[ "$(leaks)" = 0 ] || fail "B saw $(leaks) non-tunnel packets from A"
+
+DNS_CHECK=0
+if [ -z "$A_NS" ] && command -v resolvectl >/dev/null && resolvectl status >/dev/null 2>&1; then
+    log "per-link DNS on $A_DEV"
+    resolvectl dns "$A_DEV" 10.231.0.53
+    resolvectl domain "$A_DEV" '~e2e.yip'
+    resolvectl dns "$A_DEV"
+    DNS_CHECK=1
+fi
+
+# A probe that tries to leak plaintext the whole time the upgrades run.
+( while :; do ina ping -c1 -W1 "$B_IP" >/dev/null 2>&1 || true; sleep 0.05; done ) &
+PROBE_PID=$!
+
+check_state() { # after every upgrade
+    ina nft list table $KS_TABLE >/dev/null || fail "kill switch table gone"
+    if [ "$DNS_CHECK" = 1 ]; then
+        resolvectl dns "$A_DEV" | grep -q 10.231.0.53 || fail "per-link DNS lost: $(resolvectl dns "$A_DEV")"
+        resolvectl domain "$A_DEV" | grep -q 'e2e.yip' || fail "per-link domain lost: $(resolvectl domain "$A_DEV")"
+    fi
+    wait_ping ina "$B_OVL" || fail "tunnel down after upgrade"
+    [ "$(leaks)" = 0 ] || fail "B saw $(leaks) non-tunnel packets from A"
+}
+
+run_upgrade() { # name expected-exit args...
+    local name=$1 want=$2; shift 2
+    local rc=0
+    ina "$YIPC" upgrade "${SVC_ARGS[@]}" --target "$TARGET" --config "$A_CONF" --socket "$A_SOCK" \
+        --dns-link "$A_DEV" --killswitch-table "$KS_TABLE" --json "$@" > "$WORK/$name.json" || rc=$?
+    cat "$WORK/$name.json"
+    [ "$rc" = "$want" ] || fail "$name: yipc exited $rc, expected $want"
+}
+ms() { sed -n 's/.*"total_ms": \([0-9]*\).*/\1/p' "$WORK/$1.json" | head -1; }
+
+# ---------------------------------------------------------------------------
+log "upgrade 1: new binary"
+NEW=$WORK/yipd-new
+cp "${YIPD_NEW:-$TARGET}" "$NEW"
+chmod 0755 "$NEW"
+run_upgrade upgrade-binary 0 --binary "$NEW"
+T1=$(ms upgrade-binary)
+[ "$T1" -lt "$BUDGET_MS" ] || fail "binary upgrade took ${T1} ms (budget ${BUDGET_MS} ms)"
+cmp -s "$NEW" "$TARGET" || fail "target is not the new binary"
+check_state
+
+log "upgrade 2: broken binary must roll back"
+GOOD_SUM=$(sha256sum < "$TARGET")
+BAD=$WORK/yipd-broken
+printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "yipd 9.9.9"; exit 0; fi\necho "broken yipd" >&2\nexit 1\n' > "$BAD"
+chmod 0755 "$BAD"
+run_upgrade upgrade-rollback 2 --binary "$BAD" --health-timeout-ms 3000
+grep -q '"result": "rolled_back"' "$WORK/upgrade-rollback.json" || fail "no rollback recorded"
+[ "$(sha256sum < "$TARGET")" = "$GOOD_SUM" ] || fail "rollback did not restore the previous binary"
+T2=$(ms upgrade-rollback)
+check_state
+
+T3=n/a
+if [ "$BACKEND" = systemd ]; then
+    log "upgrade 3: package (reinstall, with the same package as rollback)"
+    PKG=$(readlink -f "$YIPD_DEB")
+    run_upgrade upgrade-package 0 --package "$PKG" --rollback-package "$PKG"
+    T3=$(ms upgrade-package)
+    [ "$T3" -lt "$BUDGET_MS" ] || fail "package upgrade took ${T3} ms (budget ${BUDGET_MS} ms)"
+    check_state
+fi
+kill "$PROBE_PID" 2>/dev/null || true
+PROBE_PID=""
+
+# ---------------------------------------------------------------------------
+log "doctor --bundle"
+BUNDLE=$WORK/doctor.tar.gz
+ina "$YIPC" doctor "${SVC_ARGS[@]}" --target "$TARGET" --config "$A_CONF" --socket "$A_SOCK" --bundle "$BUNDLE"
+mkdir -p "$WORK/bundle"
+tar -xzf "$BUNDLE" -C "$WORK/bundle"
+find "$WORK/bundle" -type f | sort
+[ "$(stat -c %a "$BUNDLE")" = 600 ] || fail "bundle is not mode 0600"
+for f in yipd.conf.redacted control/status.json control/list_peers.json net/nft.txt logs/yipd.log; do
+    [ -s "$WORK/bundle/yip-doctor/$f" ] || fail "bundle lacks $f"
+done
+for secret in "$A_PRIV" "${A_PRIV^^}" "$B_PRIV" "${B_PRIV^^}" "$A_IP_ROAM" "$B_IP"; do
+    if grep -rqF -- "$secret" "$WORK/bundle"; then fail "bundle leaks ${secret:0:8}..."; fi
+done
+grep -q "local_private=<redacted>" "$WORK/bundle/yip-doctor/yipd.conf.redacted" || fail "config not redacted"
+grep -q '"established"' "$WORK/bundle/yip-doctor/control/list_peers.json" || fail "peer state missing from bundle"
+echo "bundle: no secrets, no underlay addresses"
+
+log "results"
+printf 'binary upgrade:   %s ms\nrollback:         %s ms\npackage upgrade:  %s ms\nleaks seen by B:  %s\n' \
+    "$T1" "$T2" "$T3" "$(leaks)"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    {
+        echo "### Linux E2E ($BACKEND)"
+        echo "| step | result |"
+        echo "|---|---|"
+        echo "| connect + roam | ok |"
+        echo "| binary upgrade | ${T1} ms |"
+        echo "| broken binary rolled back | ${T2} ms |"
+        echo "| package upgrade | ${T3} ms |"
+        echo "| kill switch held; DNS kept (checked: $DNS_CHECK); leaks seen by B | $(leaks) |"
+        echo "| doctor bundle | no secrets |"
+    } >> "$GITHUB_STEP_SUMMARY"
+fi
+echo "E2E PASS"

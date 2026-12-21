@@ -85,6 +85,56 @@ jobs:
       - name: Run E2E Tests
         run: cd ui && npm run test:e2e
 
+  linux-e2e:
+    name: Linux E2E (packages, netns, roam, kill switch, upgrade, doctor)
+    runs-on: ubuntu-latest
+    env:
+      # The yip release whose .deb is installed and upgraded (bump with yip).
+      YIP_RELEASE: v0.2.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build yipc
+        run: cargo build -p yip-ops --release --locked
+
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables socat
+
+      - name: Download and verify the yip package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$YIP_RELEASE" -R femboyisp/yip -D yip-pkg -p 'yip_*_amd64.deb' -p SHA256SUMS
+          cd yip-pkg && sha256sum -c --ignore-missing SHA256SUMS
+
+      - name: Run Linux E2E (systemd)
+        run: |
+          sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD"/yip-pkg/yip_*_amd64.deb)" \
+            BACKEND=systemd WORK="$RUNNER_TEMP/yip-e2e" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            bash scripts/e2e/linux-e2e.sh
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          sudo journalctl -u yipd --no-pager -n 300 > "$RUNNER_TEMP/yipd-journal.log" || true
+          sudo chmod -R a+rX "$RUNNER_TEMP/yip-e2e" || true
+
+      - name: Upload E2E artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-e2e
+          path: |
+            ${{ runner.temp }}/yipd-journal.log
+            ${{ runner.temp }}/yip-e2e/*.json
+            ${{ runner.temp }}/yip-e2e/*.log
+
   android-unit-tests:
     name: Android (Kotlin Unit Tests)
     runs-on: ubuntu-latest
