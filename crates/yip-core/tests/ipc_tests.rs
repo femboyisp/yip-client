@@ -103,7 +103,7 @@ async fn test_ipc_client_nonexistent_socket_fails() {
     let client = IpcClient::new(PathBuf::from("/nonexistent/yipd.sock"));
     let err = client.status().await.unwrap_err();
     match err {
-        YipError::Ipc(msg) => assert!(msg.contains("Failed to connect to yipd")),
+        YipError::Ipc(msg) => assert!(msg.contains("yipd is not running"), "{msg}"),
         other => panic!("expected YipError::Ipc, got {other:?}"),
     }
 }
@@ -957,7 +957,11 @@ async fn test_ipc_client_cert_commands_surface_refusals_and_bad_replies() {
         b"{\"ok\":false,\"error\":\"cert_renew needs the admin grant\",\"code\":\"forbidden\"}\n",
     );
     match IpcClient::new(&refused).cert_renew().await.unwrap_err() {
-        YipError::Ipc(msg) => assert_eq!(msg, "cert_renew needs the admin grant"),
+        // The typed refusal: which role, how to get it, and yipd's words.
+        YipError::Ipc(msg) => {
+            assert!(msg.contains("needs yipd's admin role"), "{msg}");
+            assert!(msg.contains("cert_renew needs the admin grant"), "{msg}");
+        }
         other => panic!("expected YipError::Ipc, got {other:?}"),
     }
 

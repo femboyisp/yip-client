@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod certificate;
+pub mod control;
 pub mod crypto;
 pub mod device;
 pub mod dns;

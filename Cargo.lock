@@ -591,7 +591,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3667,7 +3667,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4776,7 +4776,7 @@ dependencies = [
 [[package]]
 name = "yip-crypto"
 version = "0.2.1"
-source = "git+https://github.com/femboyisp/yip.git?rev=efc707cd321296db79be90843c3973cc5eaafca5#efc707cd321296db79be90843c3973cc5eaafca5"
+source = "git+https://github.com/femboyisp/yip.git?rev=d6f361c302307c382341bb01d5b962bf3ac4fea3#d6f361c302307c382341bb01d5b962bf3ac4fea3"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -4791,7 +4791,7 @@ dependencies = [
 [[package]]
 name = "yip-membership"
 version = "0.2.1"
-source = "git+https://github.com/femboyisp/yip.git?rev=efc707cd321296db79be90843c3973cc5eaafca5#efc707cd321296db79be90843c3973cc5eaafca5"
+source = "git+https://github.com/femboyisp/yip.git?rev=d6f361c302307c382341bb01d5b962bf3ac4fea3#d6f361c302307c382341bb01d5b962bf3ac4fea3"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -4800,7 +4800,7 @@ dependencies = [
 [[package]]
 name = "yip-proto"
 version = "0.2.1"
-source = "git+https://github.com/femboyisp/yip.git?rev=efc707cd321296db79be90843c3973cc5eaafca5#efc707cd321296db79be90843c3973cc5eaafca5"
+source = "git+https://github.com/femboyisp/yip.git?rev=d6f361c302307c382341bb01d5b962bf3ac4fea3#d6f361c302307c382341bb01d5b962bf3ac4fea3"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4812,7 +4812,7 @@ dependencies = [
 [[package]]
 name = "yip-rendezvous"
 version = "0.2.1"
-source = "git+https://github.com/femboyisp/yip.git?rev=efc707cd321296db79be90843c3973cc5eaafca5#efc707cd321296db79be90843c3973cc5eaafca5"
+source = "git+https://github.com/femboyisp/yip.git?rev=d6f361c302307c382341bb01d5b962bf3ac4fea3#d6f361c302307c382341bb01d5b962bf3ac4fea3"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -4824,7 +4824,7 @@ dependencies = [
 [[package]]
 name = "yip-transport"
 version = "0.2.1"
-source = "git+https://github.com/femboyisp/yip.git?rev=efc707cd321296db79be90843c3973cc5eaafca5#efc707cd321296db79be90843c3973cc5eaafca5"
+source = "git+https://github.com/femboyisp/yip.git?rev=d6f361c302307c382341bb01d5b962bf3ac4fea3#d6f361c302307c382341bb01d5b962bf3ac4fea3"
 dependencies = [
  "rustc-hash",
  "zeroize",
@@ -4833,7 +4833,7 @@ dependencies = [
 [[package]]
 name = "yip-wire"
 version = "0.2.1"
-source = "git+https://github.com/femboyisp/yip.git?rev=efc707cd321296db79be90843c3973cc5eaafca5#efc707cd321296db79be90843c3973cc5eaafca5"
+source = "git+https://github.com/femboyisp/yip.git?rev=d6f361c302307c382341bb01d5b962bf3ac4fea3#d6f361c302307c382341bb01d5b962bf3ac4fea3"
 dependencies = [
  "siphasher",
  "subtle",

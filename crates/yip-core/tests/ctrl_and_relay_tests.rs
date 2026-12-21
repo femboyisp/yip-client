@@ -294,6 +294,7 @@ async fn enroll_with_controller_sends_public_keys_only_and_syncs_deltas() {
                     ca_pubkeys: Vec::new(),
                     bootstrap_token_hex: None,
                     revision: 1,
+                    netmap_pubkey: None,
                 };
                 let json = serde_json::to_string(&resp).unwrap();
                 let http = format!(

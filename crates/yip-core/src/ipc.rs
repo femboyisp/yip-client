@@ -1,3 +1,11 @@
+//! JSON-level `yipd` control client used by the desktop app's commands.
+//!
+//! New code should use the typed client in [`crate::control`]; this one
+//! keeps the app's existing calls working and shares its transport rules
+//! and error texts ([`crate::control::ControlError`]): a refused command
+//! says which role it needs, and a socket the user may not open says to
+//! join the `yip` group.
+
 use crate::errors::YipError;
 use crate::profile::{SplitMode, SplitTunnelConfig};
 use serde::{Deserialize, Serialize};
@@ -10,9 +18,29 @@ use tokio::net::UnixStream;
 pub use yip_proto::control::TelemetryFrame;
 use yip_proto::control::{VersionRange, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
-pub const DEFAULT_RUN_SOCKET: &str = "/run/yipd/yip.sock";
-pub const DEFAULT_TMP_SOCKET: &str = "/tmp/yipd.sock";
-pub const DEFAULT_WINDOWS_PIPE: &str = r"\\.\pipe\yipd";
+use crate::control::{ControlCmd, ControlError, ControlTier};
+pub use crate::control::{
+    DEFAULT_SOCKET as DEFAULT_RUN_SOCKET, DEFAULT_WINDOWS_PIPE,
+    FALLBACK_SOCKET as DEFAULT_TMP_SOCKET,
+};
+
+/// The [`YipError`] for a refusal line from `yipd` answering `cmd`: the
+/// typed [`ControlError`] text for permission, version and load refusals
+/// (so the user learns what to do), `yipd`'s own words otherwise.
+fn refusal_error(res: &serde_json::Value, cmd: &serde_json::Value) -> YipError {
+    let tier = serde_json::from_value::<ControlCmd>(cmd.clone())
+        .map(|c| c.tier())
+        .unwrap_or(ControlTier::Read);
+    match ControlError::from_refusal(res, tier) {
+        ControlError::Failed { .. }
+            if res.get("error").or_else(|| res.get("message")).is_none() =>
+        {
+            YipError::Ipc("daemon error".to_string())
+        }
+        ControlError::Failed { message, .. } => YipError::Ipc(message),
+        typed => typed.into(),
+    }
+}
 
 /// Daemon connection and network status.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -263,32 +291,9 @@ impl Default for IpcClient {
 }
 
 impl IpcClient {
-    /// Resolves the default UNIX domain socket path for yipd.
-    /// Checks:
-    /// 1. YIP_SOCKET / YIPD_SOCKET env vars
-    /// 2. /run/yipd/yip.sock
-    /// 3. /tmp/yipd.sock
-    /// 4. ~/.yip/yipd.sock
+    /// The default control socket: [`ControlClient::default_path`](crate::control::ControlClient::default_path).
     pub fn default_socket_path() -> PathBuf {
-        if let Ok(p) = std::env::var("YIP_SOCKET").or_else(|_| std::env::var("YIPD_SOCKET")) {
-            return PathBuf::from(p);
-        }
-        let run_path = Path::new(DEFAULT_RUN_SOCKET);
-        if run_path.exists() {
-            return run_path.to_path_buf();
-        }
-        let tmp_path = Path::new(DEFAULT_TMP_SOCKET);
-        if tmp_path.exists() {
-            return tmp_path.to_path_buf();
-        }
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
-        let user_path = PathBuf::from(format!("{home}/.yip/yipd.sock"));
-        if user_path.exists() {
-            return user_path;
-        }
-        run_path.to_path_buf()
+        crate::control::ControlClient::default_path()
     }
 
     /// Create a new `IpcClient` targeting the given UNIX socket path.
@@ -316,7 +321,7 @@ impl IpcClient {
         {
             let stream = UnixStream::connect(&self.socket_path)
                 .await
-                .map_err(|e| YipError::Ipc(format!("Failed to connect to yipd: {e}")))?;
+                .map_err(|e| YipError::from(ControlError::from_connect(&self.socket_path, &e)))?;
             let (reader, writer) = stream.into_split();
             Ok((Box::new(reader), Box::new(writer)))
         }
@@ -332,10 +337,7 @@ impl IpcClient {
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
                     Err(e) => {
-                        return Err(YipError::Ipc(format!(
-                            "Failed to connect to yipd named pipe {}: {e}",
-                            self.socket_path.display()
-                        )));
+                        return Err(ControlError::from_connect(&self.socket_path, &e).into());
                     }
                 }
             };
@@ -363,10 +365,18 @@ impl IpcClient {
             "max_version": PROTOCOL_VERSION,
         });
         let payload = format!("{hello}\n");
-        writer
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| YipError::Ipc(format!("Failed to write hello to yipd: {e}")))?;
+        if let Err(e) = writer.write_all(payload.as_bytes()).await {
+            // yipd writes its refusal to a caller with no role on accept and
+            // closes: the write can fail while the reason waits to be read.
+            if let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(res) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                        return Err(refusal_error(&res, &hello));
+                    }
+                }
+            }
+            return Err(YipError::Ipc(format!("Failed to write hello to yipd: {e}")));
+        }
 
         let Some(line) = lines
             .next_line()
@@ -406,6 +416,9 @@ impl IpcClient {
             return Ok(None);
         }
 
+        if code.is_some() {
+            return Err(refusal_error(&res, &hello));
+        }
         Err(YipError::Ipc(err_msg.to_string()))
     }
 
@@ -440,12 +453,7 @@ impl IpcClient {
                 return Err(YipError::Ipc(msg.to_string()));
             }
             if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-                let msg = res
-                    .get("error")
-                    .and_then(|m| m.as_str())
-                    .or_else(|| res.get("message").and_then(|m| m.as_str()))
-                    .unwrap_or("daemon error");
-                return Err(YipError::Ipc(msg.to_string()));
+                return Err(refusal_error(&res, cmd));
             }
             Ok(res)
         } else {
