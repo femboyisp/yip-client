@@ -10,7 +10,7 @@ revision=1
 archs="x86_64* aarch64*"
 build_style=cargo
 hostmakedepends="cargo pkg-config nodejs"
-makedepends="webkit2gtk-devel libayatana-appindicator-devel librsvg-devel
+makedepends="libwebkit2gtk41-devel libayatana-appindicator-devel librsvg-devel
  openssl-devel"
 depends="yip>=0.3.0 nftables iproute2 polkit"
 short_desc="Desktop client for the yip mesh VPN (kill switch and mesh DNS)"

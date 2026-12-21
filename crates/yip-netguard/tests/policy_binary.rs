@@ -35,7 +35,7 @@ fn user_helper() -> (tempfile::TempDir, std::path::PathBuf) {
 
 fn run(helper: &std::path::Path, pkexec_uid: &str, args: &str) -> (bool, String) {
     let out = output(
-        &mut Command::new(helper)
+        Command::new(helper)
             .args(args.split_whitespace())
             .env("PKEXEC_UID", pkexec_uid)
             .env_remove("YIP_NETGUARD_STATE_DIR"),
@@ -126,7 +126,7 @@ fn root_and_admin_callers_are_not_restricted() {
                 let managed =
                     r#"{"ok":true,"enabled":true,"os_backend":"resolved","mesh_domain":"a.yip"}"#;
                 let out = output(
-                    &mut Command::new(&helper)
+                    Command::new(&helper)
                         .args([
                             "dns",
                             "apply",
@@ -147,7 +147,7 @@ fn root_and_admin_callers_are_not_restricted() {
                 assert!(stdout.contains("nothing to do"), "{stdout}");
                 let (_d, user) = user_helper();
                 let out = output(
-                    &mut Command::new(&user)
+                    Command::new(&user)
                         .args(["dns", "apply", "--link", "lo", "--yipd-status", managed])
                         .env("PKEXEC_UID", uid),
                 );
