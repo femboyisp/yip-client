@@ -13,6 +13,10 @@
     updateSplitTunnelConfig,
     updateDaitaConfig,
     subscribeTelemetry,
+    getTunnelState,
+    subscribeTunnelState,
+    describeTunnelState,
+    type TunnelState,
     type DaemonStatus,
     type Profile,
     type PeerInfo,
@@ -41,6 +45,9 @@
     overlay_ip: 'fd00:yip:4f9a::2a',
     network_id: 'femboy-mesh-primary',
   });
+
+  let tunnel = $state<TunnelState>({ state: 'connected' });
+  const tunnelNotice = $derived(describeTunnelState(tunnel));
 
   let profiles = $state<Profile[]>([]);
   let activeProfileId = $state<string | null>(null);
@@ -131,12 +138,18 @@
   }
 
   async function toggleConnection() {
-    if (status.connected) {
-      await disconnect();
-    } else {
-      const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-      await connectProfile(targetId);
+    try {
+      if (status.connected) {
+        await disconnect();
+      } else {
+        const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+        await connectProfile(targetId);
+      }
+    } catch (e) {
+      // The tunnel state carries the reason too; keep this for the mock UI.
+      tunnel = { state: 'error', detail: String(e) };
     }
+    tunnel = await getTunnelState().catch(() => tunnel);
     await refreshData();
   }
 
@@ -171,6 +184,7 @@
     let timer: number;
     let destroyed = false;
     let unlistenTelemetry: (() => void) | null = null;
+    let unlistenTunnel: (() => void) | null = null;
     let lastStreamMs = 0;
     let lastStatusRefreshMs = 0;
 
@@ -180,6 +194,16 @@
         profiles = loadedProfiles;
         if (loadedProfiles.length > 0) {
           activeProfileId = loadedProfiles[0].id;
+        }
+        tunnel = await getTunnelState();
+        const unlistenState = await subscribeTunnelState((t) => {
+          tunnel = t;
+          void refreshData();
+        });
+        if (destroyed) {
+          unlistenState();
+        } else {
+          unlistenTunnel = unlistenState;
         }
         await refreshData();
         lastStatusRefreshMs = Date.now();
@@ -230,6 +254,9 @@
       if (unlistenTelemetry) {
         unlistenTelemetry();
       }
+      if (unlistenTunnel) {
+        unlistenTunnel();
+      }
     };
   });
 </script>
@@ -266,6 +293,19 @@
         </div>
       </div>
     </header>
+
+    {#if tunnelNotice}
+      <div
+        role={tunnel.state === 'error' ? 'alert' : 'status'}
+        data-testid="tunnel-notice"
+        class="mx-6 mt-4 rounded border px-4 py-3 font-mono text-xs {tunnel.state === 'error'
+          ? 'border-red-500/50 bg-red-500/10 text-red-200'
+          : 'border-cardBorder bg-neutral-950/60 text-neutral-300'}"
+      >
+        <div class="font-semibold tracking-wider">{tunnelNotice.title}</div>
+        <div class="mt-1 whitespace-pre-wrap break-words">{tunnelNotice.body}</div>
+      </div>
+    {/if}
 
     <!-- Main Content Grid -->
     <div class="p-6 space-y-6 max-w-6xl w-full mx-auto">

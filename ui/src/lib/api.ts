@@ -2080,6 +2080,56 @@ export interface TelemetryStreamFrame {
   peers?: PeerInfo[] | null;
 }
 
+/** The app's tunnel state (yip-core `TunnelState`, #52). */
+export type TunnelStateName = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+
+export interface TunnelState {
+  state: TunnelStateName;
+  /** For `error`: what went wrong and what to do (e.g. join the `yip` group). */
+  detail?: string;
+}
+
+export async function getTunnelState(): Promise<TunnelState> {
+  if (isTauriEnvironment()) {
+    return await invoke<TunnelState>('get_tunnel_state');
+  }
+  return { state: mockConnected ? 'connected' : 'disconnected' };
+}
+
+/** Follow tunnel state changes (`tunnel-state` events). No-op outside Tauri. */
+export async function subscribeTunnelState(
+  onState: (state: TunnelState) => void
+): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<TunnelState>('tunnel-state', (event) => {
+    onState(event.payload);
+  });
+}
+
+/** What the desktop link to yipd is doing, for people. */
+export function describeTunnelState(t: TunnelState): { title: string; body: string } | null {
+  switch (t.state) {
+    case 'connecting':
+      return { title: 'CONNECTING TO YIPD', body: 'Opening the local yipd control socket.' };
+    case 'reconnecting':
+      return {
+        title: 'RECONNECTING TO YIPD',
+        body: 'The link to yipd dropped (restart or upgrade?). Retrying.',
+      };
+    case 'error':
+      return { title: 'CANNOT REACH YIPD', body: t.detail ?? 'Unknown error.' };
+    case 'disconnected':
+      return {
+        title: 'DETACHED FROM YIPD',
+        body: 'The app is not watching yipd. The tunnel itself keeps running under the yipd service; Connect re-attaches.',
+      };
+    default:
+      return null;
+  }
+}
+
 /**
  * Subscribe to live `yipd` telemetry frames pushed over the desktop IPC `subscribe` stream (#88).
  * Returns an unlisten function (no-op when running outside Tauri).
