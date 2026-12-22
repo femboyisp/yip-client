@@ -13,7 +13,7 @@
 
 use crate::errors::YipError;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The owner a directory must have before root writes into it.
@@ -67,6 +67,7 @@ pub struct DirLock(#[allow(dead_code)] File);
 mod imp {
     use super::*;
     use rustix::fs::{AtFlags, Mode, OFlags};
+    use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
