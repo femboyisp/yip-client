@@ -102,6 +102,9 @@ jobs:
       - name: Check package contents and dependencies
         run: |
           DEB=$(ls target/release/bundle/deb/*.deb | head -1)
+          # The GUI package must not be named `yip`: that is yipd's package,
+          # which it depends on.
+          dpkg-deb -I "$DEB" | grep -E '^ Package: yip-client$'
           dpkg-deb -I "$DEB" | grep -E '^ Depends:.*yip \(>= 0\.3\.0\).*nftables'
           dpkg-deb -c "$DEB" | grep -q './usr/bin/yip-netguard'
           dpkg-deb -c "$DEB" | grep -q './usr/libexec/yip-netguard/yip-netguard-user'
