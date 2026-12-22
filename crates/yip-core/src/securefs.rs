@@ -61,7 +61,16 @@ pub fn split(path: &Path) -> Result<(PathBuf, String), YipError> {
 
 /// A held exclusive lock (`flock`); released when dropped.
 #[derive(Debug)]
-pub struct DirLock(#[allow(dead_code)] File);
+pub struct DirLock(File);
+
+impl Drop for DirLock {
+    /// Unlock explicitly: a child forked by another thread holds a copy of
+    /// the descriptor until it execs, and closing ours alone would leave the
+    /// lock held until then.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 #[cfg(unix)]
 mod imp {
