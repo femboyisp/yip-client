@@ -24,8 +24,9 @@
 //!   rights to rename or replace what it holds ([`check_ancestor`]).
 //!   Adding entries is allowed there: `C:\` lets Authenticated Users create
 //!   folders, which cannot replace an existing one.
-//! - Call [`harden_dll_search`] early (the app does, in `run`) so nothing
-//!   else the process loads by name comes from the current directory or
+//! - Call `harden_dll_search` (Windows) early, as the app does in `run`,
+//!   so everything else the process loads by name comes from System32
+//!   only, never the current directory, the executable's directory or
 //!   `PATH`.
 //!
 //! The decisions are plain functions, built and tested everywhere.
@@ -258,8 +259,7 @@ mod win {
         READ_CONTROL, VOLUME_NAME_DOS,
     };
     use windows_sys::Win32::System::LibraryLoader::{
-        SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
 
     use super::{
@@ -267,13 +267,13 @@ mod win {
         final_path_for_load, wintun_path, AllowAce,
     };
 
-    /// Searching for DLLs loaded by name: the application's directory,
-    /// System32 and directories added explicitly, never the current
-    /// directory or `PATH`. (System32 alone would also cut off DLLs that
-    /// ship next to the app.)
-    pub(crate) fn harden_dll_search() -> io::Result<()> {
+    /// Make System32 the only place DLLs this process loads by name are
+    /// searched for: not the current directory, the executable's
+    /// directory or `PATH`. (On MSVC builds wry links the WebView2 loader
+    /// statically, so the app ships no DLL of its own.)
+    pub fn harden_dll_search() -> io::Result<()> {
         // SAFETY: plain call with a valid flag.
-        if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) } == 0 {
+        if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())

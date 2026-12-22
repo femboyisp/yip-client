@@ -112,8 +112,9 @@ fn normalize_telemetry_frame(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Before anything loads a DLL by name: never from the current
-    // directory or PATH (wintun.dll itself is loaded by checked path).
+    // Before anything loads a DLL by name: System32 only, never the
+    // current directory, the exe's directory or PATH (wintun.dll itself is
+    // loaded by its checked path).
     #[cfg(windows)]
     if let Err(e) = yip_core::wintun_dll::harden_dll_search() {
         eprintln!("yip: could not restrict the DLL search order: {e}");
