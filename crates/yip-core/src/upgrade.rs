@@ -540,6 +540,18 @@ fn parse_resolvectl_values(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether this process shares init's (pid 1's) network namespace. True
+/// where that cannot be read (not Linux, or /proc/1 hidden).
+pub fn in_init_netns() -> bool {
+    match (
+        std::fs::read_link("/proc/self/ns/net"),
+        std::fs::read_link("/proc/1/ns/net"),
+    ) {
+        (Ok(me), Ok(init)) => me == init,
+        _ => true,
+    }
+}
+
 impl ResolvedLinkGuard {
     fn read(&self) -> Result<ResolvedLinkState, YipError> {
         let dns = self
@@ -594,6 +606,12 @@ impl StateGuard for ResolvedLinkGuard {
     }
 
     fn capture(&self) -> Result<Option<Vec<u8>>, YipError> {
+        // systemd-resolved manages the links of init's network namespace.
+        // From another netns, `resolvectl dns yip0` would name this netns's
+        // ifindex but resolved would read the host link with that index.
+        if !in_init_netns() {
+            return Ok(None);
+        }
         // No link, or resolved not running: no per-link DNS to keep.
         let Ok(state) = self.read() else {
             return Ok(None);
@@ -2329,5 +2347,11 @@ mod tests {
             trusted_owner: me(dir.path()).wrapping_add(1),
         };
         assert!(g.ensure(b"c", Instant::now()).is_err());
+    }
+
+    #[test]
+    fn netns_detection_does_not_panic() {
+        // The test runs in some netns; the answer is a bool either way.
+        let _ = in_init_netns();
     }
 }
