@@ -4814,6 +4814,7 @@ dependencies = [
  "keyring",
  "libc",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "socket2",

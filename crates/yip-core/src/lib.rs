@@ -15,6 +15,7 @@ pub mod mock;
 pub mod nat;
 pub mod profile;
 pub mod redact;
+pub mod securefs;
 pub mod storage;
 pub mod sysrun;
 pub mod telemetry;

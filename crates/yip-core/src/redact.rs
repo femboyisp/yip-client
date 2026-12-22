@@ -1,6 +1,8 @@
-//! Default-deny redaction for diagnostics bundles (`yipc doctor --bundle`).
+//! Redaction for diagnostics bundles (`yipc doctor --bundle`).
 //!
-//! The rules, in order of trust:
+//! Structured input is default-deny; free text (logs, command output) is
+//! scrubbed best-effort, with known secret values removed exactly. The
+//! rules, in order of trust:
 //! 1. Structured input (yipd config, profiles, control-socket JSON) keeps a
 //!    value only when its key is on an allowlist. Every other key, including
 //!    keys this code has never seen, has its value replaced.
@@ -8,7 +10,9 @@
 //!    then goes through [`Redactor::scrub_text`], which removes key material
 //!    (long hex, base64, byte arrays, BIP39 phrases), secret-looking
 //!    `key=value` pairs, URL credentials and query strings, and replaces IP and
-//!    MAC addresses with per-bundle pseudonyms.
+//!    MAC addresses, the machine's hostname, DNS search/routing domains and
+//!    usernames in home paths with per-bundle pseudonyms. Other names in
+//!    free text (peer hostnames in a log line, say) are not recognised.
 //! 3. [`SecretSet`] holds the actual secret values read from the config and
 //!    profiles; the bundle writer removes any that survived 1 and 2, in any of
 //!    their encodings, from every file before it is archived.
@@ -241,6 +245,8 @@ pub const CONTROL_ALLOW: &[&str] = &[
 /// Scrubs text and redacts structured input; see the module docs.
 pub struct Redactor {
     key: [u8; 32],
+    /// Machine hostnames and usernames to pseudonymise wherever they appear.
+    names: Vec<String>,
 }
 
 impl Default for Redactor {
@@ -267,6 +273,8 @@ struct Patterns {
     hex: Regex,
     b64: Regex,
     word: Regex,
+    home: Regex,
+    dns_domains: Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -286,6 +294,11 @@ fn patterns() -> &'static Patterns {
         hex: Regex::new(r"\b[0-9A-Fa-f]{16,}\b").unwrap(),
         b64: Regex::new(r"[A-Za-z0-9+/_\-]{32,}={0,2}").unwrap(),
         word: Regex::new(r"[A-Za-z]+").unwrap(),
+        home: Regex::new(r"(/home/|/Users/|/var/home/)([^/\s:]+)").unwrap(),
+        dns_domains: Regex::new(
+            r"(?im)^(\s*(?:dns domain|search domains?|search|domain|domains)\s*[:=]?\s+)(.+)$",
+        )
+        .unwrap(),
     })
 }
 
@@ -318,12 +331,43 @@ impl Redactor {
                 .unwrap_or_default();
             key = *blake3::hash(&t.to_le_bytes()).as_bytes();
         }
-        Self { key }
+        Self::with_key(key)
     }
 
     /// A redactor with a fixed key (tests).
     pub fn with_key(key: [u8; 32]) -> Self {
-        Self { key }
+        Self {
+            key,
+            names: Vec::new(),
+        }
+    }
+
+    /// Also pseudonymise these words (the machine's hostname, user names)
+    /// wherever they appear as whole words. Names under 3 characters are
+    /// ignored, as they would match too much.
+    pub fn with_names(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        for n in names {
+            let n = n.trim().to_string();
+            if n.len() >= 3 && !self.names.iter().any(|m| m.eq_ignore_ascii_case(&n)) {
+                self.names.push(n);
+            }
+        }
+        // Longest first, so `host.example.org` goes before `host`.
+        self.names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        self
+    }
+
+    fn scrub_names(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for n in &self.names {
+            let re = match Regex::new(&format!(r"(?i)\b{}\b", regex::escape(n))) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let tag = format!("<{}>", self.tag("name", &n.to_ascii_lowercase()));
+            out = re.replace_all(&out, tag.as_str()).into_owned();
+        }
+        out
     }
 
     fn tag(&self, kind: &str, value: &str) -> String {
@@ -392,6 +436,28 @@ impl Redactor {
             format!("{}{}{q}{REDACTED}{q}", &c[1], &c[2])
         });
         let s = p.bearer.replace_all(&s, "${1} <redacted>");
+        let s = self.scrub_names(&s);
+        let s = p.home.replace_all(&s, |c: &Captures| {
+            format!("{}<{}>", &c[1], self.tag("user", &c[2]))
+        });
+        let s = p.dns_domains.replace_all(&s, |c: &Captures| {
+            let doms: Vec<String> = c[2]
+                .split_whitespace()
+                .map(|d| {
+                    let bare = d.trim_start_matches('~');
+                    if bare == "." || bare.is_empty() {
+                        d.to_string()
+                    } else {
+                        let tilde = if d.starts_with('~') { "~" } else { "" };
+                        format!(
+                            "{tilde}<{}>",
+                            self.tag("domain", &bare.to_ascii_lowercase())
+                        )
+                    }
+                })
+                .collect();
+            format!("{}{}", &c[1], doms.join(" "))
+        });
         let s = p.byte_array.replace_all(&s, "[<redacted:bytes>]");
         let s = self.scrub_mnemonics(&s);
         let s = p.mac.replace_all(&s, |c: &Captures| {
@@ -596,11 +662,21 @@ impl SecretSet {
         self.needles.is_empty()
     }
 
-    /// Add a secret value. Values shorter than 8 characters are ignored:
-    /// they are too short to be keys and would match innocent text.
+    /// Add a value that may be secret (an unknown key's value). Values
+    /// shorter than 8 characters are ignored: they would match innocent text.
     pub fn add(&mut self, value: &str) {
         let v = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
         if v.len() < 8 {
+            return;
+        }
+        self.add_secret(v);
+    }
+
+    /// Add the value of a known secret field, however short: it is removed
+    /// wherever it appears, even if that also hits innocent text.
+    pub fn add_secret(&mut self, value: &str) {
+        let v = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if v.is_empty() {
             return;
         }
         self.needles.insert(v.to_string());
@@ -619,6 +695,37 @@ impl SecretSet {
                     .join(",");
                 self.needles.insert(arr);
             }
+        }
+    }
+
+    /// Add every string under a secret-looking key (`*private*`, `*secret*`,
+    /// `*psk*`, `*ticket*`, `*token*`, `*seed*`, `*password*`), at any depth:
+    /// for state and key files referenced from the config.
+    pub fn add_secret_fields(&mut self, v: &Value) {
+        let secretish = |k: &str| {
+            let k = k.to_ascii_lowercase();
+            !k.contains("public")
+                && [
+                    "private", "secret", "psk", "ticket", "token", "seed", "password", "passwd",
+                ]
+                .iter()
+                .any(|w| k.contains(w))
+        };
+        match v {
+            Value::Object(m) => {
+                for (k, val) in m {
+                    if secretish(k) {
+                        match val {
+                            Value::String(s) => self.add_secret(s),
+                            other => self.add_json(other),
+                        }
+                    } else {
+                        self.add_secret_fields(val);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| self.add_secret_fields(x)),
+            _ => {}
         }
     }
 

@@ -2,9 +2,11 @@
 //!
 //! yipd has no `doctor` command (`yipctl` offers status, peers, routes,
 //! config, ...), so the bundle is assembled here from the control socket, the
-//! init system's logs and the host's network state. Every file goes through
-//! [`crate::redact`] (default-deny) and then has the [`SecretSet`] of real
-//! secret values stripped; [`write_bundle`] refuses to write an archive in
+//! init system's logs and the host's network state. Structured data goes
+//! through [`crate::redact`]'s allowlists (default-deny); free text is
+//! scrubbed best-effort. Every file then has the [`SecretSet`] of real
+//! secret values stripped (including values in key and state files the
+//! config points at), and [`write_bundle`] refuses to write an archive in
 //! which any of them still appears.
 
 use crate::errors::YipError;
@@ -72,7 +74,7 @@ impl ControlQuery for IpcClient {
 }
 
 /// Values of the secret keys in a yipd config (commented-out ones too), for
-/// the [`SecretSet`].
+/// the [`SecretSet`], plus the secrets in files the config points at.
 pub fn yipd_config_secrets(text: &str, secrets: &mut SecretSet) {
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
@@ -80,11 +82,81 @@ pub fn yipd_config_secrets(text: &str, secrets: &mut SecretSet) {
                 .trim()
                 .trim_start_matches(['#', ';', ' '])
                 .to_ascii_lowercase();
-            if YIPD_CONFIG_SECRETS.contains(&k.as_str()) {
-                secrets.add(v);
+            let v = v.trim().trim_matches(['"', '\'']).trim();
+            let secret_key = YIPD_CONFIG_SECRETS.contains(&k.as_str());
+            if secret_key {
+                secrets.add_secret(v);
+            }
+            if v.starts_with('/') && (secret_key || FOLLOWED_FILE_KEYS.contains(&k.as_str())) {
+                key_file_secrets(Path::new(v), secret_key, secrets);
             }
         }
     }
+}
+
+/// Config keys naming files that can hold secrets (yip-ctrl state, CA
+/// material): their secret fields are added to the [`SecretSet`].
+pub const FOLLOWED_FILE_KEYS: &[&str] = &["control_state", "cert", "roots", "control_ca"];
+
+/// Secrets in a file the config references: JSON secret fields, `key=value`
+/// secret lines, or (for a secret key's own file) the whole content.
+fn key_file_secrets(path: &Path, whole_is_secret: bool, secrets: &mut SecretSet) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() > 1 << 20 {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    if whole_is_secret {
+        secrets.add_secret(&text);
+        for l in text.lines() {
+            secrets.add_secret(l);
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        secrets.add_secret_fields(&v);
+    } else {
+        yipd_config_secrets_flat(&text, secrets);
+    }
+}
+
+fn yipd_config_secrets_flat(text: &str, secrets: &mut SecretSet) {
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim().to_ascii_lowercase();
+            if YIPD_CONFIG_SECRETS.contains(&k.as_str()) || PROFILE_SECRETS.contains(&k.as_str()) {
+                secrets.add_secret(v);
+            }
+        }
+    }
+}
+
+/// The machine's hostname (full and short) and the invoking user names, for
+/// [`Redactor::with_names`].
+pub fn host_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for f in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(h) = std::fs::read_to_string(f) {
+            let h = h.trim().to_string();
+            if !h.is_empty() {
+                if let Some(short) = h.split('.').next() {
+                    names.push(short.to_string());
+                }
+                names.push(h);
+            }
+        }
+    }
+    for var in ["SUDO_USER", "USER", "LOGNAME"] {
+        if let Ok(u) = std::env::var(var) {
+            if u != "root" {
+                names.push(u);
+            }
+        }
+    }
+    names
 }
 
 fn profile_secrets(v: &serde_json::Value, secrets: &mut SecretSet) {
@@ -93,7 +165,7 @@ fn profile_secrets(v: &serde_json::Value, secrets: &mut SecretSet) {
             for (k, val) in m {
                 if PROFILE_SECRETS.contains(&k.as_str()) {
                     if let Some(s) = val.as_str() {
-                        secrets.add(s);
+                        secrets.add_secret(s);
                     }
                 }
                 profile_secrets(val, secrets);
@@ -264,9 +336,12 @@ pub async fn collect(
     }
     let mut manifest = String::from(
         "yip diagnostics bundle\n\
-         Redaction: default-deny. Config and JSON values are kept only for allowlisted keys;\n\
-         all text has key material, credentials, URL queries and BIP39 phrases removed and\n\
-         IP/MAC addresses replaced by per-bundle pseudonyms (<ip4.private-xxxxxx>).\n\nfiles:\n",
+         Redaction: config, profile and control-socket values are kept only for allowlisted\n\
+         keys (default-deny). Free text (logs, command output) is scrubbed best-effort: key\n\
+         material, credentials, URL queries and BIP39 phrases are removed; IP/MAC addresses,\n\
+         this machine's hostname, DNS search domains and home-directory user names become\n\
+         per-bundle pseudonyms (<ip4.private-xxxxxx>). Other names in free text may remain;\n\
+         review before sharing. Known secret values are removed exactly, in every encoding.\n\nfiles:\n",
     );
     for e in &entries {
         manifest.push_str(&format!("  {} ({} bytes)\n", e.name, e.data.len()));
@@ -669,5 +744,75 @@ mod tests {
         assert_eq!(d.yipd_config, PathBuf::from("/etc/yip/yipd.conf"));
         assert!(d.include_logs);
         assert_eq!(d.log_lines, 200);
+    }
+
+    /// Short secrets, secrets in referenced state/key files, and host
+    /// identifiers in free text.
+    #[tokio::test]
+    async fn short_secrets_key_files_and_host_names_do_not_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ctrl-state.json");
+        std::fs::write(
+            &state,
+            r#"{"node": {"control_sign_private": "StateFileSigningSeed99", "control_public": "pubok"}}"#,
+        )
+        .unwrap();
+        let psk_file = dir.path().join("psk.key");
+        std::fs::write(&psk_file, "PskFromFile77\n").unwrap();
+        let cfg = dir.path().join("yipd.conf");
+        std::fs::write(
+            &cfg,
+            format!(
+                "obf_psk=x7Q\ncontrol_state={}\nmember_sign_private={}\ndevice=yip0\n",
+                state.display(),
+                psk_file.display()
+            ),
+        )
+        .unwrap();
+        let runner = FakeRunner::new(|prog, _, _| {
+            match prog {
+            "journalctl" => CmdOutput::ok(
+                "2026-12-21T10:00:00 laptop-of-zoa yipd[1]: key x7Q seed StateFileSigningSeed99 \
+                 file PskFromFile77 from /home/zoa/.config/yip/profiles.json\n",
+            ),
+            "resolvectl" => CmdOutput::ok(
+                "Link 9 (yip0)\n    DNS Servers: 10.0.0.53\n     DNS Domain: ~corp.example.com home.yip ~.\n",
+            ),
+            _ => CmdOutput::ok(""),
+        }
+        });
+        let opts = DoctorOptions {
+            yipd_config: cfg,
+            profiles: None,
+            include_logs: true,
+            log_lines: 10,
+            backend: Some(ServiceBackend::systemd("yipd")),
+            daemon_binary: Some("/usr/bin/yipd".into()),
+        };
+        let r = Redactor::with_key([5; 32]).with_names([
+            "laptop-of-zoa".to_string(),
+            "zoa".to_string(),
+            "x".to_string(),
+        ]);
+        let (entries, secrets) = collect(&opts, &runner, &FakeControl, &r).await;
+        let all: String = entries.iter().map(|e| e.data.as_str()).collect();
+        for leak in [
+            "x7Q",
+            "StateFileSigningSeed99",
+            "PskFromFile77",
+            "laptop-of-zoa",
+            "/home/zoa",
+            "corp.example.com",
+            "home.yip",
+        ] {
+            assert!(!all.contains(leak), "{leak} leaked:\n{all}");
+        }
+        assert!(all.contains("~<domain-"));
+        assert!(all.contains(" ~."));
+        assert!(all.contains("/home/<user-"));
+        assert!(find_leaks(&entries, &secrets).is_empty());
+        assert!(entries[0].data.contains("best-effort"));
+        // host_names() never panics and never returns root.
+        assert!(!host_names().contains(&"root".to_string()));
     }
 }

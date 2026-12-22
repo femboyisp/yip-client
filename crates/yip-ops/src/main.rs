@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! yipc doctor  [--bundle OUT.tar.gz] [--no-logs] [--log-lines N] [common options]
-//! yipc upgrade (--binary NEW_YIPD | --package PKG [--rollback-package OLD_PKG])
+//! yipc upgrade (--binary NEW_YIPD | --package PKG --rollback-package OLD_PKG)
 //!              [--target PATH] [--health-timeout-ms N] [--dns-link IF]
 //!              [--killswitch-table "FAMILY TABLE"] [--guard-file PATH]... [--no-nudge]
 //!              [--json] [common options]
@@ -19,17 +19,18 @@ use yip_core::ipc::IpcClient;
 use yip_core::redact::Redactor;
 use yip_core::sysrun::{CommandRunner, SystemRunner};
 use yip_core::upgrade::{
-    self, FileGuard, NftTableGuard, ResolvedLinkGuard, ServiceBackend, UpgradeOutcome, UpgradePlan,
-    UpgradeSource,
+    self, FileGuard, NetguardGuard, NftTableGuard, ResolvedLinkGuard, ServiceBackend,
+    UpgradeOutcome, UpgradePlan, UpgradeSource,
 };
 
 const USAGE: &str = "usage:
   yipc doctor  [--bundle OUT.tar.gz] [--no-logs] [--log-lines N] [options]
-  yipc upgrade (--binary NEW_YIPD | --package PKG [--rollback-package OLD_PKG])
+  yipc upgrade (--binary NEW_YIPD | --package PKG --rollback-package OLD_PKG)
                [--target PATH] [--health-timeout-ms N] [--dns-link IF]
                [--killswitch-table \"FAMILY TABLE\"] [--guard-file PATH]... [--no-nudge] [--json]
 options:
-  --socket PATH       yipd control socket (default: /run/yipd/yip.sock or /tmp/yipd.sock)
+  --socket PATH       yipd control socket (default: yipd's control_socket=, else
+                      $YIP_SOCKET, else /run/yipd/yip.sock; must be served by root)
   --config PATH       yipd config (default: /etc/yip/yipd.conf)
   --profiles PATH     client profiles.json (bundled redacted; guarded during upgrades)
   --service NAME      service name (default: yipd)
@@ -106,8 +107,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if a.command == "upgrade" && a.binary.is_some() == a.package.is_some() {
         return Err("upgrade needs exactly one of --binary or --package".into());
     }
-    if a.rollback_package.is_some() && a.package.is_none() {
-        return Err("--rollback-package needs --package".into());
+    if a.rollback_package.is_some() != a.package.is_some() {
+        return Err(
+            "--package needs --rollback-package (the package to reinstall if the upgrade fails)"
+                .into(),
+        );
     }
     Ok(a)
 }
@@ -182,7 +186,13 @@ async fn doctor_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
         backend: backend(a)?,
         daemon_binary: a.target.clone(),
     };
-    let (entries, secrets) = doctor::collect(&opts, &runner, client, &Redactor::new()).await;
+    let (entries, secrets) = doctor::collect(
+        &opts,
+        &runner,
+        client,
+        &Redactor::new().with_names(doctor::host_names()),
+    )
+    .await;
     match &a.bundle {
         Some(path) => {
             doctor::write_bundle(path, &entries, &secrets).map_err(|e| e.to_string())?;
@@ -218,7 +228,10 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
         (Some(b), _) => UpgradeSource::Binary(b.clone()),
         (_, Some(p)) => UpgradeSource::Package {
             path: p.clone(),
-            rollback: a.rollback_package.clone(),
+            rollback: a
+                .rollback_package
+                .clone()
+                .ok_or("--package needs --rollback-package")?,
         },
         _ => unreachable!("checked in parse_args"),
     };
@@ -232,15 +245,22 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
     for p in a.profiles.iter().chain(&a.guard_files) {
         plan.guards.push(Box::new(FileGuard::new(p.clone())));
     }
-    let link = a
-        .dns_link
-        .clone()
-        .or_else(|| config_device(&config))
-        .unwrap_or_else(|| "yip0".into());
-    plan.guards.push(Box::new(ResolvedLinkGuard {
-        link,
-        runner: runner.clone(),
-    }));
+    // #109's helper owns the kill switch's exit route and the split DNS
+    // (with its DNSSEC/DoT settings): let it re-apply them. Without it,
+    // keep resolved's per-link DNS by hand.
+    let netguard = NetguardGuard::new(runner.clone());
+    if !netguard.manages_dns() {
+        let link = a
+            .dns_link
+            .clone()
+            .or_else(|| config_device(&config))
+            .unwrap_or_else(|| "yip0".into());
+        plan.guards.push(Box::new(ResolvedLinkGuard {
+            link,
+            runner: runner.clone(),
+        }));
+    }
+    plan.guards.push(Box::new(netguard));
     plan.guards.push(Box::new(NftTableGuard::parse(
         a.killswitch_table
             .as_deref()
@@ -259,6 +279,9 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
     } else {
         let outcome = match &report.outcome {
             UpgradeOutcome::Upgraded => "upgraded".to_string(),
+            UpgradeOutcome::InstalledNotStarted => {
+                "installed (yipd was stopped and is left stopped)".to_string()
+            }
             UpgradeOutcome::RolledBack { reason } => format!("ROLLED BACK ({reason})"),
             UpgradeOutcome::RollbackFailed {
                 reason,
@@ -278,7 +301,7 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
         }
     }
     Ok(match report.outcome {
-        UpgradeOutcome::Upgraded => 0,
+        UpgradeOutcome::Upgraded | UpgradeOutcome::InstalledNotStarted => 0,
         UpgradeOutcome::RolledBack { .. } => 2,
         UpgradeOutcome::RollbackFailed { .. } => 3,
     })
@@ -363,6 +386,7 @@ mod tests {
             "upgrade",
             "upgrade --binary a --package b",
             "upgrade --binary a --rollback-package b",
+            "upgrade --package a",
         ] {
             assert!(parse_args(&argv(bad)).is_err(), "{bad}");
         }

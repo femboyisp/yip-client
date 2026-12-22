@@ -18,6 +18,9 @@
 
 use crate::errors::YipError;
 use crate::ipc::IpcClient;
+pub use crate::securefs::{
+    check_dir_trusted, secure_replace, FileMeta, TrustedDir, TRUSTED_DIR_OWNER,
+};
 use crate::sysrun::CommandRunner;
 use async_trait::async_trait;
 use serde::Serialize;
@@ -148,6 +151,25 @@ impl ServiceBackend {
         }
     }
 
+    /// The supervised process's PID, when the init system reports one
+    /// (systemd `MainPID`, runit `sv status`). A second signal, next to
+    /// yipd's uptime, that the daemon really restarted.
+    pub fn main_pid(&self, runner: &dyn CommandRunner) -> Option<u32> {
+        match self {
+            Self::Systemd { unit } => runner
+                .run("systemctl", &["show", "-p", "MainPID", "--value", unit])
+                .ok()
+                .filter(|o| o.success())
+                .and_then(|o| o.stdout.trim().parse().ok())
+                .filter(|&p: &u32| p > 0),
+            Self::Runit { service_dir } => runner
+                .run("sv", &["status", &service_dir.to_string_lossy()])
+                .ok()
+                .and_then(|o| parse_runit_pid(&o.stdout)),
+            Self::OpenRc { .. } => None,
+        }
+    }
+
     /// Human-readable service state for `doctor`.
     pub fn status_text(&self, runner: &dyn CommandRunner) -> String {
         let out = match self {
@@ -240,6 +262,12 @@ fn tail_first_file(candidates: &[PathBuf], lines: usize) -> Result<String, YipEr
             .collect::<Vec<_>>()
             .join(", ")
     )))
+}
+
+/// `sv status` prints `run: /etc/service/yipd: (pid 123) 5s`.
+pub fn parse_runit_pid(s: &str) -> Option<u32> {
+    let rest = s.split("(pid ").nth(1)?;
+    rest.split(')').next()?.trim().parse().ok()
 }
 
 /// `systemctl show -p ExecStart --value` prints
@@ -365,27 +393,50 @@ impl DaemonProbe for IpcClient {
 }
 
 /// Whether `now` shows the upgraded daemon up and back to the `baseline`.
+///
+/// Fails closed: the daemon must prove it is the new process, by its
+/// uptime (younger than the restart) or by the init system's PID changing
+/// (`pid_changed`); with neither signal it is not healthy. When a version
+/// is expected, the daemon must report it.
 pub fn health_ok(
     now: &HealthSnapshot,
     baseline: Option<&HealthSnapshot>,
     expect_version: Option<&str>,
     since_restart: Duration,
+    pid_changed: Option<bool>,
 ) -> Result<(), String> {
     if !now.ok {
         return Err("daemon did not report ok".into());
     }
-    if let (Some(want), Some(got)) = (expect_version, now.version.as_deref()) {
-        if want != got {
-            return Err(format!("daemon reports version {got}, expected {want}"));
+    match (expect_version, now.version.as_deref()) {
+        (Some(want), Some(got)) if want != got => {
+            return Err(format!("daemon reports version {got}, expected {want}"))
         }
+        (Some(want), None) => {
+            return Err(format!(
+                "daemon did not report its version (expected {want})"
+            ))
+        }
+        _ => {}
     }
-    if let Some(up) = now.uptime_secs {
+    if pid_changed == Some(false) {
+        return Err("the service's main PID did not change: still the old process".into());
+    }
+    match now.uptime_secs {
         // The previous process would report its whole lifetime.
-        if up > since_restart.as_secs() + 1 {
+        Some(up) if up > since_restart.as_secs() + 1 => {
             return Err(format!(
                 "daemon uptime {up}s predates the restart ({}s ago): still the old process",
                 since_restart.as_secs()
-            ));
+            ))
+        }
+        Some(_) => {}
+        None if pid_changed == Some(true) => {}
+        None => {
+            return Err(
+                "daemon reported no uptime and the init system no PID: cannot tell it restarted"
+                    .into(),
+            )
         }
     }
     if let Some(base) = baseline {
@@ -457,11 +508,13 @@ impl StateGuard for FileGuard {
         if std::fs::read(&self.path).ok().as_deref() == Some(snapshot) {
             return Ok(GuardAction::Unchanged);
         }
-        let meta = FileMeta::of(&self.path).unwrap_or(FileMeta {
+        let (dir, name) = crate::securefs::split(&self.path)?;
+        let dir = TrustedDir::open(&dir, self.trusted_owner)?;
+        let meta = dir.meta(&name).unwrap_or(FileMeta {
             mode: 0o600,
             owner: None,
         });
-        secure_replace(&self.path, snapshot, meta, self.trusted_owner)?;
+        dir.replace(&name, snapshot, meta)?;
         Ok(GuardAction::Restored)
     }
 }
@@ -641,6 +694,89 @@ impl StateGuard for NftTableGuard {
     }
 }
 
+/// #109's `yip-netguard` state: the kill switch's nft table, fwmark rule
+/// and exit route (`default dev yip0` in its own table), and its split DNS
+/// (including resolved's per-link DNSSEC/DNSOverTLS settings). The route and
+/// the per-link DNS die with the TUN device when yipd restarts; netguard
+/// re-applies them from its saved state.
+pub struct NetguardGuard {
+    pub helper: PathBuf,
+    pub state_dir: PathBuf,
+    pub runner: Arc<dyn CommandRunner>,
+}
+
+/// Where #109 installs the helper and keeps its state.
+pub const NETGUARD_HELPER: &str = "/usr/bin/yip-netguard";
+pub const NETGUARD_STATE_DIR: &str = "/var/lib/yip-netguard";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct NetguardState {
+    killswitch: bool,
+    dns: bool,
+}
+
+impl NetguardGuard {
+    pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            helper: PathBuf::from(NETGUARD_HELPER),
+            state_dir: PathBuf::from(NETGUARD_STATE_DIR),
+            runner,
+        }
+    }
+
+    /// Whether netguard manages DNS (then a plain resolvectl re-apply would
+    /// lose its settings, so [`ResolvedLinkGuard`] should not be used).
+    pub fn manages_dns(&self) -> bool {
+        self.state_dir.join("dns.json").is_file()
+    }
+
+    fn restore(&self, what: &str) -> Result<(), YipError> {
+        let helper = self.helper.to_string_lossy();
+        self.runner
+            .run(&helper, &[what, "restore"])?
+            .into_result(&format!("yip-netguard {what} restore"))
+            .map(|_| ())
+    }
+}
+
+impl StateGuard for NetguardGuard {
+    fn name(&self) -> String {
+        "yip-netguard".into()
+    }
+
+    fn capture(&self) -> Result<Option<Vec<u8>>, YipError> {
+        let st = NetguardState {
+            killswitch: self.state_dir.join("killswitch.json").is_file(),
+            dns: self.manages_dns(),
+        };
+        if !(st.killswitch || st.dns) {
+            return Ok(None);
+        }
+        if !self.helper.is_file() {
+            return Err(YipError::Io(format!(
+                "yip-netguard state in {} but no helper at {}",
+                self.state_dir.display(),
+                self.helper.display()
+            )));
+        }
+        serde_json::to_vec(&st)
+            .map(Some)
+            .map_err(|e| YipError::Io(e.to_string()))
+    }
+
+    fn ensure(&self, snapshot: &[u8], _deadline: Instant) -> Result<GuardAction, YipError> {
+        let st: NetguardState =
+            serde_json::from_slice(snapshot).map_err(|e| YipError::Io(e.to_string()))?;
+        if st.killswitch {
+            self.restore("killswitch")?;
+        }
+        if st.dns {
+            self.restore("dns")?;
+        }
+        Ok(GuardAction::Restored)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The coordinator
 // ---------------------------------------------------------------------------
@@ -650,12 +786,10 @@ impl StateGuard for NftTableGuard {
 pub enum UpgradeSource {
     /// A new `yipd` executable, swapped over the service's binary.
     Binary(PathBuf),
-    /// A `.deb`, `.rpm` or `.apk`; `rollback` reinstalls the previous one,
-    /// else the previous binary is restored from the backup.
-    Package {
-        path: PathBuf,
-        rollback: Option<PathBuf>,
-    },
+    /// A `.deb`, `.rpm` or `.apk`, and the package to reinstall if it fails.
+    /// Required: restoring only the binary would leave the new package's
+    /// other files (units, helpers) in place, a partial rollback.
+    Package { path: PathBuf, rollback: PathBuf },
 }
 
 /// One upgrade run.
@@ -693,6 +827,9 @@ impl UpgradePlan {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum UpgradeOutcome {
     Upgraded,
+    /// The service was stopped: the new version is installed and the
+    /// service left stopped, as the user had it. Nothing to health-check.
+    InstalledNotStarted,
     RolledBack {
         reason: String,
     },
@@ -734,7 +871,10 @@ pub struct UpgradeReport {
 
 impl UpgradeReport {
     pub fn succeeded(&self) -> bool {
-        self.outcome == UpgradeOutcome::Upgraded
+        matches!(
+            self.outcome,
+            UpgradeOutcome::Upgraded | UpgradeOutcome::InstalledNotStarted
+        )
     }
 
     pub fn within_budget(&self) -> bool {
@@ -742,196 +882,26 @@ impl UpgradeReport {
     }
 }
 
-fn sibling(target: &Path, suffix: &str) -> PathBuf {
+/// The backup of the previous daemon binary, kept after a successful upgrade.
+pub fn backup_path(target: &Path) -> PathBuf {
     let mut name = target
         .file_name()
         .map(|s| s.to_os_string())
         .unwrap_or_else(|| "yipd".into());
-    name.push(suffix);
+    name.push(".yip-prev");
     target.with_file_name(name)
 }
 
-/// The backup of the previous daemon binary, kept after a successful upgrade.
-pub fn backup_path(target: &Path) -> PathBuf {
-    sibling(target, ".yip-prev")
+fn lock_name(target_name: &str) -> String {
+    format!(".{target_name}.yip-upgrade.lock")
 }
 
-/// The owner a directory must have before the coordinator (running as root)
-/// writes into it: root. Tests use their own uid.
-pub const TRUSTED_DIR_OWNER: u32 = 0;
-
-/// Refuse a directory that someone other than `owner` could plant files in:
-/// owned by another uid, or group/world-writable.
-#[cfg(unix)]
-pub fn check_dir_trusted(dir: &Path, owner: u32) -> Result<(), YipError> {
-    use std::os::unix::fs::MetadataExt;
-    let real =
-        std::fs::canonicalize(dir).map_err(|e| YipError::Io(format!("{}: {e}", dir.display())))?;
-    let m = std::fs::metadata(&real)?;
-    if !m.is_dir() {
-        return Err(YipError::Io(format!(
-            "{} is not a directory",
-            real.display()
-        )));
-    }
-    if m.uid() != owner {
-        return Err(YipError::Io(format!(
-            "refusing to write in {}: owned by uid {}, not {owner}",
-            real.display(),
-            m.uid()
-        )));
-    }
-    if m.mode() & 0o022 != 0 {
-        return Err(YipError::Io(format!(
-            "refusing to write in {}: it is group- or world-writable ({:o})",
-            real.display(),
-            m.mode() & 0o777
-        )));
-    }
-    Ok(())
-}
-
-/// Windows: no POSIX owner/mode to check; the ACLs of the install
-/// directories are the system's.
-#[cfg(not(unix))]
-pub fn check_dir_trusted(_dir: &Path, _owner: u32) -> Result<(), YipError> {
-    Ok(())
-}
-
-fn random_suffix() -> String {
-    let mut b = [0u8; 8];
-    let _ = getrandom::fill(&mut b);
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let mixed = blake3::hash(&[&b[..], &t.to_le_bytes()].concat());
-    crate::certificate::hex_encode(&mixed.as_bytes()[..8])
-}
-
-/// Create a new, empty, owner-only file at `path`: never an existing file,
-/// never through a symlink.
-#[cfg(unix)]
-fn open_new_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_new_private(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-}
-
-/// Final permissions and owner for [`secure_replace`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileMeta {
-    pub mode: u32,
-    /// `(uid, gid)`; `None` keeps the writer's.
-    pub owner: Option<(u32, u32)>,
-}
-
-impl FileMeta {
-    /// The mode and owner of the file at `path`, if it exists.
-    #[cfg(unix)]
-    pub fn of(path: &Path) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(path).ok()?;
-        m.is_file().then(|| Self {
-            mode: m.mode() & 0o7777,
-            owner: Some((m.uid(), m.gid())),
-        })
-    }
-
-    #[cfg(not(unix))]
-    pub fn of(path: &Path) -> Option<Self> {
-        std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|_| Self {
-                mode: 0o644,
-                owner: None,
-            })
-    }
-}
-
-/// Replace `path` with `data` atomically and safely when running as root in
-/// a directory that must belong to `trusted_owner`:
-/// the directory is checked (owner, not group/world-writable); the data goes
-/// to a randomly named temp file opened `O_CREAT|O_EXCL|O_NOFOLLOW` with mode
-/// 0600; owner and final mode are set on the descriptor before any data is
-/// written; the file is fsynced, renamed over `path` (replacing a symlink
-/// there rather than following it), and the directory is fsynced.
-pub fn secure_replace(
-    path: &Path,
-    data: &[u8],
-    meta: FileMeta,
-    trusted_owner: u32,
-) -> Result<(), YipError> {
-    use std::io::Write;
-    let name = path
-        .file_name()
-        .ok_or_else(|| YipError::Io(format!("{} has no file name", path.display())))?
-        .to_string_lossy()
-        .into_owned();
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    check_dir_trusted(&parent, trusted_owner)?;
-    let dir = std::fs::canonicalize(&parent)?;
-    let tmp = dir.join(format!(".{name}.yip-{}.tmp", random_suffix()));
-    let f = open_new_private(&tmp)
-        .map_err(|e| YipError::Io(format!("creating {}: {e}", tmp.display())))?;
-    let result = (|| -> Result<(), YipError> {
-        let mut f = f;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some((uid, gid)) = meta.owner {
-                std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
-            }
-            // fchmod after fchown: chown clears set-id bits.
-            f.set_permissions(std::fs::Permissions::from_mode(meta.mode))?;
-        }
-        #[cfg(not(unix))]
-        let _ = meta;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, dir.join(&name))?;
-        #[cfg(unix)]
-        std::fs::File::open(&dir)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// Install `src` as `dst` (executable, owned like the binary it replaces).
-fn install_binary(src: &Path, dst: &Path, trusted_owner: u32) -> Result<(), YipError> {
-    let data =
-        std::fs::read(src).map_err(|e| YipError::Io(format!("reading {}: {e}", src.display())))?;
-    let meta = FileMeta::of(dst)
-        .map(|m| FileMeta {
-            mode: 0o755,
-            owner: m.owner,
-        })
-        .unwrap_or(FileMeta {
-            mode: 0o755,
-            owner: None,
-        });
-    secure_replace(dst, &data, meta, trusted_owner)
-        .map_err(|e| YipError::Io(format!("swapping in {}: {e}", dst.display())))
+/// Install `data` as `name` in `dir`, executable, owned like the binary it
+/// replaces.
+fn install_bytes(dir: &TrustedDir, name: &str, data: &[u8]) -> Result<(), YipError> {
+    let owner = dir.meta(name).and_then(|m| m.owner);
+    dir.replace(name, data, FileMeta { mode: 0o755, owner })
+        .map_err(|e| YipError::Io(format!("swapping in {name}: {e}")))
 }
 
 fn package_install(
@@ -945,7 +915,8 @@ fn package_install(
         "deb" => runner.run("dpkg", &["-i", &p])?,
         "rpm" if downgrade => runner.run("rpm", &["-U", "--oldpackage", "--force", &p])?,
         "rpm" => runner.run("rpm", &["-U", "--force", &p])?,
-        "apk" => runner.run("apk", &["add", "--allow-untrusted", &p])?,
+        // apk checks the package's signature against the installed keys.
+        "apk" => runner.run("apk", &["add", &p])?,
         other => {
             return Err(YipError::Io(format!(
                 "unknown package type '.{other}' (expected .deb, .rpm or .apk)"
@@ -969,29 +940,6 @@ fn binary_version(runner: &dyn CommandRunner, bin: &Path) -> Option<String> {
         .ok()
         .filter(|o| o.success())
         .and_then(|o| parse_version(&o.stdout))
-}
-
-struct Lock(PathBuf);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn take_lock(target: &Path) -> Result<Lock, YipError> {
-    let path = sibling(target, ".yip-upgrade.lock");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| {
-            YipError::Io(format!(
-                "another upgrade holds {} ({e}); remove it if no upgrade is running",
-                path.display()
-            ))
-        })?;
-    Ok(Lock(path))
 }
 
 struct Clock {
@@ -1020,34 +968,48 @@ impl Clock {
     }
 }
 
+/// The daemon is the new process, healthy, and back to the baseline.
+#[allow(clippy::too_many_arguments)]
 async fn wait_healthy(
     plan: &UpgradePlan,
+    runner: &dyn CommandRunner,
     probe: &dyn DaemonProbe,
     baseline: Option<&HealthSnapshot>,
     expect_version: Option<&str>,
     restarted_at: Instant,
+    before_pid: Option<u32>,
 ) -> Result<HealthSnapshot, String> {
     let deadline = restarted_at + plan.health_timeout;
     loop {
         let err = match probe.snapshot().await {
-            Ok(snap) => match health_ok(&snap, baseline, expect_version, restarted_at.elapsed()) {
-                Ok(()) => return Ok(snap),
-                Err(e) => {
-                    if plan.nudge {
-                        if let Some(base) = baseline {
-                            let have = snap.established();
-                            let missing: Vec<_> = base
-                                .peers
-                                .iter()
-                                .filter(|p| p.established && !have.contains(&p.key))
-                                .cloned()
-                                .collect();
-                            probe.nudge(&missing).await;
+            Ok(snap) => {
+                let pid_changed =
+                    before_pid.and_then(|b| plan.backend.main_pid(runner).map(|now| now != b));
+                match health_ok(
+                    &snap,
+                    baseline,
+                    expect_version,
+                    restarted_at.elapsed(),
+                    pid_changed,
+                ) {
+                    Ok(()) => return Ok(snap),
+                    Err(e) => {
+                        if plan.nudge {
+                            if let Some(base) = baseline {
+                                let have = snap.established();
+                                let missing: Vec<_> = base
+                                    .peers
+                                    .iter()
+                                    .filter(|p| p.established && !have.contains(&p.key))
+                                    .cloned()
+                                    .collect();
+                                probe.nudge(&missing).await;
+                            }
                         }
+                        e
                     }
-                    e
                 }
-            },
+            }
             Err(e) => e.to_string(),
         };
         if Instant::now() >= deadline {
@@ -1081,26 +1043,38 @@ fn run_guards(
     Ok(reports)
 }
 
+/// What the run knows before it changes anything.
+struct Before<'a> {
+    dir: &'a TrustedDir,
+    name: &'a str,
+    baseline: Option<HealthSnapshot>,
+    from_version: Option<String>,
+    snapshots: Vec<(usize, Vec<u8>)>,
+    was_active: bool,
+}
+
 /// Run an upgrade: stage, swap, restart, health-check, and roll back on
 /// failure. `Err` means the upgrade was refused before anything changed; a
 /// failed upgrade that was rolled back is an `Ok` report with a
-/// non-[`UpgradeOutcome::Upgraded`] outcome.
+/// non-[`UpgradeOutcome::Upgraded`] outcome. A service the user had
+/// stopped is upgraded on disk and left stopped.
 pub async fn run_upgrade(
     plan: &UpgradePlan,
     runner: &dyn CommandRunner,
     probe: &dyn DaemonProbe,
 ) -> Result<UpgradeReport, YipError> {
     let mut clock = Clock::new();
-    if !plan.target.is_file() {
+    let (dir_path, name) = crate::securefs::split(&plan.target)?;
+    // One descriptor for the binary's directory: checked once, then every
+    // read, write and rename is relative to it.
+    let dir = TrustedDir::open(&dir_path, plan.trusted_owner)?;
+    if dir.meta(&name).is_none() {
         return Err(YipError::Io(format!(
             "daemon binary {} not found",
             plan.target.display()
         )));
     }
-    if let Some(dir) = plan.target.parent().filter(|d| !d.as_os_str().is_empty()) {
-        check_dir_trusted(dir, plan.trusted_owner)?;
-    }
-    let _lock = take_lock(&plan.target)?;
+    let _lock = dir.lock(&lock_name(&name))?;
 
     // Preflight: the new daemon must at least run.
     let new_version = match &plan.source {
@@ -1111,30 +1085,23 @@ pub async fn run_upgrade(
             parse_version(&out.stdout)
         }
         UpgradeSource::Package { path, rollback } => {
-            if !path.is_file() {
-                return Err(YipError::Io(format!(
-                    "package {} not found",
-                    path.display()
-                )));
-            }
-            if let Some(r) = rollback.as_ref().filter(|r| !r.is_file()) {
-                return Err(YipError::Io(format!(
-                    "rollback package {} not found",
-                    r.display()
-                )));
+            for (what, p) in [("package", path), ("rollback package", rollback)] {
+                if !p.is_file() {
+                    return Err(YipError::Io(format!("{what} {} not found", p.display())));
+                }
             }
             None
         }
     };
     let from_version = binary_version(runner, &plan.target);
+    let was_active = plan.backend.is_active(runner);
 
-    // Baseline: what has to come back.
-    // A running daemon we cannot vouch for (untrusted or unreachable socket,
-    // refused command) would leave nothing to compare against: refuse before
-    // touching anything rather than upgrade blind.
+    // Baseline: what has to come back. A running daemon we cannot vouch for
+    // (untrusted or unreachable socket, refused command) leaves nothing to
+    // compare against: refuse before touching anything.
     let baseline = match probe.snapshot().await {
         Ok(s) if s.ok => Some(s),
-        other if plan.backend.is_active(runner) => {
+        other if was_active => {
             let why = match other {
                 Err(e) => e.to_string(),
                 Ok(_) => "status did not report ok".to_string(),
@@ -1147,25 +1114,29 @@ pub async fn run_upgrade(
         _ => None,
     };
     let mut snapshots = Vec::new();
-    for (i, g) in plan.guards.iter().enumerate() {
-        if let Some(s) = g.capture()? {
-            snapshots.push((i, s));
+    if was_active {
+        for (i, g) in plan.guards.iter().enumerate() {
+            if let Some(s) = g.capture()? {
+                snapshots.push((i, s));
+            }
         }
     }
     clock.mark("preflight");
 
-    // Back up the running binary next to it (same filesystem: rename-safe).
-    let backup = backup_path(&plan.target);
-    let current = std::fs::read(&plan.target)?;
-    let meta = FileMeta::of(&plan.target).unwrap_or(FileMeta {
+    // Back up the running binary next to it.
+    let backup_name = format!("{name}.yip-prev");
+    let current = dir.read(&name)?;
+    let meta = dir.meta(&name).unwrap_or(FileMeta {
         mode: 0o755,
         owner: None,
     });
-    secure_replace(&backup, &current, meta, plan.trusted_owner)
+    dir.replace(&backup_name, &current, meta)
         .map_err(|e| YipError::Io(format!("backing up {}: {e}", plan.target.display())))?;
 
     let install = match &plan.source {
-        UpgradeSource::Binary(new) => install_binary(new, &plan.target, plan.trusted_owner),
+        UpgradeSource::Binary(new) => std::fs::read(new)
+            .map_err(|e| YipError::Io(format!("reading {}: {e}", new.display())))
+            .and_then(|data| install_bytes(&dir, &name, &data)),
         UpgradeSource::Package { path, .. } => package_install(runner, path, false),
     };
     let to_version = match &plan.source {
@@ -1174,17 +1145,26 @@ pub async fn run_upgrade(
     };
     clock.mark("install");
 
+    let before = Before {
+        dir: &dir,
+        name: &name,
+        baseline,
+        from_version,
+        snapshots,
+        was_active,
+    };
     let mut report = UpgradeReport {
         outcome: UpgradeOutcome::Upgraded,
         backend: plan.backend.name(),
         target: plan.target.clone(),
-        from_version: from_version.clone(),
+        from_version: before.from_version.clone(),
         to_version: to_version.clone(),
         total_ms: 0,
         downtime_ms: 0,
         phases: Vec::new(),
         guards: Vec::new(),
-        peers_required: baseline
+        peers_required: before
+            .baseline
             .as_ref()
             .map(|b| b.established().into_iter().collect())
             .unwrap_or_default(),
@@ -1193,48 +1173,51 @@ pub async fn run_upgrade(
     let restarted_at = Instant::now();
     let failure = match install {
         Err(e) => Some(format!("install failed: {e}")),
-        Ok(()) => match plan.backend.restart(runner) {
-            Err(e) => Some(e.to_string()),
-            Ok(()) => {
-                clock.mark("restart");
-                match wait_healthy(
-                    plan,
-                    probe,
-                    baseline.as_ref(),
-                    to_version.as_deref(),
-                    restarted_at,
-                )
-                .await
-                {
-                    Err(e) => Some(e),
-                    Ok(_) => {
-                        clock.mark("health");
-                        match run_guards(plan, &snapshots, restarted_at + plan.health_timeout) {
-                            Ok(g) => {
-                                report.guards = g;
-                                None
+        Ok(()) if !was_active => {
+            report.outcome = UpgradeOutcome::InstalledNotStarted;
+            None
+        }
+        Ok(()) => {
+            let before_pid = plan.backend.main_pid(runner);
+            match plan.backend.restart(runner) {
+                Err(e) => Some(e.to_string()),
+                Ok(()) => {
+                    clock.mark("restart");
+                    match wait_healthy(
+                        plan,
+                        runner,
+                        probe,
+                        before.baseline.as_ref(),
+                        to_version.as_deref(),
+                        restarted_at,
+                        before_pid,
+                    )
+                    .await
+                    {
+                        Err(e) => Some(e),
+                        Ok(_) => {
+                            clock.mark("health");
+                            match run_guards(
+                                plan,
+                                &before.snapshots,
+                                restarted_at + plan.health_timeout,
+                            ) {
+                                Ok(g) => {
+                                    report.guards = g;
+                                    None
+                                }
+                                Err(e) => Some(format!("state not preserved: {e}")),
                             }
-                            Err(e) => Some(format!("state not preserved: {e}")),
                         }
                     }
                 }
             }
-        },
+        }
     };
 
     if let Some(reason) = failure {
         clock.mark("failed");
-        let rolled = rollback(
-            plan,
-            runner,
-            probe,
-            &backup,
-            baseline.as_ref(),
-            from_version.as_deref(),
-            &snapshots,
-        )
-        .await;
-        report.outcome = match rolled {
+        report.outcome = match rollback(plan, runner, probe, &before, &backup_name).await {
             Ok(guards) => {
                 report.guards = guards;
                 UpgradeOutcome::RolledBack { reason }
@@ -1245,10 +1228,14 @@ pub async fn run_upgrade(
             },
         };
         clock.mark("rollback");
-    } else {
+    } else if was_active {
         clock.mark("guards");
     }
-    report.downtime_ms = restarted_at.elapsed().as_millis();
+    report.downtime_ms = if was_active {
+        restarted_at.elapsed().as_millis()
+    } else {
+        0
+    };
     report.total_ms = clock.start.elapsed().as_millis();
     report.phases = clock.phases;
     Ok(report)
@@ -1258,22 +1245,35 @@ async fn rollback(
     plan: &UpgradePlan,
     runner: &dyn CommandRunner,
     probe: &dyn DaemonProbe,
-    backup: &Path,
-    baseline: Option<&HealthSnapshot>,
-    from_version: Option<&str>,
-    snapshots: &[(usize, Vec<u8>)],
+    before: &Before<'_>,
+    backup_name: &str,
 ) -> Result<Vec<GuardReport>, String> {
     match &plan.source {
-        UpgradeSource::Package {
-            rollback: Some(prev),
-            ..
-        } => package_install(runner, prev, true).map_err(|e| e.to_string())?,
-        _ => install_binary(backup, &plan.target, plan.trusted_owner).map_err(|e| e.to_string())?,
+        UpgradeSource::Package { rollback, .. } => {
+            package_install(runner, rollback, true).map_err(|e| e.to_string())?
+        }
+        UpgradeSource::Binary(_) => {
+            let data = before.dir.read(backup_name).map_err(|e| e.to_string())?;
+            install_bytes(before.dir, before.name, &data).map_err(|e| e.to_string())?
+        }
     }
+    if !before.was_active {
+        return Ok(Vec::new());
+    }
+    let before_pid = plan.backend.main_pid(runner);
     let restarted_at = Instant::now();
     plan.backend.restart(runner).map_err(|e| e.to_string())?;
-    wait_healthy(plan, probe, baseline, from_version, restarted_at).await?;
-    run_guards(plan, snapshots, restarted_at + plan.health_timeout)
+    wait_healthy(
+        plan,
+        runner,
+        probe,
+        before.baseline.as_ref(),
+        before.from_version.as_deref(),
+        restarted_at,
+        before_pid,
+    )
+    .await?;
+    run_guards(plan, &before.snapshots, restarted_at + plan.health_timeout)
 }
 
 #[cfg(all(test, unix))]
@@ -1430,8 +1430,9 @@ mod tests {
             .contains("0.2.1"));
         assert_eq!(report.guards[0].action, GuardAction::Unchanged);
         assert_eq!(report.guards[1].action, GuardAction::Skipped);
-        // The lock is released.
-        assert!(!sibling(&target, ".yip-upgrade.lock").exists());
+        // The lock is released (the file stays; flock is what counts).
+        let td = TrustedDir::open(dir.path(), me(dir.path())).unwrap();
+        drop(td.lock(&lock_name("yipd")).unwrap());
         let phases: Vec<_> = report.phases.iter().map(|p| p.phase.as_str()).collect();
         assert_eq!(
             phases,
@@ -1574,7 +1575,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = script(dir.path(), "yipd", "0.2.1");
         let new = script(dir.path(), "yipd-new", "0.3.0");
-        std::fs::write(sibling(&target, ".yip-upgrade.lock"), b"").unwrap();
+        let td = TrustedDir::open(dir.path(), me(dir.path())).unwrap();
+        let _held = td.lock(&lock_name("yipd")).unwrap();
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(&restarts, None, vec![None]);
         let r = runner(&restarts);
@@ -1606,7 +1608,7 @@ mod tests {
             ServiceBackend::systemd("yipd"),
             UpgradeSource::Package {
                 path: pkg.clone(),
-                rollback: Some(old.clone()),
+                rollback: old.clone(),
             },
             target.clone(),
         );
@@ -1625,12 +1627,12 @@ mod tests {
         // Missing packages are refused up front.
         plan.source = UpgradeSource::Package {
             path: pkg.clone(),
-            rollback: Some(dir.path().join("gone.deb")),
+            rollback: dir.path().join("gone.deb"),
         };
         assert!(run_upgrade(&plan, &r, &probe).await.is_err());
         plan.source = UpgradeSource::Package {
             path: dir.path().join("gone.deb"),
-            rollback: None,
+            rollback: old.clone(),
         };
         assert!(run_upgrade(&plan, &r, &probe).await.is_err());
     }
@@ -1641,6 +1643,8 @@ mod tests {
         let target = script(dir.path(), "yipd", "0.2.1");
         let pkg = dir.path().join("yip.tar.zst");
         std::fs::write(&pkg, b"x").unwrap();
+        let prev = dir.path().join("yip_0.2.1-1_amd64.deb");
+        std::fs::write(&prev, b"x").unwrap();
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(
             &restarts,
@@ -1652,7 +1656,7 @@ mod tests {
             ServiceBackend::systemd("yipd"),
             UpgradeSource::Package {
                 path: pkg,
-                rollback: None,
+                rollback: prev.clone(),
             },
             target.clone(),
         );
@@ -1664,6 +1668,8 @@ mod tests {
             }
             o => panic!("{o:?}"),
         }
+        // The rollback reinstalled the previous package (deb by name).
+        assert!(r.calls().contains(&format!("dpkg -i {}", prev.display())));
         assert_eq!(restarts.load(Ordering::SeqCst), 1);
     }
 
@@ -1709,7 +1715,7 @@ mod tests {
             [
                 "rpm -U --force /x/a.rpm",
                 "rpm -U --oldpackage --force /x/a.rpm",
-                "apk add --allow-untrusted /x/a.apk"
+                "apk add /x/a.apk"
             ]
         );
         let bad = FakeRunner::new(|_, _, _| CmdOutput::failed(1, "dependency problems"));
@@ -1725,31 +1731,41 @@ mod tests {
             &snap("0.3.0", 1, &[("a", true)]),
             Some(&base),
             Some("0.3.0"),
-            s
+            s,
+            None
         )
         .is_ok());
         assert!(health_ok(
             &snap("0.3.0", 1, &[("a", true)]),
             Some(&base),
             Some("0.4.0"),
-            s
+            s,
+            None
         )
         .unwrap_err()
         .contains("expected 0.4.0"));
-        assert!(
-            health_ok(&snap("0.3.0", 100, &[("a", true)]), Some(&base), None, s)
-                .unwrap_err()
-                .contains("old process")
-        );
-        assert!(
-            health_ok(&snap("0.3.0", 1, &[("a", false)]), Some(&base), None, s)
-                .unwrap_err()
-                .contains("not re-established")
-        );
+        assert!(health_ok(
+            &snap("0.3.0", 100, &[("a", true)]),
+            Some(&base),
+            None,
+            s,
+            None
+        )
+        .unwrap_err()
+        .contains("old process"));
+        assert!(health_ok(
+            &snap("0.3.0", 1, &[("a", false)]),
+            Some(&base),
+            None,
+            s,
+            None
+        )
+        .unwrap_err()
+        .contains("not re-established"));
         let mut down = snap("0.3.0", 1, &[]);
         down.ok = false;
-        assert!(health_ok(&down, None, None, s).is_err());
-        assert!(health_ok(&snap("x", 1, &[]), None, None, s).is_ok());
+        assert!(health_ok(&down, None, None, s, None).is_err());
+        assert!(health_ok(&snap("x", 1, &[]), None, None, s, None).is_ok());
     }
 
     #[test]
@@ -2076,111 +2092,6 @@ mod tests {
         assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
     }
 
-    #[test]
-    fn secure_replace_refuses_untrusted_directories() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let owner = me(dir.path());
-        let p = dir.path().join("f");
-        let meta = FileMeta {
-            mode: 0o600,
-            owner: None,
-        };
-        // Someone else's directory.
-        let e = secure_replace(&p, b"x", meta, owner.wrapping_add(1)).unwrap_err();
-        assert!(e.to_string().contains("owned by uid"), "{e}");
-        // Group/world-writable directory.
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let e = secure_replace(&p, b"x", meta, owner).unwrap_err();
-        assert!(e.to_string().contains("world-writable"), "{e}");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        secure_replace(&p, b"x", meta, owner).unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), b"x");
-        assert!(check_dir_trusted(&dir.path().join("nope"), owner).is_err());
-        assert!(check_dir_trusted(&p, owner).is_err());
-    }
-
-    #[test]
-    fn temp_files_never_follow_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = dir.path().join("outside");
-        std::fs::write(&outside, b"precious").unwrap();
-        // A pre-planted symlink at the temp path is refused, not followed.
-        let link = dir.path().join(".planted.tmp");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        assert!(open_new_private(&link).is_err());
-        // A dangling symlink too (O_EXCL|O_NOFOLLOW: no create through it).
-        let dangling = dir.path().join(".dangling.tmp");
-        std::os::unix::fs::symlink(dir.path().join("created-through-link"), &dangling).unwrap();
-        assert!(open_new_private(&dangling).is_err());
-        assert!(!dir.path().join("created-through-link").exists());
-        assert_eq!(std::fs::read(&outside).unwrap(), b"precious");
-
-        // A symlink at the destination is replaced, its target untouched.
-        let dest = dir.path().join("profiles.json");
-        std::os::unix::fs::symlink(&outside, &dest).unwrap();
-        let meta = FileMeta {
-            mode: 0o600,
-            owner: None,
-        };
-        secure_replace(&dest, b"restored", meta, me(dir.path())).unwrap();
-        assert_eq!(std::fs::read(&outside).unwrap(), b"precious");
-        assert!(std::fs::symlink_metadata(&dest).unwrap().is_file());
-        assert_eq!(std::fs::read(&dest).unwrap(), b"restored");
-        // No temp files are left behind.
-        let left: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".yip-"))
-            .collect();
-        assert!(left.is_empty());
-    }
-
-    #[test]
-    fn modes_are_never_wider_than_final() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = tempfile::tempdir().unwrap();
-        let fresh = dir.path().join(".fresh");
-        let f = open_new_private(&fresh).unwrap();
-        let created = f.metadata().unwrap().mode() & 0o7777;
-        assert_eq!(created, 0o600);
-        drop(f);
-        for final_mode in [0o600, 0o640, 0o644, 0o700, 0o755] {
-            // The temp file starts owner-only: no bit outside the final mode.
-            assert_eq!(created & !final_mode, 0, "{final_mode:o}");
-            let p = dir.path().join(format!("f{final_mode:o}"));
-            let m = std::fs::metadata(dir.path()).unwrap();
-            let meta = FileMeta {
-                mode: final_mode,
-                owner: Some((m.uid(), m.gid())),
-            };
-            secure_replace(&p, b"data", meta, me(dir.path())).unwrap();
-            let got = std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777;
-            assert_eq!(got, final_mode);
-            assert_eq!(FileMeta::of(&p).unwrap().mode, final_mode);
-        }
-        // A restore keeps the file's own mode (0600 config stays 0600).
-        let cfg = dir.path().join("yipd.conf");
-        std::fs::write(&cfg, b"a").unwrap();
-        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let g = FileGuard {
-            path: cfg.clone(),
-            trusted_owner: me(dir.path()),
-        };
-        let snap = g.capture().unwrap().unwrap();
-        std::fs::write(&cfg, b"b").unwrap();
-        assert_eq!(
-            g.ensure(&snap, Instant::now()).unwrap(),
-            GuardAction::Restored
-        );
-        assert_eq!(
-            std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(FileMeta::of(&dir.path().join("none")).is_none());
-        assert_eq!(FileGuard::new("/x").trusted_owner, TRUSTED_DIR_OWNER);
-    }
-
     #[tokio::test]
     async fn upgrade_refuses_an_untrusted_target_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -2226,8 +2137,8 @@ mod tests {
         assert!(!backup_path(&target).exists());
         assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
 
-        // With the service down there is no baseline to keep; after the
-        // restart the untrusted socket still never counts as healthy.
+        // With the service down there is no baseline to keep, and the
+        // stopped service is upgraded on disk but not started.
         let stopped = runner_with(
             restarts.clone(),
             Box::new(|prog, args| {
@@ -2238,7 +2149,185 @@ mod tests {
         let mut plan = plan;
         plan.health_timeout = Duration::from_millis(200);
         let report = run_upgrade(&plan, &stopped, &client).await.unwrap();
-        assert!(!report.succeeded(), "{report:?}");
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+        assert_eq!(report.outcome, UpgradeOutcome::InstalledNotStarted);
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn health_fails_closed_without_a_restart_signal() {
+        let s = Duration::from_secs(2);
+        let mut no_uptime = snap("0.3.0", 0, &[]);
+        no_uptime.uptime_secs = None;
+        assert!(health_ok(&no_uptime, None, None, s, None)
+            .unwrap_err()
+            .contains("cannot tell"));
+        assert!(health_ok(&no_uptime, None, None, s, Some(true)).is_ok());
+        assert!(
+            health_ok(&snap("0.3.0", 0, &[]), None, None, s, Some(false))
+                .unwrap_err()
+                .contains("main PID")
+        );
+        let mut no_version = snap("0.3.0", 0, &[]);
+        no_version.version = None;
+        assert!(health_ok(&no_version, None, Some("0.3.0"), s, None)
+            .unwrap_err()
+            .contains("did not report its version"));
+        assert!(health_ok(&no_version, None, None, s, None).is_ok());
+    }
+
+    #[test]
+    fn main_pids_from_the_init_system() {
+        assert_eq!(
+            parse_runit_pid("run: /etc/service/yipd: (pid 123) 5s"),
+            Some(123)
+        );
+        assert_eq!(parse_runit_pid("down: /etc/service/yipd: 3s"), None);
+        let r = FakeRunner::new(|prog, args, _| match (prog, args.first().copied()) {
+            ("systemctl", Some("show")) => CmdOutput::ok("4242\n"),
+            ("sv", _) => CmdOutput::ok("run: x: (pid 7) 1s"),
+            _ => CmdOutput::ok(""),
+        });
+        assert_eq!(ServiceBackend::systemd("yipd").main_pid(&r), Some(4242));
+        assert_eq!(ServiceBackend::runit("/sv/yipd").main_pid(&r), Some(7));
+        assert_eq!(ServiceBackend::openrc("yipd").main_pid(&r), None);
+        let zero = FakeRunner::new(|_, _, _| CmdOutput::ok("0\n"));
+        assert_eq!(ServiceBackend::systemd("yipd").main_pid(&zero), None);
+    }
+
+    /// The old process still serving after the "restart" (same MainPID and
+    /// an old uptime) is not healthy: rolled back.
+    #[tokio::test]
+    async fn same_main_pid_is_not_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.2.1");
+        let new = script(dir.path(), "yipd-new", "0.2.1");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let mut no_uptime = snap("0.2.1", 0, &[]);
+        no_uptime.uptime_secs = None;
+        let probe = FakeProbe::new(&restarts, Some(no_uptime.clone()), vec![Some(no_uptime)]);
+        let r = runner_with(
+            restarts.clone(),
+            Box::new(|prog, args| {
+                (prog == "systemctl" && args[0] == "show").then(|| CmdOutput::ok("99\n"))
+            }),
+        );
+        let mut plan = binary_plan(&target, new);
+        plan.health_timeout = Duration::from_millis(150);
+        let report = run_upgrade(&plan, &r, &probe).await.unwrap();
+        match report.outcome {
+            UpgradeOutcome::RollbackFailed { reason, .. } => {
+                assert!(reason.contains("main PID"), "{reason}")
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// A service the user stopped is upgraded on disk and left stopped.
+    #[tokio::test]
+    async fn stopped_service_is_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.2.1");
+        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let probe = FakeProbe::new(&restarts, None, vec![None]);
+        let r = runner_with(
+            restarts.clone(),
+            Box::new(|prog, args| {
+                (prog == "systemctl" && args[0] == "is-active")
+                    .then(|| CmdOutput::failed(3, "inactive"))
+            }),
+        );
+        let report = run_upgrade(&binary_plan(&target, new), &r, &probe)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, UpgradeOutcome::InstalledNotStarted);
+        assert!(report.succeeded());
+        assert_eq!(report.downtime_ms, 0);
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+        assert!(!r.calls().iter().any(|c| c.contains("restart")));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.0"));
+    }
+
+    #[test]
+    fn netguard_guard_restores_from_its_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = script(dir.path(), "yip-netguard", "x");
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let ok = Arc::new(FakeRunner::new(|_, _, _| CmdOutput::ok("")));
+        let g = NetguardGuard {
+            helper: helper.clone(),
+            state_dir: state.clone(),
+            runner: ok.clone(),
+        };
+        assert_eq!(g.name(), "yip-netguard");
+        // No netguard state: nothing to guard.
+        assert_eq!(g.capture().unwrap(), None);
+        assert!(!g.manages_dns());
+        std::fs::write(state.join("killswitch.json"), "{}").unwrap();
+        std::fs::write(state.join("dns.json"), "{}").unwrap();
+        assert!(g.manages_dns());
+        let snap = g.capture().unwrap().unwrap();
+        assert_eq!(
+            g.ensure(&snap, Instant::now()).unwrap(),
+            GuardAction::Restored
+        );
+        let h = helper.display().to_string();
+        assert_eq!(
+            ok.calls(),
+            [
+                format!("{h} killswitch restore"),
+                format!("{h} dns restore")
+            ]
+        );
+        // A failed restore fails the guard (and so the upgrade rolls back).
+        let bad = NetguardGuard {
+            helper: helper.clone(),
+            state_dir: state.clone(),
+            runner: Arc::new(FakeRunner::new(|_, _, _| CmdOutput::failed(1, "no table"))),
+        };
+        assert!(bad.ensure(&snap, Instant::now()).is_err());
+        assert!(bad.ensure(b"junk", Instant::now()).is_err());
+        // State without the helper is an error at capture, not a silent skip.
+        let missing = NetguardGuard {
+            helper: dir.path().join("none"),
+            state_dir: state,
+            runner: ok,
+        };
+        assert!(missing.capture().is_err());
+        assert_eq!(
+            NetguardGuard::new(Arc::new(FakeRunner::new(|_, _, _| CmdOutput::ok("")))).helper,
+            PathBuf::from(NETGUARD_HELPER)
+        );
+    }
+
+    #[test]
+    fn file_guard_keeps_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("yipd.conf");
+        std::fs::write(&cfg, b"a").unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let g = FileGuard {
+            path: cfg.clone(),
+            trusted_owner: me(dir.path()),
+        };
+        let snap = g.capture().unwrap().unwrap();
+        std::fs::write(&cfg, b"b").unwrap();
+        assert_eq!(
+            g.ensure(&snap, Instant::now()).unwrap(),
+            GuardAction::Restored
+        );
+        assert_eq!(
+            std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(FileGuard::new("/x").trusted_owner, TRUSTED_DIR_OWNER);
+        // An untrusted directory refuses the restore.
+        let g = FileGuard {
+            path: cfg.clone(),
+            trusted_owner: me(dir.path()).wrapping_add(1),
+        };
+        assert!(g.ensure(b"c", Instant::now()).is_err());
     }
 }
