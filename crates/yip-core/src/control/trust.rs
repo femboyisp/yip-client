@@ -27,11 +27,14 @@
 //!    the pipe name while `yipd` was down. It reads the object itself, so
 //!    there is nothing to race; it is the real protection.
 //! 2. **The serving process's user** (`GetNamedPipeServerProcessId`,
-//!    `OpenProcess`, `OpenProcessToken`, `TokenUser`), when this client may
-//!    read it, must be a trusted SID. An unelevated client usually may not
-//!    open a LocalSystem service's token (`ERROR_ACCESS_DENIED`); then this
-//!    step is skipped and the owner check stands alone. Any other failure,
-//!    or a token naming someone else, is refused. The PID is read again
+//!    `OpenProcess`, `OpenProcessToken`, `TokenUser`) must be a trusted SID.
+//!    An unelevated client usually may not open a LocalSystem service's
+//!    token (`ERROR_ACCESS_DENIED`). Then the owner alone decides, but only
+//!    an owner no administrator can fake: LocalSystem or `NT SERVICE\yipd`
+//!    itself. A pipe owned by Administrators could come from any elevated
+//!    process, whose token an unelevated client cannot read either, so it
+//!    needs a readable token naming a trusted SID. Any other failure, or a
+//!    token naming someone else, is refused. The PID is read again
 //!    after the token and must match; that adds little, as
 //!    `GetNamedPipeServerProcessId` reports the process that created the
 //!    pipe.
@@ -148,6 +151,14 @@ impl DaemonTrust {
         self.admits_sid(sid) || sid.eq_ignore_ascii_case(ADMINISTRATORS_SID)
     }
 
+    /// Whether an owner alone vouches for the pipe when the server's token
+    /// cannot be read: only LocalSystem and `NT SERVICE\yipd`, which no
+    /// elevated process can claim. Not Administrators, nor a configured
+    /// SID.
+    pub fn owner_suffices(sid: &str) -> bool {
+        sid.eq_ignore_ascii_case(LOCAL_SYSTEM_SID) || sid.eq_ignore_ascii_case(YIPD_SERVICE_SID)
+    }
+
     /// The whole Windows decision: the owner; then, if this client may read
     /// it, the server's user (with an unchanged PID). See the module docs.
     pub fn check_pipe(&self, path: &Path, server: &PipeServer) -> Result<(), ControlError> {
@@ -155,8 +166,8 @@ impl DaemonTrust {
             path: path.display().to_string(),
             reason,
         };
-        match &server.owner_sid {
-            Ok(sid) if self.admits_pipe_owner(sid) => {}
+        let owner = match &server.owner_sid {
+            Ok(sid) if self.admits_pipe_owner(sid) => sid,
             Ok(sid) => {
                 return Err(untrusted(format!(
                     "the pipe is owned by {sid}, not by yipd ({}, or {ADMINISTRATORS_SID})",
@@ -168,10 +179,16 @@ impl DaemonTrust {
                     "could not read the pipe's owner ({why})"
                 )))
             }
-        }
+        };
         let user = match &server.user_sid {
-            // Not ours to read: the owner check stands alone.
-            Err(None) => return Ok(()),
+            // Not ours to read: an owner no administrator can fake stands
+            // alone; any other owner needs the token.
+            Err(None) if Self::owner_suffices(owner) => return Ok(()),
+            Err(None) => {
+                return Err(untrusted(format!(
+                    "the pipe is owned by {owner} and its server's token cannot be read, so it may be any elevated process"
+                )))
+            }
             Err(Some(why)) => {
                 return Err(untrusted(format!("could not tell who serves it ({why})")))
             }

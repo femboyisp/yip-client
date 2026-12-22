@@ -47,12 +47,13 @@ fn a_pipe_owned_and_served_by_yipd_is_trusted() {
 }
 
 /// An unelevated user may not open a LocalSystem service's token
-/// (`ERROR_ACCESS_DENIED`): the owner check stands alone, so the app can
-/// still connect to the stock yipd.
+/// (`ERROR_ACCESS_DENIED`): an owner no administrator can fake
+/// (LocalSystem, `NT SERVICE\yipd`) stands alone, so the app can still
+/// connect to the stock yipd.
 #[test]
-fn an_unreadable_token_leaves_the_owner_check() {
+fn an_unreadable_token_leaves_an_unfakeable_owner() {
     let t = DaemonTrust::root_only();
-    for owner in [LOCAL_SYSTEM_SID, ADMINISTRATORS_SID, YIPD_SERVICE_SID] {
+    for owner in [LOCAL_SYSTEM_SID, YIPD_SERVICE_SID, "s-1-5-18"] {
         // PIDs are not compared when the token was not read.
         assert!(
             check(&t, &server(owner, Err(None), (7, 0))).is_ok(),
@@ -65,6 +66,33 @@ fn an_unreadable_token_leaves_the_owner_check() {
         &server(LOCAL_SYSTEM_SID, Err(Some("OpenProcess: boom")), (7, 7)),
     ));
     assert!(r.contains("boom"), "{r}");
+}
+
+/// Any elevated process can make a pipe owned by Administrators, and an
+/// unelevated client cannot read its token: that is refused. With a
+/// readable token, the user must be trusted.
+#[test]
+fn an_administrators_owned_pipe_needs_a_readable_trusted_token() {
+    let t = DaemonTrust::root_only();
+    let r = reason(check(&t, &server(ADMINISTRATORS_SID, Err(None), (7, 7))));
+    assert!(r.contains("any elevated process"), "{r}");
+    // A configured SID as owner does not stand alone either.
+    let mine = DaemonTrust::from_env_values(None, Some(SOMEONE));
+    assert!(check(&mine, &server(SOMEONE, Err(None), (7, 7))).is_err());
+    // Readable: an administrator's own user is not yipd...
+    let r = reason(check(&t, &server(ADMINISTRATORS_SID, Ok(SOMEONE), (7, 7))));
+    assert!(r.contains("runs as") && r.contains(SOMEONE), "{r}");
+    // ...unless YIP_DAEMON_SID names it.
+    assert!(check(&mine, &server(ADMINISTRATORS_SID, Ok(SOMEONE), (7, 7))).is_ok());
+    // LocalSystem behind an Administrators-owned pipe is yipd.
+    assert!(check(
+        &t,
+        &server(ADMINISTRATORS_SID, Ok(LOCAL_SYSTEM_SID), (7, 7))
+    )
+    .is_ok());
+    assert!(DaemonTrust::owner_suffices(LOCAL_SYSTEM_SID));
+    assert!(DaemonTrust::owner_suffices(YIPD_SERVICE_SID));
+    assert!(!DaemonTrust::owner_suffices(ADMINISTRATORS_SID));
 }
 
 #[test]
