@@ -5,15 +5,30 @@
 //! ordinary user can write runs that user's code in this process.
 //!
 //! - Never by bare name (the DLL search order includes the current
-//!   directory and `PATH`): only an absolute path, next to `yipd.exe` by
-//!   default, or one an administrator configured.
+//!   directory and `PATH`): only an absolute local path, next to the
+//!   executable by default, or one an administrator configured.
+//! - The file is opened **once** (`FILE_SHARE_READ` only, so it cannot be
+//!   written, renamed or deleted while open; `FILE_FLAG_OPEN_REPARSE_POINT`,
+//!   and a reparse point is refused), and everything is checked on that
+//!   handle: its owner and DACL, its Authenticode signature (signer
+//!   [`WINTUN_SIGNER`], issued by [`WINTUN_ISSUER`]), and its real path
+//!   (`GetFinalPathNameByHandleW`), which is what gets loaded, while the
+//!   handle is still open. Nothing is looked up by name twice.
 //! - The DLL and its directory must be owned by LocalSystem,
 //!   Administrators or TrustedInstaller, and grant no write access to
-//!   anyone else ([`check_admin_only`]).
-//! - It must carry a valid Authenticode signature by [`WINTUN_SIGNER`]
-//!   (checked on Windows, see `device`).
+//!   anyone else ([`check_admin_only`]): with
+//!   `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`, a file added to that directory
+//!   could be loaded too.
+//! - Every directory above it, up to the volume root, must be no junction
+//!   or symlink, owned by an administrator, and grant nobody else the
+//!   rights to rename or replace what it holds ([`check_ancestor`]).
+//!   Adding entries is allowed there: `C:\` lets Authenticated Users create
+//!   folders, which cannot replace an existing one.
+//! - Call [`harden_dll_search`] early (the app does, in `run`) so nothing
+//!   else the process loads by name comes from the current directory or
+//!   `PATH`.
 //!
-//! Plain logic, built and tested everywhere.
+//! The decisions are plain functions, built and tested everywhere.
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +43,67 @@ pub const WINTUN_DLL: &str = "wintun.dll";
 
 /// The publisher whose signature `wintun.dll` must carry.
 pub const WINTUN_SIGNER: &str = "WireGuard LLC";
+
+/// The certificate authority that issued [`WINTUN_SIGNER`]'s certificate.
+pub const WINTUN_ISSUER: &str = "DigiCert EV Code Signing CA (SHA2)";
+
+/// Rights on a directory above the DLL's that would let a holder rename
+/// or replace what it holds, or take the directory over.
+pub const RENAME_RIGHTS: u32 = 0x0000_0040 // FILE_DELETE_CHILD
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000; // GENERIC_ALL
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: a junction, symlink or other reparse
+/// point.
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// The signature must be by [`WINTUN_SIGNER`], issued by [`WINTUN_ISSUER`].
+pub fn check_signer(what: &Path, subject: &str, issuer: &str) -> Result<(), String> {
+    if subject != WINTUN_SIGNER {
+        return Err(format!(
+            "{} is signed by {subject:?}, not {WINTUN_SIGNER:?}",
+            what.display()
+        ));
+    }
+    if issuer != WINTUN_ISSUER {
+        return Err(format!(
+            "{}'s signer certificate is issued by {issuer:?}, not {WINTUN_ISSUER:?}",
+            what.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a reparse point (junction, symlink) by its attributes.
+pub fn check_not_reparse(what: &Path, attributes: u32) -> Result<(), String> {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("{} is a junction or symbolic link", what.display()));
+    }
+    Ok(())
+}
+
+/// The path `GetFinalPathNameByHandleW` gave (`\\?\C:\...`), as a plain
+/// local path to load; a network (`\\?\UNC\...`) or other path is refused.
+pub fn final_path_for_load(final_path: &str) -> Result<PathBuf, String> {
+    let rest = final_path
+        .strip_prefix(r"\\?\")
+        .ok_or_else(|| format!("unexpected final path {final_path:?}"))?;
+    let b = rest.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || &b[1..3] != b":\\" {
+        return Err(format!(
+            "{final_path}: wintun.dll is loaded only from a local drive"
+        ));
+    }
+    Ok(PathBuf::from(rest))
+}
+
+/// The directories above `dir` (not `dir` itself), nearest first, up to
+/// the volume root.
+pub fn ancestors_above(dir: &Path) -> Vec<PathBuf> {
+    dir.ancestors().skip(1).map(Path::to_path_buf).collect()
+}
 
 /// The environment variable that may name `wintun.dll` elsewhere.
 pub const WINTUN_DLL_ENV: &str = "YIP_WINTUN_DLL";
@@ -102,6 +178,23 @@ fn is_admin_sid(sid: &str) -> bool {
 /// which grants everyone everything) can be changed only by
 /// administrators. Deny ACEs are left out: they can only take away.
 pub fn check_admin_only(what: &Path, owner: &str, dacl: Option<&[AllowAce]>) -> Result<(), String> {
+    check_rights(what, owner, dacl, WRITE_RIGHTS)
+}
+
+/// For a directory above the DLL's: owned by an administrator, and nobody
+/// else may rename, replace or take over what it holds
+/// ([`RENAME_RIGHTS`]).
+pub fn check_ancestor(what: &Path, owner: &str, dacl: Option<&[AllowAce]>) -> Result<(), String> {
+    check_rights(what, owner, dacl, RENAME_RIGHTS)
+}
+
+/// The owner is an administrator and no one else holds any of `rights`.
+fn check_rights(
+    what: &Path,
+    owner: &str,
+    dacl: Option<&[AllowAce]>,
+    rights: u32,
+) -> Result<(), String> {
     if !is_admin_sid(owner) {
         return Err(format!(
             "{} is owned by {owner}, not LocalSystem, Administrators or TrustedInstaller",
@@ -115,7 +208,7 @@ pub fn check_admin_only(what: &Path, owner: &str, dacl: Option<&[AllowAce]>) -> 
         ));
     };
     for ace in dacl {
-        if ace.inherit_only || ace.mask & WRITE_RIGHTS == 0 {
+        if ace.inherit_only || ace.mask & rights == 0 {
             continue;
         }
         let sid = ace.sid.as_str();
@@ -124,7 +217,7 @@ pub fn check_admin_only(what: &Path, owner: &str, dacl: Option<&[AllowAce]>) -> 
             continue;
         }
         return Err(format!(
-            "{} lets {sid} change it (rights 0x{:x}): wintun.dll must be in an administrators-only directory",
+            "{} lets {sid} change it (rights 0x{:x}): wintun.dll must be in an administrators-only place",
             what.display(),
             ace.mask
         ));
@@ -132,7 +225,7 @@ pub fn check_admin_only(what: &Path, owner: &str, dacl: Option<&[AllowAce]>) -> 
     Ok(())
 }
 
-/// The Windows side: reading ownership and ACLs, Authenticode, loading.
+/// The Windows side: one handle, its security, its signature, its path.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win {
@@ -140,12 +233,12 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
-    use windows_sys::Win32::Foundation::{LocalFree, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::Cryptography::{
-        CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        CertGetNameStringW, CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE,
     };
     use windows_sys::Win32::Security::WinTrust::{
         WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
@@ -157,11 +250,104 @@ mod win {
         GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_NAME_NORMALIZED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        READ_CONTROL, VOLUME_NAME_DOS,
+    };
     use windows_sys::Win32::System::LibraryLoader::{
+        SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
 
-    use super::{check_admin_only, wintun_path, AllowAce, WINTUN_SIGNER};
+    use super::{
+        ancestors_above, check_admin_only, check_ancestor, check_not_reparse, check_signer,
+        final_path_for_load, wintun_path, AllowAce,
+    };
+
+    /// Searching for DLLs loaded by name: the application's directory,
+    /// System32 and directories added explicitly, never the current
+    /// directory or `PATH`. (System32 alone would also cut off DLLs that
+    /// ship next to the app.)
+    pub(crate) fn harden_dll_search() -> io::Result<()> {
+        // SAFETY: plain call with a valid flag.
+        if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn denied(e: String) -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, e)
+    }
+
+    /// Closes the handle on every path out.
+    struct Owned(HANDLE);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: a handle this module opened and nobody else closes.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn wide(p: &Path) -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Open `path` without following a final reparse point. A file: read,
+    /// shared for reading only, so it cannot be written, renamed or deleted
+    /// while open. A directory: its attributes and security only.
+    fn open(path: &Path, dir: bool) -> io::Result<Owned> {
+        let w = wide(path);
+        let (access, share, flags) = if dir {
+            (
+                READ_CONTROL | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        } else {
+            (
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        // SAFETY: NUL-terminated path; no security attributes or template.
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                access,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::other(format!(
+                "cannot open {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(Owned(h))
+    }
+
+    fn attributes(h: &Owned) -> io::Result<u32> {
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `h` is open; `info` is a valid out-pointer.
+        if unsafe { GetFileInformationByHandle(h.0, &raw mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.dwFileAttributes)
+    }
 
     /// `S-1-5-...` for `sid`.
     ///
@@ -186,25 +372,17 @@ mod win {
         Ok(s)
     }
 
-    fn wide(p: &Path) -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    /// The owner and allow ACEs of file or directory `path`; `None` for a
+    /// The owner and allow ACEs of the object behind `h`; `None` for a
     /// null DACL.
-    fn object_security(path: &Path) -> io::Result<(String, Option<Vec<AllowAce>>)> {
-        let wpath = wide(path);
+    fn object_security(path: &Path, h: &Owned) -> io::Result<(String, Option<Vec<AllowAce>>)> {
         let mut owner: PSID = std::ptr::null_mut();
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: NUL-terminated path; the out-pointers point into `sd`, which
-        // is freed below after their last use.
+        // SAFETY: `h` is open with READ_CONTROL; the out-pointers point into
+        // `sd`, which is freed below after their last use.
         let rc = unsafe {
-            GetNamedSecurityInfoW(
-                wpath.as_ptr(),
+            GetSecurityInfo(
+                h.0,
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &raw mut owner,
@@ -259,7 +437,7 @@ mod win {
                     1 | 6 | 10 | 12 => {}
                     other => {
                         return Err(io::Error::other(format!(
-                            "{} has an ACE of type {other}, which yipd does not judge",
+                            "{} has an ACE of type {other}, which is not judged",
                             path.display()
                         )))
                     }
@@ -267,29 +445,45 @@ mod win {
             }
             Ok((owner, Some(aces)))
         })();
-        // SAFETY: allocated by GetNamedSecurityInfoW, freed once; nothing
-        // points into it any more.
+        // SAFETY: allocated by GetSecurityInfo, freed once; nothing points
+        // into it any more.
         unsafe { LocalFree(sd) };
         result
     }
 
-    /// Refuse `path` unless only administrators can change it.
-    fn require_admin_only(path: &Path) -> io::Result<()> {
-        let (owner, dacl) = object_security(path)?;
-        check_admin_only(path, &owner, dacl.as_deref())
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
+    /// The real path of the object behind `h`.
+    fn final_path(h: &Owned) -> io::Result<String> {
+        let mut buf = vec![0u16; 1024];
+        loop {
+            // SAFETY: `h` is open; `buf` holds `buf.len()` u16s.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(
+                    h.0,
+                    buf.as_mut_ptr(),
+                    u32::try_from(buf.len()).unwrap_or(u32::MAX),
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            } as usize;
+            if n == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if n < buf.len() {
+                return Ok(String::from_utf16_lossy(&buf[..n]));
+            }
+            buf.resize(n + 1, 0);
+        }
     }
 
-    /// Check that `path` carries a valid Authenticode signature whose signer
-    /// is called `expected`. Revocation is not checked: `yipd` may start
-    /// before the network is up, and the file is in an administrators-only
-    /// directory anyway.
-    pub(crate) fn verify_signer(path: &Path, expected: &str) -> io::Result<()> {
+    /// Check a valid Authenticode signature on the file behind `h`, and
+    /// return its signer's subject and issuer names. Revocation is not
+    /// checked: the app may start before the network is up, and the file
+    /// is in an administrators-only place anyway.
+    fn signature(path: &Path, h: &Owned) -> io::Result<(String, String)> {
         let wpath = wide(path);
         let mut file = WINTRUST_FILE_INFO {
             cbStruct: u32::try_from(std::mem::size_of::<WINTRUST_FILE_INFO>()).unwrap_or(0),
             pcwszFilePath: wpath.as_ptr(),
-            hFile: std::ptr::null_mut(),
+            hFile: h.0,
             pgKnownSubject: std::ptr::null_mut(),
         };
         let mut data = WINTRUST_DATA {
@@ -303,8 +497,8 @@ mod win {
         };
         data.Anonymous.pFile = &raw mut file;
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        // SAFETY: `data` and `file` (and the path it names) outlive both calls;
-        // the state opened here is closed below.
+        // SAFETY: `data`, `file`, the path and `h` outlive both calls; the
+        // state opened here is closed below.
         let rc = unsafe {
             WinVerifyTrust(
                 INVALID_HANDLE_VALUE,
@@ -315,25 +509,13 @@ mod win {
         let result = if rc == 0 {
             // SAFETY: after a successful verify, the state data holds the
             // provider data and its signer chain until it is closed.
-            unsafe { signer_name(data.hWVTStateData) }.and_then(|name| {
-                if name == expected {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("{} is signed by {name:?}, not {expected:?}", path.display()),
-                    ))
-                }
-            })
+            unsafe { signer_names(data.hWVTStateData) }
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} has no valid signature (WinVerifyTrust: 0x{:08x})",
-                    path.display(),
-                    rc.cast_unsigned()
-                ),
-            ))
+            Err(denied(format!(
+                "{} has no valid signature (WinVerifyTrust: 0x{:08x})",
+                path.display(),
+                rc.cast_unsigned()
+            )))
         };
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         // SAFETY: closes the state the first call opened.
@@ -347,11 +529,12 @@ mod win {
         result
     }
 
-    /// The display name of the first signer's certificate.
+    /// The subject and issuer display names of the first signer's
+    /// certificate.
     ///
     /// # Safety
     /// `state` is the open state of a successful `WinVerifyTrust`.
-    unsafe fn signer_name(state: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
+    unsafe fn signer_names(state: HANDLE) -> io::Result<(String, String)> {
         let none = || io::Error::other("no signer in the signature");
         // SAFETY: the caller vouches for `state`.
         let prov = unsafe { WTHelperProvDataFromStateData(state) };
@@ -369,85 +552,138 @@ mod win {
         if cert.is_null() {
             return Err(none());
         }
-        let mut buf = [0u16; 256];
-        // SAFETY: `cert` is a live certificate context; `buf` holds 256 u16s.
-        let n = unsafe {
-            CertGetNameStringW(
-                cert,
-                CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                0,
-                std::ptr::null(),
-                buf.as_mut_ptr(),
-                u32::try_from(buf.len()).unwrap_or(0),
-            )
+        let name = |flags: u32| {
+            let mut buf = [0u16; 256];
+            // SAFETY: `cert` is a live certificate context; `buf` holds 256 u16s.
+            let n = unsafe {
+                CertGetNameStringW(
+                    cert,
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    flags,
+                    std::ptr::null(),
+                    buf.as_mut_ptr(),
+                    u32::try_from(buf.len()).unwrap_or(0),
+                )
+            };
+            // `n` counts the NUL.
+            let len = usize::try_from(n)
+                .unwrap_or(0)
+                .saturating_sub(1)
+                .min(buf.len());
+            String::from_utf16_lossy(&buf[..len])
         };
-        // `n` counts the NUL.
-        let len = usize::try_from(n)
-            .unwrap_or(0)
-            .saturating_sub(1)
-            .min(buf.len());
-        Ok(String::from_utf16_lossy(&buf[..len]))
+        Ok((name(0), name(CERT_NAME_ISSUER_FLAG)))
     }
 
-    /// Find, check and load `wintun.dll`: [`wintun_path`] from `configured`
-    /// and this executable, the file and its directory administrators-only,
-    /// signed by WireGuard LLC, then loaded from that path with its
-    /// dependencies from System32 only.
+    /// Check one directory above the DLL's, by handle.
+    fn check_dir(dir: &Path, strict: bool) -> io::Result<()> {
+        let h = open(dir, true)?;
+        let attrs = attributes(&h)?;
+        check_not_reparse(dir, attrs).map_err(denied)?;
+        if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(denied(format!("{} is not a directory", dir.display())));
+        }
+        let (owner, dacl) = object_security(dir, &h)?;
+        if strict {
+            check_admin_only(dir, &owner, dacl.as_deref()).map_err(denied)
+        } else {
+            check_ancestor(dir, &owner, dacl.as_deref()).map_err(denied)
+        }
+    }
+
+    /// The checks on an open `wintun.dll` handle, returning the path to
+    /// load: no reparse point, administrators-only, signed by WireGuard
+    /// LLC (issued by DigiCert's EV CA), its directory administrators-only
+    /// and every directory above it safe ([`check_ancestor`]).
+    fn check_open_dll(path: &Path, h: &Owned) -> io::Result<PathBuf> {
+        let attrs = attributes(h)?;
+        check_not_reparse(path, attrs).map_err(denied)?;
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(denied(format!("{} is a directory", path.display())));
+        }
+        let (owner, dacl) = object_security(path, h)?;
+        check_admin_only(path, &owner, dacl.as_deref()).map_err(denied)?;
+        let (subject, issuer) = signature(path, h)?;
+        check_signer(path, &subject, &issuer).map_err(denied)?;
+        let real = final_path_for_load(&final_path(h)?).map_err(denied)?;
+        let dir = real
+            .parent()
+            .ok_or_else(|| denied(format!("{} has no directory", real.display())))?;
+        check_dir(dir, true)?;
+        for above in ancestors_above(dir) {
+            check_dir(&above, false)?;
+        }
+        Ok(real)
+    }
+
+    /// Find, check and load `wintun.dll` (see the module docs): opened
+    /// once, checked on that handle, and loaded from its real path while
+    /// the handle keeps it from changing.
     pub(crate) fn load_wintun(configured: Option<&Path>) -> io::Result<(wintun::Wintun, PathBuf)> {
         let exe = std::env::current_exe()?;
         let path = wintun_path(configured, &exe)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let dir = path
-            .parent()
-            .ok_or_else(|| io::Error::other(format!("{} has no directory", path.display())))?;
-        require_admin_only(dir)?;
-        require_admin_only(&path)?;
-        verify_signer(&path, WINTUN_SIGNER)?;
+        let h = open(&path, false)?;
+        let real = check_open_dll(&path, &h)?;
         // SAFETY: loading runs the DLL's initialisation; it is the checked,
-        // signed wintun.dll from an administrators-only directory, and its own
-        // imports are resolved from its directory and System32 only.
+        // signed wintun.dll in an administrators-only place, held open (no
+        // write or delete sharing) until this returns, and its own imports
+        // are resolved from its directory and System32 only.
         let lib = unsafe {
             libloading::os::windows::Library::load_with_flags(
-                &path,
+                &real,
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         }
-        .map_err(|e| io::Error::other(format!("cannot load {}: {e}", path.display())))?;
+        .map_err(|e| io::Error::other(format!("cannot load {}: {e}", real.display())))?;
+        drop(h);
         // SAFETY: as above; this resolves wintun's exports from `lib`.
         let wintun = unsafe { wintun::load_from_library(libloading::Library::from(lib)) }
-            .map_err(|e| io::Error::other(format!("{} is not wintun: {e}", path.display())))?;
-        Ok((wintun, path))
+            .map_err(|e| io::Error::other(format!("{} is not wintun: {e}", real.display())))?;
+        Ok((wintun, real))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
+        fn system32() -> PathBuf {
+            std::env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+                .join("System32")
+        }
+
         #[test]
-        fn system32_is_administrators_only() {
-            let sys = std::env::var_os("SystemRoot")
-                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-            require_admin_only(&sys.join("System32")).unwrap();
-            require_admin_only(&sys.join("System32").join("kernel32.dll")).unwrap();
+        fn system32_and_the_directories_above_it_pass() {
+            check_dir(&system32(), true).unwrap();
+            for above in ancestors_above(&system32()) {
+                check_dir(&above, false).unwrap();
+            }
         }
 
         #[test]
         fn a_user_writable_directory_is_refused() {
             // The temporary directory belongs to the user running the tests.
-            let dir = std::env::temp_dir();
-            let err = require_admin_only(&dir).unwrap_err();
+            let err = check_dir(&std::env::temp_dir(), true).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         }
 
         #[test]
         fn a_microsoft_binary_is_not_wintun() {
-            let sys = std::env::var_os("SystemRoot")
-                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-            // A system DLL is signed by Microsoft (or only in a catalog):
+            // kernel32.dll is signed by Microsoft (or only in a catalog):
             // never by WireGuard LLC.
-            let err = verify_signer(&sys.join("System32").join("kernel32.dll"), WINTUN_SIGNER)
-                .unwrap_err();
+            let path = system32().join("kernel32.dll");
+            let h = open(&path, false).unwrap();
+            let err = check_open_dll(&path, &h).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        }
+
+        #[test]
+        fn the_final_path_of_an_open_file_is_local() {
+            let path = system32().join("kernel32.dll");
+            let h = open(&path, false).unwrap();
+            let real = final_path_for_load(&final_path(&h).unwrap()).unwrap();
+            assert!(real.ends_with("kernel32.dll"), "{}", real.display());
         }
 
         #[test]
@@ -457,9 +693,16 @@ mod win {
                 .expect("refused");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
         }
+
+        #[test]
+        fn the_search_order_can_be_hardened() {
+            harden_dll_search().unwrap();
+        }
     }
 }
 
+#[cfg(windows)]
+pub use win::harden_dll_search;
 #[cfg(windows)]
 pub(crate) use win::load_wintun;
 
@@ -596,6 +839,84 @@ mod tests {
             },
         ];
         assert_eq!(check_admin_only(p, ADMINISTRATORS_SID, Some(&dacl)), Ok(()));
+    }
+
+    #[test]
+    fn the_signer_and_its_issuer_are_pinned() {
+        let p = Path::new("wintun.dll");
+        assert_eq!(check_signer(p, WINTUN_SIGNER, WINTUN_ISSUER), Ok(()));
+        let err = check_signer(p, "Microsoft Windows", WINTUN_ISSUER).unwrap_err();
+        assert!(err.contains("signed by"), "{err}");
+        let err = check_signer(p, WINTUN_SIGNER, "Some Other CA").unwrap_err();
+        assert!(err.contains("issued by"), "{err}");
+    }
+
+    #[test]
+    fn reparse_points_are_refused() {
+        let p = Path::new("dir");
+        assert!(check_not_reparse(p, 0x10).is_ok());
+        assert!(check_not_reparse(p, 0x10 | FILE_ATTRIBUTE_REPARSE_POINT)
+            .unwrap_err()
+            .contains("junction"));
+    }
+
+    #[test]
+    fn the_final_path_must_be_a_local_drive() {
+        assert_eq!(
+            final_path_for_load(r"\\?\C:\Program Files\yip\wintun.dll").unwrap(),
+            PathBuf::from(r"C:\Program Files\yip\wintun.dll")
+        );
+        for bad in [
+            r"\\?\UNC\server\share\wintun.dll",
+            r"C:\no\prefix.dll",
+            r"\\?\Volume{0}\x.dll",
+            r"\\?\",
+        ] {
+            assert!(final_path_for_load(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_directory_above_is_listed_up_to_the_root() {
+        let dir = Path::new("/a/b/c");
+        assert_eq!(
+            ancestors_above(dir),
+            [
+                PathBuf::from("/a/b"),
+                PathBuf::from("/a"),
+                PathBuf::from("/")
+            ]
+        );
+        assert!(ancestors_above(Path::new("/")).is_empty());
+    }
+
+    /// `C:\` lets Authenticated Users create folders (append data), which
+    /// cannot replace an existing child: fine above the DLL's directory,
+    /// not for the directory itself.
+    #[test]
+    fn creating_entries_is_allowed_above_but_not_renaming() {
+        let p = Path::new(r"C:\");
+        let root = vec![
+            ace(TRUSTED_INSTALLER_SID, 0x001f_01ff),
+            ace(LOCAL_SYSTEM_SID, 0x001f_01ff),
+            ace(ADMINISTRATORS_SID, 0x001f_01ff),
+            ace(AUTH_USERS, 0x0000_0004),
+            ace(USERS, RX),
+        ];
+        assert_eq!(
+            check_ancestor(p, TRUSTED_INSTALLER_SID, Some(&root)),
+            Ok(())
+        );
+        assert!(check_admin_only(p, TRUSTED_INSTALLER_SID, Some(&root)).is_err());
+        for bit in [0x40, 0x1_0000, 0x4_0000, 0x8_0000, 0x1000_0000] {
+            let mut dacl = root.clone();
+            dacl.push(ace(USERS, RX | bit));
+            assert!(
+                check_ancestor(p, TRUSTED_INSTALLER_SID, Some(&dacl)).is_err(),
+                "{bit:#x}"
+            );
+        }
+        assert!(check_ancestor(p, "S-1-5-21-1-2-3-1001", Some(&root)).is_err());
     }
 
     #[test]

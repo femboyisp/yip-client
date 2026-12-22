@@ -112,6 +112,12 @@ fn normalize_telemetry_frame(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before anything loads a DLL by name: never from the current
+    // directory or PATH (wintun.dll itself is loaded by checked path).
+    #[cfg(windows)]
+    if let Err(e) = yip_core::wintun_dll::harden_dll_search() {
+        eprintln!("yip: could not restrict the DLL search order: {e}");
+    }
     let start_minimized = std::env::args().any(|arg| arg == "--minimized" || arg == "-m");
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
