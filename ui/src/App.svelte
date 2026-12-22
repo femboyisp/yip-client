@@ -15,7 +15,9 @@
     subscribeTelemetry,
     getTunnelState,
     subscribeTunnelState,
+    subscribeLinkRetry,
     describeTunnelState,
+    isAttached,
     type TunnelState,
     type DaemonStatus,
     type Profile,
@@ -47,7 +49,8 @@
   });
 
   let tunnel = $state<TunnelState>({ state: 'connected' });
-  const tunnelNotice = $derived(describeTunnelState(tunnel));
+  let lastRetry = $state<string | null>(null);
+  const tunnelNotice = $derived(describeTunnelState(tunnel, lastRetry));
 
   let profiles = $state<Profile[]>([]);
   let activeProfileId = $state<string | null>(null);
@@ -77,6 +80,10 @@
 
   async function refreshData() {
     try {
+      tunnel = await getTunnelState();
+      if (tunnel.state === 'connected') {
+        lastRetry = null;
+      }
       const [newStatus, newPeers, newTelemetry, newCert] = await Promise.all([
         getStatus(),
         listPeers(),
@@ -139,7 +146,8 @@
 
   async function toggleConnection() {
     try {
-      if (status.connected) {
+      // The app's link decides, not whether yipd reported a tunnel.
+      if (isAttached(tunnel)) {
         await disconnect();
       } else {
         const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
@@ -195,16 +203,27 @@
         if (loadedProfiles.length > 0) {
           activeProfileId = loadedProfiles[0].id;
         }
-        tunnel = await getTunnelState();
+        // Listen first, then read: a change between the two is not lost.
         const unlistenState = await subscribeTunnelState((t) => {
           tunnel = t;
+          if (t.state === 'connected') {
+            lastRetry = null;
+          }
           void refreshData();
+        });
+        const unlistenRetry = await subscribeLinkRetry((reason) => {
+          lastRetry = reason;
         });
         if (destroyed) {
           unlistenState();
+          unlistenRetry();
         } else {
-          unlistenTunnel = unlistenState;
+          unlistenTunnel = () => {
+            unlistenState();
+            unlistenRetry();
+          };
         }
+        tunnel = await getTunnelState();
         await refreshData();
         lastStatusRefreshMs = Date.now();
         const unlisten = await subscribeTelemetry((frame) => {

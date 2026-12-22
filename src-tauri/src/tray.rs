@@ -115,8 +115,8 @@ pub fn build_tray_menu<R: Runtime>(
     )
 }
 
-/// Dynamically updates the tray icon's tooltip and context menu from AppState.
-#[allow(dead_code)]
+/// Dynamically updates the tray icon's tooltip and context menu from
+/// AppState. Called on every tunnel state change.
 pub fn update_tray<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
 

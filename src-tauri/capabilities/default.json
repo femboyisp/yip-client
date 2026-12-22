@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window: the app's own commands (allowed by default) and listening to the events the app emits (`tunnel-state`, `yip-link-retry`, `yip-telemetry`).",
+  "windows": ["main"],
+  "permissions": ["core:event:default"]
+}

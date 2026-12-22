@@ -2108,15 +2108,37 @@ export async function subscribeTunnelState(
   });
 }
 
+/**
+ * Why the desktop link to yipd is still trying (`yip-link-retry` events),
+ * e.g. "yipd is not running ...". No-op outside Tauri.
+ */
+export async function subscribeLinkRetry(onRetry: (reason: string) => void): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<string>('yip-link-retry', (event) => {
+    onRetry(event.payload);
+  });
+}
+
+/** Whether the app is attached to yipd (or trying to be). */
+export function isAttached(t: TunnelState): boolean {
+  return t.state === 'connected' || t.state === 'connecting' || t.state === 'reconnecting';
+}
+
 /** What the desktop link to yipd is doing, for people. */
-export function describeTunnelState(t: TunnelState): { title: string; body: string } | null {
+export function describeTunnelState(
+  t: TunnelState,
+  lastRetry: string | null = null
+): { title: string; body: string } | null {
+  const retry = lastRetry ? ` Last attempt: ${lastRetry}` : '';
   switch (t.state) {
     case 'connecting':
-      return { title: 'CONNECTING TO YIPD', body: 'Opening the local yipd control socket.' };
+      return { title: 'CONNECTING TO YIPD', body: `Opening the local yipd control socket.${retry}` };
     case 'reconnecting':
       return {
         title: 'RECONNECTING TO YIPD',
-        body: 'The link to yipd dropped (restart or upgrade?). Retrying.',
+        body: `The link to yipd dropped (restart or upgrade?). Retrying.${retry}`,
       };
     case 'error':
       return { title: 'CANNOT REACH YIPD', body: t.detail ?? 'Unknown error.' };
