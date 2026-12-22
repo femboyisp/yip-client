@@ -4,9 +4,10 @@
 //! `yipd`: read the app's commands and feed it a fake tunnel state. So
 //! before the first byte is sent the client checks:
 //!
-//! 1. The socket file is a socket, owned by a trusted uid, not
-//!    world-writable; its directory is owned by a trusted uid and not
-//!    world-writable (nobody else can replace the file).
+//! 1. The socket file is a socket owned by a trusted uid, and its directory
+//!    is owned by a trusted uid and not world-writable, so nobody else can
+//!    have put it there or replace it. (The socket's own mode only says who
+//!    may connect, which yipd decides.)
 //! 2. The process at the other end of the connection runs as a trusted
 //!    uid (`SO_PEERCRED` on Linux, `getpeereid` on macOS and the BSDs).
 //!
@@ -15,25 +16,28 @@
 //! matters, since the path checks race with the connection; the path
 //! checks give a clearer error and catch a planted socket early.
 //!
-//! On Windows the same rule applies to the named pipe, checked two ways
-//! after opening it ([`DaemonTrust::check_pipe`]):
+//! On Windows ([`DaemonTrust::check_pipe`], the same rules as yip's
+//! `yip-windows` client, femboyisp/yip#548):
 //!
-//! 1. The pipe object's owner (`GetSecurityInfo`, `SE_KERNEL_OBJECT`,
+//! 1. **The pipe object's owner** (`GetSecurityInfo`, `SE_KERNEL_OBJECT`,
 //!    `OWNER_SECURITY_INFORMATION`) must be a trusted SID or
-//!    `BUILTIN\Administrators` (`S-1-5-32-544`), which is the default owner
-//!    of objects a LocalSystem service creates. A non-elevated process
-//!    cannot create an object owned by either. This reads the object
-//!    itself, so there is no process lookup to race.
-//! 2. The serving process's user (`GetNamedPipeServerProcessId`,
-//!    `OpenProcess`, `OpenProcessToken`, `TokenUser`) must be trusted. The
-//!    server PID is read before and after the token, while the process is
-//!    open, and must not change: an open process handle keeps its PID from
-//!    being reused, so the token read belongs to the pipe's server.
+//!    `BUILTIN\Administrators` (`S-1-5-32-544`), the default owner of objects
+//!    a LocalSystem service creates. No unelevated process can create an
+//!    object owned by any of them, so this alone keeps out a user who took
+//!    the pipe name while `yipd` was down. It reads the object itself, so
+//!    there is nothing to race; it is the real protection.
+//! 2. **The serving process's user** (`GetNamedPipeServerProcessId`,
+//!    `OpenProcess`, `OpenProcessToken`, `TokenUser`), when this client may
+//!    read it, must be a trusted SID. An unelevated client usually may not
+//!    open a LocalSystem service's token (`ERROR_ACCESS_DENIED`); then this
+//!    step is skipped and the owner check stands alone. Any other failure,
+//!    or a token naming someone else, is refused. The PID is read again
+//!    after the token and must match; that adds little, as
+//!    `GetNamedPipeServerProcessId` reports the process that created the
+//!    pipe.
 //!
 //! Trusted SIDs are LocalSystem (`S-1-5-18`), the virtual service account
-//! `NT SERVICE\yipd` ([`YIPD_SERVICE_SID`]), and `$YIP_DAEMON_SID`. A
-//! process that creates the pipe before `yipd` starts therefore cannot pose
-//! as it.
+//! `NT SERVICE\yipd` ([`YIPD_SERVICE_SID`]), and `$YIP_DAEMON_SID`.
 
 use std::path::Path;
 
@@ -60,8 +64,11 @@ pub struct PipeServer {
     pub pid_before: Result<u32, String>,
     /// The server PID after the token was read.
     pub pid_after: Result<u32, String>,
-    /// The user SID in the server process's token.
-    pub user_sid: Result<String, String>,
+    /// The user SID in the server process's token. `Err(None)`: this
+    /// client may not open the process or its token (`ERROR_ACCESS_DENIED`,
+    /// the usual case for an unelevated user and a LocalSystem `yipd`);
+    /// `Err(Some(why))`: any other failure.
+    pub user_sid: Result<String, Option<String>>,
 }
 /// The virtual service account `NT SERVICE\yipd`: `S-1-5-80-` and the
 /// SHA-1 of the upper-cased UTF-16LE service name as five little-endian
@@ -96,18 +103,22 @@ impl DaemonTrust {
     /// [`root_only`](Self::root_only), plus the uid in `$YIP_DAEMON_UID`
     /// and the SID in `$YIP_DAEMON_SID` when set.
     pub fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var(DAEMON_UID_ENV).ok().as_deref(),
+            std::env::var(DAEMON_SID_ENV).ok().as_deref(),
+        )
+    }
+
+    /// [`from_env`](Self::from_env) with the two variables' values given:
+    /// a number for the uid, an `S-1-...` string for the SID; anything else
+    /// is ignored.
+    pub fn from_env_values(uid: Option<&str>, sid: Option<&str>) -> Self {
         let mut trust = Self::root_only();
-        if let Some(uid) = std::env::var(DAEMON_UID_ENV)
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-        {
+        if let Some(uid) = uid.and_then(|v| v.trim().parse().ok()) {
             trust = trust.with_uid(uid);
         }
-        if let Ok(sid) = std::env::var(DAEMON_SID_ENV) {
-            let sid = sid.trim();
-            if sid.starts_with("S-1-") {
-                trust = trust.with_sid(sid);
-            }
+        if let Some(sid) = sid.map(str::trim).filter(|s| s.starts_with("S-1-")) {
+            trust = trust.with_sid(sid);
         }
         trust
     }
@@ -137,8 +148,8 @@ impl DaemonTrust {
         self.admits_sid(sid) || sid.eq_ignore_ascii_case(ADMINISTRATORS_SID)
     }
 
-    /// The whole Windows decision: owner, a stable server PID, then the
-    /// server's user. See the module docs.
+    /// The whole Windows decision: the owner; then, if this client may read
+    /// it, the server's user (with an unchanged PID). See the module docs.
     pub fn check_pipe(&self, path: &Path, server: &PipeServer) -> Result<(), ControlError> {
         let untrusted = |reason| ControlError::Untrusted {
             path: path.display().to_string(),
@@ -158,6 +169,14 @@ impl DaemonTrust {
                 )))
             }
         }
+        let user = match &server.user_sid {
+            // Not ours to read: the owner check stands alone.
+            Err(None) => return Ok(()),
+            Err(Some(why)) => {
+                return Err(untrusted(format!("could not tell who serves it ({why})")))
+            }
+            Ok(sid) => sid,
+        };
         match (&server.pid_before, &server.pid_after) {
             (Ok(a), Ok(b)) if a == b => {}
             (Ok(a), Ok(b)) => {
@@ -169,27 +188,13 @@ impl DaemonTrust {
                 return Err(untrusted(format!("could not tell who serves it ({why})")))
             }
         }
-        self.check_pipe_server(path, server.user_sid.clone())
-    }
-
-    /// Check the user SID of the process serving the pipe, or why it could
-    /// not be found.
-    pub fn check_pipe_server(
-        &self,
-        path: &Path,
-        server_sid: Result<String, String>,
-    ) -> Result<(), ControlError> {
-        let untrusted = |reason| ControlError::Untrusted {
-            path: path.display().to_string(),
-            reason,
-        };
-        match server_sid {
-            Ok(sid) if self.admits_sid(&sid) => Ok(()),
-            Ok(sid) => Err(untrusted(format!(
-                "the process serving it runs as {sid}, not as yipd ({})",
+        if self.admits_sid(user) {
+            Ok(())
+        } else {
+            Err(untrusted(format!(
+                "the process serving it runs as {user}, not as yipd ({})",
                 self.sids.join(", ")
-            ))),
-            Err(why) => Err(untrusted(format!("could not tell who serves it ({why})"))),
+            )))
         }
     }
 
@@ -239,9 +244,6 @@ impl DaemonTrust {
                 self.describe()
             )));
         }
-        if meta.mode() & 0o002 != 0 {
-            return Err(untrusted("the socket is world-writable".into()));
-        }
         let real = std::fs::canonicalize(path).map_err(|e| ControlError::from_connect(path, &e))?;
         let Some(dir) = real.parent() else {
             return Err(untrusted("it has no parent directory".into()));
@@ -264,22 +266,29 @@ impl DaemonTrust {
         Ok(())
     }
 
-    /// Check the uid of the process serving a connection; `None` if the OS
-    /// would not say.
-    pub fn check_peer(&self, path: &Path, peer_uid: Option<u32>) -> Result<(), ControlError> {
+    /// Check the uid of the process serving a connection, or why the OS
+    /// would not say. Not knowing is a transient [`ControlError::Io`]: it
+    /// happens when the server has already hung up (macOS's `getpeereid`
+    /// fails on a closed peer, e.g. yipd refusing a busy client), and
+    /// nothing has been sent or read yet, so nothing is trusted.
+    pub fn check_peer(
+        &self,
+        path: &Path,
+        peer_uid: Result<u32, String>,
+    ) -> Result<(), ControlError> {
         match peer_uid {
-            Some(uid) if self.admits(uid) => Ok(()),
-            Some(uid) => Err(ControlError::Untrusted {
+            Ok(uid) if self.admits(uid) => Ok(()),
+            Ok(uid) => Err(ControlError::Untrusted {
                 path: path.display().to_string(),
                 reason: format!(
                     "the process serving it runs as uid {uid}, not as yipd (uid {})",
                     self.describe()
                 ),
             }),
-            None => Err(ControlError::Untrusted {
-                path: path.display().to_string(),
-                reason: "the OS did not report who serves it".into(),
-            }),
+            Err(why) => Err(ControlError::Io(format!(
+                "could not tell who serves {} ({why}); nothing was sent",
+                path.display()
+            ))),
         }
     }
 }
@@ -325,6 +334,13 @@ pub(crate) fn pipe_server(pipe: &impl std::os::windows::io::AsRawHandle) -> Pipe
     fn os_err(what: &str) -> String {
         format!("{what}: {}", std::io::Error::last_os_error())
     }
+    /// `None` for `ERROR_ACCESS_DENIED` (not ours to read), the error
+    /// otherwise.
+    fn denied_or(what: &str) -> Option<String> {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let e = std::io::Error::last_os_error();
+        (e.raw_os_error() != Some(ERROR_ACCESS_DENIED)).then(|| format!("{what}: {e}"))
+    }
     /// `sid` as `S-1-...`.
     fn sid_string(sid: PSID) -> Result<String, String> {
         let mut wide: *mut u16 = null_mut();
@@ -353,22 +369,25 @@ pub(crate) fn pipe_server(pipe: &impl std::os::windows::io::AsRawHandle) -> Pipe
     }
     /// The user SID of process `pid`, and the server PID read again while
     /// that process is still open.
-    fn token_user(handle: HANDLE, pid: u32) -> Result<(String, Result<u32, String>), String> {
+    fn token_user(
+        handle: HANDLE,
+        pid: u32,
+    ) -> Result<(String, Result<u32, String>), Option<String>> {
         // SAFETY: plain call; a null result is checked.
         let process = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
         if process.0.is_null() {
-            return Err(os_err("OpenProcess"));
+            return Err(denied_or("OpenProcess"));
         }
         let mut token = Owned(null_mut());
         // SAFETY: `process` is open; `token.0` is a valid out-pointer.
         if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token.0) } == 0 {
-            return Err(os_err("OpenProcessToken"));
+            return Err(denied_or("OpenProcessToken"));
         }
         let mut len = 0u32;
         // SAFETY: a size query: no buffer, `len` receives the size needed.
         unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut len) };
         if len == 0 {
-            return Err(os_err("GetTokenInformation"));
+            return Err(denied_or("GetTokenInformation"));
         }
         // u64 words keep the TOKEN_USER (pointer-aligned) aligned.
         let mut buf = vec![0u64; (len as usize).div_ceil(8)];
@@ -377,15 +396,13 @@ pub(crate) fn pipe_server(pipe: &impl std::os::windows::io::AsRawHandle) -> Pipe
             GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
         } == 0
         {
-            return Err(os_err("GetTokenInformation"));
+            return Err(denied_or("GetTokenInformation"));
         }
         // SAFETY: GetTokenInformation(TokenUser) filled `buf` with a
         // TOKEN_USER whose SID points into `buf`, which outlives this borrow.
         let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-        let sid = sid_string(user.User.Sid);
+        let sid = sid_string(user.User.Sid).map_err(Some);
         drop(token);
-        // `process` is still open, so this PID cannot name a process that
-        // reused it.
         let after = server_pid(handle);
         drop(process);
         Ok((sid?, after))
@@ -420,11 +437,15 @@ pub(crate) fn pipe_server(pipe: &impl std::os::windows::io::AsRawHandle) -> Pipe
         sid_string(owner)
     };
 
-    // 2. The server's user, bracketed by two PID reads.
+    // 2. The server's user, when this client may read it, between two PID
+    // reads.
     let pid_before = server_pid(handle);
-    let (user_sid, pid_after) = match pid_before.clone().and_then(|pid| token_user(handle, pid)) {
-        Ok((sid, after)) => (Ok(sid), after),
-        Err(e) => (Err(e.clone()), Err(e)),
+    let (user_sid, pid_after) = match &pid_before {
+        Err(e) => (Err(Some(e.clone())), Err(e.clone())),
+        Ok(pid) => match token_user(handle, *pid) {
+            Ok((sid, after)) => (Ok(sid), after),
+            Err(e) => (Err(e), Err("the server's token was not read".to_string())),
+        },
     };
     PipeServer {
         owner_sid,

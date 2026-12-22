@@ -61,7 +61,7 @@
 mod link;
 mod trust;
 
-pub use link::{DaemonLink, LinkOptions, LinkUpdate};
+pub use link::{DaemonLink, LinkOptions, LinkUpdate, PERMISSION_GRACE_ATTEMPTS};
 pub use trust::{
     DaemonTrust, PipeServer, ADMINISTRATORS_SID, DAEMON_SID_ENV, DAEMON_UID_ENV, LOCAL_SYSTEM_SID,
     YIPD_SERVICE_SID,
@@ -96,7 +96,7 @@ pub const DEFAULT_OPERATOR_GROUP: &str = "yip-operators";
 /// [`Display`](std::fmt::Display) is written for the user: it says what to
 /// do. Match on the variant to act on it in code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum ControlError {
     /// No control socket, or nothing listening on it: `yipd` is not running.
     #[error(
@@ -106,10 +106,7 @@ pub enum ControlError {
 
     /// The OS refused to open the socket (`EACCES`): the user is not in the
     /// group that owns it.
-    #[error(
-        "Permission denied opening yipd's control socket {path}. Add your user to the `{group}` group (`sudo usermod -aG {group} $USER`), then log out and back in.",
-        group = DEFAULT_CONTROL_GROUP
-    )]
+    #[error("{}", permission_denied_message(path))]
     PermissionDenied { path: String },
 
     /// `yipd` refused the command: the caller's role does not cover it.
@@ -153,15 +150,46 @@ pub enum ControlError {
 
     /// The socket is not provably `yipd`'s (wrong owner, world-writable
     /// directory, or served by another user), so the client refused it.
-    #[error(
-        "Refusing the control socket {path}: {reason}. Another user may be impersonating yipd. If yipd runs as a non-root service user, set {}=<its uid>.",
-        trust::DAEMON_UID_ENV
-    )]
+    #[error("{}", untrusted_message(path, reason))]
     Untrusted { path: String, reason: String },
+}
+
+fn permission_denied_message(path: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "Permission denied opening yipd's control pipe {path}. yipd's pipe admits SYSTEM, Administrators and the signed-in user; run the app as that user, or ask an administrator to check yipd's service."
+        )
+    } else {
+        format!(
+            "Permission denied opening yipd's control socket {path}. Add your user to the `{DEFAULT_CONTROL_GROUP}` group (`sudo usermod -aG {DEFAULT_CONTROL_GROUP} $USER`), then log out and back in."
+        )
+    }
+}
+
+fn untrusted_message(path: &str, reason: &str) -> String {
+    let fix = if cfg!(windows) {
+        format!(
+            "If yipd runs as another service account, set {}=<its SID>.",
+            trust::DAEMON_SID_ENV
+        )
+    } else {
+        format!(
+            "If yipd runs as a non-root service user, set {}=<its uid>.",
+            trust::DAEMON_UID_ENV
+        )
+    };
+    format!(
+        "Refusing the control socket {path}: {reason}. Another user may be impersonating yipd. {fix}"
+    )
 }
 
 fn forbidden_message(needed: ControlTier, message: &str) -> String {
     let how = match needed {
+        _ if cfg!(windows) => format!(
+            "This needs yipd's {} role. Ask an administrator to list your user in yipd's `control_{}` setting.",
+            needed.name(),
+            needed.name()
+        ),
         ControlTier::Read => format!(
             "yipd gives this user no control role. Add your user to the `{DEFAULT_CONTROL_GROUP}` group (`sudo usermod -aG {DEFAULT_CONTROL_GROUP} $USER`), then log out and back in."
         ),
@@ -280,7 +308,12 @@ type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 pub struct ControlClient {
     path: PathBuf,
     trust: DaemonTrust,
+    reply_timeout: std::time::Duration,
 }
+
+/// How long a [`ControlClient`] waits for any one reply (`hello`,
+/// `status`, ...) before giving up with [`ControlError::Io`].
+pub const DEFAULT_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Default for ControlClient {
     fn default() -> Self {
@@ -295,7 +328,14 @@ impl ControlClient {
         Self {
             path: path.into(),
             trust: DaemonTrust::default(),
+            reply_timeout: DEFAULT_REPLY_TIMEOUT,
         }
+    }
+
+    /// Wait at most `timeout` for each reply.
+    pub fn with_reply_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.reply_timeout = timeout;
+        self
     }
 
     /// Trust these uids, not the default ones, to serve the socket.
@@ -309,13 +349,21 @@ impl ControlClient {
     /// [`DEFAULT_WINDOWS_PIPE`]. A path from the environment is checked
     /// like any other (see [`DaemonTrust`]).
     pub fn default_path() -> PathBuf {
-        if let Ok(p) = std::env::var("YIP_SOCKET").or_else(|_| std::env::var("YIPD_SOCKET")) {
-            return PathBuf::from(p);
-        }
-        if cfg!(windows) {
-            PathBuf::from(DEFAULT_WINDOWS_PIPE)
-        } else {
-            PathBuf::from(DEFAULT_SOCKET)
+        Self::default_path_from(
+            std::env::var("YIP_SOCKET")
+                .or_else(|_| std::env::var("YIPD_SOCKET"))
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    /// [`default_path`](Self::default_path) with the override given: the
+    /// value of `$YIP_SOCKET` (or `$YIPD_SOCKET`), if any.
+    pub fn default_path_from(env_override: Option<&str>) -> PathBuf {
+        match env_override.filter(|p| !p.trim().is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None if cfg!(windows) => PathBuf::from(DEFAULT_WINDOWS_PIPE),
+            None => PathBuf::from(DEFAULT_SOCKET),
         }
     }
 
@@ -336,6 +384,7 @@ impl ControlClient {
             lines: BufReader::new(reader).lines(),
             writer,
             version: 0,
+            reply_timeout: self.reply_timeout,
         };
         conn.version = conn.hello().await?;
         Ok(conn)
@@ -380,11 +429,7 @@ pub(crate) async fn open(
     #[cfg(unix)]
     {
         trust.check_path(path)?;
-        let stream = tokio::net::UnixStream::connect(path)
-            .await
-            .map_err(|e| ControlError::from_connect(path, &e))?;
-        let peer = stream.peer_cred().ok().map(|c| c.uid());
-        trust.check_peer(path, peer)?;
+        let stream = connect_peer(path, trust).await?;
         let (r, w) = stream.into_split();
         Ok((Box::new(r), Box::new(w)))
     }
@@ -409,6 +454,24 @@ pub(crate) async fn open(
     }
 }
 
+/// Connect to `path` and check the live peer credential of whoever
+/// serves it (the step of [`open`] after the path checks).
+#[cfg(unix)]
+pub(crate) async fn connect_peer(
+    path: &Path,
+    trust: &DaemonTrust,
+) -> Result<tokio::net::UnixStream, ControlError> {
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .map_err(|e| ControlError::from_connect(path, &e))?;
+    let peer = stream
+        .peer_cred()
+        .map(|c| c.uid())
+        .map_err(|e| e.to_string());
+    trust.check_peer(path, peer)?;
+    Ok(stream)
+}
+
 fn unexpected(cmd: &str, got: &ControlResponse) -> ControlError {
     let json = serde_json::to_string(got).unwrap_or_default();
     let mut short: String = json.chars().take(160).collect();
@@ -423,6 +486,7 @@ pub struct ControlConnection {
     lines: Reader,
     writer: Writer,
     version: u32,
+    reply_timeout: std::time::Duration,
 }
 
 impl std::fmt::Debug for ControlConnection {
@@ -565,10 +629,14 @@ impl ControlConnection {
 
     /// The next line from `yipd`, as JSON.
     async fn read_value(&mut self) -> Result<serde_json::Value, ControlError> {
-        let line = self
-            .lines
-            .next_line()
+        let line = tokio::time::timeout(self.reply_timeout, self.lines.next_line())
             .await
+            .map_err(|_| {
+                ControlError::Io(format!(
+                    "yipd did not answer within {:?}",
+                    self.reply_timeout
+                ))
+            })?
             .map_err(|e| ControlError::Io(e.to_string()))?
             .ok_or_else(|| ControlError::Io("yipd closed the connection".into()))?;
         serde_json::from_str(&line)
@@ -623,6 +691,17 @@ impl TelemetryStream {
                 return Ok(Some(frame));
             }
         }
+    }
+
+    /// [`next_frame`](Self::next_frame), giving up with
+    /// [`ControlError::Io`] when no frame arrives within `idle`.
+    pub async fn next_frame_within(
+        &mut self,
+        idle: std::time::Duration,
+    ) -> Result<Option<TelemetryFrame>, ControlError> {
+        tokio::time::timeout(idle, self.next_frame())
+            .await
+            .map_err(|_| ControlError::Io(format!("no telemetry from yipd for {idle:?}")))?
     }
 
     /// Stop the stream (`unsubscribe`) and close the connection.

@@ -573,7 +573,21 @@ fn errors_serialize_with_a_kind_for_the_ui() {
     })
     .unwrap();
     assert_eq!(v["kind"], "forbidden");
-    assert_eq!(v["needed"], "operate");
+    assert_eq!(v["detail"]["needed"], "operate");
+    // Every variant serializes, the newtype ones included.
+    for e in [
+        ControlError::Io("x".into()),
+        ControlError::Protocol("y".into()),
+        ControlError::Busy,
+        ControlError::NotRunning { path: "/p".into() },
+    ] {
+        let v = serde_json::to_value(&e).unwrap();
+        assert!(v["kind"].is_string(), "{v}");
+    }
+    assert_eq!(
+        serde_json::to_value(ControlError::Io("x".into())).unwrap(),
+        serde_json::json!({"kind": "io", "detail": "x"})
+    );
     // Without yipd's own words, the advice stands alone.
     let e = ControlError::Forbidden {
         needed: ControlTier::Operate,
@@ -585,19 +599,20 @@ fn errors_serialize_with_a_kind_for_the_ui() {
 }
 
 #[test]
-fn the_default_path_honours_the_environment() {
-    // Only this test touches YIP_SOCKET in this binary.
-    std::env::set_var("YIP_SOCKET", "/tmp/yip-test-explicit.sock");
+fn the_default_path_is_yipds_unless_overridden() {
     assert_eq!(
-        ControlClient::default_path(),
-        PathBuf::from("/tmp/yip-test-explicit.sock")
+        ControlClient::default_path_from(Some("/srv/yip/explicit.sock")),
+        PathBuf::from("/srv/yip/explicit.sock")
+    );
+    // No /tmp or home-directory fallback: yipd's root-owned runtime dir.
+    assert_eq!(
+        ControlClient::default_path_from(None),
+        Path::new(DEFAULT_SOCKET)
     );
     assert_eq!(
-        ControlClient::default().path(),
-        Path::new("/tmp/yip-test-explicit.sock")
+        ControlClient::default_path_from(Some("  ")),
+        Path::new(DEFAULT_SOCKET)
     );
-    std::env::remove_var("YIP_SOCKET");
-    assert_eq!(ControlClient::default_path(), Path::new(DEFAULT_SOCKET));
 }
 
 // ---- DaemonLink ----
@@ -608,6 +623,9 @@ fn opts() -> LinkOptions {
         peers: true,
         initial_backoff: Duration::from_millis(10),
         max_backoff: Duration::from_millis(40),
+        // Idle after max(3 x 100 ms, this): long enough not to fire in
+        // tests that pause, short enough for the idle test.
+        min_idle: Duration::from_secs(10),
     }
 }
 
@@ -634,17 +652,53 @@ fn recorder(machine: &TunnelStateMachine) -> Arc<Mutex<Vec<&'static str>>> {
     states
 }
 
-async fn wait_for(machine: &TunnelStateMachine, want: &str) {
-    for _ in 0..500 {
-        if machine.state().as_str() == want {
+/// Collects a link's updates as short strings: `status yip0`, `frame 3`,
+/// `retry <error kind>`.
+fn collector() -> (
+    Arc<Mutex<Vec<String>>>,
+    impl FnMut(LinkUpdate) + std::marker::Send,
+) {
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let u = Arc::clone(&updates);
+    let sink = move |up: LinkUpdate| {
+        u.lock().unwrap().push(match up {
+            LinkUpdate::Status(s) => format!("status {}", s.device),
+            LinkUpdate::Telemetry(f) => format!("frame {}", f.seq),
+            LinkUpdate::Retrying(e) => format!(
+                "retry {}",
+                serde_json::to_value(&e).unwrap()["kind"].as_str().unwrap()
+            ),
+        })
+    };
+    (updates, sink)
+}
+
+/// Wait (up to 10 s) until `cond` holds.
+async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..2000 {
+        if cond() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("never reached {want}; at {:?}", machine.state());
+    panic!("timed out waiting for {what}");
+}
+
+async fn wait_for(machine: &TunnelStateMachine, want: &str) {
+    until(want, || machine.state().as_str() == want).await;
+}
+
+fn without_retries(v: &[String]) -> Vec<String> {
+    v.iter()
+        .filter(|u| !u.starts_with("retry"))
+        .cloned()
+        .collect()
 }
 
 /// Connects, loses yipd, reconnects through a refused attempt, and stops.
+/// Waits on what the link reported, not on how long a state lasted, so it
+/// holds on a slow runner (and on macOS, where the busy refusal's closed
+/// peer reads as an I/O error, not `busy`).
 #[tokio::test]
 async fn the_link_follows_yipd_through_a_restart() {
     let (_d, path) = sock();
@@ -659,25 +713,16 @@ async fn the_link_follows_yipd_through_a_restart() {
     );
     let machine = TunnelStateMachine::new();
     let states = recorder(&machine);
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let u = Arc::clone(&updates);
+    let (updates, sink) = collector();
     let link = DaemonLink::new(client(&path), machine.clone(), opts());
     assert_eq!(link.machine().state(), TunnelState::Disconnected);
     let (stop_tx, stop_rx) = watch::channel(false);
-    let task = tokio::spawn(link.run(stop_rx, move |up| {
-        u.lock().unwrap().push(match up {
-            LinkUpdate::Status(s) => format!("status {}", s.device),
-            LinkUpdate::Telemetry(f) => format!("frame {}", f.seq),
-        })
-    }));
+    let task = tokio::spawn(link.run(stop_rx, sink));
+    until("the second session's frame", || {
+        without_retries(&updates.lock().unwrap()).len() >= 5
+    })
+    .await;
     wait_for(&machine, "connected").await;
-    // Wait for the second session's frame.
-    for _ in 0..500 {
-        if updates.lock().unwrap().len() >= 5 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
     stop_tx.send(true).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(machine.state(), TunnelState::Disconnected);
@@ -691,8 +736,9 @@ async fn the_link_follows_yipd_through_a_restart() {
             "disconnected"
         ]
     );
+    let all = updates.lock().unwrap().clone();
     assert_eq!(
-        *updates.lock().unwrap(),
+        without_retries(&all),
         [
             "status yip0",
             "frame 0",
@@ -701,20 +747,47 @@ async fn the_link_follows_yipd_through_a_restart() {
             "frame 0"
         ]
     );
+    // The hang-up and the busy attempt were both retried.
+    let retries: Vec<_> = all.iter().filter(|u| u.starts_with("retry")).collect();
+    assert!(retries.len() >= 2, "{all:?}");
+    assert!(
+        retries
+            .iter()
+            .all(|r| *r == "retry io" || *r == "retry busy"),
+        "{all:?}"
+    );
 }
 
+/// At login the app may start before yipd: it keeps Connecting, says why,
+/// and connects once yipd is up.
 #[tokio::test]
-async fn no_daemon_on_the_first_attempt_is_an_error_to_show() {
+async fn no_daemon_yet_is_retried_until_it_comes_up() {
     let (_d, path) = sock();
     let machine = TunnelStateMachine::new();
+    let states = recorder(&machine);
+    let (updates, sink) = collector();
     let link = DaemonLink::new(client(&path), machine.clone(), opts());
-    let (_stop_tx, stop_rx) = watch::channel(false);
-    let err = link.run(stop_rx, |_| {}).await.unwrap_err();
-    assert!(matches!(err, ControlError::NotRunning { .. }));
-    match machine.state() {
-        TunnelState::Error(msg) => assert!(msg.contains("not running"), "{msg}"),
-        other => panic!("{other:?}"),
-    }
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(link.run(stop_rx, sink));
+    until("two retries", || {
+        updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| *u == "retry not_running")
+            .count()
+            >= 2
+    })
+    .await;
+    assert_eq!(machine.state(), TunnelState::Connecting);
+    serve(&path, vec![session(1, 10_000)]);
+    wait_for(&machine, "connected").await;
+    stop_tx.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        *states.lock().unwrap(),
+        ["connecting", "connected", "disconnected"]
+    );
 }
 
 #[tokio::test]
@@ -739,6 +812,110 @@ async fn losing_the_role_while_reconnecting_stops_with_the_reason() {
     assert_eq!(
         *states.lock().unwrap(),
         ["connecting", "connected", "reconnecting", "error"]
+    );
+}
+
+/// yipd binds its new socket `0600` and only then sets its group: EACCES
+/// right after a dropped link is retried a few times...
+#[tokio::test]
+async fn permission_denied_right_after_a_restart_is_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    if is_root() {
+        return; // root ignores the mode
+    }
+    let (_d, path) = sock();
+    serve(&path, vec![session(0, 50), session(1, 10_000)]);
+    let machine = TunnelStateMachine::new();
+    let (updates, sink) = collector();
+    let link = DaemonLink::new(client(&path), machine.clone(), opts());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(link.run(stop_rx, sink));
+    wait_for(&machine, "connected").await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    until("a permission retry", || {
+        updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u == "retry permission_denied")
+    })
+    .await;
+    assert_eq!(machine.state(), TunnelState::Reconnecting);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+    until("the second session's frame", || {
+        updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| *u == "frame 0")
+            .count()
+            >= 1
+    })
+    .await;
+    wait_for(&machine, "connected").await;
+    stop_tx.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// ...but not forever.
+#[tokio::test]
+async fn permission_denied_that_stays_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    if is_root() {
+        return;
+    }
+    let (_d, path) = sock();
+    serve(&path, vec![session(0, 50)]);
+    let machine = TunnelStateMachine::new();
+    let (updates, sink) = collector();
+    let link = DaemonLink::new(client(&path), machine.clone(), opts());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(link.run(stop_rx, sink));
+    wait_for(&machine, "connected").await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, ControlError::PermissionDenied { .. }),
+        "{err:?}"
+    );
+    assert!(matches!(machine.state(), TunnelState::Error(ref m) if m.contains("usermod")));
+    let denied = updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|u| *u == "retry permission_denied")
+        .count();
+    assert_eq!(denied, PERMISSION_GRACE_ATTEMPTS as usize);
+}
+
+/// A stream that goes silent counts as dropped.
+#[tokio::test]
+async fn a_silent_stream_counts_as_dropped() {
+    let (_d, path) = sock();
+    // The first session goes silent for 300 ms, well past the 100 ms idle
+    // timeout, before the stand-in moves on to serve the reconnect.
+    serve(&path, vec![session(1, 300), session(0, 10_000)]);
+    let machine = TunnelStateMachine::new();
+    let states = recorder(&machine);
+    let (updates, sink) = collector();
+    let mut o = opts();
+    o.telemetry_interval_ms = 20;
+    o.min_idle = Duration::from_millis(100);
+    let link = DaemonLink::new(client(&path), machine.clone(), o);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(link.run(stop_rx, sink));
+    until("an idle retry", || {
+        updates.lock().unwrap().iter().any(|u| u == "retry io")
+    })
+    .await;
+    wait_for(&machine, "connected").await;
+    stop_tx.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    let st = states.lock().unwrap().clone();
+    assert_eq!(
+        &st[..3],
+        ["connecting", "connected", "reconnecting"],
+        "{st:?}"
     );
 }
 
@@ -813,16 +990,15 @@ async fn a_world_writable_directory_is_refused() {
     }
 }
 
+/// The socket's own mode only says who may connect (yipd's choice); a
+/// plain file in its place is refused.
 #[tokio::test]
-async fn a_world_writable_socket_or_a_plain_file_is_refused() {
+async fn a_world_writable_socket_is_fine_but_a_plain_file_is_refused() {
     use std::os::unix::fs::PermissionsExt;
     let (_d, path) = sock();
-    let _l = UnixListener::bind(&path).unwrap();
+    serve(&path, vec![vec![Expect("hello"), Send(hello_ok())]]);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(matches!(
-        client(&path).connect().await.unwrap_err(),
-        ControlError::Untrusted { ref reason, .. } if reason.contains("socket is world-writable")
-    ));
+    assert!(client(&path).connect().await.is_ok());
     let (_d2, file) = sock();
     std::fs::write(&file, b"not a socket").unwrap();
     assert!(matches!(
@@ -836,9 +1012,9 @@ async fn a_world_writable_socket_or_a_plain_file_is_refused() {
 fn the_peer_must_run_as_a_trusted_uid() {
     let trust = DaemonTrust::root_only().with_uid(990);
     let p = Path::new("/run/yipd/yip.sock");
-    assert!(trust.check_peer(p, Some(0)).is_ok());
-    assert!(trust.check_peer(p, Some(990)).is_ok());
-    match trust.check_peer(p, Some(1000)).unwrap_err() {
+    assert!(trust.check_peer(p, Ok(0)).is_ok());
+    assert!(trust.check_peer(p, Ok(990)).is_ok());
+    match trust.check_peer(p, Ok(1000)).unwrap_err() {
         ControlError::Untrusted { reason, path } => {
             assert!(reason.contains("runs as uid 1000"), "{reason}");
             assert!(reason.contains("0, 990"), "{reason}");
@@ -846,7 +1022,14 @@ fn the_peer_must_run_as_a_trusted_uid() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(trust.check_peer(p, None).is_err());
+    // Not knowing who serves it (a peer that already hung up; macOS's
+    // getpeereid fails then) is transient, not trusted: nothing was sent.
+    let err = trust.check_peer(p, Err("ENOTCONN".into())).unwrap_err();
+    assert!(
+        matches!(err, ControlError::Io(ref m) if m.contains("ENOTCONN")),
+        "{err:?}"
+    );
+    assert!(err.is_transient());
     assert_eq!(trust.uids(), [0, 990]);
     assert_eq!(trust.clone().with_uid(990).uids(), [0, 990]);
 }
@@ -863,11 +1046,42 @@ async fn the_live_peer_credential_is_checked() {
 
 #[test]
 fn the_daemon_uid_comes_from_the_environment() {
-    std::env::set_var(DAEMON_UID_ENV, "977");
-    assert!(DaemonTrust::from_env().admits(977));
+    assert!(DaemonTrust::from_env_values(Some(" 977 "), None).admits(977));
     assert!(DaemonTrust::default().admits(0));
-    std::env::set_var(DAEMON_UID_ENV, "not a number");
-    assert_eq!(DaemonTrust::from_env(), DaemonTrust::root_only());
-    std::env::remove_var(DAEMON_UID_ENV);
-    assert!(!DaemonTrust::from_env().admits(977));
+    for junk in [None, Some(""), Some("not a number"), Some("-1")] {
+        assert_eq!(
+            DaemonTrust::from_env_values(junk, None),
+            DaemonTrust::root_only(),
+            "{junk:?}"
+        );
+    }
+}
+
+/// The live peer credential decides: a server running as the test user is
+/// refused under root-only trust, before a byte is sent, and admitted when
+/// that uid is trusted.
+#[tokio::test]
+async fn a_live_server_of_the_wrong_uid_is_refused() {
+    let (_d, path) = sock();
+    let seen = serve(
+        &path,
+        vec![
+            vec![Expect("hello")],
+            vec![Expect("hello"), Send(hello_ok())],
+        ],
+    );
+    let err = super::connect_peer(&path, &DaemonTrust::root_only())
+        .await
+        .unwrap_err();
+    match &err {
+        ControlError::Untrusted { reason, .. } => {
+            assert!(reason.contains("runs as uid"), "{reason}");
+            assert!(reason.contains("not as yipd (uid 0)"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!err.is_transient());
+    assert!(super::connect_peer(&path, &me()).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
 }
