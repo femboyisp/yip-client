@@ -6,7 +6,8 @@
 //!
 //! * [`LinuxTun`] (Linux): a TUN interface from `yip-device`, the same
 //!   code `yipd` uses.
-//! * [`WintunDevice`] (Windows): a Wintun adapter session.
+//! * [`WintunDevice`] (Windows): a Wintun adapter session, with
+//!   `wintun.dll` checked as [`crate::wintun_dll`] requires.
 //! * [`PacketChannelDevice`]: any [`PacketChannel`], the seam the mobile
 //!   platforms plug into.
 //!
@@ -156,14 +157,18 @@ impl TunnelDevice for LinuxTun {
 
 /// A Wintun adapter session on Windows.
 ///
-/// `wintun.dll` is loaded only from the absolute path given, never from the
-/// DLL search path, so a planted DLL in the working directory is not picked
-/// up. Opening an adapter needs Administrator rights.
+/// `wintun.dll` is loaded only as [`crate::wintun_dll`] allows: from an
+/// absolute local path (next to this executable by default), in an
+/// administrators-only directory, signed by WireGuard LLC, with its own
+/// imports from System32. Opening an adapter needs Administrator rights.
 #[cfg(windows)]
 pub struct WintunDevice {
     session: std::sync::Arc<wintun::Session>,
     name: String,
     mtu: u16,
+    /// A receive a cancelled read started: the next read takes its packet,
+    /// so cancelling a read never drops one.
+    pending: Option<tokio::task::JoinHandle<Result<Vec<u8>, String>>>,
 }
 
 #[cfg(windows)]
@@ -178,21 +183,12 @@ impl std::fmt::Debug for WintunDevice {
 
 #[cfg(windows)]
 impl WintunDevice {
-    /// Open adapter `name` (creating it if missing) through the
-    /// `wintun.dll` at absolute path `dll`, and start a session.
-    pub fn open(dll: &std::path::Path, name: &str, mtu: u16) -> Result<Self, YipError> {
-        if !dll.is_absolute() {
-            return Err(YipError::Io(format!(
-                "wintun.dll path must be absolute, got {}",
-                dll.display()
-            )));
-        }
+    /// Open adapter `name` (creating it if missing) and start a session,
+    /// with the `wintun.dll` at `dll`, or next to this executable.
+    pub fn open(dll: Option<&std::path::Path>, name: &str, mtu: u16) -> Result<Self, YipError> {
+        let (lib, _path) = crate::wintun_dll::load_wintun(dll)
+            .map_err(|e| YipError::Io(format!("wintun.dll: {e}")))?;
         let err = |e: wintun::Error| YipError::Io(format!("Wintun {name}: {e}"));
-        // SAFETY: loads the Wintun DLL from an absolute path the caller
-        // vouches for (the one installed next to the app), so the system
-        // search path cannot substitute another library.
-        #[allow(unsafe_code)]
-        let lib = unsafe { wintun::load_from_path(dll) }.map_err(err)?;
         let adapter = match wintun::Adapter::open(&lib, name) {
             Ok(a) => a,
             Err(_) => wintun::Adapter::create(&lib, name, "yip", None).map_err(err)?,
@@ -206,6 +202,7 @@ impl WintunDevice {
             session,
             name: name.to_string(),
             mtu,
+            pending: None,
         })
     }
 }
@@ -231,15 +228,21 @@ impl TunnelDevice for WintunDevice {
 
     async fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize, YipError> {
         let session = std::sync::Arc::clone(&self.session);
-        let pkt = tokio::task::spawn_blocking(move || {
-            session.receive_blocking().map(|p| p.bytes().to_vec())
-        })
-        .await
-        .map_err(|e| YipError::Io(format!("Wintun reader: {e}")))?
-        .map_err(|e| YipError::Io(format!("Wintun receive: {e}")))?;
-        let n = pkt.len().min(buf.len());
-        buf[..n].copy_from_slice(&pkt[..n]);
-        Ok(n)
+        let receive = self.pending.get_or_insert_with(|| {
+            tokio::task::spawn_blocking(move || {
+                session
+                    .receive_blocking()
+                    .map(|p| p.bytes().to_vec())
+                    .map_err(|e| e.to_string())
+            })
+        });
+        // If this read is cancelled here, `pending` keeps the receive.
+        let done = receive.await;
+        self.pending = None;
+        let pkt = done
+            .map_err(|e| YipError::Io(format!("Wintun reader: {e}")))?
+            .map_err(|e| YipError::Io(format!("Wintun receive: {e}")))?;
+        packet_into(&pkt, buf)
     }
 
     async fn write_packet(&mut self, pkt: &[u8]) -> Result<usize, YipError> {
@@ -253,6 +256,21 @@ impl TunnelDevice for WintunDevice {
         self.session.send_packet(out);
         Ok(pkt.len())
     }
+}
+
+/// Copy `pkt` into `buf`, refusing (not truncating) a packet that does
+/// not fit.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn packet_into(pkt: &[u8], buf: &mut [u8]) -> Result<usize, YipError> {
+    let Some(dst) = buf.get_mut(..pkt.len()) else {
+        return Err(YipError::Io(format!(
+            "a {}-byte packet does not fit the {}-byte buffer",
+            pkt.len(),
+            buf.len()
+        )));
+    };
+    dst.copy_from_slice(pkt);
+    Ok(pkt.len())
 }
 
 #[cfg(test)]
@@ -278,19 +296,14 @@ mod tests {
         assert_eq!(controller.recv_outbound().await.unwrap(), b"reply");
     }
 
-    /// Creating a TUN needs CAP_NET_ADMIN: the test runs where it has it
-    /// (root, or `unshare -rn`, which `scripts/netns-yipd-e2e.sh` uses) and
-    /// is skipped otherwise.
+    /// Creating a TUN needs CAP_NET_ADMIN, so this is ignored by default;
+    /// `scripts/netns-yipd-e2e.sh` runs it with `--ignored` under
+    /// `unshare -rn`.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_linux_tun_carries_packets_when_permitted() {
-        let mut tun = match LinuxTun::create("yipct%d", 1380) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("skipping: {e}");
-                return;
-            }
-        };
+    #[ignore = "needs CAP_NET_ADMIN: run by scripts/netns-yipd-e2e.sh"]
+    async fn test_linux_tun_carries_packets() {
+        let mut tun = LinuxTun::create("yipct%d", 1380).expect("create a TUN");
         assert!(tun.name().starts_with("yipct"), "{}", tun.name());
         assert_eq!(tun.mtu(), 1380);
         assert!(format!("{tun:?}").contains("LinuxTun"));
@@ -298,5 +311,14 @@ mod tests {
         let mut pkt = vec![0u8; 40];
         pkt[0] = 0x60;
         assert_eq!(tun.write_packet(&pkt).await.unwrap(), 40);
+    }
+
+    #[test]
+    fn a_packet_that_does_not_fit_is_refused_not_truncated() {
+        let mut buf = [0u8; 4];
+        assert_eq!(packet_into(b"abcd", &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"abcd");
+        let err = packet_into(b"abcde", &mut buf).unwrap_err();
+        assert!(err.to_string().contains("5-byte packet"), "{err}");
     }
 }

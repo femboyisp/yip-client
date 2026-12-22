@@ -42,13 +42,18 @@ yip-device = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c30230
 [target.'cfg(windows)'.dependencies]
 # Wintun adapter sessions (device::WintunDevice).
 wintun = "0.5.1"
+# Loading the checked wintun.dll with its imports from System32 only.
+libloading = "0.8"
 # Who serves yipd's named pipe (control::trust).
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
 ] }
 

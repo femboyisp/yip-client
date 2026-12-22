@@ -4812,6 +4812,7 @@ dependencies = [
  "jni",
  "keyring",
  "libc",
+ "libloading 0.8.9",
  "serde",
  "serde_json",
  "socket2",

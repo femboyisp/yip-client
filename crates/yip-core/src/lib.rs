@@ -17,5 +17,6 @@ pub mod storage;
 pub mod telemetry;
 pub mod tunnel;
 pub mod windows;
+pub mod wintun_dll;
 
 pub use crypto::{derive_overlay_ipv6, node_addr, verify_addr};
