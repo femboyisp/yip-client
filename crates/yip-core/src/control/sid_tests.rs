@@ -268,3 +268,75 @@ async fn a_live_pipe_reports_its_owner_and_server() {
     assert!(mine.admits_pipe_owner(&owner), "owner {owner}, user {user}");
     assert!(mine.check_pipe(p, &info).is_ok());
 }
+
+/// yipd's pipe DACL grants clients exactly `0x12019b` (no
+/// `FILE_CREATE_PIPE_INSTANCE`). A pipe granting only that to this user:
+/// tokio's default open (`GENERIC_WRITE`) is denied, ours opens and can
+/// still read the owner.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+#[tokio::test]
+async fn a_pipe_granting_only_the_client_mask_opens() {
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    // This user's SID, from a pipe of our own.
+    let probe = format!(r"\\.\pipe\yip-mask-probe-{}", std::process::id());
+    let _p = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&probe)
+        .unwrap();
+    let me = super::trust::pipe_server(&ClientOptions::new().open(&probe).unwrap())
+        .user_sid
+        .unwrap();
+
+    let sddl: Vec<u16> = format!("D:P(A;;0x12019b;;;{me})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SDDL string; `sd` receives a LocalAlloc'd
+    // descriptor, freed below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let name = format!(r"\\.\pipe\yip-mask-test-{}", std::process::id());
+    // SAFETY: `sa` and the descriptor it points to are valid for the call.
+    let _server = unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .create_with_security_attributes_raw(
+                &name,
+                (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+    }
+    .unwrap();
+    // SAFETY: frees the descriptor allocated above, once.
+    unsafe { LocalFree(sd) };
+
+    let denied = ClientOptions::new().open(&name).unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(5), "{denied}");
+    let client = super::winpipe::open_pipe(Path::new(&name)).unwrap();
+    let info = super::trust::pipe_server(&client);
+    assert!(
+        info.owner_sid.is_ok(),
+        "READ_CONTROL kept: {:?}",
+        info.owner_sid
+    );
+    assert_eq!(super::PIPE_CLIENT_ACCESS, 0x0012_019b);
+}

@@ -60,6 +60,10 @@
 
 mod link;
 mod trust;
+#[cfg(windows)]
+mod winpipe;
+#[cfg(windows)]
+pub use winpipe::PIPE_CLIENT_ACCESS;
 
 pub use link::{DaemonLink, LinkOptions, LinkUpdate, PERMISSION_GRACE_ATTEMPTS};
 pub use trust::{
@@ -435,11 +439,11 @@ pub(crate) async fn open(
     }
     #[cfg(windows)]
     {
-        use tokio::net::windows::named_pipe::ClientOptions;
         const ERROR_PIPE_BUSY: i32 = 231;
         let mut attempts = 0u8;
         let pipe = loop {
-            match ClientOptions::new().open(path) {
+            // Exactly the access yipd's DACL grants (see `winpipe`).
+            match winpipe::open_pipe(path) {
                 Ok(client) => break client,
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
                     attempts += 1;
