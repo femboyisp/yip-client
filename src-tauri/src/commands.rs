@@ -170,16 +170,27 @@ impl AppState {
     /// is already up or trying. Progress and failures (not running, not in
     /// the `yip` group, ...) arrive as tunnel states.
     pub fn attach_daemon(&self) {
-        if self.mobile_bridge.is_mobile() || self.tunnel.state().is_active() {
+        if self.mobile_bridge.is_mobile() {
             return;
         }
         let Ok(mut slot) = self.link.lock() else {
             return;
         };
+        // Everything below happens under the slot lock, so two attaches (or
+        // an attach and a detach) cannot interleave.
+        if self.tunnel.state().is_active() {
+            return; // a live link is already up or trying
+        }
         if let Some(old) = slot.take() {
-            // Finished (the state is not active), or stopping: make sure it
-            // can no longer touch the state machine.
+            // Finished (Error) or stopped: make sure it can no longer touch
+            // the state machine, and start from Disconnected.
             old.task.abort();
+            self.tunnel.disconnect();
+        }
+        // Connecting is entered here, synchronously, so the state never
+        // says Connecting without a task behind it.
+        if self.tunnel.begin_connect().is_err() {
+            return;
         }
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let link = DaemonLink::new(
@@ -190,7 +201,7 @@ impl AppState {
         let sink = self.link_sink.lock().ok().and_then(|s| s.clone());
         let task = tauri::async_runtime::spawn(async move {
             let _ = link
-                .run(stop_rx, move |update| {
+                .run_started(stop_rx, move |update| {
                     if let Some(sink) = &sink {
                         sink(update);
                     }
@@ -202,11 +213,13 @@ impl AppState {
 
     /// Desktop: stop watching yipd. The tunnel keeps running under yipd.
     pub fn detach_daemon(&self) {
-        if let Ok(mut slot) = self.link.lock() {
-            if let Some(running) = slot.take() {
-                let _ = running.stop.send(true);
-                running.task.abort();
-            }
+        let Ok(mut slot) = self.link.lock() else {
+            self.tunnel.disconnect();
+            return;
+        };
+        if let Some(running) = slot.take() {
+            let _ = running.stop.send(true);
+            running.task.abort();
         }
         self.tunnel.disconnect();
     }
@@ -1320,6 +1333,80 @@ mod tests {
         let none = CertificateInfo::unavailable("no yipd".to_string());
         assert!(!none.available && none.status.is_none());
         assert_eq!(none.error.as_deref(), Some("no yipd"));
+    }
+
+    async fn wait_state(state: &AppState, want: &str) {
+        for _ in 0..400 {
+            if state.tunnel_state().as_str() == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("never reached {want}; at {:?}", state.tunnel_state());
+    }
+
+    /// Attaches and detaches racing each other never leave the state at
+    /// Connecting with no link behind it, nor two links.
+    #[tokio::test]
+    async fn attach_and_detach_do_not_race() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = Arc::new(AppState::new(
+            IpcClient::new(&socket_path).with_trust(test_trust()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        ));
+        for round in 0..20 {
+            let handles: Vec<_> = (0..4)
+                .map(|i| {
+                    let st = Arc::clone(&state);
+                    std::thread::spawn(move || {
+                        if (i + round) % 3 == 0 {
+                            st.detach_daemon();
+                        }
+                        st.attach_daemon();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            // The last call in every thread was an attach: a link must be
+            // running and reach Connected.
+            assert!(state.link.lock().unwrap().is_some(), "round {round}");
+            wait_state(&state, "connected").await;
+        }
+        state.detach_daemon();
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
+        assert!(state.link.lock().unwrap().is_none());
+    }
+
+    /// A link that ended in Error is replaced on the next attach.
+    #[tokio::test]
+    async fn attach_after_an_error_starts_over() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let state = AppState::new(
+            // Nobody may serve this socket: the link ends in Error.
+            IpcClient::new(&socket_path)
+                .with_trust(yip_core::control::DaemonTrust::root_only().with_uid(4_242_424)),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        state.attach_daemon();
+        wait_state(&state, "error").await;
+        // Same client, a socket that still is not trusted: Error again, via
+        // a fresh link (not a stuck Connecting).
+        state.attach_daemon();
+        wait_state(&state, "error").await;
+        match state.tunnel_state() {
+            TunnelState::Error(m) => assert!(m.contains("impersonating yipd"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

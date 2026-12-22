@@ -134,6 +134,9 @@ pub type StateCallback = Arc<dyn Fn(&TunnelState) + Send + Sync>;
 pub struct TunnelStateMachine {
     state: Arc<RwLock<TunnelState>>,
     listeners: Arc<RwLock<Vec<StateCallback>>>,
+    /// Serializes notifications (see [`apply`](Self::apply)). A listener
+    /// must not call `apply` itself.
+    notify: Arc<std::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for TunnelStateMachine {
@@ -170,7 +173,8 @@ impl TunnelStateMachine {
     /// Feed `event` to the machine. Returns the new state, or the refusal;
     /// a refused event changes nothing. Subscribers hear about the change
     /// only if the state is different (a `Disconnect` while disconnected is
-    /// accepted silently).
+    /// accepted silently), and are given the current state, so the last
+    /// call they see is always the state the machine is in.
     pub fn apply(&self, event: TunnelEvent) -> Result<TunnelState, InvalidTransition> {
         let next = {
             let mut guard = self
@@ -184,12 +188,23 @@ impl TunnelStateMachine {
             *guard = next.clone();
             next
         };
+        // Notifications run one at a time and each reads the state when it
+        // starts, not `next`: any notification after the last change reads
+        // the final state, and the last change's own notification comes
+        // after it, so the last call a listener sees is the current state.
+        // (Calling listeners under the state lock instead would deadlock one
+        // that reads `state()`.)
+        let _one_at_a_time = self
+            .notify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = self.state();
         let listeners = self
             .listeners
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for cb in listeners.iter() {
-            cb(&next);
+            cb(&now);
         }
         Ok(next)
     }
@@ -354,5 +369,30 @@ mod tests {
         assert_eq!(json, r#"{"state":"connected"}"#);
         let back: TunnelEvent = serde_json::from_str(r#"{"event":"fail","detail":"x"}"#).unwrap();
         assert_eq!(back, TunnelEvent::Fail("x".into()));
+    }
+
+    /// Racing transitions: whatever order the notifications land in, the
+    /// last one a listener saw is the machine's final state.
+    #[test]
+    fn the_last_notification_is_the_current_state() {
+        for _ in 0..200 {
+            let sm = TunnelStateMachine::new();
+            let last = Arc::new(RwLock::new(TunnelState::Disconnected));
+            let l = Arc::clone(&last);
+            sm.subscribe(Arc::new(move |s| *l.write().unwrap() = s.clone()));
+            sm.begin_connect().unwrap();
+            let a = sm.clone();
+            let b = sm.clone();
+            let t1 = std::thread::spawn(move || {
+                let _ = a.mark_connected();
+                let _ = a.mark_reconnecting();
+            });
+            let t2 = std::thread::spawn(move || {
+                let _ = b.fail("boom");
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_eq!(*last.read().unwrap(), sm.state());
+        }
     }
 }
