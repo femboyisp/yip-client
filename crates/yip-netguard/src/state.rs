@@ -123,6 +123,13 @@ mod tests {
             backend: Backend::ResolvConf,
             link: "yip0".into(),
             resolv_conf: Some("/etc/resolv.conf".into()),
+            config: Some(crate::dns::SplitDnsConfig {
+                link: "yip0".into(),
+                servers: vec!["10.0.0.53:53".parse().unwrap()],
+                domains: vec!["home.yip".into()],
+                route_all: false,
+            }),
+            strict: true,
         };
         store.save_dns(&st).unwrap();
         assert_eq!(store.dns().unwrap(), Some(st));

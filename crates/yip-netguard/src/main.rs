@@ -164,14 +164,20 @@ mod linux {
 
     /// Restores an armed kill switch, then keeps it in force: re-arms when a
     /// firewall reload removed it, when yipd's tunnel came back without the
-    /// exit route, or when yipd restarted into a new cgroup.
+    /// exit route, or when yipd restarted into a new cgroup. Also re-applies
+    /// saved per-link split DNS (resolved, NetworkManager) whenever the
+    /// tunnel appears with a new ifindex, since that setting dies with it.
     fn watch<R: yip_netguard::runner::CommandRunner + ?Sized>(
         ks: &KillSwitch<'_, R>,
         store: &StateStore,
         interval: std::time::Duration,
     ) -> ! {
         eprintln!("yip-netguard: watching the kill switch every {interval:?}");
+        // The tunnel ifindex the saved DNS was last applied to. `None` at
+        // start, so a tunnel that is already up is re-applied once.
+        let mut dns_ifindex: Option<i32> = None;
         loop {
+            dns_ifindex = watch_dns(store, dns_ifindex);
             match store.killswitch() {
                 Ok(Some(armed)) => match ks.observe(&armed) {
                     Ok(now) => {
@@ -189,6 +195,35 @@ mod linux {
                 Err(e) => eprintln!("yip-netguard: ALERT: cannot read saved state: {e}"),
             }
             std::thread::sleep(interval);
+        }
+    }
+
+    /// One watcher pass over the saved DNS; returns the ifindex it is now
+    /// applied to.
+    fn watch_dns(store: &StateStore, applied: Option<i32>) -> Option<i32> {
+        let st = match store.dns() {
+            Ok(Some(st)) => st,
+            Ok(None) => return None,
+            Err(e) => {
+                eprintln!("yip-netguard: ALERT: cannot read saved DNS state: {e}");
+                return applied;
+            }
+        };
+        if st.config.is_none() || st.backend == Backend::ResolvConf {
+            return applied;
+        }
+        let now = dns::ifindex(&st.link).ok();
+        if now.is_none() || now == applied {
+            return now;
+        }
+        eprintln!("yip-netguard: re-applying split DNS on {}", st.link);
+        match restore_dns(&SystemRunner, store) {
+            Ok(_) => now,
+            Err(e) => {
+                // Retry on the next pass.
+                eprintln!("yip-netguard: ALERT: re-applying DNS failed: {e}");
+                applied
+            }
         }
     }
 
@@ -286,45 +321,91 @@ mod linux {
                 }
                 // Undo a previous apply first, possibly on another backend.
                 revert_dns(&store)?;
-                let mut st = DnsState {
-                    backend,
-                    link: cfg.link.clone(),
-                    resolv_conf: None,
-                };
-                let mut warnings = Vec::new();
-                match backend {
-                    Backend::Resolved => {
-                        let idx = dns::ifindex(&cfg.link)?;
-                        warnings = block_on(async {
-                            let conn = resolved::system_bus().await?;
-                            resolved::run_plan_with(
-                                &conn,
-                                &resolved::plan_apply(idx, &cfg),
-                                restricted,
-                            )
-                            .await
-                        })??;
-                    }
-                    Backend::NetworkManager => dns::nm::apply(&runner, &cfg)?,
-                    Backend::ResolvConf => {
-                        let path = resolv_conf();
-                        resolvconf::apply_file(&path, &cfg)?;
-                        st.resolv_conf = Some(path);
-                    }
-                }
+                let (st, warnings) = apply_dns(&runner, cfg, backend, restricted, resolv_conf())?;
                 store.save_dns(&st)?;
                 for w in &warnings {
                     eprintln!("yip-netguard: warning: {w}");
                 }
-                json(
-                    &serde_json::json!({ "backend": backend, "config": cfg, "warnings": warnings }),
-                )
+                json(&serde_json::json!({
+                    "backend": backend,
+                    "config": st.config,
+                    "warnings": warnings,
+                }))
             }
+            // yipd restarts and upgrades (yip-client #60) call this: the
+            // per-link resolved / NetworkManager settings die with the TUN.
+            // Nothing saved is success; the exit status says "restored".
+            Command::DnsRestore => match restore_dns(&runner, &store)? {
+                Some(st) => json(&serde_json::json!({
+                    "backend": st.backend,
+                    "config": st.config,
+                })),
+                None => Ok(String::new()),
+            },
             Command::DnsRevert => {
                 revert_dns(&store)?;
                 Ok(String::new())
             }
         }
+    }
+
+    /// Applies `cfg` with `backend`; returns the state to save and warnings.
+    /// `strict` makes every resolved call fatal (the restricted policy).
+    fn apply_dns(
+        runner: &SystemRunner,
+        cfg: SplitDnsConfig,
+        backend: Backend,
+        strict: bool,
+        resolv_path: PathBuf,
+    ) -> Result<(DnsState, Vec<String>)> {
+        let mut st = DnsState {
+            backend,
+            link: cfg.link.clone(),
+            resolv_conf: None,
+            config: None,
+            strict,
+        };
+        let mut warnings = Vec::new();
+        match backend {
+            Backend::Resolved => {
+                let idx = dns::ifindex(&cfg.link)?;
+                warnings = block_on(async {
+                    let conn = resolved::system_bus().await?;
+                    resolved::run_plan_with(&conn, &resolved::plan_apply(idx, &cfg), strict).await
+                })??;
+            }
+            Backend::NetworkManager => dns::nm::apply(runner, &cfg)?,
+            Backend::ResolvConf => {
+                resolvconf::apply_file(&resolv_path, &cfg)?;
+                st.resolv_conf = Some(resolv_path);
+            }
+        }
+        st.config = Some(cfg);
+        Ok((st, warnings))
+    }
+
+    /// Re-applies the saved split DNS on its saved backend. `Ok(None)` when
+    /// nothing is saved.
+    fn restore_dns(runner: &SystemRunner, store: &StateStore) -> Result<Option<DnsState>> {
+        let Some(saved) = store.dns()? else {
+            return Ok(None);
+        };
+        let Some(cfg) = saved.config.clone() else {
+            return Err(NetguardError::State(
+                "the saved DNS state has no configuration (saved by an older yip-netguard); \
+                 run `dns apply` again"
+                    .into(),
+            ));
+        };
+        let cfg = cfg.validated()?;
+        // resolv.conf: the file that was changed, not today's default.
+        let path = saved.resolv_conf.clone().unwrap_or_else(resolv_conf);
+        let (st, warnings) = apply_dns(runner, cfg, saved.backend, saved.strict, path)?;
+        store.save_dns(&st)?;
+        for w in &warnings {
+            eprintln!("yip-netguard: warning: {w}");
+        }
+        Ok(Some(st))
     }
 
     fn revert_dns(store: &StateStore) -> Result<()> {

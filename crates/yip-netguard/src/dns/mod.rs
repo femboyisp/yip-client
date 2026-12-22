@@ -168,6 +168,14 @@ pub struct DnsState {
     /// The resolv.conf path, for the resolv.conf backend.
     #[serde(default)]
     pub resolv_conf: Option<PathBuf>,
+    /// The applied configuration, for `dns restore`. `None` in state saved
+    /// before `dns restore` existed.
+    #[serde(default)]
+    pub config: Option<SplitDnsConfig>,
+    /// Applied under the restricted policy: on resolved, every call
+    /// (including `SetLinkDefaultRoute`) had to succeed. Restore keeps it.
+    #[serde(default)]
+    pub strict: bool,
 }
 
 /// The kernel interface index of `link`, from sysfs.

@@ -21,6 +21,7 @@ usage:
   yip-netguard dns apply --link IF (--server IP:PORT... | --yipd-status JSON)
                          [--domain NAME]... [--route-all] [--backend auto|resolved|nm|resolv-conf]
   yip-netguard dns revert
+  yip-netguard dns restore    (re-apply the saved split DNS, e.g. after a yipd restart)
   yip-netguard dns detect
 ";
 
@@ -59,6 +60,8 @@ pub enum Command {
     },
     /// Revert split DNS.
     DnsRevert,
+    /// Re-apply the saved split DNS (yipd restarts and upgrades).
+    DnsRestore,
     /// Print the detected DNS backend.
     DnsDetect,
 }
@@ -198,6 +201,7 @@ pub fn parse(argv: &[String]) -> Result<Command> {
         }
         ["dns", "apply"] => dns_apply(rest),
         ["dns", "revert"] => no_more(Command::DnsRevert),
+        ["dns", "restore"] => no_more(Command::DnsRestore),
         ["dns", "detect"] => no_more(Command::DnsDetect),
         _ => Err(NetguardError::invalid("command", argv.join(" "))),
     }
@@ -266,6 +270,8 @@ mod tests {
         assert!(p("killswitch watch --interval 61").is_err());
         assert!(p("killswitch watch --bogus 1").is_err());
         assert_eq!(p("dns revert").unwrap(), Command::DnsRevert);
+        assert_eq!(p("dns restore").unwrap(), Command::DnsRestore);
+        assert!(p("dns restore --link yip0").is_err());
         assert_eq!(p("dns detect").unwrap(), Command::DnsDetect);
         assert!(p("killswitch status extra").is_err());
         assert!(p("").is_err());

@@ -169,3 +169,71 @@ fn root_and_admin_callers_are_not_restricted() {
         }
     }
 }
+
+#[test]
+fn dns_restore_reapplies_saved_state() {
+    // Root path (no PKEXEC_UID) on temp files through the test overrides.
+    let (_dir, helper) = helper_named("yip-netguard");
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let resolv = tmp.path().join("resolv.conf");
+    let original = "nameserver 192.0.2.1\nsearch example.org\n";
+    std::fs::write(&resolv, original).unwrap();
+    let helper_run = |args: &str| {
+        output(
+            Command::new(&helper)
+                .args(args.split_whitespace())
+                .env_remove("PKEXEC_UID")
+                .env("YIP_NETGUARD_STATE_DIR", &state)
+                .env("YIP_NETGUARD_RESOLV_CONF", &resolv),
+        )
+    };
+
+    // Nothing saved: success, nothing done.
+    let out = helper_run("dns restore");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(&resolv).unwrap(), original);
+
+    let out = helper_run(
+        "dns apply --link lo --server 10.233.0.1:53 --domain home.yip --backend resolv-conf",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let applied = std::fs::read_to_string(&resolv).unwrap();
+    assert!(applied.contains("nameserver 10.233.0.1"), "{applied}");
+
+    // The managed block is lost; restore brings back exactly what was applied,
+    // and a second restore changes nothing.
+    std::fs::write(&resolv, original).unwrap();
+    for _ in 0..2 {
+        let out = helper_run("dns restore");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&resolv).unwrap(), applied);
+    }
+    let out = helper_run("dns revert");
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_to_string(&resolv).unwrap(), original);
+
+    // State saved before `dns restore` existed has no config: fail, so an
+    // upgrade coordinator rolls back instead of assuming DNS is back.
+    std::fs::write(
+        state.join("dns.json"),
+        r#"{"backend":"resolv-conf","link":"lo"}"#,
+    )
+    .unwrap();
+    let out = helper_run("dns restore");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("dns apply"));
+}

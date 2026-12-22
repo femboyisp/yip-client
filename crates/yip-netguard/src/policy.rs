@@ -80,8 +80,7 @@ impl Default for YipdFacts {
 pub fn config_endpoints(conf: &YipdConf) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for raw in conf.peer_endpoints().into_iter().chain(conf.rendezvous()) {
-        let Some(a) = yip_conf::host_port(raw).and_then(|hp| hp.parse::<SocketAddr>().ok())
-        else {
+        let Some(a) = yip_conf::host_port(raw).and_then(|hp| hp.parse::<SocketAddr>().ok()) else {
             continue;
         };
         if let Ok(a) = crate::nft::normalise_endpoint(a) {
@@ -262,6 +261,9 @@ pub fn check_restricted(
         | Command::Print(_) => Ok(()),
         Command::Restore => Err(deny("restore is for the boot-time and watch services")),
         Command::Watch { .. } => Err(deny("watch is for the watch service")),
+        Command::DnsRestore => Err(deny(
+            "dns restore is for the watch service and yipd upgrades",
+        )),
         Command::Arm(cfg) => {
             check_link(
                 "tunnel",
@@ -408,7 +410,11 @@ mod tests {
         assert_eq!(facts_from(&conf).listen_ports, vec![4600]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("yipd.conf");
-        std::fs::write(&path, "rendezvous=localhost:443\n[peer]\nendpoint=localhost:4500\n").unwrap();
+        std::fs::write(
+            &path,
+            "rendezvous=localhost:443\n[peer]\nendpoint=localhost:4500\n",
+        )
+        .unwrap();
         let facts = load_yipd_facts(&path);
         assert!(facts.underlay.is_empty(), "{:?}", facts.underlay);
         assert_eq!(facts.listen_ports, vec![443, 8443]);
@@ -556,6 +562,7 @@ mod tests {
             "killswitch arm --tunnel yip0 --underlay 203.0.113.1:443",
             "killswitch restore",
             "killswitch watch",
+            "dns restore",
         ] {
             assert!(!allowed(line), "{line}");
         }

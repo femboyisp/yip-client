@@ -79,6 +79,16 @@ fn ns_spawn(ns: &str, args: &[&str]) -> Child {
         .unwrap()
 }
 
+/// `ip netns exec` remounts /sys for the namespace, which drops the cgroup2
+/// mount under it. This prefix mounts cgroup2 again in that command's own
+/// (private) mount namespace, so the helper and nft can resolve cgroup paths.
+const WITH_CGROUP2: [&str; 4] = [
+    "sh",
+    "-c",
+    "mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup || exit 97; exec \"$@\"",
+    "sh",
+];
+
 fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
@@ -239,7 +249,8 @@ impl KillSwitchLab {
     }
 
     fn helper(&self, args: &[&str]) -> Out {
-        let mut full = vec![HELPER];
+        let mut full = WITH_CGROUP2.to_vec();
+        full.push(HELPER);
         full.extend_from_slice(args);
         ns_run(&self.client, &full, &self.env())
     }
@@ -247,7 +258,9 @@ impl KillSwitchLab {
     /// Starts `yip-netguard killswitch watch` in the client namespace.
     fn spawn_watcher(&self) -> Child {
         Command::new("ip")
-            .args(["netns", "exec", &self.client, HELPER])
+            .args(["netns", "exec", &self.client])
+            .args(WITH_CGROUP2)
+            .arg(HELPER)
             .args(["killswitch", "watch", "--interval", "1"])
             .envs(self.env())
             .stdin(Stdio::null())
@@ -263,10 +276,13 @@ impl KillSwitchLab {
             self.cgroup,
             self.dir.join("probe.py").display()
         );
-        ns_run(&self.client, &["sh", "-c", &script], &[])
-            .stdout
-            .trim()
-            .to_string()
+        let mut full = WITH_CGROUP2.to_vec();
+        full.extend_from_slice(&["sh", "-c", &script]);
+        let o = ns_run(&self.client, &full, &[]);
+        if !o.stderr.is_empty() {
+            eprintln!("probe_as_yipd: {}", o.stderr.trim());
+        }
+        o.stdout.trim().to_string()
     }
 
     fn log_has(path: &Path, line: &str) -> bool {
@@ -407,13 +423,7 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
     );
     wait_for("fake yipd", || dir.join("tun.log.ready").exists());
 
-    let arm = [
-        "killswitch",
-        "arm",
-        "--tunnel",
-        "yip0",
-        "--exit-node",
-    ];
+    let arm = ["killswitch", "arm", "--tunnel", "yip0", "--exit-node"];
     // Never arm in the root namespace: that would cut the host's network.
     assert_eq!(
         ns_must(&client, &["ip", "netns", "identify"]).trim(),
@@ -711,6 +721,19 @@ fn resolv_conf_fallback_resolves_mesh_names_and_restores() {
         "short name via search: {}",
         o.stdout
     );
+
+    // `dns restore` (yipd restarts and upgrades) re-applies the saved
+    // config after the managed block was lost.
+    std::fs::write(etc_ns.join("resolv.conf"), &original).unwrap();
+    assert!(!getent("laptop.home.yip").ok, "lost with the block");
+    let o = ns_run(&ns, &[HELPER, "dns", "restore"], &env);
+    assert!(o.ok, "dns restore failed: {}", o.stderr);
+    assert_eq!(
+        read(&etc_ns.join("resolv.conf")),
+        applied,
+        "restored as applied"
+    );
+    assert!(getent("laptop.home.yip").ok, "resolves again after restore");
 
     let o = ns_run(&ns, &[HELPER, "dns", "revert"], &env);
     assert!(o.ok, "dns revert failed: {}", o.stderr);

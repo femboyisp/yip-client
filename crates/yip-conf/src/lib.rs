@@ -133,12 +133,10 @@ impl YipdConf {
             .filter(|v| v.starts_with('[') || v.matches(':').count() == 1)
             .and_then(|v| v.rsplit_once(':'));
         match with_port {
-            Some((host, port)) if !host.is_empty() => {
-                match port.parse::<u16>() {
-                    Ok(p) if p != 0 => vec![p],
-                    _ => AUTO_LISTEN_PORTS.to_vec(),
-                }
-            }
+            Some((host, port)) if !host.is_empty() => match port.parse::<u16>() {
+                Ok(p) if p != 0 => vec![p],
+                _ => AUTO_LISTEN_PORTS.to_vec(),
+            },
             _ => AUTO_LISTEN_PORTS.to_vec(),
         }
     }
@@ -225,7 +223,11 @@ endpoint=192.0.2.99:1
         assert_eq!(ports("listen=0.0.0.0\n"), vec![443, 8443]);
         assert_eq!(ports("listen=0.0.0.0:4600\n"), vec![4600]);
         assert_eq!(ports("listen=[::]:51000\n"), vec![51000]);
-        assert_eq!(ports("listen=::\n"), vec![443, 8443], "bare IPv6 has no port");
+        assert_eq!(
+            ports("listen=::\n"),
+            vec![443, 8443],
+            "bare IPv6 has no port"
+        );
         assert_eq!(ports("listen=2001:db8:0:0:0:0:0:5\n"), vec![443, 8443]);
         assert_eq!(ports("listen=0.0.0.0:0\n"), vec![443, 8443]);
         assert_eq!(ports("[peer]\nlisten=1.2.3.4:9\n"), vec![443, 8443]);
