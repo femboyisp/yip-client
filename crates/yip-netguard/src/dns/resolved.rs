@@ -111,6 +111,19 @@ impl Call {
         }
     }
 
+    /// The interface index the call changes.
+    pub fn ifindex(&self) -> Option<i32> {
+        match self {
+            Self::SetLinkDns { ifindex, .. }
+            | Self::SetLinkDnsEx { ifindex, .. }
+            | Self::SetLinkDomains { ifindex, .. }
+            | Self::SetLinkDefaultRoute { ifindex, .. }
+            | Self::SetLinkDnssec { ifindex, .. }
+            | Self::SetLinkDnsOverTls { ifindex, .. } => Some(*ifindex),
+            Self::RevertLink { .. } => None,
+        }
+    }
+
     /// Whether a failure of this call must fail the whole apply. The
     /// optional calls are missing on older systemd versions.
     pub fn required(&self) -> bool {
@@ -262,13 +275,38 @@ mod bus {
     /// Runs `calls` in order. A failed required call stops and fails; a
     /// failed optional call is reported in the returned warnings.
     pub async fn run_plan(conn: &Connection, calls: &[Call]) -> Result<Vec<String>> {
+        run_plan_with(conn, calls, false).await
+    }
+
+    /// Like [`run_plan`]. With `strict` (restricted callers),
+    /// `SetLinkDefaultRoute` is required too: without it the mesh server
+    /// could take every name. If any required call fails after the link was
+    /// changed, the link is reverted so nothing is left half-applied.
+    pub async fn run_plan_with(
+        conn: &Connection,
+        calls: &[Call],
+        strict: bool,
+    ) -> Result<Vec<String>> {
         let mut warnings = Vec::new();
+        let mut touched: Option<i32> = None;
         for call in calls {
-            if let Err(e) = invoke(conn, call).await {
-                if call.required() {
+            let required =
+                call.required() || (strict && matches!(call, Call::SetLinkDefaultRoute { .. }));
+            match invoke(conn, call).await {
+                Ok(()) => {
+                    if let Some(idx) = call.ifindex() {
+                        touched = Some(idx);
+                    }
+                }
+                Err(e) if required => {
+                    if let Some(idx) = touched {
+                        if !matches!(call, Call::RevertLink { .. }) {
+                            let _ = invoke(conn, &Call::RevertLink { ifindex: idx }).await;
+                        }
+                    }
                     return Err(e);
                 }
-                warnings.push(format!("{}: {e}", call.method()));
+                Err(e) => warnings.push(format!("{}: {e}", call.method())),
             }
         }
         Ok(warnings)

@@ -26,7 +26,7 @@ fn main() {
 fn run(argv: &[String]) -> yip_netguard::Result<String> {
     use yip_netguard::cli::{parse, Command};
     match parse(argv)? {
-        Command::Print(cfg) => Ok(yip_netguard::nft::arm_script(&cfg)),
+        Command::Print(cfg) => Ok(yip_netguard::nft::arm_script(&cfg, true)),
         _ => Err(yip_netguard::NetguardError::Unsupported(
             "yip-netguard only changes the system on Linux".into(),
         )),
@@ -44,7 +44,7 @@ mod linux {
     use yip_netguard::cli::{parse, Command};
     use yip_netguard::discovery::{self, DnsStatus, Resolution};
     use yip_netguard::dns::{self, resolvconf, resolved, Backend, DnsState, SplitDnsConfig};
-    use yip_netguard::killswitch::{ipv6_available, KillSwitch};
+    use yip_netguard::killswitch::{self, ipv6_available, KillSwitch, Roots};
     use yip_netguard::nft::{self, KillSwitchConfig};
     use yip_netguard::policy;
     use yip_netguard::runner::SystemRunner;
@@ -105,37 +105,105 @@ mod linux {
             .and_then(|n| n.to_str());
         let restricted = policy::is_restricted(pkexec_uid.as_deref(), exe_name);
         if restricted {
-            let yipd =
-                policy::load_yipd_facts(&env_path("YIP_NETGUARD_YIPD_CONF", policy::YIPD_CONF));
-            policy::check_restricted(cmd, &yipd, policy::probe_link)?;
+            policy::check_restricted(cmd, &yipd_facts(), policy::probe_link)?;
         }
         Ok(restricted)
+    }
+
+    fn yipd_facts() -> policy::YipdFacts {
+        policy::load_yipd_facts(&env_path("YIP_NETGUARD_YIPD_CONF", policy::YIPD_CONF))
+    }
+
+    fn roots() -> Roots {
+        let mut r = Roots::default();
+        if std::env::var_os("PKEXEC_UID").is_none() {
+            if let Some(v) = std::env::var_os("YIP_NETGUARD_CGROUP_ROOT") {
+                r.cgroup = PathBuf::from(v);
+            }
+        }
+        r
+    }
+
+    /// Adds yipd's own endpoints (from its config) and its default cgroup to
+    /// a kill-switch configuration.
+    fn with_yipd_underlay(mut cfg: KillSwitchConfig) -> KillSwitchConfig {
+        for ep in yipd_facts().underlay {
+            if !cfg.underlay.contains(&ep) {
+                cfg.underlay.push(ep);
+            }
+        }
+        if cfg.yipd_cgroup.is_none() {
+            cfg.yipd_cgroup = Some(
+                std::env::var("YIP_NETGUARD_YIPD_CGROUP")
+                    .ok()
+                    .filter(|_| std::env::var_os("PKEXEC_UID").is_none())
+                    .unwrap_or_else(|| nft::DEFAULT_YIPD_CGROUP.into()),
+            );
+        }
+        cfg
+    }
+
+    fn arm_and_save<R: yip_netguard::runner::CommandRunner + ?Sized>(
+        ks: &KillSwitch<'_, R>,
+        store: &StateStore,
+        cfg: &KillSwitchConfig,
+    ) -> Result<yip_netguard::killswitch::ArmReport> {
+        let report = ks.arm(cfg)?;
+        if let Some(st) = &report.state {
+            store.save_killswitch(st)?;
+        }
+        for w in &report.warnings {
+            eprintln!("yip-netguard: warning: {w}");
+        }
+        Ok(report)
+    }
+
+    /// Restores an armed kill switch, then keeps it in force: re-arms when a
+    /// firewall reload removed it, when yipd's tunnel came back without the
+    /// exit route, or when yipd restarted into a new cgroup.
+    fn watch<R: yip_netguard::runner::CommandRunner + ?Sized>(
+        ks: &KillSwitch<'_, R>,
+        store: &StateStore,
+        interval: std::time::Duration,
+    ) -> ! {
+        eprintln!("yip-netguard: watching the kill switch every {interval:?}");
+        loop {
+            match store.killswitch() {
+                Ok(Some(armed)) => match ks.observe(&armed) {
+                    Ok(now) => {
+                        if let Some(why) = killswitch::rearm_reason(&armed, &now) {
+                            eprintln!("yip-netguard: re-arming the kill switch: {why}");
+                            let cfg = with_yipd_underlay(armed.config.clone());
+                            if let Err(e) = arm_and_save(ks, store, &cfg) {
+                                eprintln!("yip-netguard: ALERT: re-arming failed: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("yip-netguard: ALERT: cannot read kill-switch state: {e}"),
+                },
+                Ok(None) => {}
+                Err(e) => eprintln!("yip-netguard: ALERT: cannot read saved state: {e}"),
+            }
+            std::thread::sleep(interval);
+        }
     }
 
     const YIPD_MANAGED: &str = "yipd manages OS DNS itself; nothing to do";
 
     pub fn run(argv: &[String]) -> Result<String> {
         let runner = SystemRunner;
-        let ks = KillSwitch::new(&runner, ipv6_available());
+        let ks = KillSwitch::with_roots(&runner, ipv6_available(), roots());
         let store = store();
         let cmd = parse(argv)?;
         let restricted = enforce_policy(&cmd)?;
         match cmd {
-            Command::Print(cfg) => Ok(nft::arm_script(&cfg)),
-            Command::Arm(cfg) => {
-                let report = ks.arm(&cfg)?;
-                if let Some(applied) = &report.config {
-                    store.save_killswitch(applied)?;
-                }
-                for w in &report.warnings {
-                    eprintln!("yip-netguard: warning: {w}");
-                }
-                json(&report)
-            }
+            Command::Print(cfg) => Ok(nft::arm_script(&cfg, true)),
+            Command::Arm(cfg) => json(&arm_and_save(&ks, &store, &with_yipd_underlay(cfg))?),
             Command::Disarm => {
                 let cfg = store
                     .killswitch()?
-                    .unwrap_or_else(|| KillSwitchConfig::new("yip0"));
+                    .map(|st| st.config)
+                    .unwrap_or_else(|| KillSwitchConfig::new(policy::YIPD_DEFAULT_DEVICE));
                 ks.disarm(&cfg)?;
                 store.clear_killswitch()?;
                 Ok(String::new())
@@ -143,19 +211,28 @@ mod linux {
             Command::Status => {
                 let saved = store.killswitch()?;
                 let cfg = saved
-                    .clone()
-                    .unwrap_or_else(|| KillSwitchConfig::new("yip0"));
+                    .as_ref()
+                    .map(|st| st.config.clone())
+                    .unwrap_or_else(|| KillSwitchConfig::new(policy::YIPD_DEFAULT_DEVICE));
                 let st = ks.status(&cfg)?;
                 json(&serde_json::json!({
                     "armed": st.armed(),
                     "status": st,
-                    "config": saved,
+                    "saved": saved,
                 }))
             }
+            // Boot, the watcher, and yipd upgrades (yip-client #60) call this:
+            // re-apply the saved kill switch with yipd's current endpoints.
             Command::Restore => match store.killswitch()? {
-                Some(cfg) => json(&ks.arm(&cfg)?),
+                Some(st) => json(&arm_and_save(&ks, &store, &with_yipd_underlay(st.config))?),
                 None => Ok(String::new()),
             },
+            Command::Watch { interval_secs } => {
+                if let Some(st) = store.killswitch()? {
+                    arm_and_save(&ks, &store, &with_yipd_underlay(st.config))?;
+                }
+                watch(&ks, &store, std::time::Duration::from_secs(interval_secs))
+            }
             Command::DnsDetect => Ok(detect_backend()?.as_str().to_string()),
             Command::DnsApply {
                 link,
@@ -208,7 +285,12 @@ mod linux {
                         let idx = dns::ifindex(&cfg.link)?;
                         warnings = block_on(async {
                             let conn = resolved::system_bus().await?;
-                            resolved::run_plan(&conn, &resolved::plan_apply(idx, &cfg)).await
+                            resolved::run_plan_with(
+                                &conn,
+                                &resolved::plan_apply(idx, &cfg),
+                                restricted,
+                            )
+                            .await
                         })??;
                     }
                     Backend::NetworkManager => dns::nm::apply(&runner, &cfg)?,

@@ -168,3 +168,27 @@ async fn required_call_failure_is_an_error() {
     // Without a bus, NameHasOwner fails too, which reads as "not available".
     assert!(!resolved::available(&client).await);
 }
+
+#[tokio::test]
+async fn strict_mode_requires_default_route_and_reverts_on_failure() {
+    let fake = FakeResolved {
+        old_systemd: true,
+        ..Default::default()
+    };
+    let calls = fake.calls.clone();
+    let (_server, client) = connect(fake, resolved::PATH).await;
+
+    let err = resolved::run_plan_with(&client, &plan_apply(4, &cfg("10.7.0.53:53", false)), true)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("SetLinkDefaultRoute") || err.to_string().contains("D-Bus"),
+        "{err}"
+    );
+    let got = calls.lock().unwrap().clone();
+    assert_eq!(
+        got.last().map(String::as_str),
+        Some("RevertLink 4"),
+        "half-applied link is reverted: {got:?}"
+    );
+}

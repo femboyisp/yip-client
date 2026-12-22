@@ -22,6 +22,7 @@ pub mod cli;
 pub mod discovery;
 pub mod dns;
 pub mod errors;
+pub mod fsutil;
 pub mod killswitch;
 pub mod nft;
 pub mod policy;

@@ -47,13 +47,36 @@ pub fn priorities(cfg: &KillSwitchConfig) -> [u32; 2] {
     [cfg.rule_priority, cfg.rule_priority + 1]
 }
 
-/// `ip` argument lists that delete one of our rules; run each until it fails
-/// to remove duplicates left by older runs.
+/// `ip` argument lists that delete our two rules, matched on the full rule
+/// (priority, selector and table), never on priority alone. Run each until
+/// it fails, to remove duplicates left by older runs.
 pub fn rule_delete(cfg: &KillSwitchConfig, fam: Family) -> Vec<Vec<String>> {
-    priorities(cfg)
-        .iter()
-        .map(|p| v(&[fam.flag(), "rule", "del", "priority", &p.to_string()]))
-        .collect()
+    let [p_suppress, p_mark] = priorities(cfg);
+    vec![
+        v(&[
+            fam.flag(),
+            "rule",
+            "del",
+            "priority",
+            &p_suppress.to_string(),
+            "table",
+            "main",
+            "suppress_prefixlength",
+            "0",
+        ]),
+        v(&[
+            fam.flag(),
+            "rule",
+            "del",
+            "priority",
+            &p_mark.to_string(),
+            "not",
+            "fwmark",
+            &format!("{:#x}", cfg.fwmark),
+            "table",
+            &cfg.route_table.to_string(),
+        ]),
+    ]
 }
 
 /// `ip` argument lists that install the routes and rules for one family.
@@ -114,15 +137,52 @@ pub fn exit_route(cfg: &KillSwitchConfig, fam: Family) -> Vec<String> {
     ])
 }
 
-/// Flushes the kill-switch routing table for one family.
-pub fn flush_table(cfg: &KillSwitchConfig, fam: Family) -> Vec<String> {
+/// `ip` argument lists that delete the routes the kill switch added to its
+/// table (and nothing else, in case another tool shares the table number).
+pub fn route_deletes(cfg: &KillSwitchConfig, fam: Family) -> Vec<Vec<String>> {
+    let table = cfg.route_table.to_string();
+    vec![
+        v(&[
+            fam.flag(),
+            "route",
+            "del",
+            "unreachable",
+            "default",
+            "table",
+            &table,
+            "metric",
+            &UNREACHABLE_METRIC.to_string(),
+        ]),
+        v(&[
+            fam.flag(),
+            "route",
+            "del",
+            "default",
+            "dev",
+            &cfg.tunnel_ifname,
+            "table",
+            &table,
+        ]),
+    ]
+}
+
+/// Lists the kill-switch table for one family.
+pub fn route_show(cfg: &KillSwitchConfig, fam: Family) -> Vec<String> {
     v(&[
         fam.flag(),
         "route",
-        "flush",
+        "show",
         "table",
         &cfg.route_table.to_string(),
     ])
+}
+
+/// Whether `ip route show table T` output has the exit route via `tunnel`.
+pub fn has_exit_route(show_output: &str, tunnel: &str) -> bool {
+    show_output.lines().any(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        w.first() == Some(&"default") && w.windows(2).any(|p| p == ["dev", tunnel])
+    })
 }
 
 /// Lists rules for one family, to check which of ours are installed.
@@ -176,17 +236,43 @@ mod tests {
             .collect();
         assert_eq!(
             del,
-            vec!["-6 rule del priority 200", "-6 rule del priority 201"]
+            vec![
+                "-6 rule del priority 200 table main suppress_prefixlength 0",
+                "-6 rule del priority 201 not fwmark 0x7969 table 100"
+            ]
         );
         assert_eq!(
             join(&exit_route(&cfg, Family::V6)),
             "-6 route replace default dev yip1 table 100"
         );
+        let dels: Vec<String> = route_deletes(&cfg, Family::V6)
+            .iter()
+            .map(|c| join(c))
+            .collect();
         assert_eq!(
-            join(&flush_table(&cfg, Family::V6)),
-            "-6 route flush table 100"
+            dels,
+            vec![
+                "-6 route del unreachable default table 100 metric 4278198272",
+                "-6 route del default dev yip1 table 100"
+            ]
+        );
+        assert_eq!(
+            join(&route_show(&cfg, Family::V6)),
+            "-6 route show table 100"
         );
         assert_eq!(join(&rule_show(Family::V6)), "-6 rule show");
+    }
+
+    #[test]
+    fn exit_route_detection() {
+        let out = "default dev yip0 scope link \nunreachable default metric 4278198272 \n";
+        assert!(has_exit_route(out, "yip0"));
+        assert!(!has_exit_route(out, "yip1"));
+        assert!(!has_exit_route(
+            "unreachable default metric 4278198272\n",
+            "yip0"
+        ));
+        assert!(!has_exit_route("10.0.0.0/8 dev yip0\n", "yip0"));
     }
 
     #[test]

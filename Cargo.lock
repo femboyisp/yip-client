@@ -4774,6 +4774,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "yip-conf"
+version = "0.2.1"
+
+[[package]]
 name = "yip-core"
 version = "0.2.1"
 dependencies = [
@@ -4793,6 +4797,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "yip-conf",
  "yip-crypto",
  "yip-membership",
  "yip-proto",
@@ -4829,11 +4834,13 @@ dependencies = [
 name = "yip-netguard"
 version = "0.2.1"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "yip-conf",
  "zbus",
 ]
 

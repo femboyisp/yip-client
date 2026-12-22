@@ -1,24 +1,83 @@
-//! Arming, disarming and inspecting the kill switch.
+//! Arming, disarming, inspecting and watching the kill switch.
 //!
 //! Arming applies the nftables table first (blocking starts at once), then
 //! the policy routing. Disarming removes the routing first and the table
 //! last, so nothing leaks in between. Both are idempotent: arming replaces
-//! the table in one transaction and deletes our `ip rule`s before adding
-//! them, and disarming ignores what is already gone. The status always comes
-//! from the kernel, so a restarted GUI sees what is really installed.
+//! the table in one transaction and deletes our `ip rule`s (matched on the
+//! full rule) before adding them, and disarming ignores what is already
+//! gone. The status always comes from the kernel, so a restarted GUI sees
+//! what is really installed.
+//!
+//! [`rearm_reason`] is the watcher's decision: the kill switch is re-armed
+//! when its table or rules vanished (a firewall reload ran `flush ruleset`),
+//! when yipd's tunnel came back without the exit route (yipd restarted), or
+//! when yipd's cgroup changed (nft binds a cgroup when the rules load).
 
 use crate::nft::{self, KillSwitchConfig, TABLE_FAMILY, TABLE_NAME};
 use crate::routing::{self, Family};
 use crate::runner::{args, CommandRunner};
 use crate::Result;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// Upper bound on duplicate rules removed per priority.
 const MAX_RULE_DELETES: usize = 32;
 
 /// Whether the kernel has IPv6 enabled.
 pub fn ipv6_available() -> bool {
-    std::path::Path::new("/proc/net/if_inet6").exists()
+    Path::new("/proc/net/if_inet6").exists()
+}
+
+/// Filesystem roots the kill switch looks at (overridable in tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roots {
+    /// The cgroup2 mount.
+    pub cgroup: PathBuf,
+    /// `/sys/class/net`.
+    pub sys_net: PathBuf,
+}
+
+impl Default for Roots {
+    fn default() -> Self {
+        Self {
+            cgroup: PathBuf::from(nft::CGROUP2_ROOT),
+            sys_net: PathBuf::from("/sys/class/net"),
+        }
+    }
+}
+
+impl Roots {
+    /// The cgroup's id (its directory inode, which is what nft binds to),
+    /// or `None` when it does not exist.
+    pub fn cgroup_id(&self, cgroup: Option<&str>) -> Option<u64> {
+        let path = self.cgroup.join(cgroup?);
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_dir())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(meta.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Some(0)
+        }
+    }
+
+    /// Whether the interface exists.
+    pub fn link_exists(&self, ifname: &str) -> bool {
+        crate::validate::ifname(ifname).is_ok() && self.sys_net.join(ifname).exists()
+    }
+}
+
+/// What is persisted for an armed kill switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmedState {
+    /// The applied configuration.
+    pub config: KillSwitchConfig,
+    /// The id of yipd's cgroup when the rules were loaded, if it existed.
+    #[serde(default)]
+    pub cgroup_id: Option<u64>,
 }
 
 /// What the kernel currently has installed.
@@ -28,6 +87,9 @@ pub struct KillSwitchStatus {
     pub nft_table: bool,
     /// Both IPv4 `ip rule`s exist.
     pub ip_rules: bool,
+    /// The exit route through the tunnel exists (exit-node mode only).
+    #[serde(default)]
+    pub exit_route: Option<bool>,
     /// Packets dropped by the output chain since arming, if readable.
     pub blocked_packets: Option<u64>,
 }
@@ -40,13 +102,48 @@ impl KillSwitchStatus {
     }
 }
 
-/// What arming did beyond the mandatory steps.
+/// What arming did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArmReport {
-    /// The configuration that was applied (validated and normalised).
-    pub config: Option<KillSwitchConfig>,
+    /// What was applied (validated and normalised), for the state file.
+    pub state: Option<ArmedState>,
+    /// Whether yipd's sockets are matched by cgroup (else only the static
+    /// underlay set applies).
+    pub cgroup_matched: bool,
     /// Non-fatal problems, such as the tunnel not being up yet in exit-node mode.
     pub warnings: Vec<String>,
+}
+
+/// The kernel state the watcher compares against the armed state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// The kill switch's kernel status.
+    pub status: KillSwitchStatus,
+    /// The tunnel interface exists.
+    pub tunnel_up: bool,
+    /// yipd's cgroup id now.
+    pub cgroup_id: Option<u64>,
+}
+
+/// Why the armed kill switch must be re-applied, or `None` when the kernel
+/// still matches it.
+pub fn rearm_reason(armed: &ArmedState, now: &Observed) -> Option<String> {
+    if !now.status.nft_table {
+        return Some("the nftables table is gone (firewall reload?)".into());
+    }
+    if !now.status.ip_rules {
+        return Some("the policy routing rules are gone".into());
+    }
+    if armed.config.exit_node && now.tunnel_up && now.status.exit_route == Some(false) {
+        return Some(format!(
+            "{} is back without the exit route (yipd restarted)",
+            armed.config.tunnel_ifname
+        ));
+    }
+    if armed.config.yipd_cgroup.is_some() && now.cgroup_id != armed.cgroup_id {
+        return Some("yipd's cgroup changed (yipd started or restarted)".into());
+    }
+    None
 }
 
 /// Applies the kill switch with a [`CommandRunner`].
@@ -54,12 +151,22 @@ pub struct ArmReport {
 pub struct KillSwitch<'a, R: CommandRunner + ?Sized> {
     runner: &'a R,
     ipv6: bool,
+    roots: Roots,
 }
 
 impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
     /// A kill switch driven by `runner`; `ipv6` adds the IPv6 rules.
     pub fn new(runner: &'a R, ipv6: bool) -> Self {
-        Self { runner, ipv6 }
+        Self::with_roots(runner, ipv6, Roots::default())
+    }
+
+    /// Like [`KillSwitch::new`], with explicit filesystem roots.
+    pub fn with_roots(runner: &'a R, ipv6: bool, roots: Roots) -> Self {
+        Self {
+            runner,
+            ipv6,
+            roots,
+        }
     }
 
     fn families(&self) -> Vec<Family> {
@@ -73,12 +180,21 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
     /// Installs or replaces the kill switch.
     pub fn arm(&self, cfg: &KillSwitchConfig) -> Result<ArmReport> {
         let cfg = cfg.validated()?;
-        self.runner
-            .run_checked("nft", &args(&["-f", "-"]), Some(&nft::arm_script(&cfg)))?;
+        let cgroup_id = self.roots.cgroup_id(cfg.yipd_cgroup.as_deref());
+        let cgroup_matched = cgroup_id.is_some();
+        self.runner.run_checked(
+            "nft",
+            &args(&["-f", "-"]),
+            Some(&nft::arm_script(&cfg, cgroup_matched)),
+        )?;
         let mut warnings = Vec::new();
-        if cfg.underlay.is_empty() {
+        if !cgroup_matched && cfg.underlay.is_empty() {
             warnings.push(
-                "no underlay endpoints: yipd cannot reach its peers or rendezvous until the kill switch is re-armed with them".into(),
+                "yipd's cgroup is not there and no underlay endpoints are known: yipd cannot reach its peers until the kill switch is re-armed".into(),
+            );
+        } else if !cgroup_matched && cfg.yipd_cgroup.is_some() {
+            warnings.push(
+                "yipd's cgroup is not there yet; only the static underlay endpoints are allowed until it appears".into(),
             );
         }
         for fam in self.families() {
@@ -101,7 +217,11 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
             }
         }
         Ok(ArmReport {
-            config: Some(cfg),
+            state: Some(ArmedState {
+                config: cfg,
+                cgroup_id,
+            }),
+            cgroup_matched,
             warnings,
         })
     }
@@ -121,10 +241,10 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
     pub fn disarm(&self, cfg: &KillSwitchConfig) -> Result<()> {
         for fam in self.families() {
             self.delete_rules(cfg, fam)?;
-            // An empty or missing table is fine.
-            let _ = self
-                .runner
-                .run("ip", &routing::flush_table(cfg, fam), None)?;
+            // Only our own routes; a missing one is fine.
+            for cmd in routing::route_deletes(cfg, fam) {
+                let _ = self.runner.run("ip", &cmd, None)?;
+            }
         }
         self.runner
             .run_checked("nft", &args(&["-f", "-"]), Some(&nft::disarm_script()))?;
@@ -145,6 +265,14 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         let ip_rules = rules.success()
             && routing::has_rule(&rules.stdout, p1)
             && routing::has_rule(&rules.stdout, p2);
+        let exit_route = if cfg.exit_node {
+            let r = self
+                .runner
+                .run("ip", &routing::route_show(cfg, Family::V4), None)?;
+            Some(r.success() && routing::has_exit_route(&r.stdout, &cfg.tunnel_ifname))
+        } else {
+            None
+        };
         let blocked_packets = if table.success() {
             let c = self.runner.run(
                 "nft",
@@ -168,7 +296,17 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         Ok(KillSwitchStatus {
             nft_table: table.success(),
             ip_rules,
+            exit_route,
             blocked_packets,
+        })
+    }
+
+    /// The kernel state the watcher compares against `armed`.
+    pub fn observe(&self, armed: &ArmedState) -> Result<Observed> {
+        Ok(Observed {
+            status: self.status(&armed.config)?,
+            tunnel_up: self.roots.link_exists(&armed.config.tunnel_ifname),
+            cgroup_id: self.roots.cgroup_id(armed.config.yipd_cgroup.as_deref()),
         })
     }
 }
@@ -198,8 +336,25 @@ mod tests {
         }
     }
 
-    /// `ip rule del` succeeds `dupes` times per priority, then fails like the
-    /// kernel does once nothing matches.
+    /// Roots in a temp dir, optionally with yipd's cgroup and the tunnel.
+    fn roots(cgroup: bool, tunnel: bool) -> (tempfile::TempDir, Roots) {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Roots {
+            cgroup: dir.path().join("cg"),
+            sys_net: dir.path().join("net"),
+        };
+        std::fs::create_dir_all(&r.sys_net).unwrap();
+        if cgroup {
+            std::fs::create_dir_all(r.cgroup.join(nft::DEFAULT_YIPD_CGROUP)).unwrap();
+        }
+        if tunnel {
+            std::fs::create_dir_all(r.sys_net.join("yip0")).unwrap();
+        }
+        (dir, r)
+    }
+
+    /// `ip rule del` succeeds `dupes` times per (rule, family), then fails
+    /// like the kernel does once nothing matches.
     fn runner_with_dupes(dupes: usize) -> RecordingRunner {
         let left = Arc::new(Mutex::new(dupes * 4));
         RecordingRunner::new(move |inv| {
@@ -220,15 +375,15 @@ mod tests {
     #[test]
     fn arm_applies_table_then_rules_for_both_families() {
         let r = runner_with_dupes(0);
-        let report = KillSwitch::new(&r, true).arm(&cfg()).unwrap();
-        assert!(report.warnings.is_empty());
+        let (_d, roots) = roots(false, false);
+        let report = KillSwitch::with_roots(&r, true, roots).arm(&cfg()).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(!report.cgroup_matched);
         let calls = r.calls();
         assert_eq!(calls[0].line(), "nft -f -");
-        assert!(calls[0]
-            .stdin
-            .as_deref()
-            .unwrap()
-            .contains("192.0.2.10 . 4500"));
+        let script = calls[0].stdin.as_deref().unwrap();
+        assert!(script.contains("192.0.2.10 . 4500"));
+        assert!(!script.contains("cgroupv2"));
         let lines = r.lines();
         let v4_mark = lines
             .iter()
@@ -236,7 +391,7 @@ mod tests {
             .unwrap();
         let v4_del = lines
             .iter()
-            .position(|l| l == "ip -4 rule del priority 31081")
+            .position(|l| l == "ip -4 rule del priority 31081 not fwmark 0x7969 table 31081")
             .unwrap();
         assert!(v4_del < v4_mark, "old rules are deleted before adding");
         assert!(lines.contains(
@@ -248,13 +403,58 @@ mod tests {
     }
 
     #[test]
+    fn arm_matches_yipd_cgroup_when_present() {
+        let r = runner_with_dupes(0);
+        let (_d, roots) = roots(true, false);
+        let c = KillSwitchConfig {
+            underlay: vec![],
+            yipd_cgroup: Some(nft::DEFAULT_YIPD_CGROUP.into()),
+            ..cfg()
+        };
+        let report = KillSwitch::with_roots(&r, false, roots.clone())
+            .arm(&c)
+            .unwrap();
+        assert!(report.cgroup_matched);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let state = report.state.unwrap();
+        assert_eq!(
+            state.cgroup_id,
+            roots.cgroup_id(Some(nft::DEFAULT_YIPD_CGROUP))
+        );
+        assert!(state.cgroup_id.is_some());
+        assert!(r.calls()[0]
+            .stdin
+            .as_deref()
+            .unwrap()
+            .contains("socket cgroupv2 level 2 \"system.slice/yipd.service\" accept"));
+    }
+
+    #[test]
+    fn arm_warns_without_cgroup_or_underlay() {
+        let r = runner_with_dupes(0);
+        let (_d, roots) = roots(false, false);
+        let ks = KillSwitch::with_roots(&r, false, roots);
+        let report = ks.arm(&KillSwitchConfig::new("yip0")).unwrap();
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("no underlay endpoints"));
+        let report = ks
+            .arm(&KillSwitchConfig {
+                yipd_cgroup: Some(nft::DEFAULT_YIPD_CGROUP.into()),
+                ..cfg()
+            })
+            .unwrap();
+        assert!(report.warnings[0].contains("cgroup is not there yet"));
+    }
+
+    #[test]
     fn arm_removes_duplicate_rules_and_is_idempotent() {
         let r = runner_with_dupes(3);
-        let ks = KillSwitch::new(&r, true);
+        let (_d, roots) = roots(false, false);
+        let ks = KillSwitch::with_roots(&r, true, roots);
         ks.arm(&cfg()).unwrap();
         ks.arm(&cfg()).unwrap();
         let dels = r.lines().iter().filter(|l| l.contains("rule del")).count();
-        // 3 duplicates x 4 (priority, family) succeed, plus one failing probe
+        // 3 duplicates x 4 (rule, family) succeed, plus one failing probe
         // each per arm (4 per arm).
         assert_eq!(dels, 12 + 4 + 4);
         let nft_scripts: Vec<String> = r
@@ -283,7 +483,8 @@ mod tests {
             exit_node: true,
             ..cfg()
         };
-        let report = KillSwitch::new(&r, false).arm(&c).unwrap();
+        let (_d, roots) = roots(false, false);
+        let report = KillSwitch::with_roots(&r, false, roots).arm(&c).unwrap();
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("Cannot find device"));
         assert!(!r.lines().iter().any(|l| l.starts_with("ip -6")));
@@ -296,7 +497,8 @@ mod tests {
             exit_node: true,
             ..cfg()
         };
-        let report = KillSwitch::new(&r, false).arm(&c).unwrap();
+        let (_d, roots) = roots(false, true);
+        let report = KillSwitch::with_roots(&r, false, roots).arm(&c).unwrap();
         assert!(report.warnings.is_empty());
         assert!(r
             .lines()
@@ -323,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn disarm_removes_routing_before_table() {
+    fn disarm_removes_only_our_routes_then_the_table() {
         let r = runner_with_dupes(1);
         KillSwitch::new(&r, true).disarm(&cfg()).unwrap();
         let lines = r.lines();
@@ -336,8 +538,12 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("delete table inet yip_killswitch"));
-        assert!(lines.contains(&"ip -4 route flush table 31081".to_string()));
-        assert!(lines.contains(&"ip -6 route flush table 31081".to_string()));
+        assert!(lines.contains(
+            &"ip -4 route del unreachable default table 31081 metric 4278198272".to_string()
+        ));
+        assert!(lines.contains(&"ip -6 route del default dev yip0 table 31081".to_string()));
+        assert!(!lines.iter().any(|l| l.contains("flush")));
+        assert!(!lines.iter().any(|l| l.ends_with("rule del priority 31080")));
     }
 
     #[test]
@@ -348,6 +554,7 @@ mod tests {
             "ip -4 rule show" => Output::ok(
                 "31080:\tfrom all lookup main suppress_prefixlength 0\n31081:\tnot from all fwmark 0x7969 lookup 31081\n",
             ),
+            "ip -4 route show table 31081" => Output::ok("unreachable default metric 4278198272\n"),
             l if l.starts_with("nft list counter") => Output::ok(
                 "table inet yip_killswitch {\n\tcounter blocked_output {\n\t\tpackets 42 bytes 2520\n\t}\n}\n",
             ),
@@ -357,7 +564,14 @@ mod tests {
         let st = KillSwitch::new(&r, false).status(&cfg()).unwrap();
         assert!(st.armed());
         assert!(st.ip_rules);
+        assert_eq!(st.exit_route, None);
         assert_eq!(st.blocked_packets, Some(42));
+        let exit = KillSwitchConfig {
+            exit_node: true,
+            ..cfg()
+        };
+        let st = KillSwitch::new(&r, false).status(&exit).unwrap();
+        assert_eq!(st.exit_route, Some(false));
 
         let r = RecordingRunner::new(|_| Output::fail(1, "No such file or directory"));
         let st = KillSwitch::new(&r, false).status(&cfg()).unwrap();
@@ -365,14 +579,83 @@ mod tests {
         assert!(!st.armed());
     }
 
+    fn healthy() -> Observed {
+        Observed {
+            status: KillSwitchStatus {
+                nft_table: true,
+                ip_rules: true,
+                exit_route: Some(true),
+                blocked_packets: Some(0),
+            },
+            tunnel_up: true,
+            cgroup_id: Some(7),
+        }
+    }
+
     #[test]
-    fn arm_without_underlay_warns() {
-        let r = runner_with_dupes(0);
-        let report = KillSwitch::new(&r, false)
-            .arm(&KillSwitchConfig::new("yip0"))
+    fn rearm_reasons() {
+        let armed = ArmedState {
+            config: KillSwitchConfig {
+                exit_node: true,
+                yipd_cgroup: Some(nft::DEFAULT_YIPD_CGROUP.into()),
+                ..cfg()
+            },
+            cgroup_id: Some(7),
+        };
+        assert_eq!(rearm_reason(&armed, &healthy()), None);
+
+        let mut o = healthy();
+        o.status.nft_table = false;
+        assert!(rearm_reason(&armed, &o)
+            .unwrap()
+            .contains("firewall reload"));
+
+        let mut o = healthy();
+        o.status.ip_rules = false;
+        assert!(rearm_reason(&armed, &o).unwrap().contains("rules"));
+
+        let mut o = healthy();
+        o.status.exit_route = Some(false);
+        assert!(rearm_reason(&armed, &o).unwrap().contains("exit route"));
+        // Tunnel still down: nothing to route into yet, so no churn.
+        o.tunnel_up = false;
+        assert_eq!(rearm_reason(&armed, &o), None);
+
+        let mut o = healthy();
+        o.cgroup_id = Some(8);
+        assert!(rearm_reason(&armed, &o).unwrap().contains("cgroup"));
+        o.cgroup_id = None;
+        assert!(rearm_reason(&armed, &o).unwrap().contains("cgroup"));
+
+        // Without a cgroup configured, its id is ignored.
+        let plain = ArmedState {
+            config: cfg(),
+            cgroup_id: None,
+        };
+        let mut o = healthy();
+        o.cgroup_id = Some(99);
+        o.status.exit_route = None;
+        assert_eq!(rearm_reason(&plain, &o), None);
+    }
+
+    #[test]
+    fn observe_reads_roots() {
+        let r = RecordingRunner::new(|_| Output::fail(1, ""));
+        let (_d, roots) = roots(true, true);
+        let armed = ArmedState {
+            config: KillSwitchConfig {
+                yipd_cgroup: Some(nft::DEFAULT_YIPD_CGROUP.into()),
+                ..cfg()
+            },
+            cgroup_id: None,
+        };
+        let o = KillSwitch::with_roots(&r, false, roots.clone())
+            .observe(&armed)
             .unwrap();
-        assert_eq!(report.warnings.len(), 1);
-        assert!(report.warnings[0].contains("no underlay"));
+        assert!(o.tunnel_up);
+        assert!(o.cgroup_id.is_some());
+        assert!(!roots.link_exists("bad name"));
+        assert_eq!(roots.cgroup_id(None), None);
     }
 
     #[test]

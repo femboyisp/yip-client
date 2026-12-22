@@ -21,7 +21,6 @@
 
 use super::{Backend, SplitDnsConfig};
 use crate::Result;
-use std::io::Write;
 use std::path::Path;
 
 /// Default resolv.conf path.
@@ -107,10 +106,11 @@ pub fn apply(content: &str, cfg: &SplitDnsConfig) -> Result<String> {
     Ok(out)
 }
 
-/// Writes `content` to `path`. A regular file is replaced atomically
-/// (temporary file and rename beside the real target, so a symlinked
-/// resolv.conf stays a symlink). A bind-mounted file, where rename fails
-/// with `EBUSY` (containers, `ip netns exec`), is rewritten in place.
+/// Writes `content` to `path`. The real target is replaced atomically and
+/// safely ([`crate::fsutil::replace`]: random temp name, `O_EXCL|O_NOFOLLOW`,
+/// rename beside the target, so a symlinked resolv.conf stays a symlink).
+/// A bind-mounted file, where rename fails with `EBUSY` (containers,
+/// `ip netns exec`), is rewritten in place without following symlinks.
 pub fn write_file(path: &Path, content: &str) -> Result<()> {
     let target = std::fs::canonicalize(path)?;
     let dir = target.parent().unwrap_or_else(|| Path::new("/"));
@@ -118,35 +118,11 @@ pub fn write_file(path: &Path, content: &str) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "resolv.conf".into());
-    let tmp = dir.join(format!(".{name}.yip-netguard.tmp"));
-    let atomic = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    match crate::fsutil::replace(dir, &name, content.as_bytes(), 0o644) {
+        Err(crate::NetguardError::Io(e)) if e.raw_os_error() == Some(16) => {
+            crate::fsutil::rewrite_in_place(&target, content.as_bytes())
         }
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &target)
-    })();
-    match atomic {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            // EBUSY: the target is a mount point.
-            if e.raw_os_error() == Some(16) {
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&target)?;
-                f.write_all(content.as_bytes())?;
-                f.sync_all()?;
-                Ok(())
-            } else {
-                Err(e.into())
-            }
-        }
+        other => other,
     }
 }
 

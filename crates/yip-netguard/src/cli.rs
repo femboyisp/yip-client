@@ -16,6 +16,7 @@ usage:
   yip-netguard killswitch arm --tunnel IF [--underlay IP:PORT]... [--exit-node]
                               [--no-dhcp] [--fwmark N] [--table N] [--priority N]
   yip-netguard killswitch disarm | status | restore
+  yip-netguard killswitch watch [--interval SECS]   (restore, then keep re-arming; for the service)
   yip-netguard killswitch print --tunnel IF [...]   (print the nft ruleset, change nothing)
   yip-netguard dns apply --link IF (--server IP:PORT... | --yipd-status JSON)
                          [--domain NAME]... [--route-all] [--backend auto|resolved|nm|resolv-conf]
@@ -34,8 +35,13 @@ pub enum Command {
     Disarm,
     /// Show kill-switch status as JSON.
     Status,
-    /// Re-arm from the saved configuration (boot-time unit).
+    /// Re-arm from the saved configuration (boot, upgrades).
     Restore,
+    /// Restore, then keep the kill switch in force (the watch service).
+    Watch {
+        /// Seconds between checks (1 to 60).
+        interval_secs: u64,
+    },
     /// Apply split DNS.
     DnsApply {
         /// Tunnel link.
@@ -176,6 +182,20 @@ pub fn parse(argv: &[String]) -> Result<Command> {
         ["killswitch", "disarm"] => no_more(Command::Disarm),
         ["killswitch", "status"] => no_more(Command::Status),
         ["killswitch", "restore"] => no_more(Command::Restore),
+        ["killswitch", "watch"] => {
+            let interval_secs = match rest {
+                [] => 2,
+                [flag, v] if flag == "--interval" => {
+                    let n = number(flag, v)?;
+                    if !(1..=60).contains(&n) {
+                        return Err(NetguardError::invalid("interval", v.clone()));
+                    }
+                    u64::from(n)
+                }
+                _ => return Err(NetguardError::invalid("argument", rest.join(" "))),
+            };
+            Ok(Command::Watch { interval_secs })
+        }
         ["dns", "apply"] => dns_apply(rest),
         ["dns", "revert"] => no_more(Command::DnsRevert),
         ["dns", "detect"] => no_more(Command::DnsDetect),
@@ -234,6 +254,17 @@ mod tests {
         assert_eq!(p("killswitch disarm").unwrap(), Command::Disarm);
         assert_eq!(p("killswitch status").unwrap(), Command::Status);
         assert_eq!(p("killswitch restore").unwrap(), Command::Restore);
+        assert_eq!(
+            p("killswitch watch").unwrap(),
+            Command::Watch { interval_secs: 2 }
+        );
+        assert_eq!(
+            p("killswitch watch --interval 5").unwrap(),
+            Command::Watch { interval_secs: 5 }
+        );
+        assert!(p("killswitch watch --interval 0").is_err());
+        assert!(p("killswitch watch --interval 61").is_err());
+        assert!(p("killswitch watch --bogus 1").is_err());
         assert_eq!(p("dns revert").unwrap(), Command::DnsRevert);
         assert_eq!(p("dns detect").unwrap(), Command::DnsDetect);
         assert!(p("killswitch status extra").is_err());

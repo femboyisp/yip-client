@@ -2,11 +2,10 @@
 //! can be re-armed at boot (`yip-netguard killswitch restore`).
 
 use crate::dns::DnsState;
-use crate::nft::KillSwitchConfig;
+use crate::killswitch::ArmedState;
 use crate::{NetguardError, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Default state directory.
@@ -37,14 +36,14 @@ impl StateStore {
         &self.dir
     }
 
-    /// The armed kill-switch configuration, if any.
-    pub fn killswitch(&self) -> Result<Option<KillSwitchConfig>> {
+    /// The armed kill switch, if any.
+    pub fn killswitch(&self) -> Result<Option<ArmedState>> {
         self.load(KILLSWITCH_FILE)
     }
 
-    /// Records the armed kill-switch configuration.
-    pub fn save_killswitch(&self, cfg: &KillSwitchConfig) -> Result<()> {
-        self.save(KILLSWITCH_FILE, cfg)
+    /// Records the armed kill switch.
+    pub fn save_killswitch(&self, st: &ArmedState) -> Result<()> {
+        self.save(KILLSWITCH_FILE, st)
     }
 
     /// Forgets the kill-switch configuration.
@@ -78,24 +77,19 @@ impl StateStore {
     }
 
     fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let json = serde_json::to_string_pretty(value)
-            .map_err(|e| NetguardError::State(format!("{name}: {e}")))?;
-        let tmp = self.dir.join(format!(".{name}.tmp"));
-        {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+        if !self.dir.exists() {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
             }
-            let mut f = opts.open(&tmp)?;
-            f.write_all(json.as_bytes())?;
-            f.sync_all()?;
+            b.create(&self.dir)?;
         }
-        std::fs::rename(&tmp, self.dir.join(name))?;
-        Ok(())
+        let json = serde_json::to_string_pretty(value)
+            .map_err(|e| NetguardError::State(format!("{name}: {e}")))?;
+        crate::fsutil::replace(&self.dir, name, json.as_bytes(), 0o600)
     }
 
     fn forget(&self, name: &str) -> Result<()> {
@@ -119,9 +113,12 @@ mod tests {
         assert!(store.dns().unwrap().is_none());
         store.clear_killswitch().unwrap();
 
-        let cfg = KillSwitchConfig::new("yip0");
-        store.save_killswitch(&cfg).unwrap();
-        assert_eq!(store.killswitch().unwrap(), Some(cfg));
+        let armed = ArmedState {
+            config: crate::nft::KillSwitchConfig::new("yip0"),
+            cgroup_id: Some(42),
+        };
+        store.save_killswitch(&armed).unwrap();
+        assert_eq!(store.killswitch().unwrap(), Some(armed));
         let st = DnsState {
             backend: Backend::ResolvConf,
             link: "yip0".into(),

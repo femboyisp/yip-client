@@ -22,23 +22,30 @@
 //!   host, so those need the admin action (see [`check_restricted_backend`]);
 //! * disarm, revert, and read status.
 //!
-//! yipd's tunnel name and stub address come from yipd's own config
-//! (`/etc/yip/yipd.conf`, root-owned), never from the caller. The link must
-//! also really be a TUN device. When the kill switch is armed before the
-//! tunnel exists, only the configured name is checked.
+//! yipd's tunnel name, stub address and static underlay endpoints come from
+//! yipd's own config (`/etc/yip/yipd.conf`, root-owned, read with the shared
+//! `yip-conf` reader), never from the caller. The link must also really be
+//! yipd's TUN: `IFF_TUN` set and the TUN descriptor held by a running `yipd`
+//! (`/proc/<pid>/fdinfo` shows `iff: <link>`). When the kill switch is armed
+//! before the tunnel exists, only the configured name is checked. Restricted
+//! callers cannot pass `--underlay`: yipd's traffic is matched by its cgroup,
+//! plus the endpoints in its config.
 
 use crate::cli::Command;
 use crate::nft::{DEFAULT_FWMARK, DEFAULT_ROUTE_TABLE, DEFAULT_RULE_PRIORITY};
 use crate::{validate, NetguardError, Result};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
+use yip_conf::YipdConf;
 
 /// yipd's config file.
-pub const YIPD_CONF: &str = "/etc/yip/yipd.conf";
+pub const YIPD_CONF: &str = yip_conf::DEFAULT_PATH;
 /// The device name yipd uses when its config does not set `device=`.
-pub const YIPD_DEFAULT_DEVICE: &str = "yip0";
+pub const YIPD_DEFAULT_DEVICE: &str = yip_conf::DEFAULT_DEVICE;
 /// File name of the helper copy that runs under the yip-group polkit action.
 pub const USER_HELPER_NAME: &str = "yip-netguard-user";
+/// `IFF_TUN` in `/sys/class/net/<if>/tun_flags`.
+pub const IFF_TUN: u32 = 0x0001;
 
 /// The facts the policy trusts, read from yipd's config.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +54,10 @@ pub struct YipdFacts {
     pub device: String,
     /// yipd's DNS stub address (`dns_listen=`), if set.
     pub dns_listen: Option<SocketAddr>,
+    /// Peer endpoints and rendezvous servers from the config, for the
+    /// kill switch's static underlay set. Literal addresses only; see
+    /// [`config_endpoints`] for host names.
+    pub underlay: Vec<SocketAddr>,
 }
 
 impl Default for YipdFacts {
@@ -54,42 +65,70 @@ impl Default for YipdFacts {
         Self {
             device: YIPD_DEFAULT_DEVICE.into(),
             dns_listen: None,
+            underlay: Vec::new(),
         }
     }
 }
 
-/// Parses the global section of a yipd config (`key=value` lines before the
-/// first `[peer]` block). Invalid values fall back to yipd's defaults.
-pub fn parse_yipd_conf(text: &str) -> YipdFacts {
-    let mut facts = YipdFacts::default();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            break;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
+/// Every `host:port` the config names as a peer endpoint or rendezvous
+/// server, resolved with `resolve` (host names may need DNS). Unresolvable
+/// entries are skipped.
+pub fn config_endpoints(
+    conf: &YipdConf,
+    resolve: impl Fn(&str) -> Vec<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for raw in conf.peer_endpoints().into_iter().chain(conf.rendezvous()) {
+        let Some(hp) = yip_conf::host_port(raw) else {
             continue;
         };
-        match k.trim() {
-            "device" => {
-                if let Ok(name) = validate::ifname(v.trim()) {
-                    facts.device = name.to_string();
+        for a in resolve(hp) {
+            if let Ok(a) = crate::nft::normalise_endpoint(a) {
+                if !out.contains(&a) {
+                    out.push(a);
                 }
             }
-            "dns_listen" => facts.dns_listen = v.trim().parse().ok(),
-            _ => {}
         }
     }
-    facts
+    out
 }
 
-/// Reads yipd's config; a missing file means yipd's defaults.
+/// Resolves `host:port` with the system resolver (literal addresses never
+/// touch the network).
+pub fn system_resolve(host_port: &str) -> Vec<SocketAddr> {
+    if let Ok(a) = host_port.parse::<SocketAddr>() {
+        return vec![a];
+    }
+    host_port
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .unwrap_or_default()
+}
+
+/// The facts from a parsed config; `resolve` turns endpoint names into
+/// addresses. An invalid `device=` falls back to yipd's default.
+pub fn facts_from(conf: &YipdConf, resolve: impl Fn(&str) -> Vec<SocketAddr>) -> YipdFacts {
+    YipdFacts {
+        device: validate::ifname(conf.device())
+            .map(str::to_string)
+            .unwrap_or_else(|_| YIPD_DEFAULT_DEVICE.into()),
+        dns_listen: conf.value(&["dns_listen"]).and_then(|v| v.parse().ok()),
+        underlay: config_endpoints(conf, resolve),
+    }
+}
+
+/// Parses config text, resolving only literal endpoint addresses.
+pub fn parse_yipd_conf(text: &str) -> YipdFacts {
+    facts_from(&YipdConf::parse(text), |hp| {
+        hp.parse::<SocketAddr>().into_iter().collect()
+    })
+}
+
+/// Reads yipd's config (resolving endpoint host names); a missing file
+/// means yipd's defaults.
 pub fn load_yipd_facts(path: &Path) -> YipdFacts {
-    std::fs::read_to_string(path)
-        .map(|t| parse_yipd_conf(&t))
+    YipdConf::load(path)
+        .map(|c| facts_from(&c, system_resolve))
         .unwrap_or_default()
 }
 
@@ -98,19 +137,65 @@ pub fn load_yipd_facts(path: &Path) -> YipdFacts {
 pub struct LinkFacts {
     /// The interface exists.
     pub exists: bool,
-    /// It is a TUN/TAP device (has `tun_flags`).
+    /// It is a TUN device (`IFF_TUN` set in `tun_flags`; TAP does not count).
     pub is_tun: bool,
+    /// A running `yipd` process holds its TUN file descriptor.
+    pub owned_by_yipd: bool,
 }
 
-/// Looks `link` up in sysfs.
+/// Parses `tun_flags` (`0x1001`) and tests `IFF_TUN`.
+pub fn tun_flags_is_tun(raw: &str) -> bool {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix("0x").unwrap_or(raw);
+    u32::from_str_radix(raw, 16).is_ok_and(|f| f & IFF_TUN != 0)
+}
+
+/// Whether one of `/proc/<pid>/fdinfo/*` of a process named `yipd` shows
+/// `iff:\t<link>`, i.e. yipd itself holds the TUN.
+pub fn tun_owned_by(proc_root: &Path, comm: &str, link: &str) -> bool {
+    let Ok(procs) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    let wanted = format!("iff:\t{link}");
+    for p in procs.flatten() {
+        let dir = p.path();
+        let is_pid = p
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|b| b.is_ascii_digit());
+        if !is_pid {
+            continue;
+        }
+        let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
+        if name.trim() != comm {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(dir.join("fdinfo")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let info = std::fs::read_to_string(fd.path()).unwrap_or_default();
+            if info.lines().any(|l| l.trim_end() == wanted) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Looks `link` up in sysfs and /proc.
 pub fn probe_link(link: &str) -> LinkFacts {
     if validate::ifname(link).is_err() {
         return LinkFacts::default();
     }
     let base = Path::new("/sys/class/net").join(link);
+    let exists = base.exists();
     LinkFacts {
-        exists: base.exists(),
-        is_tun: base.join("tun_flags").exists(),
+        exists,
+        is_tun: exists
+            && std::fs::read_to_string(base.join("tun_flags")).is_ok_and(|f| tun_flags_is_tun(&f)),
+        owned_by_yipd: exists && tun_owned_by(Path::new("/proc"), "yipd", link),
     }
 }
 
@@ -164,6 +249,11 @@ fn check_link(
     if facts.exists && !facts.is_tun {
         return Err(deny(format!("{what} {link:?} is not a TUN device")));
     }
+    if facts.exists && !facts.owned_by_yipd {
+        return Err(deny(format!(
+            "{what} {link:?} is not held by a running yipd"
+        )));
+    }
     Ok(())
 }
 
@@ -183,7 +273,8 @@ pub fn check_restricted(
         | Command::DnsRevert
         | Command::DnsDetect
         | Command::Print(_) => Ok(()),
-        Command::Restore => Err(deny("restore is for the boot-time unit")),
+        Command::Restore => Err(deny("restore is for the boot-time and watch services")),
+        Command::Watch { .. } => Err(deny("watch is for the watch service")),
         Command::Arm(cfg) => {
             check_link(
                 "tunnel",
@@ -200,6 +291,14 @@ pub fn check_restricted(
             }
             if !cfg.allow_dhcp {
                 return Err(deny("--no-dhcp"));
+            }
+            if !cfg.underlay.is_empty() {
+                return Err(deny(
+                    "--underlay (yipd's endpoints come from its own config and cgroup)",
+                ));
+            }
+            if cfg.yipd_cgroup.is_some() {
+                return Err(deny("a custom yipd cgroup"));
             }
             Ok(())
         }
@@ -266,6 +365,7 @@ mod tests {
         LinkFacts {
             exists: true,
             is_tun: true,
+            owned_by_yipd: true,
         }
     }
 
@@ -273,6 +373,7 @@ mod tests {
         YipdFacts {
             device: "yip0".into(),
             dns_listen: Some("[::1]:5353".parse().unwrap()),
+            underlay: Vec::new(),
         }
     }
 
@@ -283,10 +384,18 @@ mod tests {
     #[test]
     fn config_parsing() {
         let f = parse_yipd_conf(
-            "# c\ndevice = yipz\nkem=mlkem768\ndns_listen=[fd00::1]:53\n[peer]\ndevice=evil0\n",
+            "# c\ndevice = \"yipz\"\nkem=mlkem768\ndns_listen=[fd00::1]:53\nrendezvous=198.51.100.5:443\nrendezvous=tls://relay.example.com:443\n[peer]\ndevice=evil0\nendpoint=203.0.113.10:443\n",
         );
         assert_eq!(f.device, "yipz");
         assert_eq!(f.dns_listen, Some("[fd00::1]:53".parse().unwrap()));
+        // Literal endpoints only without a resolver.
+        assert_eq!(
+            f.underlay,
+            vec![
+                "203.0.113.10:443".parse::<SocketAddr>().unwrap(),
+                "198.51.100.5:443".parse().unwrap()
+            ]
+        );
         assert_eq!(parse_yipd_conf(""), YipdFacts::default());
         assert_eq!(parse_yipd_conf("device=bad name\n").device, "yip0");
         assert_eq!(parse_yipd_conf("dns_listen=nope\n").dns_listen, None);
@@ -295,6 +404,59 @@ mod tests {
             load_yipd_facts(&dir.path().join("none")),
             YipdFacts::default()
         );
+    }
+
+    #[test]
+    fn config_endpoints_resolve_names_and_drop_junk() {
+        let conf = YipdConf::parse(
+            "rendezvous=reality://relay.example:443?pbk=x\nrendezvous=nope\n[peer]\nendpoint=127.0.0.1:1\n[peer]\nendpoint=203.0.113.1:443\n",
+        );
+        let eps = config_endpoints(&conf, |hp| match hp {
+            "relay.example:443" => vec!["192.0.2.44:443".parse().unwrap()],
+            other => other.parse().into_iter().collect(),
+        });
+        // Loopback is never an underlay endpoint; the port-less value is skipped.
+        assert_eq!(
+            eps,
+            vec![
+                "203.0.113.1:443".parse::<SocketAddr>().unwrap(),
+                "192.0.2.44:443".parse().unwrap()
+            ]
+        );
+        assert_eq!(
+            system_resolve("192.0.2.1:53"),
+            vec!["192.0.2.1:53".parse().unwrap()]
+        );
+    }
+
+    #[test]
+    fn tun_flag_and_ownership_checks() {
+        assert!(tun_flags_is_tun("0x1001\n"));
+        assert!(!tun_flags_is_tun("0x1002"), "TAP is not TUN");
+        assert!(!tun_flags_is_tun("junk"));
+
+        let proc_root = tempfile::tempdir().unwrap();
+        let mk = |pid: &str, comm: &str, fdinfo: &str| {
+            let d = proc_root.path().join(pid);
+            std::fs::create_dir_all(d.join("fdinfo")).unwrap();
+            std::fs::write(d.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(d.join("fdinfo").join("5"), fdinfo).unwrap();
+        };
+        mk("100", "python3", "pos:\t0\nflags:\t02\niff:\tyip0\n");
+        mk("self", "yipd", "iff:\tyip0\n");
+        assert!(
+            !tun_owned_by(proc_root.path(), "yipd", "yip0"),
+            "only yipd counts"
+        );
+        mk("200", "yipd", "pos:\t0\nflags:\t02\niff:\tyip0\n");
+        assert!(tun_owned_by(proc_root.path(), "yipd", "yip0"));
+        assert!(!tun_owned_by(proc_root.path(), "yipd", "yip1"));
+        assert!(!tun_owned_by(
+            &proc_root.path().join("missing"),
+            "yipd",
+            "yip0"
+        ));
+        assert_eq!(probe_link("bad name"), LinkFacts::default());
     }
 
     #[test]
@@ -311,9 +473,7 @@ mod tests {
 
     #[test]
     fn restricted_allows_the_gui_operations() {
-        assert!(allowed(
-            "killswitch arm --tunnel yip0 --underlay 203.0.113.1:443 --exit-node"
-        ));
+        assert!(allowed("killswitch arm --tunnel yip0 --exit-node"));
         assert!(allowed("killswitch disarm"));
         assert!(allowed("killswitch status"));
         // yipd's own stub (dns_listen) is the only allowed server.
@@ -333,7 +493,21 @@ mod tests {
         let not_tun = |_: &str| LinkFacts {
             exists: true,
             is_tun: false,
+            owned_by_yipd: true,
         };
+        // A TUN with the right name that yipd does not hold.
+        let foreign = |_: &str| LinkFacts {
+            exists: true,
+            is_tun: true,
+            owned_by_yipd: false,
+        };
+        assert!(check_restricted(&cmd("killswitch arm --tunnel yip0"), &yipd(), foreign).is_err());
+        assert!(check_restricted(
+            &cmd("dns apply --link yip0 --server [::1]:5353 --domain a.yip"),
+            &yipd(),
+            foreign
+        )
+        .is_err());
         assert!(check_restricted(&cmd("killswitch arm --tunnel yip0"), &yipd(), not_tun).is_err());
         // DNS needs the tunnel to exist; arming does not.
         let absent = |_: &str| LinkFacts::default();
@@ -394,7 +568,9 @@ mod tests {
             "killswitch arm --tunnel yip0 --table 100",
             "killswitch arm --tunnel yip0 --priority 100",
             "killswitch arm --tunnel yip0 --no-dhcp",
+            "killswitch arm --tunnel yip0 --underlay 203.0.113.1:443",
             "killswitch restore",
+            "killswitch watch",
         ] {
             assert!(!allowed(line), "{line}");
         }
@@ -428,7 +604,8 @@ mod tests {
                 probe_link("lo"),
                 LinkFacts {
                     exists: true,
-                    is_tun: false
+                    is_tun: false,
+                    owned_by_yipd: false
                 }
             );
         }

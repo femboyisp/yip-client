@@ -1,0 +1,225 @@
+//! One reader for yipd's config file (`/etc/yip/yipd.conf`), shared by the
+//! client crates: the privileged `yip-netguard` helper (#54), the upgrade
+//! and doctor tooling (#60), and `yip-core` (re-exported as
+//! `yip_core::yipd_conf`). It has no dependencies on purpose, so the root
+//! helper does not pull in the rest of the client.
+//!
+//! The format is yipd's: one `key=value` per line, `#` comments, whitespace
+//! around keys and values trimmed, unknown keys ignored, and `[peer]` (or
+//! any `[section]`) starting a new block. Global keys are read only from the
+//! lines before the first block, so a peer's `device=` or `endpoint=` can
+//! never be mistaken for this node's. Values may be wrapped in matching
+//! single or double quotes, which are removed.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+
+/// Where the packages put yipd's config.
+pub const DEFAULT_PATH: &str = "/etc/yip/yipd.conf";
+/// The tunnel device yipd creates when `device=` is not set.
+pub const DEFAULT_DEVICE: &str = "yip0";
+
+/// One `[section]` block and its `key=value` lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Block {
+    /// The section name, such as `peer`.
+    pub name: String,
+    /// The block's entries, in file order.
+    pub entries: Vec<(String, String)>,
+}
+
+/// A parsed yipd config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct YipdConf {
+    /// Entries before the first `[section]`, in file order.
+    pub global: Vec<(String, String)>,
+    /// The `[section]` blocks, in file order.
+    pub blocks: Vec<Block>,
+}
+
+/// Trims whitespace and one pair of matching surrounding quotes.
+pub fn unquote(v: &str) -> &str {
+    let v = v.trim();
+    for q in ['"', '\''] {
+        if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
+            return &v[1..v.len() - 1];
+        }
+    }
+    v
+}
+
+fn first<'a>(entries: &'a [(String, String)], keys: &[&str]) -> Option<&'a str> {
+    entries
+        .iter()
+        .find(|(k, v)| keys.contains(&k.as_str()) && !v.is_empty())
+        .map(|(_, v)| v.as_str())
+}
+
+impl YipdConf {
+    /// Parses config text.
+    pub fn parse(text: &str) -> Self {
+        let mut conf = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                conf.blocks.push(Block {
+                    name: name.trim().to_ascii_lowercase(),
+                    entries: Vec::new(),
+                });
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let entry = (k.trim().to_string(), unquote(v).to_string());
+            match conf.blocks.last_mut() {
+                Some(block) => block.entries.push(entry),
+                None => conf.global.push(entry),
+            }
+        }
+        conf
+    }
+
+    /// Reads and parses `path`; `None` when it cannot be read.
+    pub fn load(path: &Path) -> Option<Self> {
+        std::fs::read_to_string(path).ok().map(|t| Self::parse(&t))
+    }
+
+    /// The first non-empty global value for any of `keys` (aliases).
+    pub fn value(&self, keys: &[&str]) -> Option<&str> {
+        first(&self.global, keys)
+    }
+
+    /// The tunnel device (`device=`), or yipd's default.
+    pub fn device(&self) -> &str {
+        self.value(&["device"]).unwrap_or(DEFAULT_DEVICE)
+    }
+
+    /// Every non-empty value of `keys` in `[name]` blocks, in file order.
+    pub fn block_values(&self, name: &str, keys: &[&str]) -> Vec<&str> {
+        self.blocks
+            .iter()
+            .filter(|b| b.name == name)
+            .filter_map(|b| first(&b.entries, keys))
+            .collect()
+    }
+
+    /// Peer endpoints (`endpoint=` / `peer_endpoint=`), global and per peer.
+    pub fn peer_endpoints(&self) -> Vec<&str> {
+        const KEYS: &[&str] = &["endpoint", "peer_endpoint"];
+        let mut out: Vec<&str> = self
+            .global
+            .iter()
+            .filter(|(k, v)| KEYS.contains(&k.as_str()) && !v.is_empty())
+            .map(|(_, v)| v.as_str())
+            .collect();
+        out.extend(self.block_values("peer", KEYS));
+        out
+    }
+
+    /// Rendezvous servers (`rendezvous=`), every occurrence.
+    pub fn rendezvous(&self) -> Vec<&str> {
+        self.global
+            .iter()
+            .filter(|(k, v)| k == "rendezvous" && !v.is_empty())
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+/// `host:port` from a yipd endpoint or rendezvous value: strips a
+/// `scheme://` prefix (`tls://`, `reality://`, ...) and any `?query` or
+/// `/path`. Returns `None` when there is no port.
+pub fn host_port(value: &str) -> Option<&str> {
+    let v = value.trim();
+    let v = v.split_once("://").map_or(v, |(_, rest)| rest);
+    let v = v.split(['?', '/']).next().unwrap_or(v);
+    let (host, port) = v.rsplit_once(':')?;
+    (!host.is_empty() && port.parse::<u16>().is_ok()).then_some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONF: &str = "\
+# yipd
+device = \"yipz\"
+dns_listen='[fd00::53]:53'
+control_socket=/run/yipd/yip.sock
+rendezvous=198.51.100.5:443
+rendezvous=tls://relay.example.com:443
+endpoint=
+[peer]
+device=evil0
+endpoint=203.0.113.10:443
+[peer]
+peer_endpoint=[2001:db8::7]:4500
+[other]
+endpoint=192.0.2.99:1
+";
+
+    #[test]
+    fn globals_ignore_blocks_and_strip_quotes() {
+        let c = YipdConf::parse(CONF);
+        assert_eq!(c.device(), "yipz");
+        assert_eq!(c.value(&["dns_listen"]), Some("[fd00::53]:53"));
+        assert_eq!(
+            c.value(&["control_socket", "control"]),
+            Some("/run/yipd/yip.sock")
+        );
+        assert_eq!(c.value(&["nope"]), None);
+        assert_eq!(c.value(&["endpoint"]), None, "empty values are absent");
+        assert_eq!(YipdConf::parse("").device(), DEFAULT_DEVICE);
+        assert_eq!(
+            YipdConf::parse("[peer]\ndevice=x\n").device(),
+            DEFAULT_DEVICE
+        );
+    }
+
+    #[test]
+    fn endpoints_and_rendezvous() {
+        let c = YipdConf::parse(CONF);
+        assert_eq!(
+            c.peer_endpoints(),
+            vec!["203.0.113.10:443", "[2001:db8::7]:4500"]
+        );
+        assert_eq!(
+            c.rendezvous(),
+            vec!["198.51.100.5:443", "tls://relay.example.com:443"]
+        );
+        assert_eq!(c.blocks.len(), 3);
+        assert_eq!(c.block_values("other", &["endpoint"]), vec!["192.0.2.99:1"]);
+    }
+
+    #[test]
+    fn host_port_forms() {
+        assert_eq!(host_port("198.51.100.5:443"), Some("198.51.100.5:443"));
+        assert_eq!(
+            host_port("reality://relay.example.com:443?pbk=ab&sid=cd"),
+            Some("relay.example.com:443")
+        );
+        assert_eq!(host_port("tls://h.example:8443/x"), Some("h.example:8443"));
+        assert_eq!(host_port("[2001:db8::1]:53"), Some("[2001:db8::1]:53"));
+        assert_eq!(host_port("relay.example.com"), None);
+        assert_eq!(host_port(":443"), None);
+        assert_eq!(host_port("h:notaport"), None);
+    }
+
+    #[test]
+    fn unquote_only_matching_pairs() {
+        assert_eq!(unquote(" \"a\" "), "a");
+        assert_eq!(unquote("'a'"), "a");
+        assert_eq!(unquote("\"a'"), "\"a'");
+        assert_eq!(unquote("\""), "\"");
+    }
+
+    #[test]
+    fn load_missing_file() {
+        assert!(YipdConf::load(Path::new("/nonexistent/yipd.conf")).is_none());
+    }
+}

@@ -5,18 +5,30 @@
 //! transaction that creates, deletes and recreates the table, so arming is
 //! atomic and idempotent. The table belongs to the kernel, not to a process
 //! (no `flags owner`), so it stays in force after `yipd` or the GUI exits.
+//! A firewall reload that flushes the whole ruleset (`flush ruleset`) does
+//! remove it; the `killswitch watch` daemon re-arms within seconds.
+//!
+//! yipd's own traffic (handshakes, keepalives, NAT-reflexive and roaming
+//! peers, relays, rendezvous) is recognised two ways:
+//! * by socket: packets from sockets in yipd's cgroup
+//!   (`socket cgroupv2 level N "system.slice/yipd.service"`). This follows
+//!   every endpoint yipd learns at runtime. nft binds the cgroup when the
+//!   ruleset is loaded, so the rule is only emitted while the cgroup exists,
+//!   and the watcher re-arms when yipd restarts into a new cgroup;
+//! * by destination, as a fallback where there is no such cgroup (runit,
+//!   manual runs): the `ip . port` sets built from yipd's config (peer
+//!   endpoints, rendezvous) plus any endpoints root passes explicitly.
 //!
 //! Chains:
-//! * `mark_underlay` (`type route hook output`): marks packets to the
-//!   underlay (peer and rendezvous `ip:port` pairs) with the kill-switch
-//!   fwmark. A mark change in a route chain makes the kernel reroute the
-//!   packet, and the `not fwmark` `ip rule` from [`crate::routing`] then
-//!   sends it through the main table to the physical uplink instead of into
-//!   the tunnel. That is the exit-node loop prevention, and it works without
-//!   yipd setting `SO_MARK` itself.
+//! * `mark_underlay` (`type route hook output`): marks yipd's packets with
+//!   the kill-switch fwmark. A mark change in a route chain makes the kernel
+//!   reroute the packet, and the `not fwmark` `ip rule` from
+//!   [`crate::routing`] then sends it through the main table to the physical
+//!   uplink instead of into the tunnel (exit-node loop prevention).
 //! * `output` (`type filter`, policy drop): accepts loopback, the tunnel
-//!   interface, the underlay set, DHCP and the ICMPv6 needed to keep IPv6
-//!   neighbours working. Everything else is counted and dropped.
+//!   interface, yipd's traffic, DHCP to broadcast/multicast server addresses
+//!   and the link-local ICMPv6 that IPv6 neighbours need. Everything else is
+//!   counted and dropped.
 //! * `forward` (`type filter`, policy drop): only forwards traffic to or from
 //!   the tunnel, so containers and VMs behind this host cannot leak either.
 
@@ -36,6 +48,10 @@ pub const DEFAULT_FWMARK: u32 = 0x7969;
 pub const DEFAULT_ROUTE_TABLE: u32 = 0x7969;
 /// Default priority of the first of the two `ip rule`s; the second uses `+ 1`.
 pub const DEFAULT_RULE_PRIORITY: u32 = 31080;
+/// yipd's systemd service cgroup, relative to the cgroup2 root.
+pub const DEFAULT_YIPD_CGROUP: &str = "system.slice/yipd.service";
+/// Where cgroup2 is mounted.
+pub const CGROUP2_ROOT: &str = "/sys/fs/cgroup";
 
 fn default_true() -> bool {
     true
@@ -56,14 +72,20 @@ pub struct KillSwitchConfig {
     /// The tunnel interface yipd creates (normally `yip0`).
     pub tunnel_ifname: String,
     /// Underlay endpoints (peers and rendezvous) that may be reached outside
-    /// the tunnel, on both UDP and TCP.
+    /// the tunnel, on both UDP and TCP. Fallback for when yipd's cgroup is
+    /// not available.
     #[serde(default)]
     pub underlay: Vec<SocketAddr>,
+    /// yipd's cgroup2 path (relative to the cgroup2 root) whose sockets may
+    /// reach any underlay address.
+    #[serde(default)]
+    pub yipd_cgroup: Option<String>,
     /// Route the default route through the tunnel (exit-node mode). Without
     /// it the policy table only holds an `unreachable` default.
     #[serde(default)]
     pub exit_node: bool,
-    /// Allow DHCPv4 (68 to 67) and DHCPv6 (546 to 547) so leases keep renewing.
+    /// Allow DHCPv4 to 255.255.255.255:67 and DHCPv6 to ff02::1:2:547 so
+    /// leases keep renewing (by rebinding).
     #[serde(default = "default_true")]
     pub allow_dhcp: bool,
     /// fwmark given to underlay packets.
@@ -83,6 +105,7 @@ impl KillSwitchConfig {
         Self {
             tunnel_ifname: tunnel_ifname.into(),
             underlay: Vec::new(),
+            yipd_cgroup: None,
             exit_node: false,
             allow_dhcp: true,
             fwmark: DEFAULT_FWMARK,
@@ -111,6 +134,9 @@ impl KillSwitchConfig {
                 self.rule_priority.to_string(),
             ));
         }
+        if let Some(cg) = &self.yipd_cgroup {
+            cgroup_path(cg)?;
+        }
         let mut set = BTreeSet::new();
         for ep in &self.underlay {
             set.insert(normalise_endpoint(*ep)?);
@@ -122,7 +148,31 @@ impl KillSwitchConfig {
     }
 }
 
-fn normalise_endpoint(ep: SocketAddr) -> Result<SocketAddr> {
+/// Checks a cgroup2 path relative to the root (`system.slice/yipd.service`)
+/// and returns its depth (the nft `level`).
+pub fn cgroup_path(path: &str) -> Result<usize> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let ok = !path.is_empty()
+        && path.len() <= 255
+        && parts.len() <= 16
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && *p != "."
+                && *p != ".."
+                && p.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@' | b':')
+                })
+        });
+    if ok {
+        Ok(parts.len())
+    } else {
+        Err(NetguardError::invalid("cgroup path", path))
+    }
+}
+
+/// Converts an endpoint to canonical form and rejects ones that can never
+/// be a peer.
+pub fn normalise_endpoint(ep: SocketAddr) -> Result<SocketAddr> {
     let ip = match ep.ip() {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,
@@ -143,12 +193,19 @@ fn elements<'a>(eps: impl Iterator<Item = &'a SocketAddr>) -> Option<String> {
 }
 
 /// The `nft -f` script that (re)creates the kill-switch table atomically.
-/// `cfg` must come from [`KillSwitchConfig::validated`].
-pub fn arm_script(cfg: &KillSwitchConfig) -> String {
+/// `cfg` must come from [`KillSwitchConfig::validated`]. `cgroup_live`
+/// says whether `cfg.yipd_cgroup` exists right now; nft refuses to load a
+/// cgroup match for a path that does not.
+pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
     let tun = &cfg.tunnel_ifname;
     let mark = cfg.fwmark;
     let v4 = elements(cfg.underlay.iter().filter(|e| e.is_ipv4()));
     let v6 = elements(cfg.underlay.iter().filter(|e| e.is_ipv6()));
+    let cgroup = cfg
+        .yipd_cgroup
+        .as_deref()
+        .filter(|_| cgroup_live)
+        .and_then(|p| cgroup_path(p).ok().map(|level| (p, level)));
 
     let mut s = String::new();
     // `add` + `delete` + full definition in one transaction: atomic and
@@ -171,11 +228,18 @@ pub fn arm_script(cfg: &KillSwitchConfig) -> String {
     // Named counters, defined before the rules that reference them.
     let _ = writeln!(s, "\tcounter blocked_output {{ }}");
     let _ = writeln!(s, "\tcounter blocked_forward {{ }}");
+
     let _ = writeln!(s, "\tchain mark_underlay {{");
     let _ = writeln!(
         s,
         "\t\ttype route hook output priority mangle; policy accept;"
     );
+    if let Some((path, level)) = cgroup {
+        let _ = writeln!(
+            s,
+            "\t\tsocket cgroupv2 level {level} \"{path}\" meta mark set {mark:#x}"
+        );
+    }
     let _ = writeln!(
         s,
         "\t\tmeta l4proto {{ tcp, udp }} ip daddr . th dport @underlay4 meta mark set {mark:#x}"
@@ -193,6 +257,9 @@ pub fn arm_script(cfg: &KillSwitchConfig) -> String {
     );
     let _ = writeln!(s, "\t\toifname \"lo\" accept");
     let _ = writeln!(s, "\t\toifname \"{tun}\" accept");
+    if let Some((path, level)) = cgroup {
+        let _ = writeln!(s, "\t\tsocket cgroupv2 level {level} \"{path}\" accept");
+    }
     let _ = writeln!(
         s,
         "\t\tmeta l4proto {{ tcp, udp }} ip daddr . th dport @underlay4 accept"
@@ -202,15 +269,26 @@ pub fn arm_script(cfg: &KillSwitchConfig) -> String {
         "\t\tmeta l4proto {{ tcp, udp }} ip6 daddr . th dport @underlay6 accept"
     );
     if cfg.allow_dhcp {
-        let _ = writeln!(s, "\t\tudp sport 68 udp dport 67 accept");
+        // Broadcast/multicast server addresses only. A unicast renewal to
+        // the lease server is dropped; the client then rebinds by broadcast.
         let _ = writeln!(
             s,
-            "\t\tmeta nfproto ipv6 udp sport 546 udp dport 547 accept"
+            "\t\tip daddr 255.255.255.255 udp sport 68 udp dport 67 accept"
+        );
+        let _ = writeln!(
+            s,
+            "\t\tip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept"
         );
     }
+    // Neighbour discovery is only valid with hop limit 255; MLDv2 reports
+    // go to ff02::16.
     let _ = writeln!(
         s,
-        "\t\ticmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld2-listener-report }} accept"
+        "\t\ticmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert }} ip6 hoplimit 255 accept"
+    );
+    let _ = writeln!(
+        s,
+        "\t\tip6 daddr ff02::16 icmpv6 type mld2-listener-report accept"
     );
     let _ = writeln!(s, "\t\tcounter name blocked_output drop");
     let _ = writeln!(s, "\t}}");
@@ -245,6 +323,7 @@ mod tests {
                 "203.0.113.7:4500".parse().unwrap(),
                 "[::ffff:198.51.100.2]:3478".parse().unwrap(),
             ],
+            yipd_cgroup: Some(DEFAULT_YIPD_CGROUP.into()),
             ..KillSwitchConfig::new("yip0")
         }
         .validated()
@@ -289,6 +368,14 @@ mod tests {
                 rule_priority: 32765,
                 ..base.clone()
             },
+            KillSwitchConfig {
+                yipd_cgroup: Some("system.slice/../x".into()),
+                ..base.clone()
+            },
+            KillSwitchConfig {
+                yipd_cgroup: Some("a\" accept".into()),
+                ..base.clone()
+            },
         ];
         for c in bad {
             assert!(c.validated().is_err(), "{c:?}");
@@ -310,8 +397,21 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_paths() {
+        assert_eq!(cgroup_path(DEFAULT_YIPD_CGROUP).unwrap(), 2);
+        assert_eq!(cgroup_path("ygk-123").unwrap(), 1);
+        assert_eq!(
+            cgroup_path("system.slice/system-yipd.slice/yipd@home.service").unwrap(),
+            3
+        );
+        for bad in ["", "/abs", "a//b", "a/./b", "..", "a b", "a\"b"] {
+            assert!(cgroup_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn arm_script_is_atomic_and_complete() {
-        let s = arm_script(&cfg());
+        let s = arm_script(&cfg(), true);
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(lines[0], "add table inet yip_killswitch");
         assert_eq!(lines[1], "delete table inet yip_killswitch");
@@ -319,16 +419,20 @@ mod tests {
         assert!(s.contains("elements = { 198.51.100.2 . 3478, 203.0.113.7 . 4500 }"));
         assert!(s.contains("elements = { 2001:db8::5 . 443 }"));
         assert!(s.contains("type route hook output priority mangle; policy accept;"));
+        assert!(s.contains(
+            "socket cgroupv2 level 2 \"system.slice/yipd.service\" meta mark set 0x7969"
+        ));
+        assert!(s.contains("socket cgroupv2 level 2 \"system.slice/yipd.service\" accept"));
         assert!(s.contains("ip daddr . th dport @underlay4 meta mark set 0x7969"));
         assert!(s.contains("type filter hook output priority filter - 10; policy drop;"));
         assert!(s.contains("oifname \"lo\" accept"));
         assert!(s.contains("oifname \"yip0\" accept"));
-        assert!(s.contains("udp sport 68 udp dport 67 accept"));
-        assert!(s.contains("udp sport 546 udp dport 547 accept"));
-        assert!(s.contains("nd-neighbor-solicit"));
+        assert!(s.contains("ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept"));
+        assert!(s.contains("ip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept"));
+        assert!(s.contains("nd-neighbor-advert } ip6 hoplimit 255 accept"));
+        assert!(s.contains("ip6 daddr ff02::16 icmpv6 type mld2-listener-report accept"));
         assert!(s.contains("type filter hook forward priority filter - 10; policy drop;"));
         assert!(s.contains("iifname \"yip0\" accept"));
-        // Counters are declared before the rules that use them.
         assert!(
             s.find("counter blocked_output {").unwrap()
                 < s.find("counter name blocked_output").unwrap()
@@ -342,6 +446,18 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_rules_only_while_the_cgroup_exists() {
+        let s = arm_script(&cfg(), false);
+        assert!(!s.contains("cgroupv2"));
+        assert!(s.contains("@underlay4 accept"), "static fallback stays");
+        let no_cg = KillSwitchConfig {
+            yipd_cgroup: None,
+            ..cfg()
+        };
+        assert!(!arm_script(&no_cg, true).contains("cgroupv2"));
+    }
+
+    #[test]
     fn arm_script_without_underlay_or_dhcp() {
         let c = KillSwitchConfig {
             allow_dhcp: false,
@@ -350,7 +466,7 @@ mod tests {
         }
         .validated()
         .unwrap();
-        let s = arm_script(&c);
+        let s = arm_script(&c, true);
         assert!(!s.contains("elements"));
         assert!(!s.contains("sport 68"));
         assert!(s.contains("meta mark set 0xabc"));
