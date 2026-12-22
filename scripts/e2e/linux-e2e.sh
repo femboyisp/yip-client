@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Linux end-to-end test for the desktop/server client (#60).
+# Linux end-to-end test for yipd upgrades and the doctor bundle (#60).
 #
-# Two yipd nodes joined by a veth pair:
-#   node A: the node under test, supervised by systemd (CI, from the packaged
-#           unit) or runit (BACKEND=runit, for hosts without systemd);
-#   node B: a plain yipd in its own network namespace.
-# Steps: connect, roam (change A's underlay address), arm a kill switch, set
-# per-link DNS, upgrade A with `yipc upgrade` (good binary, then a broken one
-# that must be rolled back, then the package), and take a `yipc doctor`
-# bundle. Asserts the < 5 s upgrade budget, that B never sees a packet from A
-# outside the tunnel, that DNS and the kill switch survive, and that no secret
-# reaches the bundle.
+# Two yipd nodes in their own network namespaces, joined by a veth pair
+# (the layout of scripts/netns-yipd-e2e.sh):
+#   node A: the node under test, supervised by systemd (from the yip .deb's
+#           unit, put into A's netns with a runtime drop-in) or by runit (a
+#           private runsv, for hosts without systemd);
+#   node B: a plain yipd.
+# Steps: connect, roam (change A's underlay address), arm a test kill switch
+# (its own nft table, never #109's `inet yip_killswitch`), upgrade A with
+# `yipc upgrade` (good binary, broken binary that must roll back, package),
+# and take a `yipc doctor` bundle. Asserts the < 5 s upgrade budget, that B
+# never sees a packet from A outside the tunnel, that the kill switch (and,
+# with A_NS=, the per-link DNS) survive, and that no secret reaches the
+# bundle.
 #
 # Run as root. Inputs (environment):
 #   YIPC        path to the yipc binary (required)
@@ -18,34 +21,65 @@
 #   YIPD_BIN    yipd binary to use (runit mode)
 #   YIPD_NEW    yipd to upgrade to (default: a copy of the installed one)
 #   BACKEND     systemd (default) or runit
-#   A_NS        netns for node A; empty (default) runs it in the root netns
+#   A_NS        netns for node A (default: a fresh one). A_NS= (empty) runs A
+#               in the root netns so systemd-resolved sees its link; CI only.
 #   WORK        scratch directory (default: mktemp)
+#
+# systemd mode and the root-netns mode change the host (they install the
+# package, own /etc/yip/yipd.conf and start yipd.service). They refuse to
+# run unless GITHUB_ACTIONS=true or YIP_E2E_ALLOW_HOST_CHANGES=1, and refuse
+# if yip is already installed or configured. runit mode with A in a netns
+# touches nothing outside its namespaces and WORK.
 set -euo pipefail
 
 BACKEND=${BACKEND:-systemd}
-A_NS=${A_NS-}
-B_NS=${B_NS:-yipe2e-b}
-VA=${VA:-yipe2e-va}
-VB=${VB:-yipe2e-vb}
+A_NS=${A_NS-yipc60-a-$$}
+B_NS=yipc60-b-$$
+VA=yc60a$$
+VB=yc60b$$
 A_DEV=${A_DEV:-yip0}
-B_DEV=${B_DEV:-yipe2e-b0}
+B_DEV=yip0
 A_IP=10.231.0.1
 A_IP_ROAM=10.231.0.11
 B_IP=10.231.0.2
 PORT=4433
-KS_TABLE="inet yip_killswitch"
+KS_TABLE="inet yip_e2e_killswitch"
 BUDGET_MS=5000
+DROPIN_DIR=/run/systemd/system/yipd.service.d
+DROPIN=$DROPIN_DIR/50-yip-e2e-netns.conf
 : "${YIPC:?set YIPC to the yipc binary}"
 YIPC=$(readlink -f "$YIPC")
+
+fail() { printf 'E2E FAIL: %s\n' "$*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || fail "run as root"
+
+HOST_CHANGES=0
+if [ "$BACKEND" = systemd ] || [ -z "$A_NS" ]; then HOST_CHANGES=1; fi
+if [ "$HOST_CHANGES" = 1 ]; then
+    if [ "${GITHUB_ACTIONS:-}" != true ] && [ "${YIP_E2E_ALLOW_HOST_CHANGES:-}" != 1 ]; then
+        fail "BACKEND=$BACKEND${A_NS:- with A in the root netns} installs yip and runs yipd.service on this host; \
+run it on a disposable CI runner (GITHUB_ACTIONS=true) or set YIP_E2E_ALLOW_HOST_CHANGES=1. \
+For a local run use BACKEND=runit (A stays in a netns)."
+    fi
+fi
+if [ "$BACKEND" = systemd ]; then
+    [ ! -e /etc/yip/yipd.conf ] || fail "/etc/yip/yipd.conf exists: this host has a yip config; refusing to overwrite it"
+    if dpkg-query -W -f='${Status}' yip 2>/dev/null | grep -q 'install ok installed'; then
+        fail "the yip package is already installed; refusing to replace and purge it"
+    fi
+    if systemctl is-active --quiet yipd 2>/dev/null; then fail "yipd.service is running on this host"; fi
+fi
+
 WORK=${WORK:-$(mktemp -d /tmp/yip-e2e.XXXXXX)}
 mkdir -p "$WORK"
+chmod 0700 "$WORK"
 WORK=$(readlink -f "$WORK")
 B_PID=""
 RUNSV_PID=""
 PROBE_PID=""
+INSTALLED=0
 
 log() { printf '\n=== %s\n' "$*"; }
-fail() { printf 'E2E FAIL: %s\n' "$*" >&2; exit 1; }
 ina() { if [ -n "$A_NS" ]; then ip netns exec "$A_NS" "$@"; else "$@"; fi; }
 inb() { ip netns exec "$B_NS" "$@"; }
 
@@ -56,6 +90,14 @@ cleanup() {
     [ -n "$B_PID" ] && kill "$B_PID" 2>/dev/null
     if [ "$BACKEND" = systemd ]; then
         systemctl stop yipd 2>/dev/null
+        rm -f "$DROPIN"
+        rmdir "$DROPIN_DIR" 2>/dev/null
+        if [ "$INSTALLED" = 1 ]; then
+            rm -f /etc/yip/yipd.conf
+            dpkg --purge yip >/dev/null 2>&1
+            rm -f /usr/bin/yipd.yip-prev /usr/bin/.yipd.yip-upgrade.lock
+        fi
+        systemctl daemon-reload 2>/dev/null
     elif [ -n "$RUNSV_PID" ]; then
         sv force-stop "$WORK/sv/yipd" >/dev/null 2>&1
         kill "$RUNSV_PID" 2>/dev/null
@@ -66,32 +108,10 @@ cleanup() {
     wait 2>/dev/null
     return 0
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # ---------------------------------------------------------------------------
-log "install yipd ($BACKEND)"
-if [ "$BACKEND" = systemd ]; then
-    : "${YIPD_DEB:?set YIPD_DEB to the yip .deb}"
-    dpkg -i "$YIPD_DEB"
-    TARGET=$(systemctl show -p ExecStart --value yipd | sed -n 's/.*path=\([^ ;]*\).*/\1/p')
-    [ -x "$TARGET" ] || fail "packaged yipd unit has no executable ExecStart ($TARGET)"
-    A_CONF=/etc/yip/yipd.conf
-    A_SOCK=/run/yipd/yip.sock
-else
-    : "${YIPD_BIN:?set YIPD_BIN to a yipd binary}"
-    TARGET=$WORK/bin/yipd
-    mkdir -p "$WORK/bin"
-    cp "$YIPD_BIN" "$TARGET"
-    chmod 0755 "$TARGET"
-    A_CONF=$WORK/a.conf
-    A_SOCK=$WORK/a.sock
-fi
-"$TARGET" --version
-B_BIN=$WORK/yipd-b
-cp "$TARGET" "$B_BIN"
-
-# ---------------------------------------------------------------------------
-log "network: A ($A_IP${A_NS:+ in netns $A_NS}) <-> B ($B_IP in netns $B_NS)"
+log "network: A ($A_IP in ${A_NS:-the root netns}) <-> B ($B_IP in $B_NS)"
 ip netns add "$B_NS"
 ip link add "$VA" type veth peer name "$VB"
 ip link set "$VB" netns "$B_NS"
@@ -108,6 +128,34 @@ inb ip addr add "$B_IP/24" dev "$VB"
 inb ip link set "$VB" up
 inb ip link set lo up
 
+# ---------------------------------------------------------------------------
+log "install yipd ($BACKEND)"
+if [ "$BACKEND" = systemd ]; then
+    : "${YIPD_DEB:?set YIPD_DEB to the yip .deb}"
+    INSTALLED=1
+    dpkg -i "$YIPD_DEB"
+    TARGET=$(systemctl show -p ExecStart --value yipd | sed -n 's/.*path=\([^ ;]*\).*/\1/p')
+    [ -x "$TARGET" ] || fail "packaged yipd unit has no executable ExecStart ($TARGET)"
+    A_CONF=/etc/yip/yipd.conf
+    A_SOCK=/run/yipd/yip.sock
+    if [ -n "$A_NS" ]; then
+        mkdir -p "$DROPIN_DIR"
+        printf '[Service]\nNetworkNamespacePath=/run/netns/%s\n' "$A_NS" > "$DROPIN"
+        systemctl daemon-reload
+    fi
+else
+    : "${YIPD_BIN:?set YIPD_BIN to a yipd binary}"
+    TARGET=$WORK/bin/yipd
+    mkdir -p "$WORK/bin"
+    cp "$YIPD_BIN" "$TARGET"
+    chmod 0755 "$TARGET"
+    A_CONF=$WORK/a.conf
+    A_SOCK=$WORK/a.sock
+fi
+"$TARGET" --version
+B_BIN=$WORK/yipd-b
+cp "$TARGET" "$B_BIN"
+
 KA=$("$TARGET" --genkey)
 KB=$("$TARGET" --genkey)
 key() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
@@ -116,6 +164,7 @@ B_PRIV=$(key "$KB" private)
 A_OVL=$("$TARGET" --addr "$(key "$KA" public)")
 B_OVL=$("$TARGET" --addr "$(key "$KB" public)")
 
+umask 077
 cat > "$A_CONF" <<EOF
 local_private=$A_PRIV
 local_public=$(key "$KA" public)
@@ -128,7 +177,6 @@ pq_public_key=$(key "$KB" pq_public)
 endpoint=$B_IP:$PORT
 alias=node-b
 EOF
-chmod 0600 "$A_CONF"
 cat > "$WORK/b.conf" <<EOF
 local_private=$B_PRIV
 local_public=$(key "$KB" public)
@@ -141,6 +189,7 @@ pq_public_key=$(key "$KA" pq_public)
 endpoint=$A_IP:$PORT
 alias=node-a
 EOF
+umask 022
 
 # B counts every packet from A that is not the tunnel's UDP: the leak meter.
 inb nft -f - <<EOF
@@ -157,7 +206,7 @@ leaks() { inb nft list counter inet yip_e2e_leak leaks | sed -n 's/.*packets \([
 
 # ---------------------------------------------------------------------------
 log "start nodes"
-inb "$B_BIN" "$WORK/b.conf" > "$WORK/b.log" 2>&1 &
+setsid ip netns exec "$B_NS" "$B_BIN" "$WORK/b.conf" </dev/null > "$WORK/b.log" 2>&1 &
 B_PID=$!
 if [ "$BACKEND" = systemd ]; then
     systemctl start yipd
@@ -170,7 +219,7 @@ else
         printf '#!/bin/sh\nexec 2>&1\nexec %s %s\n' "$TARGET" "$A_CONF" > "$WORK/sv/yipd/run"
     fi
     chmod 0755 "$WORK/sv/yipd/run"
-    runsv "$WORK/sv/yipd" > "$WORK/a.log" 2>&1 &
+    setsid runsv "$WORK/sv/yipd" </dev/null > "$WORK/a.log" 2>&1 &
     RUNSV_PID=$!
     SVC_ARGS=(--backend runit --service-dir "$WORK/sv/yipd")
 fi
@@ -198,7 +247,7 @@ echo "B now sees A at $B_SEES"
 case "$B_SEES" in *"$A_IP_ROAM:$PORT"*) ;; *) fail "B did not learn A's new endpoint ($B_SEES)";; esac
 
 # ---------------------------------------------------------------------------
-log "arm the kill switch on A (only the tunnel's UDP may reach the underlay)"
+log "arm the test kill switch on A ($KS_TABLE: only the tunnel's UDP reaches the underlay)"
 ina nft -f - <<EOF
 table $KS_TABLE {
     chain output {
@@ -224,7 +273,7 @@ if [ -z "$A_NS" ] && command -v resolvectl >/dev/null && resolvectl status >/dev
 fi
 
 # A probe that tries to leak plaintext the whole time the upgrades run.
-( while :; do ina ping -c1 -W1 "$B_IP" >/dev/null 2>&1 || true; sleep 0.05; done ) &
+( while :; do ina ping -c1 -W1 "$B_IP" >/dev/null 2>&1 || true; sleep 0.05; done ) </dev/null &
 PROBE_PID=$!
 
 check_state() { # after every upgrade
@@ -241,7 +290,7 @@ run_upgrade() { # name expected-exit args...
     local name=$1 want=$2; shift 2
     local rc=0
     ina "$YIPC" upgrade "${SVC_ARGS[@]}" --target "$TARGET" --config "$A_CONF" --socket "$A_SOCK" \
-        --dns-link "$A_DEV" --killswitch-table "$KS_TABLE" --json "$@" > "$WORK/$name.json" || rc=$?
+        --dns-link "$A_DEV" --killswitch-table "$KS_TABLE" --json "$@" </dev/null > "$WORK/$name.json" || rc=$?
     cat "$WORK/$name.json"
     [ "$rc" = "$want" ] || fail "$name: yipc exited $rc, expected $want"
 }
@@ -284,7 +333,8 @@ PROBE_PID=""
 # ---------------------------------------------------------------------------
 log "doctor --bundle"
 BUNDLE=$WORK/doctor.tar.gz
-ina "$YIPC" doctor "${SVC_ARGS[@]}" --target "$TARGET" --config "$A_CONF" --socket "$A_SOCK" --bundle "$BUNDLE"
+ina "$YIPC" doctor "${SVC_ARGS[@]}" --target "$TARGET" --config "$A_CONF" --socket "$A_SOCK" \
+    --bundle "$BUNDLE" </dev/null
 mkdir -p "$WORK/bundle"
 tar -xzf "$BUNDLE" -C "$WORK/bundle"
 find "$WORK/bundle" -type f | sort
@@ -304,7 +354,7 @@ printf 'binary upgrade:   %s ms\nrollback:         %s ms\npackage upgrade:  %s m
     "$T1" "$T2" "$T3" "$(leaks)"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
-        echo "### Linux E2E ($BACKEND)"
+        echo "### Linux E2E ($BACKEND, A in ${A_NS:+a netns}${A_NS:-the root netns})"
         echo "| step | result |"
         echo "|---|---|"
         echo "| connect + roam | ok |"
