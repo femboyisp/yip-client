@@ -8,7 +8,10 @@
 #      the user's group), sees the node, the peer and its traffic, streams
 #      telemetry, rides out a yipd restart, and detaches;
 #   2. with the socket closed to the user, the app reports the `yip`
-#      group fix.
+#      group fix;
+#   3. yip-core's LinuxTun device carries a packet (in `unshare -rn`).
+# These are the app's control link and devices; the tunnel and its
+# handshake are yipd's, which the ping across it checks.
 #
 # Usage (from the repo root, as a normal user with sudo):
 #   YIPD_BIN=/path/to/yipd scripts/netns-yipd-e2e.sh
@@ -19,19 +22,22 @@ set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
     : "${YIPD_BIN:?set YIPD_BIN to a yipd binary}"
-    echo "[*] building the e2e test as $(id -un)"
-    TEST_BIN="$(cargo test -p yip-app --test yipd_e2e --no-run --message-format=json 2>/dev/null |
-        python3 -c 'import json,sys
+    echo "[*] building the e2e tests as $(id -un)"
+    exe() { # cargo test args... -> the test executable of target $TARGET
+        cargo test "$@" --no-run --message-format=json 2>/dev/null | TARGET="$TARGET" python3 -c 'import json,os,sys
 for l in sys.stdin:
     m=json.loads(l)
-    if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="yipd_e2e" and m.get("executable"):
-        print(m["executable"])')"
-    [ -x "$TEST_BIN" ] || { echo "could not build the test"; exit 1; }
-    exec sudo YIPD_BIN="$(readlink -f "$YIPD_BIN")" TEST_BIN="$TEST_BIN" bash "$0" "$@"
+    if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")==os.environ["TARGET"] and m.get("executable"):
+        print(m["executable"])'
+    }
+    TEST_BIN="$(TARGET=yipd_e2e exe -p yip-app --test yipd_e2e)"
+    CORE_BIN="$(TARGET=yip_core exe -p yip-core --lib)"
+    [ -x "$TEST_BIN" ] && [ -x "$CORE_BIN" ] || { echo "could not build the tests"; exit 1; }
+    exec sudo YIPD_BIN="$(readlink -f "$YIPD_BIN")" TEST_BIN="$TEST_BIN" CORE_BIN="$CORE_BIN" bash "$0" "$@"
 fi
 
 : "${SUDO_USER:?run as a normal user; the script elevates itself}"
-: "${YIPD_BIN:?}" "${TEST_BIN:?}"
+: "${YIPD_BIN:?}" "${TEST_BIN:?}" "${CORE_BIN:?}"
 
 NS_A="yipc-e2e-a-$$"
 NS_B="yipc-e2e-b-$$"
@@ -123,7 +129,7 @@ echo "[*] the desktop app against yipd A"
 FLAG_DIR="$(sudo -u "$SUDO_USER" mktemp -d)"
 FLAG="$FLAG_DIR/connected"
 sudo -u "$SUDO_USER" env YIP_E2E_SOCKET="$RUN_DIR/a.sock" YIP_E2E_PEER_ADDR="$ADDR_B" \
-    YIP_E2E_RESTART_FLAG="$FLAG" "$TEST_BIN" --exact desktop_attaches_to_a_stock_yipd_and_sees_traffic \
+    YIP_E2E_RESTART_FLAG="$FLAG" "$TEST_BIN" --ignored --exact desktop_attaches_to_a_stock_yipd_and_sees_traffic \
     --nocapture </dev/null &
 TEST_PID=$!
 for _ in $(seq 1 300); do
@@ -143,6 +149,10 @@ wait "$TEST_PID"
 echo "[*] a user outside the socket's group"
 chmod 0600 "$RUN_DIR/a.sock"
 sudo -u "$SUDO_USER" env YIP_E2E_DENIED_SOCKET="$RUN_DIR/a.sock" "$TEST_BIN" \
-    --exact a_user_outside_the_group_is_told_to_join_it --nocapture </dev/null
+    --ignored --exact a_user_outside_the_group_is_told_to_join_it --nocapture </dev/null
+
+echo "[*] yip-core's Linux TUN device, as the user in a user+net namespace"
+sudo -u "$SUDO_USER" unshare -rn "$CORE_BIN" --ignored --exact \
+    device::tests::test_linux_tun_carries_packets --nocapture </dev/null
 
 echo "[ok] desktop <-> stock yipd e2e passed"

@@ -112,7 +112,7 @@ printf '%s\n' '{"cmd":"hello","min_version":1,"max_version":1}' '{"cmd":"status"
 ```text
 yip-client/
 ├── crates/
-│   └── yip-core/              # Shared core on the yip crates: yipd control client, tunnel state machine, devices, mobile FFI/JNI
+│   └── yip-core/              # Shared core: yipd control client (desktop), tunnel state machine, devices, mobile engine and FFI/JNI
 ├── src-tauri/                 # Tauri v2 desktop backend & system tray
 ├── ui/                        # Desktop frontend (Svelte 5 + Tailwind CSS + Playwright E2E)
 ├── android/                   # Native Android Kotlin/Compose app + YipVpnService

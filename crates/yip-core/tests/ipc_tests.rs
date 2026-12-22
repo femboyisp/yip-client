@@ -774,12 +774,15 @@ async fn test_ipc_client_ok_false_responses() {
 
 #[tokio::test]
 async fn test_ipc_client_default_socket_path_resolution() {
-    std::env::set_var("YIP_SOCKET", "/tmp/custom_yip_test.sock");
+    // The same rule as the typed client: yipd's socket, or the override.
     assert_eq!(
         IpcClient::default_socket_path(),
-        std::path::PathBuf::from("/tmp/custom_yip_test.sock")
+        yip_core::control::ControlClient::default_path()
     );
-    std::env::remove_var("YIP_SOCKET");
+    assert_eq!(
+        yip_core::control::ControlClient::default_path_from(Some("/srv/custom_yip_test.sock")),
+        std::path::PathBuf::from("/srv/custom_yip_test.sock")
+    );
 }
 
 #[tokio::test]

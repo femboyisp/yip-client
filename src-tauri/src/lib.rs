@@ -112,6 +112,13 @@ fn normalize_telemetry_frame(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before anything loads a DLL by name: System32 only, never the
+    // current directory, the exe's directory or PATH (wintun.dll itself is
+    // loaded by its checked path).
+    #[cfg(windows)]
+    if let Err(e) = yip_core::wintun_dll::harden_dll_search() {
+        eprintln!("yip: could not restrict the DLL search order: {e}");
+    }
     let start_minimized = std::env::args().any(|arg| arg == "--minimized" || arg == "-m");
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -142,17 +149,23 @@ pub fn run() {
                 let state_app = app.handle().clone();
                 state.tunnel.subscribe(Arc::new(move |s| {
                     let _ = state_app.emit("tunnel-state", s);
+                    tray::update_tray(&state_app);
                 }));
                 let stream_app = app.handle().clone();
                 let prev_bytes = std::sync::Mutex::new(None);
-                state.set_link_sink(Arc::new(move |update| {
-                    if let yip_core::control::LinkUpdate::Telemetry(frame) = update {
+                state.set_link_sink(Arc::new(move |update| match update {
+                    yip_core::control::LinkUpdate::Telemetry(frame) => {
                         let Ok(mut prev) = prev_bytes.lock() else {
                             return;
                         };
                         let ev = normalize_telemetry_frame(&frame, &mut prev);
                         let _ = stream_app.emit("yip-telemetry", &ev);
                     }
+                    // Why the link is still connecting (yipd not up yet, ...).
+                    yip_core::control::LinkUpdate::Retrying(err) => {
+                        let _ = stream_app.emit("yip-link-retry", err.to_string());
+                    }
+                    yip_core::control::LinkUpdate::Status(_) => {}
                 }));
                 state.attach_daemon();
             }

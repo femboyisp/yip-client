@@ -1,9 +1,14 @@
 //! The desktop app against a stock `yipd` built from yip main (#52).
 //!
 //! `scripts/netns-yipd-e2e.sh` starts two `yipd` in network namespaces,
-//! passes traffic between them, and runs these tests as the invoking
-//! (unprivileged) user, whose group it gives the read role. Without its
-//! environment the tests skip, so `cargo test` stays hermetic.
+//! passes traffic between them, and runs these tests (with `--ignored`) as
+//! the invoking unprivileged user, whose group it gives the read role.
+//! They are ignored by default, so `cargo test` stays hermetic, and they
+//! fail rather than skip when run without the script's environment.
+//!
+//! What they prove: the desktop app's control link to a stock yipd (attach,
+//! status, peers, telemetry, roles, restart, detach). The tunnel and its
+//! handshake are yipd's; the script checks traffic across it with ping.
 
 #![cfg(unix)]
 
@@ -47,11 +52,10 @@ async fn wait_for(state: &AppState, want: &str, secs: u64) {
 /// Connects, shows the node and its peer with traffic on it, streams
 /// telemetry, rides out a yipd restart, and detaches.
 #[tokio::test]
+#[ignore = "needs two stock yipd: run scripts/netns-yipd-e2e.sh"]
 async fn desktop_attaches_to_a_stock_yipd_and_sees_traffic() {
-    let Some(socket) = env_path("YIP_E2E_SOCKET") else {
-        eprintln!("skipping: run scripts/netns-yipd-e2e.sh");
-        return;
-    };
+    let socket =
+        env_path("YIP_E2E_SOCKET").expect("YIP_E2E_SOCKET (run scripts/netns-yipd-e2e.sh)");
     let peer_addr = std::env::var("YIP_E2E_PEER_ADDR").expect("YIP_E2E_PEER_ADDR");
 
     // The typed client, with the default trust (root): the real check.
@@ -130,11 +134,10 @@ async fn desktop_attaches_to_a_stock_yipd_and_sees_traffic() {
 /// A socket this user may not open: a typed error, and the app shows how
 /// to fix it.
 #[tokio::test]
+#[ignore = "needs a stock yipd: run scripts/netns-yipd-e2e.sh"]
 async fn a_user_outside_the_group_is_told_to_join_it() {
-    let Some(socket) = env_path("YIP_E2E_DENIED_SOCKET") else {
-        eprintln!("skipping: run scripts/netns-yipd-e2e.sh");
-        return;
-    };
+    let socket = env_path("YIP_E2E_DENIED_SOCKET")
+        .expect("YIP_E2E_DENIED_SOCKET (run scripts/netns-yipd-e2e.sh)");
     let err = ControlClient::new(&socket).status().await.unwrap_err();
     assert!(
         matches!(err, ControlError::PermissionDenied { .. }),

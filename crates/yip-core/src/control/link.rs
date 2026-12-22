@@ -18,6 +18,9 @@ pub struct LinkOptions {
     pub initial_backoff: Duration,
     /// Longest wait between reconnection attempts.
     pub max_backoff: Duration,
+    /// The telemetry stream counts as dropped after 3 frame intervals of
+    /// silence, but never sooner than this.
+    pub min_idle: Duration,
 }
 
 impl Default for LinkOptions {
@@ -27,6 +30,7 @@ impl Default for LinkOptions {
             peers: true,
             initial_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(5),
+            min_idle: Duration::from_secs(3),
         }
     }
 }
@@ -38,7 +42,16 @@ pub enum LinkUpdate {
     Status(NodeStatus),
     /// A telemetry frame.
     Telemetry(TelemetryFrame),
+    /// An attempt failed in a way that may pass (yipd not running yet,
+    /// restarting, busy); the link waits and tries again. For the UI to
+    /// say why it is still connecting.
+    Retrying(ControlError),
 }
+
+/// After a working link drops, how many attempts in a row may meet
+/// [`ControlError::PermissionDenied`] before it counts: yipd binds its new
+/// socket `0600` and only then sets its group and mode.
+pub const PERMISSION_GRACE_ATTEMPTS: u32 = 5;
 
 /// The desktop's tunnel, as seen from the app: a supervised control link
 /// to `yipd` that drives a [`TunnelStateMachine`].
@@ -46,14 +59,19 @@ pub enum LinkUpdate {
 /// `yipd` owns the tunnel and has no connect or disconnect command, so the
 /// states mean:
 ///
-/// * **Connecting**: opening the socket, `hello`, `status`.
-/// * **Connected**: `yipd` answered `status` and streams telemetry.
+/// * **Connecting**: opening the socket, `hello`, `status`; retrying with
+///   exponential backoff while yipd is not up yet (e.g. the app started at
+///   login before the service), reporting each reason as
+///   [`LinkUpdate::Retrying`].
+/// * **Connected**: `yipd` answered `status` and streams telemetry. A
+///   stream silent for 3x the frame interval counts as dropped.
 /// * **Reconnecting**: the stream dropped (daemon restarted, ...); retrying
-///   with exponential backoff until it is back or [`run`](Self::run) is
-///   stopped.
-/// * **Error**: a failure that needs the user, with the text to show:
-///   the first attempt found no daemon, the user lacks the socket's group or
-///   role, or the versions do not match. `run` returns that error.
+///   the same way until it is back or [`run`](Self::run) is stopped.
+///   [`ControlError::PermissionDenied`] here is retried
+///   [`PERMISSION_GRACE_ATTEMPTS`] times first.
+/// * **Error**: a failure that needs the user, with the text to show: the
+///   user lacks the socket's group or role, the server is not yipd, or the
+///   versions do not match. `run` returns that error.
 /// * **Disconnected**: `run` was stopped. The tunnel itself stays up under
 ///   `yipd`; only the app stopped watching it.
 #[derive(Debug, Clone)]
@@ -80,12 +98,24 @@ impl DaemonLink {
 
     /// Run until `stop` turns `true` (then `Ok`, state Disconnected) or a
     /// failure that needs the user (then that error, state Error).
-    /// `on_update` gets each status and telemetry frame.
+    /// `on_update` gets each status, telemetry frame and retry reason.
     ///
     /// The machine must be Disconnected or Error: a link that is already
     /// running for it makes this return at once with
     /// [`ControlError::Protocol`].
-    pub async fn run<F>(
+    pub async fn run<F>(self, stop: watch::Receiver<bool>, on_update: F) -> Result<(), ControlError>
+    where
+        F: FnMut(LinkUpdate) + Send,
+    {
+        if let Err(e) = self.machine.begin_connect() {
+            return Err(ControlError::Protocol(e.to_string()));
+        }
+        self.run_started(stop, on_update).await
+    }
+
+    /// [`run`](Self::run) for a machine the caller already moved to
+    /// Connecting (under its own lock, so two links cannot both start).
+    pub async fn run_started<F>(
         self,
         mut stop: watch::Receiver<bool>,
         mut on_update: F,
@@ -93,10 +123,8 @@ impl DaemonLink {
     where
         F: FnMut(LinkUpdate) + Send,
     {
-        if let Err(e) = self.machine.begin_connect() {
-            return Err(ControlError::Protocol(e.to_string()));
-        }
         let mut backoff = self.opts.initial_backoff;
+        let mut denied = 0u32;
         loop {
             let outcome = tokio::select! {
                 biased;
@@ -107,15 +135,33 @@ impl DaemonLink {
                 self.machine.disconnect();
                 return Ok(());
             };
-            let first_attempt = self.machine.state() == TunnelState::Connecting;
-            if first_attempt || !err.is_transient() {
+            let state = self.machine.state();
+            if state == TunnelState::Connected {
+                // A working link dropped: start over.
+                backoff = self.opts.initial_backoff;
+                denied = 0;
+                let _ = self.machine.mark_reconnecting();
+            }
+            let retry = match &err {
+                e if e.is_transient() => true,
+                ControlError::PermissionDenied { .. }
+                    if self.machine.state() == TunnelState::Reconnecting
+                        && denied < PERMISSION_GRACE_ATTEMPTS =>
+                {
+                    denied += 1;
+                    true
+                }
+                _ => false,
+            };
+            if !retry {
                 let _ = self.machine.fail(err.to_string());
                 return Err(err);
             }
-            if self.machine.state() == TunnelState::Connected {
-                backoff = self.opts.initial_backoff;
-                let _ = self.machine.mark_reconnecting();
+            if !self.machine.state().is_active() {
+                // Stopped from outside (detached) while this attempt ran.
+                return Ok(());
             }
+            on_update(LinkUpdate::Retrying(err));
             tokio::select! {
                 biased;
                 _ = stopped(&mut stop) => {
@@ -150,8 +196,10 @@ impl DaemonLink {
             Err(e) => return e,
         };
         let _ = self.machine.mark_connected();
+        let idle =
+            (Duration::from_millis(self.opts.telemetry_interval_ms) * 3).max(self.opts.min_idle);
         loop {
-            match stream.next_frame().await {
+            match stream.next_frame_within(idle).await {
                 Ok(Some(frame)) => on_update(LinkUpdate::Telemetry(frame)),
                 Ok(None) => return ControlError::Io("yipd closed the telemetry stream".into()),
                 Err(e) => return e,
