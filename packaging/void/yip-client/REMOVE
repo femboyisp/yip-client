@@ -1,0 +1,16 @@
+# REMOVE script for yip-client: on removal (not update), take the kill
+# switch down and revert mesh DNS while the helper still exists, so
+# uninstalling never leaves the machine offline; then drop the saved state.
+case "${ACTION}" in
+pre)
+	if [ "${UPDATE}" = "no" ] && [ -x usr/bin/yip-netguard ]; then
+		usr/bin/yip-netguard killswitch disarm || :
+		usr/bin/yip-netguard dns revert || :
+	fi
+	;;
+post)
+	if [ "${UPDATE}" = "no" ]; then
+		rm -rf var/lib/yip-netguard
+	fi
+	;;
+esac

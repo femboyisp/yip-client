@@ -34,7 +34,7 @@
 use crate::cli::Command;
 use crate::nft::{DEFAULT_FWMARK, DEFAULT_ROUTE_TABLE, DEFAULT_RULE_PRIORITY};
 use crate::{validate, NetguardError, Result};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::Path;
 use yip_conf::YipdConf;
 
@@ -55,9 +55,12 @@ pub struct YipdFacts {
     /// yipd's DNS stub address (`dns_listen=`), if set.
     pub dns_listen: Option<SocketAddr>,
     /// Peer endpoints and rendezvous servers from the config, for the
-    /// kill switch's static underlay set. Literal addresses only; see
-    /// [`config_endpoints`] for host names.
+    /// kill switch's static underlay set: literal `IP:port` only. Host
+    /// names are never resolved into it, because that set opens the
+    /// destination to every process and a spoofed DNS answer would widen it.
     pub underlay: Vec<SocketAddr>,
+    /// yipd's tunnel source port(s) (`listen=`), for the cgroup match.
+    pub listen_ports: Vec<u16>,
 }
 
 impl Default for YipdFacts {
@@ -66,69 +69,53 @@ impl Default for YipdFacts {
             device: YIPD_DEFAULT_DEVICE.into(),
             dns_listen: None,
             underlay: Vec::new(),
+            listen_ports: yip_conf::AUTO_LISTEN_PORTS.to_vec(),
         }
     }
 }
 
-/// Every `host:port` the config names as a peer endpoint or rendezvous
-/// server, resolved with `resolve` (host names may need DNS). Unresolvable
-/// entries are skipped.
-pub fn config_endpoints(
-    conf: &YipdConf,
-    resolve: impl Fn(&str) -> Vec<SocketAddr>,
-) -> Vec<SocketAddr> {
+/// Every literal `IP:port` the config names as a peer endpoint or
+/// rendezvous server. Entries with a host name are skipped: they are covered
+/// only by the cgroup-and-port match on yipd's own sockets.
+pub fn config_endpoints(conf: &YipdConf) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for raw in conf.peer_endpoints().into_iter().chain(conf.rendezvous()) {
-        let Some(hp) = yip_conf::host_port(raw) else {
+        let Some(a) = yip_conf::host_port(raw).and_then(|hp| hp.parse::<SocketAddr>().ok())
+        else {
             continue;
         };
-        for a in resolve(hp) {
-            if let Ok(a) = crate::nft::normalise_endpoint(a) {
-                if !out.contains(&a) {
-                    out.push(a);
-                }
+        if let Ok(a) = crate::nft::normalise_endpoint(a) {
+            if !out.contains(&a) {
+                out.push(a);
             }
         }
     }
     out
 }
 
-/// Resolves `host:port` with the system resolver (literal addresses never
-/// touch the network).
-pub fn system_resolve(host_port: &str) -> Vec<SocketAddr> {
-    if let Ok(a) = host_port.parse::<SocketAddr>() {
-        return vec![a];
-    }
-    host_port
-        .to_socket_addrs()
-        .map(Iterator::collect)
-        .unwrap_or_default()
-}
-
-/// The facts from a parsed config; `resolve` turns endpoint names into
-/// addresses. An invalid `device=` falls back to yipd's default.
-pub fn facts_from(conf: &YipdConf, resolve: impl Fn(&str) -> Vec<SocketAddr>) -> YipdFacts {
+/// The facts from a parsed config. An invalid `device=` falls back to
+/// yipd's default.
+pub fn facts_from(conf: &YipdConf) -> YipdFacts {
     YipdFacts {
         device: validate::ifname(conf.device())
             .map(str::to_string)
             .unwrap_or_else(|_| YIPD_DEFAULT_DEVICE.into()),
         dns_listen: conf.value(&["dns_listen"]).and_then(|v| v.parse().ok()),
-        underlay: config_endpoints(conf, resolve),
+        underlay: config_endpoints(conf),
+        listen_ports: conf.listen_ports(),
     }
 }
 
-/// Parses config text, resolving only literal endpoint addresses.
+/// Parses config text.
 pub fn parse_yipd_conf(text: &str) -> YipdFacts {
-    facts_from(&YipdConf::parse(text), |hp| {
-        hp.parse::<SocketAddr>().into_iter().collect()
-    })
+    facts_from(&YipdConf::parse(text))
 }
 
-/// Reads yipd's config (resolving endpoint host names); a missing file
-/// means yipd's defaults.
+/// Reads yipd's config; a missing file means yipd's defaults. Nothing is
+/// resolved through DNS.
 pub fn load_yipd_facts(path: &Path) -> YipdFacts {
     YipdConf::load(path)
-        .map(|c| facts_from(&c, system_resolve))
+        .map(|c| facts_from(&c))
         .unwrap_or_default()
 }
 
@@ -374,6 +361,7 @@ mod tests {
             device: "yip0".into(),
             dns_listen: Some("[::1]:5353".parse().unwrap()),
             underlay: Vec::new(),
+            listen_ports: vec![443, 8443],
         }
     }
 
@@ -407,26 +395,23 @@ mod tests {
     }
 
     #[test]
-    fn config_endpoints_resolve_names_and_drop_junk() {
+    fn config_endpoints_are_literal_only() {
         let conf = YipdConf::parse(
-            "rendezvous=reality://relay.example:443?pbk=x\nrendezvous=nope\n[peer]\nendpoint=127.0.0.1:1\n[peer]\nendpoint=203.0.113.1:443\n",
+            "listen=0.0.0.0:4600\nrendezvous=reality://relay.example:443?pbk=x\nrendezvous=localhost:443\nrendezvous=nope\n[peer]\nendpoint=127.0.0.1:1\n[peer]\nendpoint=203.0.113.1:443\n[peer]\nendpoint=peer.example.org:443\n",
         );
-        let eps = config_endpoints(&conf, |hp| match hp {
-            "relay.example:443" => vec!["192.0.2.44:443".parse().unwrap()],
-            other => other.parse().into_iter().collect(),
-        });
-        // Loopback is never an underlay endpoint; the port-less value is skipped.
+        // Host names (even resolvable ones like localhost) never enter the
+        // global allow set; loopback and port-less values are dropped too.
         assert_eq!(
-            eps,
-            vec![
-                "203.0.113.1:443".parse::<SocketAddr>().unwrap(),
-                "192.0.2.44:443".parse().unwrap()
-            ]
+            config_endpoints(&conf),
+            vec!["203.0.113.1:443".parse::<SocketAddr>().unwrap()]
         );
-        assert_eq!(
-            system_resolve("192.0.2.1:53"),
-            vec!["192.0.2.1:53".parse().unwrap()]
-        );
+        assert_eq!(facts_from(&conf).listen_ports, vec![4600]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("yipd.conf");
+        std::fs::write(&path, "rendezvous=localhost:443\n[peer]\nendpoint=localhost:4500\n").unwrap();
+        let facts = load_yipd_facts(&path);
+        assert!(facts.underlay.is_empty(), "{:?}", facts.underlay);
+        assert_eq!(facts.listen_ports, vec![443, 8443]);
     }
 
     #[test]

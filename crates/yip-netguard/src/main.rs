@@ -127,10 +127,14 @@ mod linux {
     /// Adds yipd's own endpoints (from its config) and its default cgroup to
     /// a kill-switch configuration.
     fn with_yipd_underlay(mut cfg: KillSwitchConfig) -> KillSwitchConfig {
-        for ep in yipd_facts().underlay {
+        let facts = yipd_facts();
+        for ep in facts.underlay {
             if !cfg.underlay.contains(&ep) {
                 cfg.underlay.push(ep);
             }
+        }
+        if cfg.yipd_ports.is_empty() {
+            cfg.yipd_ports = facts.listen_ports;
         }
         if cfg.yipd_cgroup.is_none() {
             cfg.yipd_cgroup = Some(
@@ -200,12 +204,20 @@ mod linux {
             Command::Print(cfg) => Ok(nft::arm_script(&cfg, true)),
             Command::Arm(cfg) => json(&arm_and_save(&ks, &store, &with_yipd_underlay(cfg))?),
             Command::Disarm => {
-                let cfg = store
-                    .killswitch()?
-                    .map(|st| st.config)
+                let saved = store.killswitch()?;
+                let cfg = saved
+                    .as_ref()
+                    .map(|st| st.config.clone())
                     .unwrap_or_else(|| KillSwitchConfig::new(policy::YIPD_DEFAULT_DEVICE));
-                ks.disarm(&cfg)?;
+                // Forget the state first, so the watcher does not re-arm
+                // what is being taken down; put it back if disarming fails.
                 store.clear_killswitch()?;
+                if let Err(e) = ks.disarm(&cfg) {
+                    if let Some(st) = &saved {
+                        let _ = store.save_killswitch(st);
+                    }
+                    return Err(e);
+                }
                 Ok(String::new())
             }
             Command::Status => {

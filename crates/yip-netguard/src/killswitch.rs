@@ -181,11 +181,11 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
     pub fn arm(&self, cfg: &KillSwitchConfig) -> Result<ArmReport> {
         let cfg = cfg.validated()?;
         let cgroup_id = self.roots.cgroup_id(cfg.yipd_cgroup.as_deref());
-        let cgroup_matched = cgroup_id.is_some();
+        let cgroup_matched = cgroup_id.is_some() && !cfg.yipd_ports.is_empty();
         self.runner.run_checked(
             "nft",
             &args(&["-f", "-"]),
-            Some(&nft::arm_script(&cfg, cgroup_matched)),
+            Some(&nft::arm_script(&cfg, cgroup_id.is_some())),
         )?;
         let mut warnings = Vec::new();
         if !cgroup_matched && cfg.underlay.is_empty() {
@@ -409,6 +409,7 @@ mod tests {
         let c = KillSwitchConfig {
             underlay: vec![],
             yipd_cgroup: Some(nft::DEFAULT_YIPD_CGROUP.into()),
+            yipd_ports: vec![443],
             ..cfg()
         };
         let report = KillSwitch::with_roots(&r, false, roots.clone())
@@ -426,7 +427,7 @@ mod tests {
             .stdin
             .as_deref()
             .unwrap()
-            .contains("socket cgroupv2 level 2 \"system.slice/yipd.service\" accept"));
+            .contains("socket cgroupv2 level 2 \"system.slice/yipd.service\" meta l4proto { tcp, udp } th sport { 443 } accept"));
     }
 
     #[test]

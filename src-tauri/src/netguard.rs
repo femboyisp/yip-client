@@ -4,9 +4,15 @@
 //! `pkexec`. Everyday operations (kill switch and mesh DNS on yipd's own
 //! tunnel) use the `yip-netguard-user` copy, which polkit grants to the
 //! `yip` group without a password. The helper enforces that narrow policy
-//! itself and does not trust these arguments. Anything wider (`route_all`)
-//! uses the admin copy, which always asks for an administrator. Arguments are
-//! validated here as well, so mistakes surface before polkit prompts.
+//! itself and does not trust these arguments. Anything wider uses the admin
+//! copy, which always asks for an administrator, and only when the caller
+//! asks for it explicitly (`admin: true`). A restricted refusal is returned
+//! as an error that says why, so the UI can explain it and let the user
+//! decide; it is never escalated silently.
+//!
+//! The helpers are always the installed system copies, never a path the
+//! environment (such as an AppImage's `$APPDIR`) points at: the AppImage
+//! needs the yip-client system package for the kill switch and DNS.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,15 +25,9 @@ pub const SYSTEM_HELPER: &str = "/usr/bin/yip-netguard";
 /// The restricted helper (polkit `com.femboyisp.yip.netguard`, yip group).
 pub const USER_HELPER: &str = "/usr/libexec/yip-netguard/yip-netguard-user";
 
-/// The helper to run. Inside an AppImage no polkit policy is installed,
-/// so pkexec asks for an administrator anyway and the bundled admin copy is
-/// used. Otherwise `admin` picks the admin copy over the restricted one.
-pub fn helper_path(appdir: Option<&str>, admin: bool) -> PathBuf {
-    match appdir {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("usr/bin/yip-netguard"),
-        _ if admin => PathBuf::from(SYSTEM_HELPER),
-        _ => PathBuf::from(USER_HELPER),
-    }
+/// The helper to run: the admin copy or the restricted one.
+pub fn helper_path(admin: bool) -> PathBuf {
+    PathBuf::from(if admin { SYSTEM_HELPER } else { USER_HELPER })
 }
 
 fn parse_addrs(raw: &[String], what: &str) -> Result<Vec<SocketAddr>, String> {
@@ -40,10 +40,11 @@ fn parse_addrs(raw: &[String], what: &str) -> Result<Vec<SocketAddr>, String> {
         .collect()
 }
 
-/// Helper arguments that arm the kill switch.
-pub fn arm_args(tunnel: &str, underlay: &[String], exit_node: bool) -> Result<Vec<String>, String> {
+/// Helper arguments that arm the kill switch. yipd's endpoints are not
+/// passed: the helper takes them from yipd's own config and matches yipd's
+/// tunnel sockets by cgroup and port.
+pub fn arm_args(tunnel: &str, exit_node: bool) -> Result<Vec<String>, String> {
     let cfg = KillSwitchConfig {
-        underlay: parse_addrs(underlay, "underlay endpoint")?,
         exit_node,
         ..KillSwitchConfig::new(tunnel)
     }
@@ -55,10 +56,6 @@ pub fn arm_args(tunnel: &str, underlay: &[String], exit_node: bool) -> Result<Ve
         "--tunnel".into(),
         cfg.tunnel_ifname.clone(),
     ];
-    for ep in &cfg.underlay {
-        a.push("--underlay".into());
-        a.push(ep.to_string());
-    }
     if cfg.exit_node {
         a.push("--exit-node".into());
     }
@@ -126,7 +123,13 @@ pub fn dns_apply_args(
 
 #[cfg(target_os = "linux")]
 fn run_helper(args: &[String], admin: bool) -> Result<String, String> {
-    let helper = helper_path(std::env::var("APPDIR").ok().as_deref(), admin);
+    let helper = helper_path(admin);
+    if !helper.exists() {
+        return Err(format!(
+            "{} is not installed: the kill switch and mesh DNS need the yip-client system package",
+            helper.display()
+        ));
+    }
     let out = std::process::Command::new("pkexec")
         .arg(&helper)
         .args(args)
@@ -145,7 +148,9 @@ fn run_helper(_args: &[String], _admin: bool) -> Result<String, String> {
     Err("the yip-netguard kill switch and split DNS are Linux-only".into())
 }
 
-/// Whether the restricted helper refused a request that the admin helper may run.
+/// Whether the restricted helper refused a request that the admin helper may
+/// run. The UI shows the reason and may retry with `admin: true` if the user
+/// agrees.
 pub fn needs_admin(err: &str) -> bool {
     err.contains("needs administrator authentication")
 }
@@ -167,14 +172,15 @@ pub async fn netguard_killswitch_status() -> Result<serde_json::Value, String> {
     blocking(vec!["killswitch".into(), "status".into()], false).await
 }
 
-/// Arms (or re-arms with a new underlay) the kill switch.
+/// Arms (or re-arms) the kill switch. Call it on every connect: yipd's
+/// restart drops the exit route with its tunnel (the watch service also
+/// restores it).
 #[tauri::command]
 pub async fn netguard_killswitch_arm(
     tunnel: String,
-    underlay: Vec<String>,
     exit_node: bool,
 ) -> Result<serde_json::Value, String> {
-    blocking(arm_args(&tunnel, &underlay, exit_node)?, false).await
+    blocking(arm_args(&tunnel, exit_node)?, false).await
 }
 
 /// Disarms the kill switch.
@@ -184,6 +190,13 @@ pub async fn netguard_killswitch_disarm() -> Result<serde_json::Value, String> {
 }
 
 /// Points the mesh domains at yipd's DNS stub on the tunnel link.
+///
+/// Runs the restricted helper unless `admin` is set. The restricted helper
+/// only does split DNS through systemd-resolved to yipd's own stub; when it
+/// refuses (resolv.conf or NetworkManager fallback, `route_all`), the error
+/// says why and [`needs_admin`] is true for it. The UI should then tell the
+/// user that this changes DNS for every name on the machine, and only call
+/// again with `admin: true` if they agree.
 #[tauri::command]
 pub async fn netguard_dns_apply(
     link: String,
@@ -191,15 +204,10 @@ pub async fn netguard_dns_apply(
     yipd_status: Option<String>,
     domains: Vec<String>,
     route_all: bool,
+    admin: bool,
 ) -> Result<serde_json::Value, String> {
     match dns_apply_args(&link, &servers, yipd_status.as_deref(), &domains, route_all)? {
-        Some(args) => match blocking(args.clone(), route_all).await {
-            // The yip-group helper only covers resolved split DNS with yipd's
-            // own stub. Anything wider (resolv.conf or NetworkManager
-            // fallback) needs an administrator, so ask polkit for one.
-            Err(e) if !route_all && needs_admin(&e) => blocking(args, true).await,
-            other => other,
-        },
+        Some(args) => blocking(args, admin).await,
         None => Ok(serde_json::json!({ "skipped": "yipd manages OS DNS itself" })),
     }
 }
@@ -215,33 +223,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn helper_path_prefers_appimage() {
-        assert_eq!(
-            helper_path(Some("/tmp/.mount_yip"), false),
-            PathBuf::from("/tmp/.mount_yip/usr/bin/yip-netguard")
-        );
-        assert_eq!(helper_path(None, false), PathBuf::from(USER_HELPER));
-        assert_eq!(helper_path(Some(""), false), PathBuf::from(USER_HELPER));
-        assert_eq!(helper_path(None, true), PathBuf::from(SYSTEM_HELPER));
+    fn helper_paths_are_fixed_system_paths() {
+        assert_eq!(helper_path(false), PathBuf::from(USER_HELPER));
+        assert_eq!(helper_path(true), PathBuf::from(SYSTEM_HELPER));
     }
 
     #[test]
-    fn arm_args_are_validated_and_normalised() {
-        let a = arm_args(
-            "yip0",
-            &[
-                "203.0.113.1:4500".into(),
-                "[::ffff:198.51.100.1]:443".into(),
-            ],
-            true,
-        )
-        .unwrap();
+    fn arm_args_are_validated() {
         assert_eq!(
-            a.join(" "),
-            "killswitch arm --tunnel yip0 --underlay 198.51.100.1:443 --underlay 203.0.113.1:4500 --exit-node"
+            arm_args("yip0", true).unwrap().join(" "),
+            "killswitch arm --tunnel yip0 --exit-node"
         );
-        assert!(arm_args("yip0; reboot", &[], false).is_err());
-        assert!(arm_args("yip0", &["nope".into()], false).is_err());
+        assert_eq!(
+            arm_args("yip0", false).unwrap().join(" "),
+            "killswitch arm --tunnel yip0"
+        );
+        assert!(arm_args("yip0; reboot", false).is_err());
     }
 
     #[test]

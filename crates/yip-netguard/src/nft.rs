@@ -11,13 +11,21 @@
 //! yipd's own traffic (handshakes, keepalives, NAT-reflexive and roaming
 //! peers, relays, rendezvous) is recognised two ways:
 //! * by socket: packets from sockets in yipd's cgroup
-//!   (`socket cgroupv2 level N "system.slice/yipd.service"`). This follows
-//!   every endpoint yipd learns at runtime. nft binds the cgroup when the
-//!   ruleset is loaded, so the rule is only emitted while the cgroup exists,
-//!   and the watcher re-arms when yipd restarts into a new cgroup;
-//! * by destination, as a fallback where there is no such cgroup (runit,
-//!   manual runs): the `ip . port` sets built from yipd's config (peer
-//!   endpoints, rendezvous) plus any endpoints root passes explicitly.
+//!   (`socket cgroupv2 level N "system.slice/yipd.service"`) **and** sent
+//!   from yipd's tunnel port(s) (`th sport`, the `listen=` port that every
+//!   shard and transport binds). This follows every endpoint yipd learns
+//!   at runtime (NAT reflexive, roaming, relays, new peers) without
+//!   letting yipd's other traffic, such as its DNS forwarder, bypass the
+//!   kill switch. nft binds the cgroup when the ruleset is loaded, so the
+//!   rule is only emitted while the cgroup exists, and the watcher re-arms
+//!   when yipd restarts into a new cgroup. (A yipd that marks its own
+//!   underlay sockets with `SO_MARK` would make this exact; that needs a
+//!   yipd change.);
+//! * by destination: the `ip . port` sets of literal endpoints from yipd's
+//!   config (peer endpoints, rendezvous) plus any root passes explicitly.
+//!   This covers outbound TCP (TLS transport) from ephemeral ports and
+//!   systems without yipd's cgroup (runit, manual runs). Host names in the
+//!   config are never resolved into this set.
 //!
 //! Chains:
 //! * `mark_underlay` (`type route hook output`): marks yipd's packets with
@@ -76,10 +84,14 @@ pub struct KillSwitchConfig {
     /// not available.
     #[serde(default)]
     pub underlay: Vec<SocketAddr>,
-    /// yipd's cgroup2 path (relative to the cgroup2 root) whose sockets may
-    /// reach any underlay address.
+    /// yipd's cgroup2 path (relative to the cgroup2 root) whose tunnel
+    /// sockets may reach any underlay address.
     #[serde(default)]
     pub yipd_cgroup: Option<String>,
+    /// yipd's tunnel source port(s); only packets from these ports match the
+    /// cgroup rule. Without ports, no cgroup rule is emitted.
+    #[serde(default)]
+    pub yipd_ports: Vec<u16>,
     /// Route the default route through the tunnel (exit-node mode). Without
     /// it the policy table only holds an `unreachable` default.
     #[serde(default)]
@@ -106,6 +118,7 @@ impl KillSwitchConfig {
             tunnel_ifname: tunnel_ifname.into(),
             underlay: Vec::new(),
             yipd_cgroup: None,
+            yipd_ports: Vec::new(),
             exit_node: false,
             allow_dhcp: true,
             fwmark: DEFAULT_FWMARK,
@@ -141,8 +154,16 @@ impl KillSwitchConfig {
         for ep in &self.underlay {
             set.insert(normalise_endpoint(*ep)?);
         }
+        let ports: BTreeSet<u16> = self.yipd_ports.iter().copied().collect();
+        if ports.contains(&0) || ports.len() > 16 {
+            return Err(NetguardError::invalid(
+                "yipd ports",
+                format!("{:?}", self.yipd_ports),
+            ));
+        }
         Ok(Self {
             underlay: set.into_iter().collect(),
+            yipd_ports: ports.into_iter().collect(),
             ..self.clone()
         })
     }
@@ -201,11 +222,24 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
     let mark = cfg.fwmark;
     let v4 = elements(cfg.underlay.iter().filter(|e| e.is_ipv4()));
     let v6 = elements(cfg.underlay.iter().filter(|e| e.is_ipv6()));
+    let ports = cfg
+        .yipd_ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    // yipd's sockets: its cgroup, and only from its tunnel port(s).
     let cgroup = cfg
         .yipd_cgroup
         .as_deref()
-        .filter(|_| cgroup_live)
-        .and_then(|p| cgroup_path(p).ok().map(|level| (p, level)));
+        .filter(|_| cgroup_live && !cfg.yipd_ports.is_empty())
+        .and_then(|p| cgroup_path(p).ok())
+        .map(|level| {
+            format!(
+                "socket cgroupv2 level {level} \"{}\" meta l4proto {{ tcp, udp }} th sport {{ {ports} }}",
+                cfg.yipd_cgroup.as_deref().unwrap_or_default()
+            )
+        });
 
     let mut s = String::new();
     // `add` + `delete` + full definition in one transaction: atomic and
@@ -234,11 +268,8 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
         s,
         "\t\ttype route hook output priority mangle; policy accept;"
     );
-    if let Some((path, level)) = cgroup {
-        let _ = writeln!(
-            s,
-            "\t\tsocket cgroupv2 level {level} \"{path}\" meta mark set {mark:#x}"
-        );
+    if let Some(m) = &cgroup {
+        let _ = writeln!(s, "\t\t{m} meta mark set {mark:#x}");
     }
     let _ = writeln!(
         s,
@@ -257,8 +288,8 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
     );
     let _ = writeln!(s, "\t\toifname \"lo\" accept");
     let _ = writeln!(s, "\t\toifname \"{tun}\" accept");
-    if let Some((path, level)) = cgroup {
-        let _ = writeln!(s, "\t\tsocket cgroupv2 level {level} \"{path}\" accept");
+    if let Some(m) = &cgroup {
+        let _ = writeln!(s, "\t\t{m} accept");
     }
     let _ = writeln!(
         s,
@@ -324,6 +355,7 @@ mod tests {
                 "[::ffff:198.51.100.2]:3478".parse().unwrap(),
             ],
             yipd_cgroup: Some(DEFAULT_YIPD_CGROUP.into()),
+            yipd_ports: vec![8443, 443, 443],
             ..KillSwitchConfig::new("yip0")
         }
         .validated()
@@ -376,6 +408,10 @@ mod tests {
                 yipd_cgroup: Some("a\" accept".into()),
                 ..base.clone()
             },
+            KillSwitchConfig {
+                yipd_ports: vec![0],
+                ..base.clone()
+            },
         ];
         for c in bad {
             assert!(c.validated().is_err(), "{c:?}");
@@ -420,9 +456,16 @@ mod tests {
         assert!(s.contains("elements = { 2001:db8::5 . 443 }"));
         assert!(s.contains("type route hook output priority mangle; policy accept;"));
         assert!(s.contains(
-            "socket cgroupv2 level 2 \"system.slice/yipd.service\" meta mark set 0x7969"
+            "socket cgroupv2 level 2 \"system.slice/yipd.service\" meta l4proto { tcp, udp } th sport { 443, 8443 } meta mark set 0x7969"
         ));
-        assert!(s.contains("socket cgroupv2 level 2 \"system.slice/yipd.service\" accept"));
+        assert!(s.contains(
+            "socket cgroupv2 level 2 \"system.slice/yipd.service\" meta l4proto { tcp, udp } th sport { 443, 8443 } accept"
+        ));
+        // Never a bare cgroup match: yipd's other sockets (its DNS
+        // forwarder, anything it proxies) go through the normal rules.
+        for line in s.lines().filter(|l| l.contains("cgroupv2")) {
+            assert!(line.contains("th sport {"), "bare cgroup rule: {line}");
+        }
         assert!(s.contains("ip daddr . th dport @underlay4 meta mark set 0x7969"));
         assert!(s.contains("type filter hook output priority filter - 10; policy drop;"));
         assert!(s.contains("oifname \"lo\" accept"));
@@ -455,6 +498,12 @@ mod tests {
             ..cfg()
         };
         assert!(!arm_script(&no_cg, true).contains("cgroupv2"));
+        // No known tunnel port: no cgroup rule at all, rather than a bare one.
+        let no_ports = KillSwitchConfig {
+            yipd_ports: vec![],
+            ..cfg()
+        };
+        assert!(!arm_script(&no_ports, true).contains("cgroupv2"));
     }
 
     #[test]

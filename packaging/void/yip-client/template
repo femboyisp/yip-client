@@ -37,6 +37,6 @@ do_install() {
 	vinstall packaging/linux/50-yip-netguard.rules 644 usr/share/polkit-1/rules.d
 	vinstall packaging/linux/yip.desktop 644 usr/share/applications
 	vinstall src-tauri/icons/128x128.png 644 usr/share/icons/hicolor/128x128/apps yip.png
-	vsv yip-netguard-restore
+	vsv yip-netguard
 	vlicense LICENSE
 }

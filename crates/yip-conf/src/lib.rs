@@ -17,6 +17,8 @@ use std::path::Path;
 
 /// Where the packages put yipd's config.
 pub const DEFAULT_PATH: &str = "/etc/yip/yipd.conf";
+/// The ports yipd tries when `listen=` has no port: 443, then 8443.
+pub const AUTO_LISTEN_PORTS: [u16; 2] = [443, 8443];
 /// The tunnel device yipd creates when `device=` is not set.
 pub const DEFAULT_DEVICE: &str = "yip0";
 
@@ -121,6 +123,26 @@ impl YipdConf {
         out
     }
 
+    /// The local port(s) yipd's tunnel sockets bind (every shard and every
+    /// transport share it): the port of `listen=IP:port`, else yipd's
+    /// automatic choice, 443 with its 8443 fallback.
+    pub fn listen_ports(&self) -> Vec<u16> {
+        // An unbracketed value with several colons is a bare IPv6 address.
+        let with_port = self
+            .value(&["listen"])
+            .filter(|v| v.starts_with('[') || v.matches(':').count() == 1)
+            .and_then(|v| v.rsplit_once(':'));
+        match with_port {
+            Some((host, port)) if !host.is_empty() => {
+                match port.parse::<u16>() {
+                    Ok(p) if p != 0 => vec![p],
+                    _ => AUTO_LISTEN_PORTS.to_vec(),
+                }
+            }
+            _ => AUTO_LISTEN_PORTS.to_vec(),
+        }
+    }
+
     /// Rendezvous servers (`rendezvous=`), every occurrence.
     pub fn rendezvous(&self) -> Vec<&str> {
         self.global
@@ -194,6 +216,19 @@ endpoint=192.0.2.99:1
         );
         assert_eq!(c.blocks.len(), 3);
         assert_eq!(c.block_values("other", &["endpoint"]), vec!["192.0.2.99:1"]);
+    }
+
+    #[test]
+    fn listen_ports_follow_yipd() {
+        let ports = |t: &str| YipdConf::parse(t).listen_ports();
+        assert_eq!(ports(""), vec![443, 8443]);
+        assert_eq!(ports("listen=0.0.0.0\n"), vec![443, 8443]);
+        assert_eq!(ports("listen=0.0.0.0:4600\n"), vec![4600]);
+        assert_eq!(ports("listen=[::]:51000\n"), vec![51000]);
+        assert_eq!(ports("listen=::\n"), vec![443, 8443], "bare IPv6 has no port");
+        assert_eq!(ports("listen=2001:db8:0:0:0:0:0:5\n"), vec![443, 8443]);
+        assert_eq!(ports("listen=0.0.0.0:0\n"), vec![443, 8443]);
+        assert_eq!(ports("[peer]\nlisten=1.2.3.4:9\n"), vec![443, 8443]);
     }
 
     #[test]

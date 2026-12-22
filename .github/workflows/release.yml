@@ -109,10 +109,16 @@ jobs:
           dpkg-deb -c "$DEB" | grep -q './usr/bin/yip-netguard'
           dpkg-deb -c "$DEB" | grep -q './usr/libexec/yip-netguard/yip-netguard-user'
           dpkg-deb -c "$DEB" | grep -q 'polkit-1/actions/com.femboyisp.yip.netguard.policy'
-          dpkg-deb -c "$DEB" | grep -q 'yip-netguard-restore.service'
+          dpkg-deb -c "$DEB" | grep -q 'usr/lib/systemd/system/yip-netguard.service'
           RPM=$(ls target/release/bundle/rpm/*.rpm | head -1)
           rpm -qpR "$RPM" | grep -E '^nftables'
           rpm -qpl "$RPM" | grep -q '/usr/bin/yip-netguard'
+          rpm -qpl "$RPM" | grep -q '/usr/libexec/yip-netguard/yip-netguard-user'
+          rpm -qpl "$RPM" | grep -q '/usr/share/polkit-1/actions/com.femboyisp.yip.netguard.policy'
+          rpm -qpl "$RPM" | grep -q '/usr/share/polkit-1/rules.d/50-yip-netguard.rules'
+          rpm -qpl "$RPM" | grep -q '/usr/lib/systemd/system/yip-netguard.service'
+          rpm -qp --scripts "$RPM" | grep -q 'killswitch disarm'
+          rpm -qp --qf '%{NAME}\n' "$RPM" | grep -qx 'yip-client'
 
       - name: Prepare Standalone Tarball & Checksums
         run: |

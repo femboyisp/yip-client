@@ -1,0 +1,11 @@
+#!/bin/sh
+# Restore an armed yip kill switch and keep it in force (re-arm after a
+# firewall reload or a yipd restart). Idles until the kill switch is armed.
+#
+# runit starts services in parallel, so at boot there is a short window
+# before this runs in which an interface brought up by another service
+# (dhcpcd, wpa_supplicant) can send traffic. To close it, also run
+# `yip-netguard killswitch restore` from /etc/rc.local, which runs in
+# stage 1 before any service starts.
+exec 2>&1
+exec yip-netguard killswitch watch

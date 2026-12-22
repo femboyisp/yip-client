@@ -5,7 +5,8 @@
 <!--
   The yip GUI's kill-switch and mesh-DNS helper, installed twice:
   * yip-netguard-user: the narrow, everyday operations. The helper itself
-    refuses anything outside yipd's tunnel, mesh DNS servers and .yip domains
+    refuses anything but yipd's own tunnel, yipd's own DNS stub (only
+    through systemd-resolved) and .yip domains
     when run for a non-root user. 50-yip-netguard.rules grants this action to
     members of the yip group.
   * yip-netguard: everything else (DNS for all names, other backends, custom
