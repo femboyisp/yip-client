@@ -50,9 +50,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('○ DISCONNECTED')).toBeVisible();
     await expect(page.locator('header').getByText('OFFLINE')).toBeVisible();
     await expect(page.getByText('// MESH OFFLINE — NO PEERS', { exact: true })).toBeVisible();
+    // Disconnect detaches the app from yipd; the tunnel stays up under yipd (#52).
+    await expect(page.getByTestId('tunnel-notice')).toContainText('DETACHED FROM YIPD');
+    await expect(page.getByTestId('tunnel-notice')).toContainText('keeps running under the yipd service');
 
     // Click to reconnect
     await disconnectedBtn.click();
+    await expect(page.getByTestId('tunnel-notice')).toHaveCount(0);
 
     // Verify reconnected state
     await expect(page.getByRole('button', { name: 'CONNECTED' })).toBeVisible();
