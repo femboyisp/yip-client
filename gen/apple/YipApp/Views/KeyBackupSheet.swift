@@ -300,6 +300,19 @@ struct KeyBackupSheet: View {
             ForEach(Array(((pv["settings"] as? [[String: Any]]) ?? []).enumerated()), id: \.offset) { _, s in
                 line("\((s["field"] as? String ?? "").uppercased()): \(s["value"] as? String ?? "")")
             }
+            let reset = (pv["reset_settings"] as? [String]) ?? []
+            if !reset.isEmpty {
+                line("Some settings in this backup are invalid. The keys are restored; these are reset:", .warningYellow)
+                ForEach(Array(reset.enumerated()), id: \.offset) { _, r in line(r, .warningYellow) }
+            }
+            let unknown = (pv["unknown_fields"] as? [String]) ?? []
+            if !unknown.isEmpty {
+                line("Made by a newer app. This version drops these settings: \(unknown.joined(separator: ", "))", .warningYellow)
+            }
+            let extra = (pv["extra_secrets"] as? [String]) ?? []
+            if pv["existing"] as? [String: Any] == nil && !extra.isEmpty {
+                line("Besides the private keys, this backup also holds: \(extra.joined(separator: ", ")) (not shown).")
+            }
             let notKept = (pv["not_kept"] as? [[String: Any]]) ?? []
             if !notKept.isEmpty {
                 line("Not kept on this phone (this app has no such setting):", .warningYellow)

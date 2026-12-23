@@ -453,6 +453,23 @@ private fun RestorePreview(pv: JSONObject) {
             Body("${s.optString("field").uppercase()}: ${s.optString("value")}")
         }
     }
+    val reset = pv.optJSONArray("reset_settings")
+    if (reset != null && reset.length() > 0) {
+        Body("Some settings in this backup are invalid. The keys are restored; these are reset:", WarningYellow)
+        for (i in 0 until reset.length()) Body(reset.getString(i), WarningYellow)
+    }
+    val unknown = pv.optJSONArray("unknown_fields")
+    if (unknown != null && unknown.length() > 0) {
+        val names = (0 until unknown.length()).joinToString(", ") { unknown.getString(it) }
+        Body("Made by a newer app. This version drops these settings: $names", WarningYellow)
+    }
+    if (pv.optJSONObject("existing") == null) {
+        val extra = pv.optJSONArray("extra_secrets")
+        if (extra != null && extra.length() > 0) {
+            val names = (0 until extra.length()).joinToString(", ") { extra.getString(it) }
+            Body("Besides the private keys, this backup also holds: $names (not shown).")
+        }
+    }
     if (pv.optBoolean("directory_node_id_missing")) {
         Body(
             "This backup has no peer-directory ID. After restoring, enrol the profile again so it appears in the yipmesh.tech directory.",

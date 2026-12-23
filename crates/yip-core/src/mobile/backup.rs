@@ -11,9 +11,9 @@
 //! `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`.
 
 use crate::key_backup::{
-    backup_text_hash, display_safe, existing_profile_info, key_fingerprint, open_key_backup,
-    profile_differences, profile_hash, seal_profile_keys, similar_profiles, trust_settings,
-    SealedKeyBackup,
+    backup_text_hash, display_safe, existing_profile_info, extra_secrets, key_fingerprint,
+    open_key_backup, open_key_backup_detailed, profile_differences, profile_hash,
+    seal_profile_keys, similar_profiles, trust_settings, SealedKeyBackup,
 };
 use crate::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, verify_quiz_answers, KeyBackupFile,
@@ -236,6 +236,9 @@ impl Drop for Request {
 /// fewer fields than the desktop app: a backup whose keys or identity they
 /// cannot hold is refused, and any setting they drop is listed.
 struct DeviceRestore {
+    reset_settings: Vec<String>,
+    unknown_fields: Vec<String>,
+    extra_secrets: Vec<String>,
     kept: Profile,
     fingerprint: String,
     created_at: String,
@@ -244,13 +247,15 @@ struct DeviceRestore {
 
 fn open_for_device(backup: &str, phrase: &str, passphrase: &str) -> Result<DeviceRestore, String> {
     let sealed = SealedKeyBackup::from_text(backup).map_err(|e| e.to_string())?;
-    let restored = open_key_backup(&sealed, phrase, passphrase).map_err(|e| e.to_string())?;
-    restored.validate_settings().map_err(|e| {
-        format!(
-            "The backup's settings are invalid: {}",
-            display_safe(&e.to_string())
-        )
-    })?;
+    let (mut restored, unknown) =
+        open_key_backup_detailed(&sealed, phrase, passphrase).map_err(|e| e.to_string())?;
+    // As on the desktop: invalid settings never keep anyone from their
+    // keys. The bad sections are reset and listed.
+    let reset_settings = restored
+        .reset_invalid_settings()
+        .iter()
+        .map(|m| display_safe(m))
+        .collect();
     let kept = NativeProfile::from_profile(&restored).to_profile()?;
     // The fingerprint covers every key and identity field; the certificate
     // object is not covered, so it is checked on its own.
@@ -267,10 +272,13 @@ fn open_for_device(backup: &str, phrase: &str, passphrase: &str) -> Result<Devic
     // is hidden.
     let not_kept = profile_differences(&kept, &restored);
     Ok(DeviceRestore {
+        extra_secrets: extra_secrets(&kept),
         kept,
         fingerprint: sealed.fingerprint,
         created_at: sealed.created_at,
         not_kept,
+        reset_settings,
+        unknown_fields: unknown.iter().map(|f| display_safe(f)).collect(),
     })
 }
 
@@ -367,6 +375,14 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
             let current = key_fingerprint(&p).map_err(|e| e.to_string())?;
             let sealed = SealedKeyBackup::from_text(backup).map_err(|e| e.to_string())?;
             let opened = open_key_backup(&sealed, phrase, passphrase).map_err(|e| e.to_string())?;
+            // As on the desktop: never mark verified a backup that would
+            // not restore as it is.
+            opened.validate_settings().map_err(|e| {
+                format!(
+                    "This backup's settings are invalid, so it is not marked verified: {}. Make a new backup",
+                    display_safe(&e.to_string())
+                )
+            })?;
             if opened.id != p.id || sealed.fingerprint != current {
                 return Err(
                     "This backup does not hold this profile's current keys: make a new one".into(),
@@ -402,6 +418,9 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
                     backup_hash: backup_text_hash(backup),
                     existing,
                     similar_profiles: similar_profiles(&others, &device.kept),
+                    reset_settings: device.reset_settings,
+                    unknown_fields: device.unknown_fields,
+                    extra_secrets: device.extra_secrets,
                 },
                 not_kept: device.not_kept,
                 directory_node_id_missing: device.kept.directory_node_id.is_none(),
