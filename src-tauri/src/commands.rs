@@ -619,7 +619,8 @@ impl AppState {
         let result = match self.push_split_to_yipd(&config).await {
             Ok(()) => Ok(config),
             Err(PushFailure::Invalid(e)) => Err(format!(
-                "this network's split rules are invalid and were not sent ({e}); yipd keeps the rules it had"
+                "this network's split rules are invalid and were not sent ({}); yipd keeps the rules it had, which may be the previous network's: fix this profile's split rules",
+                display_safe(&e)
             )),
             Err(PushFailure::Ipc(f)) => match f.outcome {
                 IpcOutcome::Refused { .. } => {
@@ -3134,10 +3135,14 @@ mod tests {
         // Not sent, and no "off" either: yipd keeps the rules it had.
         let d = state.client.get_split_tunnel().await.unwrap();
         assert!(d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()]);
-        assert!(state
-            .split_warning()
-            .unwrap()
-            .contains("yipd keeps the rules it had"));
+        let w = state.split_warning().unwrap();
+        assert!(
+            w.contains("yipd keeps the rules it had")
+                && w.contains("previous network's")
+                && w.contains("10.0.0.0/33"),
+            "{w}"
+        );
+        assert!(err.starts_with("Switched profile, but"), "{err}");
         state.save_profile_inner(b.clone()).unwrap();
 
         // Concurrent switches: yipd ends with the rules of the profile that

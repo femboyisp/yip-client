@@ -199,7 +199,7 @@
           SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE
         </h2>
         <div class="text-[10px] text-neutral-500">
-          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{notApplied || splitDrift || splitDriftUnverified ? (config.mode === 'Exclude' ? 'EXCLUDE' : 'INCLUDE') : config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
+          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{notApplied || splitWarning || splitDrift || splitDriftUnverified ? (config.mode === 'Exclude' ? 'EXCLUDE' : 'INCLUDE') : config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
         </div>
       </div>
     </div>
@@ -277,6 +277,8 @@
   <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">
     {#if notApplied}
       These rules are saved to this profile only: this is not the active network.
+    {:else if splitWarning}
+      These rules are saved to this profile; yipd is not running them (see the warning above).
     {:else if splitDriftUnverified}
       These rules are saved to this profile; whether yipd runs them could not be checked.
     {:else if splitDrift}

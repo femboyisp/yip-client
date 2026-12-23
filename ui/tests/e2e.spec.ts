@@ -939,6 +939,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('switch-error')).toContainText('PROFILE SWITCH INCOMPLETE');
     await expect(page.getByTestId('split-push-warning')).toContainText('SPLIT RULES NOT APPLIED');
     await expect(page.getByTestId('split-push-warning')).toContainText('turned off in yipd');
+    // The card does not claim this profile's rules are in force.
+    await expect(page.getByText(/yipd currently BLOCKS/)).toHaveCount(0);
     await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
 
     // yipd accepts the next switch: both warnings go away.
