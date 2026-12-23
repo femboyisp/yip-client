@@ -197,4 +197,41 @@ final class ModelsTests: XCTestCase {
         session.begin(nil)
         XCTAssertNil(session.registrant)
     }
+
+    func testDirectorySessionAdoptsTheRunningTunnelAfterRelaunch() {
+        let cloudA = Profile(
+            id: "a", name: "A", networkId: "net-a", overlayIp: "fd00::a/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "cert-a", memberSignPrivate: String(repeating: "aa", count: 32)
+        )
+        let cloudB = Profile(
+            id: "b", name: "B", networkId: "net-b", overlayIp: "fd00::b/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "cert-b", memberSignPrivate: String(repeating: "bb", count: 32)
+        )
+        let profiles = [cloudB, cloudA]
+
+        // Relaunch: the tunnel was started with A; the selection may be B.
+        var session = TunnelDirectorySession()
+        session.adoptRunningTunnel(configJson: #"{"id": "a", "network_id": "net-a"}"#, profiles: profiles)
+        XCTAssertEqual(session.registrant?.profile.id, "a")
+        XCTAssertTrue(session.isTracking)
+
+        // Once tracking, a later adopt does not replace the running profile.
+        session.adoptRunningTunnel(configJson: #"{"id": "b"}"#, profiles: profiles)
+        XCTAssertEqual(session.registrant?.profile.id, "a")
+
+        // Unknown id, raw config without id, no saved config: nothing is sent.
+        for config in [#"{"id": "gone"}"#, #"{"peers": []}"#, "not json", nil] as [String?] {
+            var fresh = TunnelDirectorySession()
+            fresh.adoptRunningTunnel(configJson: config, profiles: profiles)
+            XCTAssertNil(fresh.registrant, String(describing: config))
+            XCTAssertTrue(fresh.isTracking)
+        }
+
+        // Stopping clears tracking, so the next relaunch adopts again.
+        session.end()
+        XCTAssertFalse(session.isTracking)
+        XCTAssertNil(session.registrant)
+    }
 }

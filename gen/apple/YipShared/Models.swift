@@ -169,6 +169,9 @@ public enum YipmeshDirectory {
 public struct TunnelDirectorySession {
     public private(set) var profile: Profile?
     public private(set) var generation: UInt64 = 0
+    /// True once this process has recorded the running tunnel (begin or
+    /// adopt), until it stops.
+    public private(set) var isTracking = false
 
     public init() {}
 
@@ -176,14 +179,35 @@ public struct TunnelDirectorySession {
     /// that did not come from a profile: then no heartbeat is sent.
     public mutating func begin(_ profile: Profile?) {
         self.profile = profile
+        isTracking = true
         generation &+= 1
     }
 
     /// Record that the tunnel stopped.
     public mutating func end() {
+        isTracking = false
         guard profile != nil else { return }
         profile = nil
         generation &+= 1
+    }
+
+    /// The packet tunnel outlives the app. After a relaunch the tunnel is
+    /// already connected and nothing called `begin`, so recover its profile
+    /// from the config it was started with (the Keychain copy `startTunnel`
+    /// saved): the profile whose id that config carries, or none. Never the
+    /// current selection, which may be a different network.
+    public mutating func adoptRunningTunnel(configJson: String?, profiles: [Profile]) {
+        guard !isTracking else { return }
+        let id = Self.profileId(fromTunnelConfig: configJson)
+        begin(id.flatMap { id in profiles.first { $0.id == id } })
+    }
+
+    /// The profile id in a saved tunnel config, if it has one.
+    public static func profileId(fromTunnelConfig configJson: String?) -> String? {
+        guard let data = configJson?.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = object["id"] as? String, !id.isEmpty else { return nil }
+        return id
     }
 
     /// The profile the heartbeat may use now, with its generation token.

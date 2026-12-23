@@ -870,6 +870,13 @@ public final class VpnManager: ObservableObject {
             self.upMbps = 0.0
             self.rttMs = 0.0
         case .connected:
+            if !directorySession.isTracking {
+                // Connected without this process starting it (app relaunch
+                // while the tunnel ran): heartbeat only for the profile the
+                // tunnel was started with.
+                let saved = try? KeychainVault(accessGroup: appGroup).loadSecretString(key: "active_tunnel_config")
+                directorySession.adoptRunningTunnel(configJson: saved, profiles: profiles)
+            }
             self.statusDescription = isUsingFallbackEngine ? "Connected (In-App Engine)" : "Connected"
             self.overlayIp = self.activeProfile?.overlayIp ?? "Not Enrolled"
             startStatsTimer()
