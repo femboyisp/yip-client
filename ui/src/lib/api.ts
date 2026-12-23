@@ -2260,7 +2260,8 @@ export interface TelemetryStreamFrame {
   seq: number;
   down_mbps: number;
   up_mbps: number;
-  fec_recovery_rate: number;
+  /** null until yipd has recovered or lost something (shown as NO DATA). */
+  fec_recovery_rate: number | null;
   avg_rtt_ms: number;
   peers?: PeerInfo[] | null;
 }

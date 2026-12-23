@@ -80,6 +80,14 @@
   // snapshot that carries counters. Otherwise it is shown as NO DATA.
   let fecRateKnown = $state(false);
   const STREAM_FRESH_MS = 3000;
+  // The graph is cleared whenever the label goes back to NO DATA, so it
+  // never shows old rates next to it.
+  function setFecRateKnown(known: boolean) {
+    if (fecRateKnown && !known) {
+      fecSamples = Array(30).fill(0);
+    }
+    fecRateKnown = known;
+  }
 
   // Why yipd is not applying the active profile's split rules, if so, and
   // the last profile-switch error. Kept until a later switch succeeds.
@@ -133,7 +141,7 @@
       } else {
         telemetry = newTelemetry;
         // The desktop poll has no measured rate (zeros, no counters).
-        fecRateKnown = newStatus.connected && !!newTelemetry.fec_counters;
+        setFecRateKnown(newStatus.connected && !!newTelemetry.fec_counters);
         if (fecRateKnown) {
           fecSamples = [...fecSamples.slice(-29), clampFec(newTelemetry.fec_recovery_rate)];
         }
@@ -156,8 +164,8 @@
       peers = [];
       telemetry = emptyTelemetry();
       certInfo = null;
+      setFecRateKnown(false);
       fecSamples = Array(30).fill(0);
-      fecRateKnown = false;
     }
   }
 
@@ -286,17 +294,21 @@
           const unlisten = await subscribeTelemetry((frame) => {
             const now = Date.now();
             lastStreamMs = now;
-            fecRateKnown = true;
+            // null: yipd has recovered and lost nothing yet (NO DATA).
+            const fecRate = frame.fec_recovery_rate;
+            setFecRateKnown(typeof fecRate === 'number' && Number.isFinite(fecRate));
             const totalMbps = Math.round((frame.down_mbps + frame.up_mbps) * 10) / 10;
             telemetry = {
               ...telemetry,
               down_mbps: frame.down_mbps,
               up_mbps: frame.up_mbps,
               avg_rtt_ms: frame.avg_rtt_ms,
-              fec_recovery_rate: frame.fec_recovery_rate,
+              fec_recovery_rate: fecRate ?? 0,
               sparkline_samples: [...telemetry.sparkline_samples.slice(-29), totalMbps],
             };
-            fecSamples = [...fecSamples.slice(-29), clampFec(frame.fec_recovery_rate)];
+            if (fecRateKnown) {
+              fecSamples = [...fecSamples.slice(-29), clampFec(fecRate ?? 0)];
+            }
             if (Array.isArray(frame.peers)) {
               peers = frame.peers;
             }
