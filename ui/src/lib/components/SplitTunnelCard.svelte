@@ -19,6 +19,8 @@
     notApplied?: boolean;
     /** yipd runs other rules than this profile (set with the CLI, say). */
     splitDrift?: SplitDrift | null;
+    /** Comparing yipd's rules with this profile's failed. */
+    splitDriftUnverified?: boolean;
     /** The user chose to replace yipd's rules with this profile's. */
     onapplyprofilerules?: () => void | Promise<void>;
   }
@@ -29,6 +31,7 @@
     splitWarning = null,
     notApplied = false,
     splitDrift = null,
+    splitDriftUnverified = false,
     onapplyprofilerules,
   }: Props = $props();
   let applyingProfileRules = $state(false);
@@ -196,7 +199,7 @@
           SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE
         </h2>
         <div class="text-[10px] text-neutral-500">
-          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{notApplied || splitDrift ? (config.mode === 'Exclude' ? 'EXCLUDE' : 'INCLUDE') : config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
+          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{notApplied || splitDrift || splitDriftUnverified ? (config.mode === 'Exclude' ? 'EXCLUDE' : 'INCLUDE') : config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
         </div>
       </div>
     </div>
@@ -235,6 +238,12 @@
     </div>
   {/if}
 
+  {#if splitDriftUnverified && !splitDrift}
+    <div class="p-2.5 rounded bg-red-950/40 border border-red-700 text-red-300 text-[11px] font-bold leading-snug" data-testid="split-drift-unverified">
+      Could not verify yipd's split rules
+    </div>
+  {/if}
+
   {#if splitDrift}
     <div class="p-2.5 rounded bg-red-950/40 border border-red-700 text-red-300 text-[11px] leading-snug space-y-1" data-testid="split-drift">
       {#if splitDrift.unreadable}
@@ -268,6 +277,8 @@
   <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">
     {#if notApplied}
       These rules are saved to this profile only: this is not the active network.
+    {:else if splitDriftUnverified}
+      These rules are saved to this profile; whether yipd runs them could not be checked.
     {:else if splitDrift}
       {splitDrift.unreadable
         ? 'yipd could not say which split rules it runs.'

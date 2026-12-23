@@ -932,6 +932,11 @@ export async function getSplitDrift(): Promise<SplitDrift | null> {
   if (isTauriEnvironment()) {
     return await invoke<SplitDrift | null>('get_split_drift');
   }
+  if (
+    (window as unknown as { __YIP_PREVIEW_SPLIT_DRIFT_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_DRIFT_FAILS__ === true
+  ) {
+    throw new Error('preview: get_split_drift failed');
+  }
   if (!previewCliSplitRules()) return null;
   const active = mockProfiles.find((p) => p.id === mockActiveProfileId);
   return {

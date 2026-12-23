@@ -9,7 +9,7 @@ use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgo
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonSplitTunnelStatus, DaemonStatus, IpcClient,
-    PeerCryptoStatus, PeerInfo,
+    IpcFailure, IpcOutcome, PeerCryptoStatus, PeerInfo,
 };
 use yip_core::key_backup::{
     backup_text_hash, current_backup_status, display_safe, extra_secrets, key_fingerprint,
@@ -180,6 +180,50 @@ pub struct SplitDrift {
     pub profile_enabled: bool,
     pub profile_mode: String,
     pub profile_cidrs: Vec<String>,
+}
+
+/// Why a split push failed.
+#[derive(Debug, Clone)]
+pub enum PushFailure {
+    /// The rules are invalid: nothing was sent.
+    Invalid(String),
+    /// The request failed, with what is known about its outcome.
+    Ipc(IpcFailure),
+}
+
+impl std::fmt::Display for PushFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PushFailure::Invalid(e) => f.write_str(e),
+            PushFailure::Ipc(e) => e.fmt(f),
+        }
+    }
+}
+
+/// What a resync after a gap (or a retry of one) did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResyncOutcome {
+    /// Skipped: no profile active, or no split settings and no warning.
+    NotNeeded,
+    /// yipd's rules match the profile's: nothing sent, warning cleared.
+    InSync,
+    /// yipd's split tunnel was off: the profile's rules were pushed.
+    Pushed(Result<SplitTunnelConfig, String>),
+    /// yipd runs other rules: left alone, warning set.
+    AskUser,
+    /// yipd's rules could not be read: left alone, warning set. `retry` is
+    /// false for an unknown command, which asking again will not change.
+    Unknown { retry: bool },
+    /// A retry stopped: the profile changed, a gap or an explicit push
+    /// came, or yipd stopped answering.
+    Stopped,
+}
+
+impl ResyncOutcome {
+    /// The warning or yipd's rules may have changed: refresh the tray.
+    pub fn changed_state(&self) -> bool {
+        !matches!(self, ResyncOutcome::NotNeeded | ResyncOutcome::Stopped)
+    }
 }
 
 /// What to do with the split rules when yipd is back after a gap.
@@ -430,6 +474,9 @@ pub struct AppState {
     network_warning: Mutex<Option<String>>,
     /// The last tray action that failed, until the window has shown it.
     tray_error: Mutex<Option<String>>,
+    /// Bumped by every explicit split push and every yipd gap: a retry of
+    /// an unreadable split state stops when it changes.
+    split_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl AppState {
@@ -458,6 +505,7 @@ impl AppState {
             split_warning: Mutex::new(None),
             network_warning: Mutex::new(None),
             tray_error: Mutex::new(None),
+            split_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -536,7 +584,24 @@ impl AppState {
     /// not linger; the outcome is kept for the split card and the tray.
     /// Returns the config yipd now applies. Desktop only.
     pub async fn sync_split_to_active(&self) -> Result<SplitTunnelConfig, String> {
+        // An explicit push (connect, rule edit, the split card's button):
+        // any retry of an unreadable state stops.
+        self.split_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _turn = self.split_push_lock.lock().await;
+        let active = self.active_profile_id();
+        self.sync_split_locked(active.as_deref()).await
+    }
+
+    /// [`Self::sync_split_to_active`] for a caller that holds
+    /// `split_push_lock` and decided for the profile `expected`: if the
+    /// active profile changed since, nothing is sent (its own push follows).
+    ///
+    /// "Off" is pushed only when yipd explicitly refused the rules. After a
+    /// timeout or a dropped connection, yipd may have applied them: its
+    /// rules are read back, and if that fails too, yipd is left alone and
+    /// the warning says its state is unknown.
+    async fn sync_split_locked(&self, expected: Option<&str>) -> Result<SplitTunnelConfig, String> {
         let (about, config) = {
             let store = self.profiles.lock().map_err(|e| e.to_string())?;
             let active = store.get_active();
@@ -547,19 +612,44 @@ impl AppState {
                     .unwrap_or_default(),
             )
         };
+        if about.as_deref() != expected {
+            return Err("The active profile changed meanwhile: its own split push follows".into());
+        }
         let result = match self.push_split_to_yipd(&config).await {
             Ok(()) => Ok(config),
-            Err(e) => {
-                let off = SplitTunnelConfig::default();
-                Err(match self.push_split_to_yipd(&off).await {
-                    Ok(()) => format!(
-                        "yipd did not apply this network's split rules ({e}); split tunnel was turned off in yipd instead, so no split rules are enforced"
-                    ),
-                    Err(off_err) => format!(
-                        "yipd did not apply this network's split rules ({e}), and turning split tunnel off failed too ({off_err}): yipd may still apply the previous network's rules"
-                    ),
-                })
-            }
+            Err(PushFailure::Invalid(e)) => Err(format!(
+                "this network's split rules are invalid and were not sent ({e}); yipd keeps the rules it had"
+            )),
+            Err(PushFailure::Ipc(f)) => match f.outcome {
+                IpcOutcome::Refused { .. } => {
+                    let off = SplitTunnelConfig::default();
+                    Err(match self.push_split_to_yipd(&off).await {
+                        Ok(()) => format!(
+                            "yipd refused this network's split rules ({f}); split tunnel was turned off in yipd instead, so no split rules are enforced and traffic they blocked now flows"
+                        ),
+                        Err(off_err) => format!(
+                            "yipd refused this network's split rules ({f}), and turning split tunnel off failed too ({off_err}): yipd may still apply the previous network's rules"
+                        ),
+                    })
+                }
+                IpcOutcome::NotSent => Err(format!(
+                    "yipd could not be reached ({f}), so this network's split rules were not applied"
+                )),
+                IpcOutcome::TimedOut | IpcOutcome::Unknown => {
+                    match self.client.get_split_tunnel_detailed().await {
+                        Ok(yipd) if split_matches(&yipd, &config) => {
+                            self.record_enforced(&config);
+                            Ok(config)
+                        }
+                        Ok(_) => Err(format!(
+                            "yipd did not confirm this network's split rules ({f}) and runs other rules; they were left as they are"
+                        )),
+                        Err(read) => Err(format!(
+                            "yipd did not confirm this network's split rules ({f}), and reading them back failed ({read}): the split state in yipd is unknown and was left as it is"
+                        )),
+                    }
+                }
+            },
         };
         self.set_split_warning(about, result.as_ref().err().cloned());
         result
@@ -568,31 +658,105 @@ impl AppState {
     /// yipd is back after a gap (its stream ended, or the app just
     /// started): yipd keeps split rules in memory only, so a restarted yipd
     /// holds none. yipd's rules are compared with the active profile's
-    /// first (see [`gap_action`]): pushed only when yipd's are off; rules
-    /// that differ (set with the CLI, say) are never overwritten here, the
-    /// window shows the difference and the user chooses. A failed push sets
-    /// the warning. `None`: nothing was pushed.
-    pub async fn resync_split_after_gap(&self) -> Option<Result<SplitTunnelConfig, String>> {
-        let own = self
-            .profiles
-            .lock()
-            .ok()?
-            .get_active()
-            .and_then(|p| p.split_tunnel.clone());
-        // No split settings: pushing would send "off" and clear rules set
-        // with the CLI (perhaps a kill switch); a restarted yipd is off.
-        let own = own?;
-        let action = match self.client.get_split_tunnel().await {
-            Ok(yipd) => gap_action(Some(&own), &yipd),
-            // An error, a timeout or an unknown command: what yipd holds is
-            // not known, so nothing is pushed over it. The split card says
-            // so (see split_drift_inner) and offers to apply the rules.
-            Err(_) => GapAction::AskUser,
+    /// first (see [`gap_action`]), all under `split_push_lock`:
+    /// - they match: nothing is sent, and a split warning is cleared;
+    /// - yipd's are off (a restarted yipd): the profile's are pushed;
+    /// - yipd's differ (set with the CLI, say): left alone, and the warning
+    ///   says so, so the tray shows it too;
+    /// - yipd cannot say (an error, a timeout): left alone, warned, and
+    ///   [`Self::retry_unknown_split`] tries again; an unknown command is
+    ///   not retried.
+    ///
+    /// Skipped when the active profile has no split settings and no warning
+    /// is shown: there is nothing to apply and nothing to clear. A warning
+    /// never leads to overwriting different rules.
+    pub async fn resync_split_after_gap(&self) -> ResyncOutcome {
+        let _turn = self.split_push_lock.lock().await;
+        self.resync_locked().await
+    }
+
+    async fn resync_locked(&self) -> ResyncOutcome {
+        let Some((id, own)) = self.profiles.lock().ok().and_then(|s| {
+            s.get_active()
+                .map(|p| (p.id.clone(), p.split_tunnel.clone()))
+        }) else {
+            return ResyncOutcome::NotNeeded;
         };
-        match action {
-            GapAction::Push => Some(self.sync_split_to_active().await),
-            GapAction::Nothing | GapAction::AskUser => None,
+        if own.is_none() && self.split_warning().is_none() {
+            return ResyncOutcome::NotNeeded;
         }
+        let target = own.unwrap_or_default();
+        match self.client.get_split_tunnel_detailed().await {
+            Ok(yipd) => match gap_action(Some(&target), &yipd) {
+                GapAction::Nothing => {
+                    self.set_split_warning(Some(id), None);
+                    ResyncOutcome::InSync
+                }
+                GapAction::Push => ResyncOutcome::Pushed(self.sync_split_locked(Some(&id)).await),
+                GapAction::AskUser => {
+                    self.set_split_warning(
+                        Some(id),
+                        Some(
+                            "yipd runs other split rules than this network's (set with the yipd CLI, or there before the app started); they were left as they are: replace them from the split card".into(),
+                        ),
+                    );
+                    ResyncOutcome::AskUser
+                }
+            },
+            Err(f) => {
+                self.set_split_warning(
+                    Some(id),
+                    Some(format!(
+                        "Could not read yipd's split rules; this profile's rules may not be applied ({})",
+                        display_safe(&f.to_string())
+                    )),
+                );
+                ResyncOutcome::Unknown {
+                    retry: !f.is_unknown_command(),
+                }
+            }
+        }
+    }
+
+    /// yipd's split rules could not be read after a gap: read them again
+    /// with a backoff (`first`, doubling up to `cap`) while yipd answers,
+    /// then decide as [`Self::resync_split_after_gap`] does. The lock is
+    /// not held between tries. Stops when the active profile changes, a
+    /// new gap starts, an explicit push runs or yipd stops answering.
+    pub async fn retry_unknown_split(
+        &self,
+        first: std::time::Duration,
+        cap: std::time::Duration,
+    ) -> ResyncOutcome {
+        use std::sync::atomic::Ordering;
+        let epoch = self.split_epoch.load(Ordering::SeqCst);
+        let profile = self.active_profile_id();
+        let unchanged = || {
+            self.split_epoch.load(Ordering::SeqCst) == epoch && self.active_profile_id() == profile
+        };
+        let mut delay = first;
+        loop {
+            tokio::time::sleep(delay).await;
+            if !unchanged() || self.client.status().await.is_err() {
+                return ResyncOutcome::Stopped;
+            }
+            let turn = self.split_push_lock.lock().await;
+            if !unchanged() {
+                return ResyncOutcome::Stopped;
+            }
+            match self.resync_locked().await {
+                ResyncOutcome::Unknown { retry: true } => {}
+                other => return other,
+            }
+            drop(turn);
+            delay = (delay * 2).min(cap);
+        }
+    }
+
+    /// The telemetry stream ended or yipd stopped answering.
+    pub fn note_yipd_gap(&self) {
+        self.split_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// How yipd's split rules differ from the active profile's, if they do:
@@ -946,8 +1110,10 @@ impl AppState {
     /// Callers hold `split_push_lock`. The config is validated first, and
     /// domain and app rules are not sent: yipd does not enforce them, and an
     /// app given as a path is refused for anyone but root and yipd's user.
-    async fn push_split_to_yipd(&self, config: &SplitTunnelConfig) -> Result<(), String> {
-        config.validate().map_err(|e| e.to_string())?;
+    async fn push_split_to_yipd(&self, config: &SplitTunnelConfig) -> Result<(), PushFailure> {
+        config
+            .validate()
+            .map_err(|e| PushFailure::Invalid(e.to_string()))?;
         let enforced = SplitTunnelConfig {
             enabled: config.enabled,
             mode: config.mode,
@@ -956,9 +1122,15 @@ impl AppState {
             apps: Vec::new(),
         };
         self.client
-            .set_split_tunnel(&enforced)
+            .set_split_tunnel_detailed(&enforced)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(PushFailure::Ipc)?;
+        self.record_enforced(config);
+        Ok(())
+    }
+
+    /// Record how many CIDRs yipd now enforces.
+    fn record_enforced(&self, config: &SplitTunnelConfig) {
         if let Ok(mut telem) = self.telemetry.lock() {
             let mut stats = telem.bypass_stats().clone();
             stats.active_excluded_cidrs = if config.enabled {
@@ -971,7 +1143,6 @@ impl AppState {
             stats.active_excluded_apps = 0;
             telem.set_bypass_stats(stats);
         }
-        Ok(())
     }
 
     /// Save the split-tunnel policy to the profile and, if it is the active
@@ -2329,20 +2500,29 @@ mod tests {
         let mock = MockYipd::bind(&socket_path).await.unwrap();
         let fresh = state.client.get_split_tunnel().await.unwrap();
         assert!(!fresh.enabled, "a restarted yipd starts with split off");
-        assert!(state.resync_split_after_gap().await.unwrap().is_ok());
+        assert!(matches!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Pushed(Ok(_))
+        ));
         let d = state.client.get_split_tunnel().await.unwrap();
         assert!(d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()]);
         assert_eq!(state.split_warning(), None);
 
         // yipd already holds them: the next gap pushes nothing.
-        assert!(state.resync_split_after_gap().await.is_none());
+        assert_eq!(state.resync_split_after_gap().await, ResyncOutcome::InSync);
 
         // Another restart, and yipd refuses the push: the warning is set.
         drop(mock);
         let mock = MockYipd::bind(&socket_path).await.unwrap();
         mock.set_split_refusal(yip_core::mock::SplitRefusal::Enabled);
-        assert!(state.resync_split_after_gap().await.unwrap().is_err());
-        assert!(state.split_warning().is_some());
+        assert!(matches!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Pushed(Err(_))
+        ));
+        // An explicit refusal: "off" pushed, and the warning says traffic
+        // the rules blocked now flows.
+        let w = state.split_warning().unwrap();
+        assert!(w.contains("turned off") && w.contains("now flows"), "{w}");
     }
 
     #[tokio::test]
@@ -2370,7 +2550,9 @@ mod tests {
         assert_eq!(drift.profile_id, a.id);
         assert_eq!(drift.yipd_cidrs, vec!["192.168.0.0/16".to_string()]);
         assert_eq!(drift.profile_cidrs, vec!["10.0.0.0/8".to_string()]);
-        assert!(state.resync_split_after_gap().await.is_none());
+        assert_eq!(state.resync_split_after_gap().await, ResyncOutcome::AskUser);
+        // The backend warning is set too, so the tray shows it.
+        assert!(state.split_warning().unwrap().contains("other split rules"));
         let d = state.client.get_split_tunnel().await.unwrap();
         assert_eq!(
             d.cidrs,
@@ -2383,56 +2565,112 @@ mod tests {
         assert_eq!(state.split_drift_inner().await.unwrap(), None);
     }
 
-    /// A yipd that answers hello and status, accepts set_split_tunnel
-    /// (counted), and either refuses get_split_tunnel as an unknown
-    /// command or never answers it.
+    /// How the fake yipd answers `get_split_tunnel` once, before it
+    /// reports its state.
     #[cfg(unix)]
-    async fn yipd_without_readable_split(
-        path: &std::path::Path,
-        hang: bool,
-    ) -> Arc<std::sync::atomic::AtomicUsize> {
+    enum FakeGet {
+        Fail,
+    }
+
+    /// A scriptable yipd: answers hello and status, keeps split rules, and
+    /// can fail, hang or refuse in the ways a real one might.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct FakeSplit {
+        enabled: bool,
+        mode: String,
+        cidrs: Vec<String>,
+        get_script: std::collections::VecDeque<FakeGet>,
+        get_unknown: bool,
+        get_hang: bool,
+        set_hang_after_apply: bool,
+        set_hang_without_apply: bool,
+        pushes: usize,
+    }
+
+    #[cfg(unix)]
+    fn fake_yipd(path: &std::path::Path, fake: FakeSplit) -> Arc<Mutex<FakeSplit>> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = Arc::new(Mutex::new(fake));
         let listener = tokio::net::UnixListener::bind(path).unwrap();
-        let counter = Arc::clone(&pushes);
+        let state = Arc::clone(&shared);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let counter = Arc::clone(&counter);
+                let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let mut lines = BufReader::new(reader).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-                        let reply = match v["cmd"].as_str().unwrap_or("") {
-                            "hello" => serde_json::json!({"ok": true, "protocol_version": 1}),
-                            "status" => serde_json::json!({"ok": true, "connected": true}),
-                            "get_split_tunnel" if hang => {
-                                std::future::pending::<serde_json::Value>().await
+                        // None: never answer.
+                        let reply: Option<serde_json::Value> = {
+                            let mut f = state.lock().unwrap();
+                            match v["cmd"].as_str().unwrap_or("") {
+                                "hello" => {
+                                    Some(serde_json::json!({"ok": true, "protocol_version": 1}))
+                                }
+                                "status" => {
+                                    Some(serde_json::json!({"ok": true, "connected": true}))
+                                }
+                                "get_split_tunnel" if f.get_unknown => Some(serde_json::json!({
+                                    "ok": false, "code": "unknown_command", "error": "unknown command"
+                                })),
+                                "get_split_tunnel" => match f.get_script.pop_front() {
+                                    Some(FakeGet::Fail) => Some(serde_json::json!({
+                                        "ok": false, "code": "internal", "error": "busy"
+                                    })),
+                                    None if f.get_hang => None,
+                                    None => Some(serde_json::json!({
+                                        "ok": true,
+                                        "enabled": f.enabled,
+                                        "mode": f.mode,
+                                        "cidrs": f.cidrs,
+                                    })),
+                                },
+                                "set_split_tunnel" => {
+                                    f.pushes += 1;
+                                    if f.set_hang_without_apply {
+                                        None
+                                    } else {
+                                        f.enabled = v["enabled"].as_bool().unwrap_or(false);
+                                        f.mode = v["mode"].as_str().unwrap_or("exclude").into();
+                                        f.cidrs = v["cidrs"]
+                                            .as_array()
+                                            .map(|a| {
+                                                a.iter()
+                                                    .filter_map(|c| c.as_str().map(String::from))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        (!f.set_hang_after_apply)
+                                            .then(|| serde_json::json!({"ok": true}))
+                                    }
+                                }
+                                _ => Some(serde_json::json!({
+                                    "ok": false, "code": "unknown_command", "error": "unknown command"
+                                })),
                             }
-                            "set_split_tunnel" => {
-                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                serde_json::json!({"ok": true})
-                            }
-                            _ => serde_json::json!({
-                                "ok": false, "code": "unknown_command", "error": "unknown command"
-                            }),
                         };
-                        let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                        match reply {
+                            Some(r) => {
+                                let _ = writer.write_all(format!("{r}\n").as_bytes()).await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
                     }
                 });
             }
         });
-        pushes
+        shared
     }
 
+    /// An app on `path` with profile A (split on, 10.0.0.0/8) active, and a
+    /// short IPC time limit.
     #[cfg(unix)]
-    async fn unreadable_split_case(hang: bool) {
-        let dir = tempdir().unwrap();
-        let socket_path = dir.path().join("yipd.sock");
-        let pushes = yipd_without_readable_split(&socket_path, hang).await;
+    fn app_with_profile_a(dir: &std::path::Path, path: std::path::PathBuf) -> (AppState, String) {
         let state = AppState::new(
-            IpcClient::new(socket_path).with_timeout(std::time::Duration::from_millis(300)),
-            ProfileStore::new(dir.path().join("profiles.json")),
+            IpcClient::new(path).with_timeout(std::time::Duration::from_millis(300)),
+            ProfileStore::new(dir.join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
         );
@@ -2443,34 +2681,265 @@ mod tests {
             store.add(a.clone()).unwrap();
             store.set_active(Some(a.id.clone())).unwrap();
         }
-        // The automatic resync does not push over rules it cannot read.
-        assert!(state.resync_split_after_gap().await.is_none());
-        assert_eq!(pushes.load(std::sync::atomic::Ordering::SeqCst), 0);
-        // The split card says so.
-        let drift = state.split_drift_inner().await.unwrap().expect("shown");
-        let msg = drift.unreadable.expect("unreadable");
+        (state, a.id)
+    }
+
+    #[cfg(unix)]
+    fn cli_rules() -> FakeSplit {
+        FakeSplit {
+            enabled: true,
+            mode: "exclude".into(),
+            cidrs: vec!["192.168.0.0/16".into()],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    async fn unreadable_split_case(fake: FakeSplit, retry: bool) {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(&socket_path, fake);
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        // The automatic resync does not push over rules it cannot read,
+        // and the backend warning says so (the tray shows it).
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Unknown { retry }
+        );
+        assert_eq!(yipd.lock().unwrap().pushes, 0);
+        let w = state.split_warning().unwrap();
         assert!(
-            msg.starts_with(
+            w.starts_with(
                 "Could not read yipd's split rules; this profile's rules may not be applied"
             ),
-            "{msg}"
+            "{w}"
         );
+        // The split card says so too.
+        let drift = state.split_drift_inner().await.unwrap().expect("shown");
+        assert!(drift.unreadable.is_some());
         assert_eq!(drift.profile_cidrs, vec!["10.0.0.0/8".to_string()]);
-        // The button (an explicit apply) still pushes.
-        state.sync_split_to_active().await.unwrap();
-        assert_eq!(pushes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_unreadable_split_rules_error_are_not_overwritten() {
-        unreadable_split_case(false).await;
+    async fn test_unreadable_split_rules_unknown_command_is_not_retried() {
+        unreadable_split_case(
+            FakeSplit {
+                get_unknown: true,
+                ..cli_rules()
+            },
+            false,
+        )
+        .await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_unreadable_split_rules_timeout_are_not_overwritten() {
-        unreadable_split_case(true).await;
+    async fn test_unreadable_split_rules_timeout_is_retried_not_overwritten() {
+        unreadable_split_case(
+            FakeSplit {
+                get_hang: true,
+                ..cli_rules()
+            },
+            true,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_retry_after_a_failed_read_pushes_when_yipd_is_off() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                get_script: [FakeGet::Fail].into(),
+                ..Default::default()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Unknown { retry: true }
+        );
+        let ms = std::time::Duration::from_millis;
+        assert!(matches!(
+            state.retry_unknown_split(ms(10), ms(40)).await,
+            ResyncOutcome::Pushed(Ok(_))
+        ));
+        let f = yipd.lock().unwrap();
+        assert_eq!(f.pushes, 1);
+        assert!(f.enabled && f.cidrs == vec!["10.0.0.0/8".to_string()]);
+        drop(f);
+        assert_eq!(state.split_warning(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_retry_after_a_failed_read_leaves_different_rules_alone() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                get_script: [FakeGet::Fail, FakeGet::Fail].into(),
+                ..cli_rules()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Unknown { retry: true }
+        );
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(
+            state.retry_unknown_split(ms(10), ms(40)).await,
+            ResyncOutcome::AskUser
+        );
+        let f = yipd.lock().unwrap();
+        assert_eq!(f.pushes, 0, "CLI rules not overwritten");
+        assert_eq!(f.cidrs, vec!["192.168.0.0/16".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_retry_stops_on_a_gap_or_an_explicit_push() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                get_script: [FakeGet::Fail].into(),
+                ..Default::default()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        let ms = std::time::Duration::from_millis;
+        let (outcome, ()) = tokio::join!(state.retry_unknown_split(ms(200), ms(400)), async {
+            tokio::time::sleep(ms(20)).await;
+            state.note_yipd_gap();
+        });
+        assert_eq!(outcome, ResyncOutcome::Stopped);
+        assert_eq!(yipd.lock().unwrap().pushes, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_timeout_after_yipd_applied_the_rules_counts_as_applied() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                set_hang_after_apply: true,
+                ..cli_rules()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        let applied = state.sync_split_to_active().await.unwrap();
+        assert_eq!(applied.cidrs, vec!["10.0.0.0/8".to_string()]);
+        let f = yipd.lock().unwrap();
+        assert_eq!(f.pushes, 1, "no \"off\" after the timeout");
+        assert!(f.enabled && f.cidrs == vec!["10.0.0.0/8".to_string()]);
+        drop(f);
+        assert_eq!(state.split_warning(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_timeout_with_an_unreadable_state_leaves_yipd_alone() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                set_hang_without_apply: true,
+                get_hang: true,
+                ..cli_rules()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        let err = state.sync_split_to_active().await.unwrap_err();
+        assert!(err.contains("unknown and was left as it is"), "{err}");
+        let f = yipd.lock().unwrap();
+        assert_eq!(f.pushes, 1, "no \"off\" pushed over an unknown state");
+        assert_eq!(f.cidrs, vec!["192.168.0.0/16".to_string()]);
+        drop(f);
+        assert!(state.split_warning().unwrap().contains("unknown"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_push_for_a_profile_no_longer_active_is_not_sent() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(&socket_path, FakeSplit::default());
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        // Decided for another profile; A is active now.
+        let _turn = state.split_push_lock.lock().await;
+        assert!(state.sync_split_locked(Some("other")).await.is_err());
+        assert_eq!(yipd.lock().unwrap().pushes, 0);
+        assert_eq!(state.split_warning(), None);
+    }
+
+    #[tokio::test]
+    async fn test_resync_clears_the_warning_of_a_connect_while_yipd_was_down() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let state = AppState::new(
+            IpcClient::new(socket_path.clone()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        // The default case: no split settings, Connect while yipd is stopped.
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        assert!(a.split_tunnel.is_none());
+        {
+            let mut store = state.profiles.lock().unwrap();
+            store.add(a.clone()).unwrap();
+            store.set_active(Some(a.id.clone())).unwrap();
+        }
+        assert!(state.connect_profile_inner(&a.id).await.is_err());
+        assert!(state.split_warning().unwrap().contains("not applied"));
+        // yipd starts with split off, like the profile: in sync, the
+        // warning goes, and nothing is sent.
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        assert_eq!(state.resync_split_after_gap().await, ResyncOutcome::InSync);
+        assert_eq!(state.split_warning(), None);
+        // No warning and no settings now: the next gap is skipped.
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::NotNeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_warning_never_overwrites_different_cli_rules() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let state = AppState::new(
+            IpcClient::new(socket_path.clone()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        {
+            let mut store = state.profiles.lock().unwrap();
+            store.add(a.clone()).unwrap();
+            store.set_active(Some(a.id.clone())).unwrap();
+        }
+        assert!(state.connect_profile_inner(&a.id).await.is_err());
+        assert!(state.split_warning().is_some());
+        // yipd starts and someone sets rules with the CLI: kept.
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let cli = split(true, &["10.0.0.0/8"]);
+        state.push_split_to_yipd(&cli).await.unwrap();
+        assert_eq!(state.resync_split_after_gap().await, ResyncOutcome::AskUser);
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()]);
     }
 
     #[test]
@@ -2563,7 +3032,10 @@ mod tests {
         // Rules set with the CLI, no profile active: left alone.
         let cli = split(true, &["10.0.0.0/8"]);
         state.push_split_to_yipd(&cli).await.unwrap();
-        assert!(state.resync_split_after_gap().await.is_none());
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::NotNeeded
+        );
         // Active profile without split settings: still left alone.
         let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
         assert!(a.split_tunnel.is_none());
@@ -2572,7 +3044,10 @@ mod tests {
             store.add(a.clone()).unwrap();
             store.set_active(Some(a.id.clone())).unwrap();
         }
-        assert!(state.resync_split_after_gap().await.is_none());
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::NotNeeded
+        );
         let d = state.client.get_split_tunnel().await.unwrap();
         assert!(
             d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()],

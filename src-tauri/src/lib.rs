@@ -130,14 +130,37 @@ fn fec_recovery_percent(recovered: u64, bursts: u64, ratio: Option<f64>) -> Opti
 }
 
 /// yipd is back after a gap: check its split rules against the active
-/// profile's (see `AppState::resync_split_after_gap`), then refresh the tray.
+/// profile's (see `AppState::resync_split_after_gap`), then refresh the tray
+/// and the window. Rules that could not be read are read again in the
+/// background, with a backoff, until the state is known.
 #[cfg(desktop)]
 async fn resync_split_after_gap(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    if state.resync_split_after_gap().await.is_some() {
-        tray::update_tray_async(app.clone()).await;
-        let _ = app.emit("status-changed", ());
+    let outcome = state.resync_split_after_gap().await;
+    if outcome.changed_state() {
+        refresh_split_status(app).await;
     }
+    if matches!(outcome, commands::ResyncOutcome::Unknown { retry: true }) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<AppState>();
+            let outcome = state
+                .retry_unknown_split(
+                    std::time::Duration::from_secs(1),
+                    std::time::Duration::from_secs(30),
+                )
+                .await;
+            if outcome.changed_state() {
+                refresh_split_status(&app).await;
+            }
+        });
+    }
+}
+
+#[cfg(desktop)]
+async fn refresh_split_status(app: &tauri::AppHandle) {
+    tray::update_tray_async(app.clone()).await;
+    let _ = app.emit("status-changed", ());
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -201,6 +224,7 @@ pub fn run() {
                                     let _ = stream_app.emit("yip-telemetry", &ev);
                                 }
                                 gap.gap();
+                                stream_app.state::<AppState>().note_yipd_gap();
                             }
                             // A yipd without `subscribe` sends no frames: its
                             // status says when it is back instead.
@@ -211,6 +235,7 @@ pub fn run() {
                                     }
                                 } else {
                                     gap.gap();
+                                    stream_app.state::<AppState>().note_yipd_gap();
                                 }
                             }
                         }

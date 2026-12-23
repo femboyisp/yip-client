@@ -107,6 +107,8 @@
   // yipd runs other split rules than the active profile (a CLI change, or
   // rules it held when the app started): shown, never overwritten silently.
   let splitDrift = $state<SplitDrift | null>(null);
+  // The comparison itself failed: not the same as "no difference".
+  let splitDriftUnverified = $state(false);
   const NOT_ACTIVE_WARNING =
     'This is not the active network: its split rules are not applied. Select it again to switch.';
   // Set when the selected profile is for another network than yipd runs.
@@ -136,7 +138,16 @@
         splitWarning = w && w.profile_id === activeProfileId ? w.message : null;
       }
       networkWarning = await getYipdNetworkWarning();
-      const drift = shownIsNotActive ? null : await getSplitDrift().catch(() => null);
+      let drift: SplitDrift | null = null;
+      splitDriftUnverified = false;
+      if (!shownIsNotActive) {
+        try {
+          drift = await getSplitDrift();
+        } catch (e) {
+          console.warn("Could not verify yipd's split rules:", e);
+          splitDriftUnverified = true;
+        }
+      }
       splitDrift = drift && drift.profile_id === activeProfileId ? drift : null;
     } catch (e) {
       console.warn('Failed to read the split-rule status:', e);
@@ -521,6 +532,7 @@
         {splitWarning}
         notApplied={shownIsNotActive}
         {splitDrift}
+        {splitDriftUnverified}
         onapplyprofilerules={async () => {
           try {
             await applyActiveSplitRules();

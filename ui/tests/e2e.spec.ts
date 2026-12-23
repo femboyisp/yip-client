@@ -1164,4 +1164,15 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.getByTestId('apply-profile-split-rules').click();
     await expect(drift).toHaveCount(0);
   });
+
+  test("37. A failed check of yipd's split rules is shown, not taken as 'no difference'", async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_SPLIT_DRIFT_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_DRIFT_FAILS__ = true;
+    });
+    await page.goto('/');
+    await expect(page.getByTestId('split-drift-unverified')).toContainText("Could not verify yipd's split rules");
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('yipd currently BLOCKS');
+    expect(body).not.toContain('BLOCKS LISTED CIDRS');
+  });
 });

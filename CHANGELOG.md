@@ -26,7 +26,16 @@
   to replace yipd's rules with the profile's. When yipd cannot say which
   rules it holds (an error, a timeout or an unknown command), nothing is
   pushed either: the card says "Could not read yipd's split rules; this
-  profile's rules may not be applied" with the same button (#115).
+  profile's rules may not be applied" with the same button, the tray shows
+  the warning, and the app reads them again with a backoff (1 s up to 30 s)
+  while yipd answers; an unknown command is not retried (#115). A split
+  warning alone never leads to overwriting different rules (#115).
+- Desktop: split tunnel is turned off in yipd only when yipd explicitly
+  refuses a profile's rules, and the warning then says that traffic the
+  rules blocked now flows. After a timeout or a dropped connection the app
+  reads yipd's rules back; if that fails too, yipd is left as it is and the
+  warning says its split state is unknown. Invalid rules are not sent and
+  yipd keeps the rules it had (#115).
 - Desktop: every request to yipd has a time limit, and a telemetry stream
   that goes quiet counts as ended, so a hung yipd cannot block later
   split-rule pushes (#115).
