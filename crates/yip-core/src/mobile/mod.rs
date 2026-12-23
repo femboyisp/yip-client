@@ -2,6 +2,7 @@
 
 //! Mobile tunnel abstraction, packet channel, and runtime components.
 
+pub mod backup;
 pub mod channel;
 pub mod ctrl;
 pub mod engine;

@@ -124,6 +124,15 @@ int yip_mobile_is_proxy_running(YipMobileHandle *handle);
 const char *yip_mobile_generate_mnemonic(void);
 
 /**
+ * Runs one key-backup request (#114): a JSON object with an "op" field
+ * (generate_phrase, quiz, seal, verify, status, preview, restore). Returns a
+ * JSON reply {"ok":true,"value":...} or {"ok":false,"error":"..."}; NULL only
+ * if the argument is NULL or not UTF-8. The phrase is never stored.
+ * The caller MUST free the returned pointer using yip_mobile_tunnel_free_string.
+ */
+const char *yip_mobile_key_backup(const char *request_json);
+
+/**
  * Builds the signed JSON body for POST https://yipmesh.tech/api/mesh/peers/register
  * (CA-issued member cert plus an Ed25519 signature by the member signing key).
  * The caller MUST free the returned pointer using yip_mobile_tunnel_free_string.

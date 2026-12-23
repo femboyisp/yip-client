@@ -742,6 +742,28 @@ pub fn profile_differences(
     diffs
 }
 
+/// How restoring `backup` would change `existing`, the profile that already
+/// has its id: whether the keys match, every differing setting, and whether
+/// the user must confirm (any difference at all). Shared by the desktop app
+/// and the native apps (#114).
+pub fn existing_profile_info(
+    existing: &Profile,
+    backup: &Profile,
+    backup_fp: &str,
+) -> crate::mnemonic::ExistingProfileInfo {
+    let fingerprint = key_fingerprint(existing).unwrap_or_default();
+    let same_keys = fingerprint == backup_fp;
+    crate::mnemonic::ExistingProfileInfo {
+        profile_name: display_safe(&existing.name),
+        // The whole profile is compared, not only the listed settings.
+        needs_confirmation: !same_keys || !profiles_match(existing, backup),
+        same_keys,
+        differences: profile_differences(existing, backup),
+        profile_hash: profile_hash(existing),
+        fingerprint,
+    }
+}
+
 /// The backup status to show for `profile`. A stored status counts only if
 /// its fingerprint matches the profile's current keys, so statuses written by
 /// the old, key-less backup (`"verified-bip39"`) read as not backed up.
