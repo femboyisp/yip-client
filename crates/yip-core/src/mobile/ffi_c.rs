@@ -491,3 +491,63 @@ pub unsafe extern "C" fn yip_mobile_generate_mnemonic() -> *const std::os::raw::
     )
     .unwrap_or(std::ptr::null())
 }
+
+/// Reads a non-null, valid UTF-8 C string into an owned `String`.
+///
+/// # Safety
+/// If non-null, `ptr` must point to a valid NUL-terminated C string.
+#[allow(unsafe_code)]
+unsafe fn c_str_arg(ptr: *const std::os::raw::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    std::ffi::CStr::from_ptr(ptr)
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Builds the signed JSON body for `POST https://yipmesh.tech/api/mesh/peers/register`
+/// (the yip-www v2 contract: CA-issued `cert` plus an Ed25519 signature by the member
+/// signing key over `yip-peer-register:<net>:<node>:<ip>:<timestamp_ms>`).
+/// Returns NULL if any argument is NULL or not UTF-8, the cert is empty, or the key is
+/// not 32 hex-encoded bytes. The caller MUST free the result with `yip_mobile_tunnel_free_string`.
+///
+/// # Safety
+/// Every non-null pointer argument must point to a valid NUL-terminated C string.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_build_peer_register_body(
+    network_id: *const std::os::raw::c_char,
+    node_id: *const std::os::raw::c_char,
+    overlay_ipv6: *const std::os::raw::c_char,
+    cert_hex: *const std::os::raw::c_char,
+    timestamp_ms: u64,
+    member_sign_private_hex: *const std::os::raw::c_char,
+) -> *const std::os::raw::c_char {
+    std::panic::catch_unwind(|| {
+        let (Some(net), Some(nid), Some(ip), Some(cert), Some(key)) = (
+            c_str_arg(network_id),
+            c_str_arg(node_id),
+            c_str_arg(overlay_ipv6),
+            c_str_arg(cert_hex),
+            c_str_arg(member_sign_private_hex),
+        ) else {
+            return std::ptr::null();
+        };
+        match crate::mobile::rendezvous::build_cloud_peer_register_body(
+            &net,
+            &nid,
+            &ip,
+            &cert,
+            timestamp_ms,
+            &key,
+        ) {
+            Ok(body) => std::ffi::CString::new(body)
+                .map(|c| c.into_raw() as *const std::os::raw::c_char)
+                .unwrap_or(std::ptr::null()),
+            Err(_) => std::ptr::null(),
+        }
+    })
+    .unwrap_or(std::ptr::null())
+}

@@ -140,6 +140,113 @@ public struct Profile: Identifiable, Hashable, Codable {
     }
 }
 
+/// yipmesh.tech's peer directory (`POST /api/mesh/peers/register`, #111).
+public enum YipmeshDirectory {
+    public static let registerUrl = "https://yipmesh.tech/api/mesh/peers/register"
+
+    /// True for `yipmesh.tech` and its subdomains. `host` may carry a port,
+    /// brackets or a URL scheme.
+    public static func isYipmeshHost(_ raw: String) -> Bool {
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let url = URL(string: host), let urlHost = url.host, url.scheme != nil {
+            host = urlHost
+        } else if host.hasPrefix("[") {
+            return false
+        } else if let colon = host.firstIndex(of: ":") {
+            host = String(host[..<colon])
+        }
+        if host.hasSuffix(".") { host.removeLast() }
+        return host == "yipmesh.tech" || host.hasSuffix(".yipmesh.tech")
+    }
+}
+
+/// Which profile the running tunnel was started with, for the peer-directory
+/// heartbeat (#111). The heartbeat signs with and registers under this
+/// profile only, never the currently selected one, so switching profiles
+/// while connected cannot mix one network's node ID with another's keys.
+/// Every start and stop bumps `generation`, so a reply to a request sent for
+/// an earlier tunnel is dropped.
+public struct TunnelDirectorySession {
+    public private(set) var profile: Profile?
+    public private(set) var generation: UInt64 = 0
+    /// True once this process has recorded the running tunnel (begin or
+    /// adopt), until it stops.
+    public private(set) var isTracking = false
+
+    public init() {}
+
+    /// Record the tunnel that just started. Pass nil when it runs a config
+    /// that did not come from a profile: then no heartbeat is sent.
+    public mutating func begin(_ profile: Profile?) {
+        self.profile = profile
+        isTracking = true
+        generation &+= 1
+    }
+
+    /// Record that the tunnel stopped.
+    public mutating func end() {
+        isTracking = false
+        guard profile != nil else { return }
+        profile = nil
+        generation &+= 1
+    }
+
+    /// The packet tunnel outlives the app. After a relaunch the tunnel is
+    /// already connected and nothing called `begin`, so recover its profile
+    /// from the config it was started with (the Keychain copy `startTunnel`
+    /// saved): the profile whose id that config carries, or none. Never the
+    /// current selection, which may be a different network.
+    public mutating func adoptRunningTunnel(configJson: String?, profiles: [Profile]) {
+        guard !isTracking else { return }
+        let id = Self.profileId(fromTunnelConfig: configJson)
+        begin(id.flatMap { id in profiles.first { $0.id == id } })
+    }
+
+    /// The profile id in a saved tunnel config, if it has one.
+    public static func profileId(fromTunnelConfig configJson: String?) -> String? {
+        guard let data = configJson?.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = object["id"] as? String, !id.isEmpty else { return nil }
+        return id
+    }
+
+    /// The profile the heartbeat may use now, with its generation token.
+    public var registrant: (profile: Profile, generation: UInt64)? {
+        guard let profile, profile.canRegisterWithYipmeshDirectory else { return nil }
+        return (profile, generation)
+    }
+
+    /// True if a request made with `token` for `profileId` still matches the
+    /// running tunnel.
+    public func isCurrent(generation token: UInt64, profileId: String) -> Bool {
+        token == generation && profile?.id == profileId
+    }
+}
+
+extension Profile {
+    /// True only for networks issued by yipmesh.tech. yipmesh.tech gives each
+    /// network its own CA, so there is no fixed root key to match: a network
+    /// with a control URL (yip-ctrl) is yipmesh-issued only if that URL is a
+    /// yipmesh.tech host; one without is judged by its rendezvous host.
+    /// Self-hosted networks never talk to yipmesh.tech's peer directory.
+    public var isYipmeshIssued: Bool {
+        if let controlUrl, !controlUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return YipmeshDirectory.isYipmeshHost(controlUrl)
+        }
+        return YipmeshDirectory.isYipmeshHost(endpoint)
+    }
+
+    /// True when this profile may send the signed peer-directory heartbeat:
+    /// yipmesh.tech-issued, with the CA cert and member signing key it signs with.
+    public var canRegisterWithYipmeshDirectory: Bool {
+        guard isYipmeshIssued,
+              let cert, !cert.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let memberSignPrivate, !memberSignPrivate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return false }
+        return true
+    }
+}
+
 public struct PeerInfo: Identifiable, Hashable {
     public let id: String
     public var endpoint: String
