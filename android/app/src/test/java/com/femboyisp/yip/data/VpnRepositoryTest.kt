@@ -83,4 +83,35 @@ class VpnRepositoryTest {
         assertEquals(secondProfile.networkId, repo.vpnState.value.networkId)
         assertEquals(secondProfile.overlayIp, repo.vpnState.value.overlayIp)
     }
+
+    @Test
+    fun testRestoreIsRefusedWhenProfilesChangedAndChangesNothing() {
+        val repo = VpnRepository()
+        val a = Profile("p1", "Profile 1", "net-1", "fd00::1/64")
+        repo.enrollProfile(a)
+        val snapshot = repo.profiles.value
+        // Another change lands between the preview and the save.
+        repo.updateProfile(a.copy(name = "Renamed"))
+        val restored = a.copy(localPrivateHex = "11".repeat(32))
+        org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            repo.saveRestoredProfile(snapshot, restored)
+        }
+        assertEquals("Renamed", repo.profiles.value.single().name)
+        assertEquals("", repo.profiles.value.single().localPrivateHex)
+    }
+
+    @Test
+    fun testRestoreReplacesInPlaceWithoutSwitching() {
+        val repo = VpnRepository()
+        val a = Profile("p1", "Profile 1", "net-1", "fd00::1/64")
+        val b = Profile("p2", "Profile 2", "net-2", "fd00::2/64")
+        repo.enrollProfile(a)
+        repo.enrollProfile(b)
+        val restored = a.copy(localPrivateHex = "11".repeat(32))
+        val reconnect = repo.saveRestoredProfile(repo.profiles.value, restored)
+        assertFalse(reconnect)
+        assertEquals("p2", repo.activeProfile.value?.id)
+        assertEquals(restored, repo.profiles.value.first { it.id == "p1" })
+        assertEquals(2, repo.profiles.value.size)
+    }
 }

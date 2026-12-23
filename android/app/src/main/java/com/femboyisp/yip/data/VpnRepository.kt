@@ -250,6 +250,9 @@ class VpnRepository(
         }
     }
 
+    // Every change to the profile list or the active profile holds this
+    // object's lock, so a restore (#114) can't race another change.
+    @Synchronized
     fun switchProfile(profile: Profile) {
         _activeProfile.value = profile
         val current = _vpnState.value
@@ -264,12 +267,18 @@ class VpnRepository(
         savePersistedProfiles()
     }
 
+    // Every change to the profile list or the active profile holds this
+    // object's lock, so a restore (#114) can't race another change.
+    @Synchronized
     fun enrollProfile(profile: Profile) {
         val updated = _profiles.value.filter { it.id != profile.id } + profile
         _profiles.value = updated
         switchProfile(profile)
     }
 
+    // Every change to the profile list or the active profile holds this
+    // object's lock, so a restore (#114) can't race another change.
+    @Synchronized
     fun updateProfile(profile: Profile) {
         val current = _profiles.value
         val updated = if (current.any { it.id == profile.id }) {
@@ -285,6 +294,9 @@ class VpnRepository(
         }
     }
 
+    // Every change to the profile list or the active profile holds this
+    // object's lock, so a restore (#114) can't race another change.
+    @Synchronized
     fun removeProfile(id: String) {
         val updated = _profiles.value.filter { it.id != id }
         _profiles.value = updated
@@ -336,14 +348,16 @@ class VpnRepository(
      * Writes `list` unless a later save already wrote. Saves are numbered when
      * taken, so a slow background save can't overwrite a newer one.
      */
-    private fun persist(ctx: Context, generation: Long, list: List<Profile>, activeId: String?, sync: Boolean) {
+    /** Returns false when a newer save already wrote, so this one was skipped. */
+    private fun persist(ctx: Context, generation: Long, list: List<Profile>, activeId: String?, sync: Boolean): Boolean {
         synchronized(persistLock) {
-            if (generation < persistedGeneration) return
+            if (generation < persistedGeneration) return false
             com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "enrolled_profiles", profilesJson(list), sync)
             activeId?.let { id ->
                 com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "active_profile_id", id, sync)
             }
             persistedGeneration = generation
+            return true
         }
     }
 
@@ -383,7 +397,9 @@ class VpnRepository(
         }
         val ctx = appContext
         if (ctx != null) {
-            persist(ctx, nextGeneration(), updated, _activeProfile.value?.id, sync = true)
+            check(persist(ctx, nextGeneration(), updated, _activeProfile.value?.id, sync = true)) {
+                "Your profiles changed while restoring. Open the backup again."
+            }
         }
         _profiles.value = updated
         val isActive = _activeProfile.value?.id == profile.id
@@ -393,6 +409,9 @@ class VpnRepository(
         return isActive && _vpnState.value.connected
     }
 
+    // Every change to the profile list or the active profile holds this
+    // object's lock, so a restore (#114) can't race another change.
+    @Synchronized
     private fun loadPersistedProfiles() {
         val ctx = appContext ?: return
         val savedDns = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "dns_servers")

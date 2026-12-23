@@ -17,7 +17,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.app.Activity
+import android.content.ContextWrapper
+import android.view.WindowManager
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Checkbox
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -81,6 +88,47 @@ private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
 }
 
 /**
+ * For the phrase and passphrase fields: a password keyboard (keyboards do not
+ * learn or suggest from it), no autocorrect, no capitalisation. The phrase
+ * field has no visual transformation, so the typed words stay visible.
+ */
+private val SecretKeyboard = KeyboardOptions(
+    capitalization = KeyboardCapitalization.None,
+    autoCorrectEnabled = false,
+    keyboardType = KeyboardType.Password
+)
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/**
+ * Keeps the phrase out of screenshots, screen recordings and the recent-apps
+ * thumbnail while the sheet is open. The sheet's own window is secured by
+ * its caller; this covers the activity window under it. A FLAG_SECURE set by
+ * someone else is left in place.
+ */
+@Composable
+private fun SecureActivityWindow() {
+    val context = LocalContext.current
+    DisposableEffect(context) {
+        val window = context.findActivity()?.window
+        val alreadySecure = window != null &&
+            (window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+        if (window != null && !alreadySecure) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            if (window != null && !alreadySecure) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+}
+
+/**
  * Key backup and restore (#114), over the desktop app's `.yipkeys` format.
  * The phrase lives only in this composable's memory: it is never stored,
  * never put on the clipboard, and gone when the sheet closes.
@@ -92,6 +140,7 @@ fun KeyBackupSheet(
     onStatusChanged: () -> Unit,
     onClose: () -> Unit
 ) {
+    SecureActivityWindow()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var step by remember { mutableStateOf(BackupStep.MENU) }
@@ -214,6 +263,8 @@ fun KeyBackupSheet(
                     onValueChange = { passphrase = it },
                     label = { Text("Optional extra passphrase") },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = SecretKeyboard,
+                    singleLine = false,
                     modifier = Modifier.fillMaxWidth()
                 )
                 ActionButton("SEAL THE KEYS", enabled = !busy && answers.none { it == null }) {
@@ -249,6 +300,8 @@ fun KeyBackupSheet(
                     value = retyped,
                     onValueChange = { retyped = it },
                     label = { Text("Recovery phrase") },
+                    keyboardOptions = SecretKeyboard,
+                    singleLine = false,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -256,6 +309,8 @@ fun KeyBackupSheet(
                     onValueChange = { retypedPass = it },
                     label = { Text("Extra passphrase, if you set one") },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = SecretKeyboard,
+                    singleLine = false,
                     modifier = Modifier.fillMaxWidth()
                 )
                 ActionButton("VERIFY SAVED FILE", enabled = !busy && retyped.isNotBlank()) {
@@ -289,6 +344,8 @@ fun KeyBackupSheet(
                     value = retyped,
                     onValueChange = { retyped = it },
                     label = { Text("Recovery phrase") },
+                    keyboardOptions = SecretKeyboard,
+                    singleLine = false,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -296,6 +353,8 @@ fun KeyBackupSheet(
                     onValueChange = { retypedPass = it },
                     label = { Text("Extra passphrase, if set") },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = SecretKeyboard,
+                    singleLine = false,
                     modifier = Modifier.fillMaxWidth()
                 )
                 ActionButton("OPEN BACKUP", enabled = !busy && retyped.isNotBlank()) {

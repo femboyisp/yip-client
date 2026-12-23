@@ -34,6 +34,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -209,6 +211,9 @@ fun SettingsScreen(
         ModalBottomSheet(
             onDismissRequest = { showMnemonicSheet = false },
             sheetState = sheetState,
+            // The sheet shows the recovery phrase (#114): keep its window out
+            // of screenshots, recordings and the recent-apps thumbnail.
+            properties = ModalBottomSheetProperties(securePolicy = SecureFlagPolicy.SecureOn),
             containerColor = SurfaceElevated,
             contentColor = TextPrimary,
             dragHandle = {

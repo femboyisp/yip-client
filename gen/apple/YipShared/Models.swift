@@ -82,11 +82,15 @@ public struct Profile: Identifiable, Hashable, Codable {
     public var obfPsk: String?
     public var controlUrl: String?
     public var controlTicket: String?
+    /// The control plane's node ID for this profile (kept so a key backup
+    /// restores it, #114).
+    public var controlNodeId: String?
+    public var relays: [String]
 
     enum CodingKeys: String, CodingKey {
         case id, name, networkId, overlayIp, endpoint, routeMode
         case caPublic, cert, roots, localPrivate, memberSignPrivate, obfPsk
-        case controlUrl, controlTicket
+        case controlUrl, controlTicket, controlNodeId, relays
     }
 
     public init(
@@ -103,7 +107,9 @@ public struct Profile: Identifiable, Hashable, Codable {
         memberSignPrivate: String? = nil,
         obfPsk: String? = nil,
         controlUrl: String? = nil,
-        controlTicket: String? = nil
+        controlTicket: String? = nil,
+        controlNodeId: String? = nil,
+        relays: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -119,6 +125,8 @@ public struct Profile: Identifiable, Hashable, Codable {
         self.obfPsk = obfPsk
         self.controlUrl = controlUrl
         self.controlTicket = controlTicket
+        self.controlNodeId = controlNodeId
+        self.relays = relays
     }
 
     public init(from decoder: Decoder) throws {
@@ -137,6 +145,9 @@ public struct Profile: Identifiable, Hashable, Codable {
         obfPsk = try container.decodeIfPresent(String.self, forKey: .obfPsk)
         controlUrl = try container.decodeIfPresent(String.self, forKey: .controlUrl)
         controlTicket = try container.decodeIfPresent(String.self, forKey: .controlTicket)
+        // Absent in profiles saved before #114.
+        controlNodeId = try container.decodeIfPresent(String.self, forKey: .controlNodeId)
+        relays = try container.decodeIfPresent([String].self, forKey: .relays) ?? []
     }
 }
 
