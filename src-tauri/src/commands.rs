@@ -301,9 +301,10 @@ impl AppState {
     /// restarted yipd holds none. A failed push sets the warning.
     ///
     /// Nothing is pushed when no profile is active or the active one has no
-    /// split settings: that would send "off" and clear rules set with the
-    /// yipd CLI (perhaps used as a kill switch), and a restarted yipd is off
-    /// already. A connect or a rule edit still pushes.
+    /// split settings, and no split warning is shown: that would send "off"
+    /// and clear rules set with the yipd CLI (perhaps used as a kill
+    /// switch), and a restarted yipd is off already. With a warning shown,
+    /// the push clears it. A connect or a rule edit still pushes.
     pub async fn resync_split_after_gap(&self) -> Option<Result<SplitTunnelConfig, String>> {
         let has_own_rules = self
             .profiles
@@ -311,7 +312,9 @@ impl AppState {
             .ok()?
             .get_active()
             .is_some_and(|p| p.split_tunnel.is_some());
-        if !has_own_rules {
+        // A warning (say "not applied" from a connect while yipd was down)
+        // is cleared by a push once yipd is back, even without settings.
+        if !has_own_rules && self.split_warning().is_none() {
             return None;
         }
         Some(self.sync_split_to_active().await)
@@ -1811,6 +1814,34 @@ mod tests {
         mock.set_split_refusal(yip_core::mock::SplitRefusal::Enabled);
         assert!(state.resync_split_after_gap().await.unwrap().is_err());
         assert!(state.split_warning().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_resync_clears_the_warning_of_a_connect_while_yipd_was_down() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let state = AppState::new(
+            IpcClient::new(socket_path.clone()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        // The default case: no split settings, Connect while yipd is stopped.
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        assert!(a.split_tunnel.is_none());
+        {
+            let mut store = state.profiles.lock().unwrap();
+            store.add(a.clone()).unwrap();
+            store.set_active(Some(a.id.clone())).unwrap();
+        }
+        assert!(state.connect_profile_inner(&a.id).await.is_err());
+        assert!(state.split_warning().unwrap().contains("not applied"));
+        // yipd starts: the resync pushes and the warning goes.
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        assert!(state.resync_split_after_gap().await.unwrap().is_ok());
+        assert_eq!(state.split_warning(), None);
+        // No warning and no settings now: the next gap sends nothing.
+        assert!(state.resync_split_after_gap().await.is_none());
     }
 
     #[tokio::test]

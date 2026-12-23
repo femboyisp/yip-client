@@ -222,6 +222,8 @@
   <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">
     {#if notApplied}
       These rules are saved to this profile only: this is not the active network.
+    {:else if !activeProfile?.split_tunnel}
+      This profile has no split rules on.
     {:else if !config.enabled}
       Split tunnel is off: no split rules are enforced.
     {:else if config.mode === 'Exclude'}
