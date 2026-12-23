@@ -82,7 +82,10 @@
   const keyless = $derived(statusLoaded && !!backupStatus && backupStatus.fingerprint === '');
 
   // Clear the clipboard if it still holds the phrase this card put there.
-  // `copiedText` is forgotten only once that is done; a failure is shown.
+  // The clipboard is never wiped blindly: if it cannot be read (no focus or
+  // permission) it may hold something else by now, so the clear stays
+  // pending, the user is told, and it is retried when the window regains
+  // focus. `copiedText` is forgotten only once the clear has succeeded.
   async function clearCopiedPhrase() {
     if (copiedText === null) return;
     window.clearTimeout(clipboardTimer);
@@ -95,7 +98,7 @@
       copiedText = null;
       clipboardNotice = null;
     } catch (e) {
-      clipboardNotice = `COULD NOT CLEAR THE CLIPBOARD (${e instanceof Error ? e.message : String(e)}): IT MAY STILL HOLD YOUR RECOVERY PHRASE. CLEAR IT YOURSELF.`;
+      clipboardNotice = `YOUR RECOVERY PHRASE MAY STILL BE ON THE CLIPBOARD: IT COULD NOT BE CHECKED (${e instanceof Error ? e.message : String(e)}). THE APP RETRIES WHEN ITS WINDOW HAS FOCUS; CLEAR THE CLIPBOARD YOURSELF TO BE SAFE.`;
     }
   }
 
@@ -266,7 +269,7 @@
       copiedText = phrase;
       window.clearTimeout(clipboardTimer);
       clipboardTimer = window.setTimeout(() => void clearCopiedPhrase(), CLIPBOARD_CLEAR_MS);
-      copyFeedback = 'COPIED: CLEARED IN 30 S, AT THE QUIZ, OR WHEN THE WINDOW IS HIDDEN';
+      copyFeedback = 'COPIED: CLEARED AT THE QUIZ OR IN 30 S (YOU ARE TOLD IF IT CANNOT BE)';
     } catch (e) {
       copyFeedback = `COPY FAILED: ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -370,14 +373,21 @@
   function onPageHide() {
     void clearCopiedPhrase();
   }
+  // A clear that could not run (no focus or permission) is retried once the
+  // window has focus again.
+  function onFocus() {
+    if (copiedText !== null && clipboardNotice !== null) void clearCopiedPhrase();
+  }
   onMount(() => {
     document.addEventListener('visibilitychange', onHidden);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('focus', onFocus);
   });
 
   onDestroy(() => {
     document.removeEventListener('visibilitychange', onHidden);
     window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('focus', onFocus);
     window.clearTimeout(clipboardTimer);
     void clearCopiedPhrase();
   });
@@ -417,8 +427,11 @@
   </div>
 
   {#if clipboardNotice}
-    <div class="p-2.5 mt-3 bg-red-950/30 border border-red-800 text-red-400 text-[11px] font-bold" data-testid="clipboard-notice">
-      {clipboardNotice}
+    <div class="p-2.5 mt-3 bg-red-950/30 border border-red-800 text-red-400 text-[11px] font-bold flex items-center justify-between gap-3" data-testid="clipboard-notice">
+      <span>{clipboardNotice}</span>
+      <button type="button" class="px-2 py-1 border border-red-700 text-red-300 text-[10px] shrink-0" onclick={() => void clearCopiedPhrase()}>
+        TRY AGAIN
+      </button>
     </div>
   {/if}
 

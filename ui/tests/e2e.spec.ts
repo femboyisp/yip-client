@@ -806,7 +806,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.getByRole('button', { name: /BLUR WORDS/i }).click();
     await page.getByRole('button', { name: /REVEAL WORDS/i }).click();
     await page.getByRole('button', { name: /COPY 24 WORDS/i }).click();
-    await expect(page.getByRole('button', { name: /COPIED: CLEARED IN 30 S/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /COPIED: CLEARED AT THE QUIZ OR IN 30 S/i })).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(phrase);
 
     await page.locator('#seal-passphrase').fill('hunter2');
@@ -887,5 +887,42 @@ test.describe('YIP Client E2E Lifecycle', () => {
     });
     await expect(rtt).toContainText('NO DATA', { timeout: 5000 });
     await expect(page.getByText('DOWN:', { exact: true }).locator('..')).toContainText('0.0');
+  });
+
+  test('30. Clipboard: a clear that cannot read the clipboard stays pending, warns, and retries on focus', async ({ page }) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    // Simulate a window without focus: readText rejects while the flag is set.
+    await page.addInitScript(() => {
+      const w = window as unknown as { __failRead?: boolean; __origRead?: () => Promise<string> };
+      const orig = navigator.clipboard.readText.bind(navigator.clipboard);
+      w.__origRead = orig;
+      w.__failRead = false;
+      navigator.clipboard.readText = () =>
+        w.__failRead ? Promise.reject(new Error('Document is not focused')) : orig();
+    });
+    await page.goto('/');
+    const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
+    const phrase = words.join(' ');
+    await page.getByRole('button', { name: /COPY 24 WORDS/i }).click();
+    await expect(page.getByRole('button', { name: /COPIED: CLEARED AT THE QUIZ OR IN 30 S/i })).toBeVisible();
+
+    await page.evaluate(() => {
+      (window as unknown as { __failRead?: boolean }).__failRead = true;
+    });
+    await page.getByRole('button', { name: /START VERIFICATION QUIZ/i }).click();
+    await expect(page.getByTestId('clipboard-notice')).toContainText('MAY STILL BE ON THE CLIPBOARD');
+    // Not wiped blindly: the phrase is still there.
+    const stillThere = await page.evaluate(() =>
+      (window as unknown as { __origRead: () => Promise<string> }).__origRead()
+    );
+    expect(stillThere).toBe(phrase);
+
+    // Focus comes back and the clipboard can be read: the clear completes.
+    await page.evaluate(() => {
+      (window as unknown as { __failRead?: boolean }).__failRead = false;
+      window.dispatchEvent(new Event('focus'));
+    });
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('');
+    await expect(page.getByTestId('clipboard-notice')).toHaveCount(0);
   });
 });

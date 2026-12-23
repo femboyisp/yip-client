@@ -317,71 +317,100 @@ fn opt(v: &Option<String>) -> String {
         .to_string()
 }
 
-/// Every profile setting that affects where traffic goes or whom the node
-/// trusts, in display form. Private keys are not listed: they are compared
-/// through [`key_fingerprint`].
-pub fn trust_settings(profile: &Profile) -> Vec<crate::mnemonic::ProfileSetting> {
-    let split = match &profile.split_tunnel {
-        Some(s) => format!(
-            "{} {:?} cidrs=[{}] domains=[{}] apps=[{}]",
-            if s.enabled { "on" } else { "off" },
-            s.mode,
-            s.cidrs.join(", "),
-            s.domains.join(", "),
-            s.apps.join(", ")
-        ),
+/// Compact JSON of an optional nested config, so every one of its fields is
+/// shown and compared.
+fn json_or_none<T: Serialize>(v: &Option<T>) -> String {
+    match v {
+        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "unprintable".into()),
         None => "none".into(),
-    };
-    let (dns, route_all_dns) = match &profile.magic_dns {
-        Some(d) => (
-            d.upstreams
-                .iter()
-                .map(|u| format!("{}:{} ({:?})", u.server, u.port, u.protocol))
-                .collect::<Vec<_>>()
-                .join(", "),
-            d.route_all_dns.to_string(),
-        ),
-        None => ("none".into(), "none".into()),
-    };
+    }
+}
+
+/// Field label used when settings differ outside the listed ones.
+pub const OTHER_SETTINGS: &str = "other settings";
+
+/// Every profile setting in display form. `Profile` is destructured without
+/// `..`: a new field does not compile until someone decides whether it is a
+/// setting to show or a secret compared through [`key_fingerprint`]. Private
+/// keys and tickets are never listed.
+pub fn trust_settings(profile: &Profile) -> Vec<crate::mnemonic::ProfileSetting> {
+    let Profile {
+        id,
+        name,
+        network_id,
+        endpoint,
+        assigned_ip,
+        route_mode,
+        split_tunnel,
+        daita_enabled,
+        daita_config,
+        auto_connect,
+        certificate,
+        ca_server,
+        ca_root_pubkey,
+        member_cert_hex,
+        roots_hex,
+        control_url,
+        control_mesh_id,
+        control_node_id,
+        relays,
+        exit_gateway_endpoint,
+        exit_gateway_public_key,
+        exit_gateway_pq_public_key,
+        device_name,
+        mdns_enabled,
+        fec_config,
+        magic_dns,
+        crypto_workers,
+        // Secrets: covered by key_fingerprint and the whole-profile hash,
+        // never displayed.
+        local_private_hex: _,
+        member_sign_private_hex: _,
+        obf_psk_hex: _,
+        control_ticket: _,
+        control_sign_private_hex: _,
+        // Not settings: normalised away by `comparable_hash`.
+        mnemonic_backup: _,
+        created_at: _,
+    } = profile;
     let fields: Vec<(&str, String)> = vec![
-        ("name", profile.name.clone()),
-        ("network_id", profile.network_id.clone()),
-        ("endpoint", opt(&profile.endpoint)),
-        ("assigned_ip", opt(&profile.assigned_ip)),
-        ("route_mode", profile.route_mode.as_str().to_string()),
-        ("exit_gateway_endpoint", opt(&profile.exit_gateway_endpoint)),
-        (
-            "exit_gateway_public_key",
-            opt(&profile.exit_gateway_public_key),
-        ),
+        ("id", id.clone()),
+        ("name", name.clone()),
+        ("network_id", network_id.clone()),
+        ("endpoint", opt(endpoint)),
+        ("assigned_ip", opt(assigned_ip)),
+        ("route_mode", route_mode.as_str().to_string()),
+        ("exit_gateway_endpoint", opt(exit_gateway_endpoint)),
+        ("exit_gateway_public_key", opt(exit_gateway_public_key)),
         (
             "exit_gateway_pq_public_key",
-            opt(&profile.exit_gateway_pq_public_key),
+            opt(exit_gateway_pq_public_key),
         ),
-        ("control_url", opt(&profile.control_url)),
-        ("ca_server", opt(&profile.ca_server)),
-        ("ca_root_pubkey", opt(&profile.ca_root_pubkey)),
+        ("control_url", opt(control_url)),
+        ("control_mesh_id", opt(control_mesh_id)),
+        ("control_node_id", opt(control_node_id)),
+        ("ca_server", opt(ca_server)),
+        ("ca_root_pubkey", opt(ca_root_pubkey)),
+        ("roots", opt(roots_hex)),
+        ("member_cert", opt(member_cert_hex)),
+        ("certificate", json_or_none(certificate)),
         (
             "relays",
-            if profile.relays.is_empty() {
+            if relays.is_empty() {
                 "none".into()
             } else {
-                profile.relays.join(", ")
+                relays.join(", ")
             },
         ),
-        (
-            "dns_upstreams",
-            if dns.is_empty() { "none".into() } else { dns },
-        ),
-        ("route_all_dns", route_all_dns),
-        ("split_rules", split),
-        (
-            "daita",
-            match &profile.daita_config {
-                Some(c) if profile.daita_enabled => format!("{:?}", c.mode),
-                _ => "off".into(),
-            },
-        ),
+        ("dns", json_or_none(magic_dns)),
+        ("mdns_enabled", mdns_enabled.to_string()),
+        ("split_rules", json_or_none(split_tunnel)),
+        ("daita_enabled", daita_enabled.to_string()),
+        ("daita", json_or_none(daita_config)),
+        ("fec", json_or_none(fec_config)),
+        ("auto_connect", auto_connect.to_string()),
+        ("device_name", opt(device_name)),
+        ("crypto_workers", crypto_workers.to_string()),
     ];
     fields
         .into_iter()
@@ -392,12 +421,32 @@ pub fn trust_settings(profile: &Profile) -> Vec<crate::mnemonic::ProfileSetting>
         .collect()
 }
 
-/// Settings whose values differ between `current` and `backup`.
+/// Hash of the whole profile with only non-settings (backup status,
+/// creation time) normalised. Any other difference, listed or not, changes
+/// it.
+pub fn comparable_hash(profile: &Profile) -> String {
+    let mut p = profile.clone();
+    p.mnemonic_backup = None;
+    p.created_at = String::new();
+    let hash = profile_hash(&p);
+    wipe_secrets(&mut p);
+    hash
+}
+
+/// True when restoring `backup` over `current` would change nothing but
+/// the backup status and creation time.
+pub fn profiles_match(current: &Profile, backup: &Profile) -> bool {
+    comparable_hash(current) == comparable_hash(backup)
+}
+
+/// Settings whose values differ between `current` and `backup`. If the
+/// profiles differ somewhere not listed (a secret, or a field shown the same
+/// way), an [`OTHER_SETTINGS`] entry says so.
 pub fn profile_differences(
     current: &Profile,
     backup: &Profile,
 ) -> Vec<crate::mnemonic::ProfileDifference> {
-    trust_settings(current)
+    let mut diffs: Vec<_> = trust_settings(current)
         .into_iter()
         .zip(trust_settings(backup))
         .filter(|(a, b)| a.value != b.value)
@@ -406,7 +455,38 @@ pub fn profile_differences(
             current: a.value,
             backup: b.value,
         })
-        .collect()
+        .collect();
+    // The only fields not listed are secrets (and the normalised
+    // non-settings): say when those differ without showing them.
+    let secrets = |p: &Profile| {
+        [
+            p.local_private_hex.clone(),
+            p.member_sign_private_hex.clone(),
+            p.obf_psk_hex.clone(),
+            p.control_ticket.clone(),
+            p.control_sign_private_hex.clone(),
+        ]
+    };
+    let (mut a, mut b) = (secrets(current), secrets(backup));
+    let secrets_differ = a != b;
+    for s in a.iter_mut().chain(b.iter_mut()).flatten() {
+        zeroize::Zeroize::zeroize(s);
+    }
+    if secrets_differ {
+        diffs.push(crate::mnemonic::ProfileDifference {
+            field: "private keys or tickets".into(),
+            current: "differs".into(),
+            backup: "differs".into(),
+        });
+    }
+    if diffs.is_empty() && !profiles_match(current, backup) {
+        diffs.push(crate::mnemonic::ProfileDifference {
+            field: OTHER_SETTINGS.into(),
+            current: "differs".into(),
+            backup: "differs".into(),
+        });
+    }
+    diffs
 }
 
 /// The backup status to show for `profile`. A stored status counts only if
@@ -576,10 +656,15 @@ mod tests {
             "ca_server",
             "ca_root_pubkey",
             "relays",
-            "dns_upstreams",
-            "route_all_dns",
+            "dns",
+            "mdns_enabled",
             "split_rules",
+            "daita_enabled",
             "daita",
+            "fec",
+            "auto_connect",
+            "device_name",
+            "crypto_workers",
         ] {
             assert!(fields.iter().any(|x| x == f), "{f}");
         }
@@ -594,7 +679,9 @@ mod tests {
             cidrs: vec!["10.0.0.0/8".into()],
             ..Default::default()
         });
-        changed.magic_dns = Some(crate::dns::MagicDnsConfig::default());
+        let mut dns = crate::dns::MagicDnsConfig::default();
+        dns.route_all_dns = !dns.route_all_dns;
+        changed.magic_dns = Some(dns);
         changed.daita_enabled = true;
         changed.daita_config = Some(crate::profile::DaitaConfig::default());
         let diffs = profile_differences(&base, &changed);
@@ -604,6 +691,8 @@ mod tests {
             "relays",
             "route_mode",
             "split_rules",
+            "dns",
+            "daita_enabled",
             "daita",
         ] {
             assert!(names.contains(&f), "{f}: {names:?}");
@@ -616,6 +705,52 @@ mod tests {
                 .iter()
                 .any(|s| s.value.contains(&"11".repeat(32))),
             "private keys are never listed"
+        );
+    }
+
+    #[test]
+    fn any_difference_needs_confirmation() {
+        let base = keyed_profile();
+        // Non-settings are normalised: backup status and creation time.
+        let mut status_only = base.clone();
+        status_only.created_at = "2001-01-01T00:00:00Z".into();
+        status_only.mnemonic_backup = Some(MnemonicBackupStatus {
+            profile_id: base.id.clone(),
+            backed_up: true,
+            verified_at: None,
+            fingerprint: "x".into(),
+        });
+        assert!(profiles_match(&base, &status_only));
+        assert!(profile_differences(&base, &status_only).is_empty());
+
+        // Every other field counts, listed or not.
+        let changes: [fn(&mut Profile); 8] = [
+            |p| p.auto_connect = !p.auto_connect,
+            |p| p.device_name = Some("laptop-under-test".into()),
+            |p| p.mdns_enabled = !p.mdns_enabled,
+            |p| p.crypto_workers += 1,
+            |p| p.fec_config = None,
+            |p| p.obf_psk_hex = Some("99".repeat(32)),
+            |p| p.control_ticket = Some("other-ticket".into()),
+            |p| p.magic_dns = None,
+        ];
+        for change in changes {
+            let mut p = base.clone();
+            change(&mut p);
+            assert!(!profiles_match(&base, &p));
+            let diffs = profile_differences(&base, &p);
+            assert!(!diffs.is_empty());
+            assert!(
+                diffs.iter().all(|d| !d.current.contains(&"33".repeat(32))
+                    && !d.backup.contains(&"99".repeat(32))),
+                "secrets are never shown"
+            );
+        }
+        let mut secret = base.clone();
+        secret.control_ticket = Some("other-ticket".into());
+        assert_eq!(
+            profile_differences(&base, &secret)[0].field,
+            "private keys or tickets"
         );
     }
 

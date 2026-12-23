@@ -12,7 +12,7 @@ use yip_core::ipc::{
 };
 use yip_core::key_backup::{
     backup_text_hash, current_backup_status, key_fingerprint, open_key_backup, profile_differences,
-    profile_hash, seal_profile_keys, trust_settings, SealedKeyBackup,
+    profile_hash, profiles_match, seal_profile_keys, trust_settings, SealedKeyBackup,
 };
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
@@ -55,7 +55,8 @@ fn existing_info(existing: &Profile, backup: &Profile, backup_fp: &str) -> Exist
     let differences = profile_differences(existing, backup);
     ExistingProfileInfo {
         profile_name: existing.name.clone(),
-        needs_confirmation: !same_keys || !differences.is_empty(),
+        // The whole profile is compared, not only the listed settings.
+        needs_confirmation: !same_keys || !profiles_match(existing, backup),
         same_keys,
         differences,
         profile_hash: profile_hash(existing),
@@ -2030,8 +2031,10 @@ mod tests {
             "control_url",
             "ca_server",
             "relays",
-            "dns_upstreams",
+            "dns",
             "split_rules",
+            "auto_connect",
+            "device_name",
         ] {
             assert!(preview.settings.iter().any(|s| s.field == field), "{field}");
         }
