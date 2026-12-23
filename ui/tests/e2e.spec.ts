@@ -561,7 +561,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // 5. Preset Switching: Balanced
     const balancedBtn = page.getByRole('button', { name: /BALANCED/i });
     await balancedBtn.click();
-    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET')).toBeVisible();
+    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET').first()).toBeVisible();
     await expect(page.getByText('256, 512, 1024, 1420 B')).toBeVisible();
 
     // 6. Cover interval and burst selector
