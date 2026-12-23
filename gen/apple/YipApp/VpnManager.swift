@@ -773,10 +773,18 @@ public final class VpnManager: ObservableObject {
         }
         self.profiles = updated
         let isActive = self.activeProfile?.id == profile.id
+        let connected = self.status == .connected
         if isActive {
             self.activeProfile = profile
+            if !connected {
+                // What switchProfile derives from the active profile. While
+                // connected the live values stay until the reconnect.
+                self.overlayIp = profile.overlayIp
+                self.settings.routeMode = profile.routeMode
+                self.settings.splitTunneling = (profile.routeMode == .splitTunnel)
+            }
         }
-        return isActive && self.status == .connected
+        return isActive && connected
     }
 
     private func loadPersistedProfiles() {

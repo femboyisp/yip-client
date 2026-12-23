@@ -93,7 +93,12 @@ object KeystoreVault {
     private external fun keyBackupCall(request: String): String?
 
     /** One key-backup request to yip-core (#114); see [KeyBackup]. */
-    fun runKeyBackup(request: String): String? = keyBackupCall(request)
+    fun runKeyBackup(request: String): String? = try {
+        keyBackupCall(request)
+    } catch (_: UnsatisfiedLinkError) {
+        // No native library in this build: callers report it as unavailable.
+        null
+    }
 
     /**
      * Reports where the vault key actually lives, from the Keystore's [KeyInfo].

@@ -19,7 +19,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import android.app.Activity
 import android.content.ContextWrapper
+import android.view.View
 import android.view.WindowManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Checkbox
 import androidx.compose.runtime.DisposableEffect
@@ -113,6 +115,13 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 @Composable
 private fun SecureActivityWindow() {
     val context = LocalContext.current
+    val view = LocalView.current
+    // Keep autofill services away from the phrase and passphrase fields.
+    DisposableEffect(view) {
+        val before = view.importantForAutofill
+        view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        onDispose { view.importantForAutofill = before }
+    }
     DisposableEffect(context) {
         val window = context.findActivity()?.window
         val alreadySecure = window != null &&
@@ -161,6 +170,7 @@ fun KeyBackupSheet(
     var preview by remember { mutableStateOf<JSONObject?>(null) }
     var snapshot by remember { mutableStateOf<List<Profile>>(emptyList()) }
     var confirmReplace by remember { mutableStateOf(false) }
+    var restoredDone by remember { mutableStateOf(false) }
 
     fun launchStep(block: suspend () -> Unit) {
         busy = true
@@ -335,7 +345,9 @@ fun KeyBackupSheet(
             }
 
             BackupStep.DONE -> {
-                Body("Verified. Keep the file and the paper copy in different places.", ConnectedGreen)
+                if (!restoredDone) {
+                    Body("Verified. Keep the file and the paper copy in different places.", ConnectedGreen)
+                }
                 ActionButton("CLOSE", enabled = true, onClick = onClose)
             }
 
@@ -393,22 +405,37 @@ fun KeyBackupSheet(
                 }
                 ActionButton("RESTORE", enabled = !busy && (!needsConfirm || confirmReplace)) {
                     launchStep {
-                        val reconnect = withContext(Dispatchers.IO) {
+                        val (reconnect, statusError) = withContext(Dispatchers.IO) {
                             val restored = KeyBackup.restore(
                                 backupText, retyped.trim(), retypedPass, pv, confirmReplace, snapshot
                             )
-                            val r = repository.saveRestoredProfile(snapshot, restored.profile)
-                            KeystoreVault.saveBackupStatus(context, restored.profile.id, restored.status)
-                            r
+                            // The directory node ID is not in the backup: keep
+                            // the replaced profile's.
+                            val keptNodeId = snapshot.firstOrNull { it.id == restored.profile.id }?.nodeId ?: ""
+                            val profile = restored.profile.copy(nodeId = keptNodeId)
+                            val r = repository.saveRestoredProfile(snapshot, profile)
+                            // The profile is saved now: a status failure must
+                            // not read as a failed restore.
+                            val statusErr = try {
+                                KeystoreVault.saveBackupStatus(context, profile.id, restored.status)
+                                null
+                            } catch (e: Exception) {
+                                e.message ?: "unknown error"
+                            }
+                            r to statusErr
                         }
                         retyped = ""
                         retypedPass = ""
                         onStatusChanged()
-                        notice = if (reconnect) {
-                            "Restored. This profile is connected: disconnect and connect again to use the restored keys."
-                        } else {
-                            "Restored. Select the profile to use it."
-                        }
+                        notice = listOfNotNull(
+                            if (reconnect) {
+                                "Restored. This profile is connected: disconnect and connect again to use the restored keys."
+                            } else {
+                                "Restored."
+                            },
+                            statusError?.let { "The backup status could not be saved ($it), so the profile may read as not backed up." }
+                        ).joinToString(" ")
+                        restoredDone = true
                         step = BackupStep.DONE
                     }
                 }

@@ -33,8 +33,24 @@ class VpnRepository(
     fun setContext(context: Context) {
         appContext = context.applicationContext
         scope.launch(Dispatchers.IO) {
-            loadPersistedProfiles()
+            ensureLoaded()
         }
+    }
+
+    private var loaded = false
+
+    /**
+     * Loads the stored profiles once, under the profile lock. Every change
+     * calls it first, so a change made before the background load finished
+     * (a deep-link enrol at start, say) can't be overwritten by the load or
+     * save a list missing the stored profiles. Later activity recreations
+     * don't reload over unsaved state.
+     */
+    @Synchronized
+    private fun ensureLoaded() {
+        if (loaded || appContext == null) return
+        loaded = true
+        loadPersistedProfiles()
     }
 
     private val initialProfiles = emptyList<Profile>()
@@ -254,6 +270,7 @@ class VpnRepository(
     // object's lock, so a restore (#114) can't race another change.
     @Synchronized
     fun switchProfile(profile: Profile) {
+        ensureLoaded()
         _activeProfile.value = profile
         val current = _vpnState.value
         _vpnState.value = current.copy(
@@ -271,6 +288,7 @@ class VpnRepository(
     // object's lock, so a restore (#114) can't race another change.
     @Synchronized
     fun enrollProfile(profile: Profile) {
+        ensureLoaded()
         val updated = _profiles.value.filter { it.id != profile.id } + profile
         _profiles.value = updated
         switchProfile(profile)
@@ -280,6 +298,7 @@ class VpnRepository(
     // object's lock, so a restore (#114) can't race another change.
     @Synchronized
     fun updateProfile(profile: Profile) {
+        ensureLoaded()
         val current = _profiles.value
         val updated = if (current.any { it.id == profile.id }) {
             current.map { if (it.id == profile.id) profile else it }
@@ -298,6 +317,7 @@ class VpnRepository(
     // object's lock, so a restore (#114) can't race another change.
     @Synchronized
     fun removeProfile(id: String) {
+        ensureLoaded()
         val updated = _profiles.value.filter { it.id != id }
         _profiles.value = updated
         if (_activeProfile.value?.id == id) {
@@ -387,6 +407,7 @@ class VpnRepository(
      */
     @Synchronized
     fun saveRestoredProfile(snapshot: List<Profile>, profile: Profile): Boolean {
+        ensureLoaded()
         check(_profiles.value == snapshot) {
             "Your profiles changed while restoring. Open the backup again."
         }
@@ -403,10 +424,23 @@ class VpnRepository(
         }
         _profiles.value = updated
         val isActive = _activeProfile.value?.id == profile.id
+        val connected = _vpnState.value.connected
         if (isActive) {
             _activeProfile.value = profile
+            if (!connected) {
+                // What switchProfile derives from the active profile. While
+                // connected the live values stay until the reconnect.
+                _vpnState.value = _vpnState.value.copy(
+                    networkId = profile.networkId,
+                    overlayIp = profile.overlayIp
+                )
+                _settings.value = _settings.value.copy(
+                    routeMode = profile.routeMode,
+                    splitTunneling = (profile.routeMode == RouteMode.SPLIT_TUNNEL)
+                )
+            }
         }
-        return isActive && _vpnState.value.connected
+        return isActive && connected
     }
 
     // Every change to the profile list or the active profile holds this

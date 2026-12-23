@@ -30,7 +30,9 @@ private func readBackup(_ url: URL) throws -> String {
 }
 
 /// A text field for the phrase or passphrase: no autocorrect, predictive
-/// text, capitalisation or Keychain autofill.
+/// text or capitalisation. iOS has no switch to turn off Keychain autofill;
+/// the one-time-code content type keeps password suggestions off the field
+/// in practice, which is a mitigation, not a guarantee.
 private struct SecretField: View {
     let title: String
     @Binding var text: String
@@ -47,7 +49,7 @@ private struct SecretField: View {
         #if os(iOS)
         .textInputAutocapitalization(.never)
         .keyboardType(.asciiCapable)
-        .textContentType(nil)
+        .textContentType(.oneTimeCode)
         #endif
         .privacySensitive()
         .font(.system(size: 13, design: .monospaced))
@@ -91,6 +93,7 @@ struct KeyBackupSheet: View {
     @State private var preview: [String: Any]?
     @State private var snapshot: [Profile] = []
     @State private var confirmReplace = false
+    @State private var restoredDone = false
 
     private var vault: KeychainVault { KeychainVault() }
 
@@ -187,7 +190,9 @@ struct KeyBackupSheet: View {
                 button("SAVE BACKUP FILE") { exporting = true }
             case .verify: verifyView
             case .done:
-                line("Done. Keep the file and the paper copy in different places.", .connectedGreen)
+                if !restoredDone {
+                    line("Verified. Keep the file and the paper copy in different places.", .connectedGreen)
+                }
                 button("CLOSE") { onClose() }
             case .restoreOpen:
                 SecretField(title: "Recovery phrase", text: $retyped)
@@ -340,12 +345,24 @@ struct KeyBackupSheet: View {
                         }
                     }
                     if let saveError = saveError { throw saveError }
-                    try KeyBackupStore.saveStatus(status, profileId: profile.id, vault: v)
+                    // The profile is saved now: a status failure must not
+                    // read as a failed restore.
+                    var statusError: String?
+                    do {
+                        try KeyBackupStore.saveStatus(status, profileId: profile.id, vault: v)
+                    } catch {
+                        statusError = error.localizedDescription
+                    }
                     onMain {
                         retyped = ""; retypedPass = ""
-                        notice = reconnect
+                        var text = reconnect
                             ? "Restored. This profile is connected: disconnect and connect again to use the restored keys."
-                            : "Restored. Select the profile to use it."
+                            : "Restored."
+                        if let statusError = statusError {
+                            text += " The backup status could not be saved (\(statusError)), so the profile may read as not backed up."
+                        }
+                        notice = text
+                        restoredDone = true
                         step = .done
                     }
                 }

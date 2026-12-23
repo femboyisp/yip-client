@@ -114,4 +114,16 @@ class VpnRepositoryTest {
         assertEquals(restored, repo.profiles.value.first { it.id == "p1" })
         assertEquals(2, repo.profiles.value.size)
     }
+
+    @Test
+    fun testRestoringTheActiveProfileUpdatesWhatSwitchingWould() {
+        val repo = VpnRepository()
+        val a = Profile("p1", "Profile 1", "net-1", "fd00::1/64")
+        repo.enrollProfile(a)
+        val restored = a.copy(overlayIp = "fd00::9/64", routeMode = com.femboyisp.yip.data.RouteMode.SPLIT_TUNNEL)
+        assertFalse(repo.saveRestoredProfile(repo.profiles.value, restored))
+        assertEquals(restored, repo.activeProfile.value)
+        assertEquals("fd00::9/64", repo.vpnState.value.overlayIp)
+        assertEquals(com.femboyisp.yip.data.RouteMode.SPLIT_TUNNEL, repo.settings.value.routeMode)
+    }
 }

@@ -37,7 +37,9 @@ object KeyBackupJson {
         putIfNotBlank("obf_psk", p.obfPskHex)
         putIfNotBlank("control_url", p.controlUrl)
         putIfNotBlank("control_ticket", p.controlTicket)
-        putIfNotBlank("control_node_id", p.nodeId)
+        // `nodeId` is the peer-directory ID (#111), not yip-ctrl's node ID
+        // (`control_node_id`), and the backup format has no field for it: it
+        // is not sealed. A restore over an existing profile keeps its value.
         put("relays", JSONArray(p.relays))
     }
 
@@ -64,7 +66,7 @@ object KeyBackupJson {
             obfPskHex = o.str("obf_psk"),
             controlUrl = o.str("control_url"),
             controlTicket = o.str("control_ticket"),
-            nodeId = o.str("control_node_id"),
+            nodeId = "",
             relays = buildList {
                 val arr = o.optJSONArray("relays") ?: JSONArray()
                 for (i in 0 until arr.length()) add(arr.getString(i))

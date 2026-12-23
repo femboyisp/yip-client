@@ -609,14 +609,19 @@ mod tests {
         let (text, phrase) = desktop_backup(|p| {
             p.control_sign_private_hex = Some("55".repeat(32));
         });
-        for op in ["preview", "restore"] {
-            let err = call(serde_json::json!({
-                "op": op, "backup": text, "phrase": phrase,
+        let requests = [
+            serde_json::json!({
+                "op": "preview", "backup": text, "phrase": phrase, "profiles": []
+            }),
+            serde_json::json!({
+                "op": "restore", "backup": text, "phrase": phrase,
                 "backup_hash": backup_text_hash(&text), "existing_profile_hash": null,
                 "profiles": []
-            }))
-            .unwrap_err();
-            assert!(err.contains("cannot store"), "{op}: {err}");
+            }),
+        ];
+        for req in requests {
+            let err = call(req).unwrap_err();
+            assert!(err.contains("cannot store"), "{err}");
         }
 
         // Settings the phone drops are listed, and the restored profile's

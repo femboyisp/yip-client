@@ -38,7 +38,7 @@ class YipEndToEndInstrumentedTest {
     }
 
     @Test
-    fun testHardwareKeystoreMnemonicGeneration() {
+    fun testHardwareKeystoreStatus() {
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
         val status = KeystoreVault.getStatus(appContext)
         assertNotNull(status)
@@ -54,15 +54,31 @@ class YipEndToEndInstrumentedTest {
             status.isHardwareBacked
         )
 
-        // Generate or retrieve BIP-39 mnemonic backed by hardware enclave
-        val mnemonic = KeystoreVault.getOrGenerateMnemonic(appContext)
-        assertNotNull(mnemonic)
-        val words = mnemonic.trim().split("\\s+".toRegex())
-        assertEquals("Mnemonic must consist of exactly 24 words", 24, words.size)
+    }
 
-        // Verify repeatability: retrieving again returns identical seed
-        val cachedMnemonic = KeystoreVault.getOrGenerateMnemonic(appContext)
-        assertEquals(mnemonic, cachedMnemonic)
+    @Test
+    fun testKeyBackupRoundTripOverJni() {
+        // #114: seal a profile's keys under a fresh phrase through the real
+        // JNI call, then verify and restore from the same file.
+        val profile = Profile(
+            id = "prof-backup",
+            name = "phone",
+            networkId = "00112233445566778899aabbccddeeff",
+            overlayIp = "fd00:7969:70::5",
+            localPrivateHex = "11".repeat(32),
+            memberSignPrivateHex = "22".repeat(32)
+        )
+        val phrase = com.femboyisp.yip.security.KeyBackup.generatePhrase()
+        assertEquals(24, phrase.trim().split("\\s+".toRegex()).size)
+        val words = phrase.split(" ")
+        val answers = com.femboyisp.yip.security.KeyBackup.quiz(phrase).map { it.slot to words[it.slot - 1] }
+        val file = com.femboyisp.yip.security.KeyBackup.seal(profile, phrase, "", answers)
+        assertFalse(file.contents.contains("11".repeat(32)))
+        val status = com.femboyisp.yip.security.KeyBackup.verify(profile, file.contents, phrase, "")
+        assertTrue(status.getBoolean("backed_up"))
+        val preview = com.femboyisp.yip.security.KeyBackup.preview(file.contents, phrase, "", emptyList())
+        val restored = com.femboyisp.yip.security.KeyBackup.restore(file.contents, phrase, "", preview, false, emptyList())
+        assertEquals(profile.localPrivateHex, restored.profile.localPrivateHex)
     }
 
     @Test
