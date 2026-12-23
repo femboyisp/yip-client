@@ -80,6 +80,8 @@ public final class VpnManager: ObservableObject {
             name: .NEVPNStatusDidChange,
             object: nil
         )
+        // The phrase older versions stored never backed up the keys (#114).
+        KeyBackupStore.deleteLegacyPhrase(vault: KeychainVault())
         loadPersistedProfiles()
         refreshManager()
     }
@@ -745,6 +747,36 @@ public final class VpnManager: ObservableObject {
                 try? vault.deleteSecretIfExists(key: "active_tunnel_config")
             }
         }
+    }
+
+    /// Saves a profile restored from a key backup (#114), checked against
+    /// the profiles Rust compared with. VpnManager is main-actor isolated, so
+    /// no other profile change can interleave; the Keychain write runs on the
+    /// same serial queue as every other save, after any queued one, and
+    /// finishes before this returns. Throws on failure, and then nothing
+    /// changed. Never switches profile. Returns true when the replaced
+    /// profile is the connected one, so it needs a reconnect.
+    public func saveRestoredProfile(snapshot: [Profile], profile: Profile) throws -> Bool {
+        guard self.profiles == snapshot else {
+            throw KeyBackupError("Your profiles changed while restoring. Open the backup again.")
+        }
+        var updated = snapshot
+        if let idx = updated.firstIndex(where: { $0.id == profile.id }) {
+            updated[idx] = profile
+        } else {
+            updated.append(profile)
+        }
+        let data = try JSONEncoder().encode(updated)
+        let group = self.appGroup
+        try keychainQueue.sync {
+            try KeychainVault(accessGroup: group).saveSecret(key: "enrolled_profiles", secretData: data)
+        }
+        self.profiles = updated
+        let isActive = self.activeProfile?.id == profile.id
+        if isActive {
+            self.activeProfile = profile
+        }
+        return isActive && self.status == .connected
     }
 
     private func loadPersistedProfiles() {

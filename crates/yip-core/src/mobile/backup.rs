@@ -163,7 +163,7 @@ enum Request {
     Quiz { phrase: String },
     /// Seal `profile`'s keys under the phrase, once the quiz is answered.
     Seal {
-        profile: NativeProfile,
+        profile: Box<NativeProfile>,
         phrase: String,
         #[serde(default)]
         passphrase: String,
@@ -172,7 +172,7 @@ enum Request {
     /// Reopen a saved file with the phrase typed again; succeeds only if it
     /// holds `profile`'s current keys.
     Verify {
-        profile: NativeProfile,
+        profile: Box<NativeProfile>,
         backup: String,
         phrase: String,
         #[serde(default)]
@@ -180,7 +180,7 @@ enum Request {
     },
     /// The backup status for `profile`, recomputed against its keys.
     Status {
-        profile: NativeProfile,
+        profile: Box<NativeProfile>,
         #[serde(default)]
         stored: Option<MnemonicBackupStatus>,
     },
@@ -407,7 +407,7 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
             replace_existing,
             profiles,
         } => {
-            if &backup_text_hash(backup) != backup_hash {
+            if backup_text_hash(backup) != *backup_hash {
                 return Err(
                     "The backup file differs from the one previewed; open it again before restoring"
                         .into(),
@@ -498,8 +498,8 @@ mod tests {
 
     #[test]
     fn seal_verify_preview_restore_round_trip() {
-        let gen = call(serde_json::json!({"op": "generate_phrase"})).unwrap();
-        let phrase = gen["phrase"].as_str().unwrap().to_string();
+        let generated = call(serde_json::json!({"op": "generate_phrase"})).unwrap();
+        let phrase = generated["phrase"].as_str().unwrap().to_string();
 
         // The quiz must be answered.
         let wrong = vec![(1usize, "zzz".to_string())];
