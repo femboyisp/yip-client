@@ -1069,4 +1069,40 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.getByRole('button', { name: /femboy-mesh/i }).first().click();
     await expect(warning).toHaveCount(0);
   });
+
+  test('35. Ticket import keeps the keys; a second import of the same network needs confirming', async ({ page }) => {
+    await page.goto('/');
+    const ticket = `yip://join?ticket=${Buffer.from(
+      JSON.stringify({
+        v: 1,
+        name: 'keyed-office',
+        network_id: 'office-net-115',
+        route_mode: 'MeshOnly',
+        created_at: '2026-12-01T00:00:00Z',
+        local_private: '11'.repeat(32),
+        member_sign_private: '22'.repeat(32),
+      })
+    ).toString('base64')}`;
+    const openImport = async () => {
+      await page.getByRole('button', { name: /Join Network/i }).click();
+      await page.getByRole('button', { name: 'Import / Scan QR' }).click();
+      await page.locator('#ticket-input').fill(ticket);
+    };
+
+    await openImport();
+    await expect(page.getByTestId('ticket-keys')).toContainText('KEYS: IN THE TICKET');
+    await expect(page.getByTestId('ticket-similar-warning')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Enroll Network' }).click();
+    await expect(page.getByText('NET: office-net-115')).toBeVisible();
+    // The imported profile holds keys, so it can be backed up.
+    await expect(page.getByTestId('backup-keyless')).toHaveCount(0);
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(24);
+
+    await openImport();
+    await expect(page.getByTestId('ticket-similar-warning')).toContainText('"keyed-office" ALREADY HAS THE SAME NAME AND NETWORK ID');
+    const enroll = page.getByRole('button', { name: 'Enroll Network' });
+    await expect(enroll).toBeDisabled();
+    await page.getByTestId('confirm-import').check();
+    await expect(enroll).toBeEnabled();
+  });
 });

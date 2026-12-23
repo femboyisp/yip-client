@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { decodeTicket } from './ticket';
 
 export interface DaemonStatus {
   connected: boolean;
@@ -798,6 +799,84 @@ let mockSplitWarning: string | null = null;
 export interface SplitPushWarning {
   profile_id: string | null;
   message: string;
+}
+
+/** What importing a network ticket would add (#115). */
+export interface TicketImportPreview {
+  profile_name: string;
+  network_id: string;
+  /** True when the ticket carries this node's private keys. */
+  has_keys: boolean;
+  settings: ProfileSetting[];
+  similar_profiles: SimilarProfile[];
+  /** Hash of the exact ticket text: passed back to `importTicket`. */
+  ticket_hash: string;
+  needs_confirmation: boolean;
+}
+
+export async function previewTicketImport(ticket: string): Promise<TicketImportPreview> {
+  if (isTauriEnvironment()) {
+    return await invoke<TicketImportPreview>('preview_ticket_import', { ticket });
+  }
+  const t = decodeTicket(ticket);
+  const similar = mockProfiles
+    .filter((p) => p.name.toLowerCase() === t.name.toLowerCase() || p.network_id === t.network_id)
+    .map((p) => ({
+      profile_name: p.name,
+      same_name: p.name.toLowerCase() === t.name.toLowerCase(),
+      same_network: p.network_id === t.network_id,
+    }));
+  return {
+    profile_name: t.name,
+    network_id: t.network_id,
+    has_keys: !!t.local_private,
+    settings: [
+      { field: 'endpoint', value: t.endpoint ?? 'none' },
+      { field: 'route_mode', value: t.route_mode },
+    ],
+    similar_profiles: similar,
+    ticket_hash: previewSealTag(ticket, ''),
+    needs_confirmation: similar.length > 0,
+  };
+}
+
+/**
+ * Import a network ticket as a new profile, keeping its keys, certificate,
+ * CA and PSK (#115). Returns the new profile's id.
+ */
+export async function importTicket(ticket: string, ticketHash: string, confirm = false): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('import_ticket', { ticket, ticketHash, confirm });
+  }
+  const preview = await previewTicketImport(ticket);
+  if (preview.ticket_hash !== ticketHash) {
+    throw new Error('The ticket differs from the one previewed; paste it again');
+  }
+  if (preview.needs_confirmation && !confirm) {
+    throw new Error('A profile with this name or network ID already exists; confirm adding another');
+  }
+  const t = decodeTicket(ticket);
+  const id = `prof-${Date.now()}`;
+  mockProfiles = [
+    ...mockProfiles,
+    { id, name: t.name, network_id: t.network_id, route_mode: t.route_mode, endpoint: t.endpoint },
+  ];
+  // A ticket without keys gives a keyless profile, which cannot be backed up.
+  mockBackupStatus[id] = {
+    profile_id: id,
+    backed_up: false,
+    verified_at: null,
+    fingerprint: t.local_private ? PREVIEW_FINGERPRINT : '',
+  };
+  return id;
+}
+
+/** Why the selected profile is not the network yipd runs, if it is not (#115). */
+export async function getYipdNetworkWarning(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('get_yipd_network_warning');
+  }
+  return null;
 }
 
 /** Why yipd is not applying the active profile's split rules, if it is not. */

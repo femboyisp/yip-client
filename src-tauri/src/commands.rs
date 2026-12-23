@@ -65,6 +65,71 @@ fn existing_info(existing: &Profile, backup: &Profile, backup_fp: &str) -> Exist
     }
 }
 
+/// What importing a network ticket would add, shown before anything is
+/// saved. Text from the ticket is display-safe (escaped).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TicketImportPreview {
+    pub profile_name: String,
+    pub network_id: String,
+    /// True when the ticket carries this node's private keys. (No key
+    /// fingerprint: it covers the profile id, which is assigned on import.)
+    pub has_keys: bool,
+    pub settings: Vec<yip_core::mnemonic::ProfileSetting>,
+    /// Profiles with the same name or network ID: importing adds another.
+    pub similar_profiles: Vec<yip_core::mnemonic::SimilarProfile>,
+    /// Hash of the exact ticket text: the import must present it.
+    pub ticket_hash: String,
+    /// True when the import needs the user's explicit confirmation.
+    pub needs_confirmation: bool,
+}
+
+/// Parse a ticket into a profile, keeping every credential it carries, and
+/// check it as a restored profile is checked.
+fn profile_from_ticket(ticket: &str) -> Result<Profile, String> {
+    let json = yip_core::mobile::parse_mobile_ticket(ticket)?;
+    let mut profile: Profile = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    // A ticket may also be a whole profile JSON: never let it pick an id
+    // (it would silently replace that profile) or claim a backup status.
+    profile.id = Profile::new(
+        profile.name.clone(),
+        profile.network_id.clone(),
+        profile.route_mode,
+    )
+    .id;
+    profile.mnemonic_backup = None;
+    profile.validate_settings().map_err(|e| {
+        format!(
+            "The ticket's settings are invalid: {}",
+            display_safe(&e.to_string())
+        )
+    })?;
+    // Keys that are present must be usable: a malformed key is refused now,
+    // not when the profile is backed up or used.
+    if profile.local_private_hex.is_some() {
+        key_fingerprint(&profile).map_err(|e| format!("The ticket's keys are invalid: {e}"))?;
+    }
+    Ok(profile)
+}
+
+/// yipd joins the network its own yipd.conf names: it has no command that
+/// takes a profile's keys, certificate or endpoint (#115), so selecting a
+/// profile for another network does not move yipd. Returns the warning to
+/// show when yipd reports a different network than the profile's.
+pub fn yipd_network_mismatch(
+    yipd_network: Option<&str>,
+    profile_network: Option<&str>,
+) -> Option<String> {
+    let (yipd, profile) = (yipd_network?, profile_network?);
+    if yipd.trim().eq_ignore_ascii_case(profile.trim()) {
+        return None;
+    }
+    Some(format!(
+        "yipd stays on network {}: it has no command that takes this profile's keys, so it joins the network its own yipd.conf names, not {}",
+        display_safe(yipd),
+        display_safe(profile)
+    ))
+}
+
 /// What yipd does with an applied split config. yipd drops what its rules
 /// call "bypass" (femboyisp/yip#559): the listed CIDRs in Exclude mode,
 /// everything else in Include mode. Domains and apps are never enforced.
@@ -168,6 +233,9 @@ pub struct AppState {
     /// when no profile was active), so it is never shown next to another
     /// profile's rules.
     split_warning: Mutex<Option<(Option<String>, String)>>,
+    /// Set when the selected profile is for another network than the one
+    /// yipd runs (#115).
+    network_warning: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -194,7 +262,13 @@ impl AppState {
             last_nat_report: Mutex::new(None),
             split_push_lock: tokio::sync::Mutex::new(()),
             split_warning: Mutex::new(None),
+            network_warning: Mutex::new(None),
         }
+    }
+
+    /// Why the selected profile is not the network yipd runs, if it is not.
+    pub fn network_warning(&self) -> Option<String> {
+        self.network_warning.lock().ok().and_then(|w| w.clone())
     }
 
     /// Why yipd is not applying the active profile's split rules, if so.
@@ -359,39 +433,58 @@ impl AppState {
         } else {
             // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
             // Verify yipd is reachable and mark the profile active in the UI store.
-            if self.client.status().await.is_err() {
-                // The tray marks the profile active before connecting: if
-                // yipd can't be reached, its split rules were not pushed.
-                // Decided under the push lock, with yipd asked again, so a
-                // push that succeeded meanwhile is never overwritten.
-                let _turn = self.split_push_lock.lock().await;
-                if let Err(e) = self.client.status().await {
-                    // yipd keeps split rules in memory only: if it restarted
-                    // it holds none, even for this same profile. A warning
-                    // already given for this profile is kept.
-                    let has_own = self.split_warning.lock().ok().is_some_and(|w| {
-                        w.as_ref()
-                            .is_some_and(|(about, _)| about.as_deref() == Some(profile_id))
-                    });
-                    if !has_own && self.is_active_profile(profile_id) {
-                        self.set_split_warning(
-                            Some(profile_id.to_string()),
-                            Some(format!(
-                                "yipd could not be reached ({e}), so this network's split rules were not applied"
-                            )),
-                        );
+            let status = match self.client.status().await {
+                Ok(status) => status,
+                Err(_) => {
+                    // The tray marks the profile active before connecting: if
+                    // yipd can't be reached, its split rules were not pushed.
+                    // Decided under the push lock, with yipd asked again, so a
+                    // push that succeeded meanwhile is never overwritten. The
+                    // lock is released at the end of this arm, before the
+                    // push below takes it.
+                    let _turn = self.split_push_lock.lock().await;
+                    match self.client.status().await {
+                        Ok(status) => status,
+                        Err(e) => {
+                            // yipd keeps split rules in memory only: if it
+                            // restarted it holds none, even for this same
+                            // profile. A warning already given for this
+                            // profile is kept.
+                            let has_own = self.split_warning.lock().ok().is_some_and(|w| {
+                                w.as_ref()
+                                    .is_some_and(|(about, _)| about.as_deref() == Some(profile_id))
+                            });
+                            if !has_own && self.is_active_profile(profile_id) {
+                                self.set_split_warning(
+                                    Some(profile_id.to_string()),
+                                    Some(format!(
+                                        "yipd could not be reached ({e}), so this network's split rules were not applied"
+                                    )),
+                                );
+                            }
+                            return Err(e.to_string());
+                        }
                     }
-                    return Err(e.to_string());
                 }
-            }
-            let (switched, save_error) = {
+            };
+            let (switched, save_error, network_id) = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-                match store.set_active(Some(profile_id.to_string())) {
+                let (switched, save_error) = match store.set_active(Some(profile_id.to_string())) {
                     // Saved, so the window and the tray start on it next time.
                     Ok(()) => (true, store.save().err().map(|e| e.to_string())),
                     Err(_) => (false, None),
-                }
+                };
+                (
+                    switched,
+                    save_error,
+                    store.get(profile_id).map(|p| p.network_id.clone()),
+                )
             };
+            // Kept for the UI, not returned as an error: it is the normal
+            // state until yipd can take a profile's keys (#115).
+            if let Ok(mut w) = self.network_warning.lock() {
+                *w = yipd_network_mismatch(status.network_id.as_deref(), network_id.as_deref());
+            }
             // yipd's split rules are global: replace the previous network's
             // rules with this profile's (or none), so they don't outlive the
             // switch. Pushed even if saving failed: the switch happened.
@@ -1075,6 +1168,54 @@ impl AppState {
         Ok(result)
     }
 
+    /// Show what a network ticket would add (#115), without saving anything.
+    pub fn preview_ticket_import_inner(&self, ticket: &str) -> Result<TicketImportPreview, String> {
+        let profile = profile_from_ticket(ticket)?;
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let similar = similar_profiles(&store.list(), &profile);
+        Ok(TicketImportPreview {
+            profile_name: display_safe(&profile.name),
+            network_id: display_safe(&profile.network_id),
+            has_keys: profile.local_private_hex.is_some(),
+            settings: trust_settings(&profile),
+            needs_confirmation: !similar.is_empty(),
+            similar_profiles: similar,
+            ticket_hash: backup_text_hash(ticket),
+        })
+    }
+
+    /// Import a network ticket as a new profile, keeping its keys,
+    /// certificate, CA and PSK (#115). Bound to the preview by
+    /// `ticket_hash`; a profile with the same name or network ID is added
+    /// alongside only with `confirm`. Saved like a restore: transactionally,
+    /// to the owner-only profiles.json, never to the keyring. Returns the
+    /// new profile's id.
+    pub fn import_ticket_inner(
+        &self,
+        ticket: &str,
+        ticket_hash: &str,
+        confirm: bool,
+    ) -> Result<String, String> {
+        if backup_text_hash(ticket) != ticket_hash {
+            return Err("The ticket differs from the one previewed; paste it again".into());
+        }
+        let profile = profile_from_ticket(ticket)?;
+        let id = profile.id.clone();
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        // Checked under the lock, against the profiles as they are now.
+        if !similar_profiles(&store.list(), &profile).is_empty() && !confirm {
+            return Err(
+                "A profile with this name or network ID already exists; confirm adding another"
+                    .into(),
+            );
+        }
+        let mut next = store.clone();
+        next.add(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
+        Ok(id)
+    }
+
     /// The backup status, recomputed against the profile's current keys.
     pub fn get_mnemonic_backup_status_inner(
         &self,
@@ -1256,6 +1397,32 @@ pub async fn delete_profile(
     let result = state.delete_profile_synced(&profile_id).await;
     refresh_tray(&app).await;
     result
+}
+
+/// Why the selected profile is not the network yipd runs, if it is not.
+#[tauri::command]
+pub fn get_yipd_network_warning(state: State<'_, AppState>) -> Option<String> {
+    state.network_warning()
+}
+
+#[tauri::command]
+pub async fn preview_ticket_import(
+    state: State<'_, AppState>,
+    ticket: String,
+) -> Result<TicketImportPreview, String> {
+    let ticket = Zeroizing::new(ticket);
+    state.preview_ticket_import_inner(&ticket)
+}
+
+#[tauri::command]
+pub async fn import_ticket(
+    state: State<'_, AppState>,
+    ticket: String,
+    ticket_hash: String,
+    confirm: Option<bool>,
+) -> Result<String, String> {
+    let ticket = Zeroizing::new(ticket);
+    state.import_ticket_inner(&ticket, &ticket_hash, confirm.unwrap_or(false))
 }
 
 /// Why yipd is not applying the active profile's split rules, if it is not.
@@ -2130,6 +2297,136 @@ mod tests {
             .preview_key_backup_inner(&phrase, None, &sealed(&unrelated))
             .unwrap();
         assert!(pv.similar_profiles.is_empty());
+    }
+
+    #[test]
+    fn test_ticket_import_keeps_keys_and_confirms_lookalikes() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let ticket = serde_json::json!({
+            "v": 1,
+            "name": "Office",
+            "network_id": "00112233445566778899aabbccddeeff",
+            "endpoint": "198.51.100.7:51820",
+            "overlay_ipv6": "fd00:7969:70::9/64",
+            "ca_public": "44".repeat(32),
+            "cert": "deadbeef",
+            "roots": "f00d",
+            "local_private": "11".repeat(32),
+            "member_sign_private": "22".repeat(32),
+            "obf_psk": "33".repeat(32),
+        })
+        .to_string();
+
+        let pv = state.preview_ticket_import_inner(&ticket).unwrap();
+        assert!(pv.has_keys);
+        assert!(!pv.needs_confirmation && pv.similar_profiles.is_empty());
+        assert!(
+            state.list_profiles_inner().unwrap().is_empty(),
+            "a preview saves nothing"
+        );
+        assert!(state
+            .import_ticket_inner(&format!("{ticket} "), &pv.ticket_hash, false)
+            .is_err());
+
+        let id = state
+            .import_ticket_inner(&ticket, &pv.ticket_hash, false)
+            .unwrap();
+        let saved = state.list_profiles_inner().unwrap();
+        let p = saved.iter().find(|p| p.id == id).unwrap();
+        // Every credential the ticket carried is kept.
+        assert_eq!(
+            p.local_private_hex.as_deref(),
+            Some("11".repeat(32).as_str())
+        );
+        assert_eq!(
+            p.member_sign_private_hex.as_deref(),
+            Some("22".repeat(32).as_str())
+        );
+        assert_eq!(p.obf_psk_hex.as_deref(), Some("33".repeat(32).as_str()));
+        assert_eq!(p.member_cert_hex.as_deref(), Some("deadbeef"));
+        assert_eq!(p.ca_root_pubkey.as_deref(), Some("44".repeat(32).as_str()));
+        assert_eq!(p.roots_hex.as_deref(), Some("f00d"));
+        assert_eq!(p.endpoint.as_deref(), Some("198.51.100.7:51820"));
+        // So the imported profile can be backed up.
+        assert_eq!(
+            current_backup_status(p).fingerprint,
+            key_fingerprint(p).unwrap()
+        );
+
+        // The same ticket again: same network, so the import needs confirming.
+        let pv2 = state.preview_ticket_import_inner(&ticket).unwrap();
+        assert!(pv2.needs_confirmation && pv2.similar_profiles[0].same_network);
+        let err = state
+            .import_ticket_inner(&ticket, &pv2.ticket_hash, false)
+            .unwrap_err();
+        assert!(err.contains("confirm"), "{err}");
+        let id2 = state
+            .import_ticket_inner(&ticket, &pv2.ticket_hash, true)
+            .unwrap();
+        assert_ne!(id, id2);
+        assert_eq!(state.list_profiles_inner().unwrap().len(), 2);
+
+        // A whole-profile JSON cannot pick an existing id or a backup status.
+        let mut forged = p.clone();
+        forged.name = "Forged".into();
+        forged.network_id = "ffeeddccbbaa99887766554433221100".into();
+        forged.mnemonic_backup = Some(MnemonicBackupStatus {
+            profile_id: id.clone(),
+            backed_up: true,
+            verified_at: None,
+            fingerprint: "x".into(),
+        });
+        let forged_text = serde_json::to_string(&forged).unwrap();
+        let pv3 = state.preview_ticket_import_inner(&forged_text).unwrap();
+        let id3 = state
+            .import_ticket_inner(&forged_text, &pv3.ticket_hash, false)
+            .unwrap();
+        assert_ne!(id3, id);
+        let all = state.list_profiles_inner().unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all
+            .iter()
+            .find(|q| q.id == id3)
+            .unwrap()
+            .mnemonic_backup
+            .is_none());
+        assert_eq!(all.iter().find(|q| q.id == id).unwrap().name, "Office");
+
+        // Malformed keys and bad split rules are refused before saving.
+        let bad_key = ticket.replace(&"11".repeat(32), "zz");
+        assert!(state
+            .preview_ticket_import_inner(&bad_key)
+            .unwrap_err()
+            .contains("keys are invalid"));
+        let mut bad_split = forged.clone();
+        bad_split.split_tunnel = Some(SplitTunnelConfig {
+            enabled: true,
+            mode: SplitMode::Exclude,
+            cidrs: vec!["10.0.0.0/33".into()],
+            domains: vec![],
+            apps: vec![],
+        });
+        let bad_split = serde_json::to_string(&bad_split).unwrap();
+        assert!(state
+            .preview_ticket_import_inner(&bad_split)
+            .unwrap_err()
+            .contains("settings are invalid"));
+    }
+
+    #[test]
+    fn test_yipd_network_mismatch_is_reported() {
+        assert_eq!(yipd_network_mismatch(Some("ABCD"), Some("abcd")), None);
+        assert_eq!(yipd_network_mismatch(None, Some("abcd")), None);
+        assert_eq!(yipd_network_mismatch(Some("abcd"), None), None);
+        let w = yipd_network_mismatch(Some("e4f892a0"), Some("net-\u{202e}b")).unwrap();
+        assert!(w.contains("yipd stays on network e4f892a0"), "{w}");
+        assert!(w.contains("\\u{202e}"), "{w}");
     }
 
     #[test]

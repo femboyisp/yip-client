@@ -7,6 +7,8 @@
     getSplitPushWarning,
     getActiveProfileId,
     subscribeProfileChanged,
+    getYipdNetworkWarning,
+    importTicket,
     disconnect,
     listPeers,
     getTelemetry,
@@ -98,6 +100,8 @@
   let shownIsNotActive = $state(false);
   const NOT_ACTIVE_WARNING =
     'This is not the active network: its split rules are not applied. Select it again to switch.';
+  // Set when the selected profile is for another network than yipd runs.
+  let networkWarning = $state<string | null>(null);
   let switchError = $state<string | null>(null);
 
   // Every profile switch goes through here: a failure (yipd down, or yipd
@@ -122,6 +126,7 @@
         // Never shown next to another profile's rules.
         splitWarning = w && w.profile_id === activeProfileId ? w.message : null;
       }
+      networkWarning = await getYipdNetworkWarning();
     } catch (e) {
       console.warn('Failed to read the split-rule status:', e);
     }
@@ -253,6 +258,16 @@
     await refreshData();
   }
 
+  async function handleImportTicket(ticket: string, ticketHash: string, confirm: boolean) {
+    const id = await importTicket(ticket, ticketHash, confirm);
+    profiles = await listProfiles();
+    activeProfileId = id;
+    if (status.connected) {
+      await switchTo(id);
+    }
+    await refreshData();
+  }
+
   async function handleEditProfile(profile: Profile) {
     await saveProfile(profile);
     profiles = await listProfiles();
@@ -372,6 +387,7 @@
     avgRttMs={telemetry.avg_rtt_ms}
     onselect={handleSelectProfile}
     onadd={handleAddProfile}
+    onimport={handleImportTicket}
     onedit={handleEditProfile}
   />
 
@@ -384,6 +400,16 @@
         class="px-6 py-2 bg-neonOrange/15 border-b border-neonOrange/50 text-[11px] font-mono font-bold text-neonOrange tracking-wider"
       >
         BROWSER PREVIEW — DEMO DATA, NO TUNNEL. RUN THE DESKTOP APP TO SEE YIPD'S REAL STATE.
+      </div>
+    {/if}
+
+    {#if networkWarning}
+      <div
+        role="status"
+        data-testid="yipd-network-warning"
+        class="px-6 py-2 bg-amber-950/40 border-b border-amber-600 text-[11px] font-mono font-bold text-amber-300"
+      >
+        NOT THE NETWORK YIPD RUNS: {networkWarning}
       </div>
     {/if}
 

@@ -2,8 +2,10 @@
   import { onMount } from 'svelte';
   import {
     getTrayPreferences,
+    previewTicketImport,
     setTrayPreferences,
     type Profile,
+    type TicketImportPreview,
     type TrayPreferences,
   } from '$lib/api';
   import { decodeTicket, scanQrCode, type NetworkTicket } from '$lib/ticket';
@@ -17,6 +19,8 @@
     avgRttMs?: number;
     onselect: (id: string) => void;
     onadd: (profile: Profile) => void;
+    /** Import a ticket, keeping its keys (#115): bound to the preview. */
+    onimport: (ticket: string, ticketHash: string, confirm: boolean) => Promise<void>;
     onedit?: (profile: Profile) => void;
   }
 
@@ -28,6 +32,7 @@
     avgRttMs = 0,
     onselect,
     onadd,
+    onimport,
     onedit,
   }: Props = $props();
 
@@ -84,6 +89,29 @@
   // Import Ticket State
   let rawTicketInput = $state('');
   let decodedTicket = $state<NetworkTicket | null>(null);
+  // What the import would add, from the Rust side (keys, look-alikes).
+  let importPreview = $state<TicketImportPreview | null>(null);
+  let confirmImport = $state(false);
+  let importing = $state(false);
+
+  $effect(() => {
+    const raw = rawTicketInput;
+    const decoded = decodedTicket;
+    importPreview = null;
+    confirmImport = false;
+    if (!decoded || !raw.trim()) return;
+    let cancelled = false;
+    previewTicketImport(raw)
+      .then((p) => {
+        if (!cancelled) importPreview = p;
+      })
+      .catch((e) => {
+        if (!cancelled) ticketError = e instanceof Error ? e.message : String(e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
   let ticketError = $state<string | null>(null);
 
   // Camera Scanner State
@@ -246,22 +274,23 @@
     }
   }
 
-  function handleEnrollImported() {
-    if (!decodedTicket) return;
-
-    const newProfile: Profile = {
-      id: `prof-${Date.now()}`,
-      name: decodedTicket.name,
-      network_id: decodedTicket.network_id,
-      route_mode: decodedTicket.route_mode,
-      endpoint: decodedTicket.endpoint,
-    };
-
-    onadd(newProfile);
-    rawTicketInput = '';
-    decodedTicket = null;
-    ticketError = null;
-    showModal = false;
+  // The whole ticket goes to the Rust side, which keeps every credential
+  // it carries (keys, certificate, CA, PSK) in the owner-only profiles.json.
+  async function handleEnrollImported() {
+    if (!decodedTicket || !importPreview) return;
+    if (importPreview.needs_confirmation && !confirmImport) return;
+    importing = true;
+    try {
+      await onimport(rawTicketInput, importPreview.ticket_hash, confirmImport);
+      rawTicketInput = '';
+      decodedTicket = null;
+      ticketError = null;
+      showModal = false;
+    } catch (e) {
+      ticketError = e instanceof Error ? e.message : String(e);
+    } finally {
+      importing = false;
+    }
   }
 
   async function handleFileUpload(e: Event) {
@@ -709,6 +738,31 @@
               <div class="text-neutral-300">Name: <span class="font-bold text-white">{decodedTicket.name}</span></div>
               <div class="text-neutral-300 truncate">Network: <span class="text-neonOrange">{decodedTicket.network_id}</span></div>
               <div class="text-neutral-300">Mode: <span class="uppercase font-semibold">{decodedTicket.route_mode}</span></div>
+              {#if importPreview}
+                <div class="text-neutral-300" data-testid="ticket-keys">
+                  {importPreview.has_keys
+                    ? 'KEYS: IN THE TICKET, KEPT IN PROFILES.JSON (OWNER-ONLY ON UNIX)'
+                    : 'KEYS: NONE IN THIS TICKET (THE PROFILE CANNOT BE BACKED UP)'}
+                </div>
+                <div class="text-amber-300">
+                  YIPD DOES NOT GET THESE KEYS: IT RUNS THE NETWORK ITS OWN YIPD.CONF NAMES.
+                </div>
+                {#if importPreview.similar_profiles.length > 0}
+                  <div class="text-amber-400 font-bold" data-testid="ticket-similar-warning">
+                    {#each importPreview.similar_profiles as similar, i (i)}
+                      <div>
+                        "{similar.profile_name}" ALREADY HAS THE SAME
+                        {similar.same_name && similar.same_network ? 'NAME AND NETWORK ID' : similar.same_name ? 'NAME' : 'NETWORK ID'}:
+                        IMPORTING ADDS A SEPARATE PROFILE.
+                      </div>
+                    {/each}
+                  </div>
+                  <label class="flex items-center gap-2 text-amber-300">
+                    <input type="checkbox" bind:checked={confirmImport} data-testid="confirm-import" disabled={importing} />
+                    ADD IT ANYWAY
+                  </label>
+                {/if}
+              {/if}
             </div>
           {/if}
 
@@ -728,7 +782,7 @@
             </button>
             <button
               type="button"
-              disabled={!decodedTicket}
+              disabled={!decodedTicket || !importPreview || importing || (importPreview.needs_confirmation && !confirmImport)}
               onclick={handleEnrollImported}
               class="px-4 py-1.5 rounded bg-neonOrange disabled:bg-neutral-800 disabled:text-neutral-600 text-black font-bold text-xs uppercase glow-orange cursor-pointer disabled:cursor-not-allowed"
             >
