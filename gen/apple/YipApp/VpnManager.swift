@@ -524,16 +524,16 @@ public final class VpnManager: ObservableObject {
             self.rttMs = 0.0
         }
 
+        // Only yipmesh.tech-issued networks talk to yipmesh.tech's peer
+        // directory, and only with the signed body (#111). Self-hosted
+        // networks send nothing there.
         if let localNodeId = dict["local_node_id"] as? String,
            !localNodeId.isEmpty,
            let profile = self.activeProfile,
+           profile.canRegisterWithYipmeshDirectory,
            now - lastPeerDirectorySync >= 8.0 {
             self.lastPeerDirectorySync = now
-            syncPeerDirectory(
-                networkId: profile.networkId,
-                localNodeId: localNodeId,
-                overlayIpv6: profile.overlayIp
-            )
+            syncPeerDirectory(profile: profile, localNodeId: localNodeId)
         }
 
         self.telemetry.downHistory.append(self.downMbps)
@@ -553,18 +553,41 @@ public final class VpnManager: ObservableObject {
         self.telemetry.packetStats.replayDrops = Int(clamping: replayDrops)
     }
 
-    private func syncPeerDirectory(networkId: String, localNodeId: String, overlayIpv6: String) {
-        guard let url = URL(string: "https://yipmesh.tech/api/mesh/peers/register") else { return }
+    /// Builds the signed `POST /api/mesh/peers/register` body with yip-core
+    /// (CA cert + member Ed25519 signature). Returns nil, so nothing is sent,
+    /// when the core library is unavailable or the keys are missing.
+    private func signedPeerRegisterBody(profile: Profile, localNodeId: String) -> Data? {
+        #if canImport(CYipCore)
+        guard let cert = profile.cert, let signKey = profile.memberSignPrivate else { return nil }
+        let timestampMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+        let ptr: UnsafePointer<CChar>? = profile.networkId.withCString { net in
+            localNodeId.withCString { node in
+                profile.overlayIp.withCString { ip in
+                    cert.withCString { certPtr in
+                        signKey.withCString { keyPtr in
+                            yip_mobile_build_peer_register_body(net, node, ip, certPtr, timestampMs, keyPtr)
+                        }
+                    }
+                }
+            }
+        }
+        guard let ptr else { return nil }
+        defer { yip_mobile_tunnel_free_string(ptr) }
+        return String(cString: ptr).data(using: .utf8)
+        #else
+        return nil
+        #endif
+    }
+
+    private func syncPeerDirectory(profile: Profile, localNodeId: String) {
+        guard profile.canRegisterWithYipmeshDirectory,
+              let url = URL(string: YipmeshDirectory.registerUrl),
+              let bodyData = signedPeerRegisterBody(profile: profile, localNodeId: localNodeId)
+        else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 4.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = [
-            "network_id": networkId,
-            "node_id": localNodeId,
-            "overlay_ipv6": overlayIpv6
-        ]
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return }
         req.httpBody = bodyData
 
         URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in

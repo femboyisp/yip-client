@@ -140,6 +140,50 @@ public struct Profile: Identifiable, Hashable, Codable {
     }
 }
 
+/// yipmesh.tech's peer directory (`POST /api/mesh/peers/register`, #111).
+public enum YipmeshDirectory {
+    public static let registerUrl = "https://yipmesh.tech/api/mesh/peers/register"
+
+    /// True for `yipmesh.tech` and its subdomains. `host` may carry a port,
+    /// brackets or a URL scheme.
+    public static func isYipmeshHost(_ raw: String) -> Bool {
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let url = URL(string: host), let urlHost = url.host, url.scheme != nil {
+            host = urlHost
+        } else if host.hasPrefix("[") {
+            return false
+        } else if let colon = host.firstIndex(of: ":") {
+            host = String(host[..<colon])
+        }
+        if host.hasSuffix(".") { host.removeLast() }
+        return host == "yipmesh.tech" || host.hasSuffix(".yipmesh.tech")
+    }
+}
+
+extension Profile {
+    /// True only for networks issued by yipmesh.tech. yipmesh.tech gives each
+    /// network its own CA, so there is no fixed root key to match: a network
+    /// with a control URL (yip-ctrl) is yipmesh-issued only if that URL is a
+    /// yipmesh.tech host; one without is judged by its rendezvous host.
+    /// Self-hosted networks never talk to yipmesh.tech's peer directory.
+    public var isYipmeshIssued: Bool {
+        if let controlUrl, !controlUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return YipmeshDirectory.isYipmeshHost(controlUrl)
+        }
+        return YipmeshDirectory.isYipmeshHost(endpoint)
+    }
+
+    /// True when this profile may send the signed peer-directory heartbeat:
+    /// yipmesh.tech-issued, with the CA cert and member signing key it signs with.
+    public var canRegisterWithYipmeshDirectory: Bool {
+        guard isYipmeshIssued,
+              let cert, !cert.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let memberSignPrivate, !memberSignPrivate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return false }
+        return true
+    }
+}
+
 public struct PeerInfo: Identifiable, Hashable {
     public let id: String
     public var endpoint: String

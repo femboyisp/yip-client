@@ -118,4 +118,48 @@ final class ModelsTests: XCTestCase {
         let decoded = try JSONDecoder().decode(Profile.self, from: encoded)
         XCTAssertEqual(decoded, profile)
     }
+
+    func testYipmeshHostDetection() {
+        XCTAssertTrue(YipmeshDirectory.isYipmeshHost("rendezvous.yipmesh.tech:443"))
+        XCTAssertTrue(YipmeshDirectory.isYipmeshHost("yipmesh.tech"))
+        XCTAssertTrue(YipmeshDirectory.isYipmeshHost("https://ctrl.yipmesh.tech/api"))
+        XCTAssertTrue(YipmeshDirectory.isYipmeshHost(" Rendezvous.YIPMESH.tech. "))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost("192.0.2.1:443"))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost("evilyipmesh.tech:443"))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost("yipmesh.tech.example.com:443"))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost("[2001:db8::1]:443"))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost(""))
+    }
+
+    func testOnlyYipmeshIssuedProfilesWithKeysMayRegister() {
+        var managed = Profile(
+            id: "p1", name: "Cloud", networkId: "net", overlayIp: "fd00::1/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "deadbeef", memberSignPrivate: String(repeating: "42", count: 32)
+        )
+        XCTAssertTrue(managed.isYipmeshIssued)
+        XCTAssertTrue(managed.canRegisterWithYipmeshDirectory)
+
+        managed.cert = nil
+        XCTAssertFalse(managed.canRegisterWithYipmeshDirectory, "no unsigned heartbeat")
+
+        let selfHosted = Profile(
+            id: "p2", name: "Home", networkId: "net", overlayIp: "fd00::2/64",
+            endpoint: "203.0.113.9:443",
+            cert: "deadbeef", memberSignPrivate: String(repeating: "42", count: 32)
+        )
+        XCTAssertFalse(selfHosted.isYipmeshIssued)
+        XCTAssertFalse(selfHosted.canRegisterWithYipmeshDirectory)
+
+        // A self-hosted yip-ctrl network that borrows yipmesh.tech's rendezvous
+        // is still self-hosted: the control URL decides.
+        let selfHostedCtrl = Profile(
+            id: "p3", name: "Ctrl", networkId: "net", overlayIp: "fd00::3/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "deadbeef", memberSignPrivate: String(repeating: "42", count: 32),
+            controlUrl: "https://ctrl.example.org"
+        )
+        XCTAssertFalse(selfHostedCtrl.isYipmeshIssued)
+        XCTAssertFalse(selfHostedCtrl.canRegisterWithYipmeshDirectory)
+    }
 }
