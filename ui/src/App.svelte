@@ -84,7 +84,7 @@
       await connectProfile(id);
       switchError = null;
     } catch (e) {
-      switchError = e instanceof Error ? e.message : String(e);
+      switchError = `PROFILE SWITCH INCOMPLETE: ${e instanceof Error ? e.message : String(e)}`;
       console.warn('Profile switch incomplete:', e);
     }
   }
@@ -170,7 +170,13 @@
 
   async function toggleConnection() {
     if (status.connected) {
-      await disconnect();
+      try {
+        await disconnect();
+        switchError = null;
+      } catch (e) {
+        // Desktop: yipd is stopped through the service manager, not IPC.
+        switchError = `DISCONNECT FAILED: ${e instanceof Error ? e.message : String(e)}`;
+      }
     } else {
       const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
       await switchTo(targetId);
@@ -303,7 +309,7 @@
         data-testid="switch-error"
         class="px-6 py-2 bg-red-950/40 border-b border-red-700 text-[11px] font-mono font-bold text-red-300 flex items-center justify-between gap-3"
       >
-        <span>PROFILE SWITCH INCOMPLETE: {switchError}</span>
+        <span>{switchError}</span>
         <button type="button" class="px-2 py-0.5 border border-red-700 text-[10px]" onclick={() => (switchError = null)}>DISMISS</button>
       </div>
     {/if}

@@ -443,6 +443,26 @@ fn setting_values(profile: &Profile) -> Vec<(&'static str, serde_json::Value)> {
             Some(d) => dns_fields(d),
             None => std::array::from_fn(|_| Value::Null),
         };
+    let split_fields = |c: &crate::profile::SplitTunnelConfig| {
+        let crate::profile::SplitTunnelConfig {
+            enabled,
+            mode,
+            cidrs,
+            domains,
+            apps,
+        } = c;
+        [
+            json!(enabled),
+            json!(mode),
+            json!(cidrs),
+            json!(domains),
+            json!(apps),
+        ]
+    };
+    let [split_enabled, split_mode, split_cidrs, split_domains, split_apps] = match split_tunnel {
+        Some(c) => split_fields(c),
+        None => std::array::from_fn(|_| Value::Null),
+    };
     vec![
         ("id", json!(id)),
         ("name", json!(name)),
@@ -474,7 +494,11 @@ fn setting_values(profile: &Profile) -> Vec<(&'static str, serde_json::Value)> {
         ("dns_mdns_enabled", dns_mdns),
         ("dns_records", dns_records),
         ("mdns_enabled", json!(mdns_enabled)),
-        ("split_rules", json!(split_tunnel)),
+        ("split_enabled", split_enabled),
+        ("split_mode", split_mode),
+        ("split_cidrs", split_cidrs),
+        ("split_domains", split_domains),
+        ("split_apps", split_apps),
         ("daita_enabled", json!(daita_enabled)),
         ("daita", json!(daita_config)),
         ("fec", json!(fec_config)),
@@ -795,7 +819,11 @@ mod tests {
             "route_all_dns",
             "dns_records",
             "mdns_enabled",
-            "split_rules",
+            "split_enabled",
+            "split_mode",
+            "split_cidrs",
+            "split_domains",
+            "split_apps",
             "daita_enabled",
             "daita",
             "fec",
@@ -813,21 +841,24 @@ mod tests {
         changed.route_mode = crate::profile::RouteMode::ExitNode;
         changed.split_tunnel = Some(crate::profile::SplitTunnelConfig {
             enabled: true,
-            cidrs: vec!["10.0.0.0/8".into()],
+            cidrs: vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
             ..Default::default()
         });
         let mut dns = crate::dns::MagicDnsConfig::default();
         dns.route_all_dns = !dns.route_all_dns;
         changed.magic_dns = Some(dns);
-        changed.daita_enabled = true;
-        changed.daita_config = Some(crate::profile::DaitaConfig::default());
+        changed.daita_enabled = !base.daita_enabled;
+        changed.daita_config = Some(crate::profile::DaitaConfig::for_mode(
+            crate::profile::DaitaMode::MaxResilience,
+        ));
         let diffs = profile_differences(&base, &changed);
         let names: Vec<&str> = diffs.iter().map(|d| d.field.as_str()).collect();
         for f in [
             "exit_gateway_public_key",
             "relays",
             "route_mode",
-            "split_rules",
+            "split_enabled",
+            "split_cidrs",
             "route_all_dns",
             "daita_enabled",
             "daita",
@@ -837,6 +868,11 @@ mod tests {
         let relays = diffs.iter().find(|d| d.field == "relays").unwrap();
         assert_eq!(relays.current, "none");
         assert_eq!(relays.backup, "r1:443\nr2:443", "one entry per line");
+        let cidrs = diffs.iter().find(|d| d.field == "split_cidrs").unwrap();
+        assert_eq!(
+            cidrs.backup, "10.0.0.0/8\n192.168.0.0/16",
+            "one CIDR per line"
+        );
         assert!(
             !trust_settings(&changed)
                 .iter()

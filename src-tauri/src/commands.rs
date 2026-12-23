@@ -872,9 +872,12 @@ impl AppState {
         let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
         let profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
-        profile
-            .validate_settings()
-            .map_err(|e| format!("The backup's settings are invalid: {e}"))?;
+        profile.validate_settings().map_err(|e| {
+            format!(
+                "The backup's settings are invalid: {}",
+                display_safe(&e.to_string())
+            )
+        })?;
         let store = self.profiles.lock().map_err(|e| e.to_string())?;
         let existing = store
             .get(&profile.id)
@@ -919,9 +922,12 @@ impl AppState {
         let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
         let mut profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
-        profile
-            .validate_settings()
-            .map_err(|e| format!("The backup's settings are invalid: {e}"))?;
+        profile.validate_settings().map_err(|e| {
+            format!(
+                "The backup's settings are invalid: {}",
+                display_safe(&e.to_string())
+            )
+        })?;
         let fingerprint = key_fingerprint(&profile).map_err(|e| e.to_string())?;
         profile.mnemonic_backup = Some(MnemonicBackupStatus {
             profile_id: profile.id.clone(),
@@ -1100,9 +1106,25 @@ pub async fn get_status(state: State<'_, AppState>) -> Result<DaemonStatus, Stri
     state.get_status_inner().await
 }
 
+/// Rebuild the tray after anything that can change the split warning, so
+/// a refusal (or its recovery) shows there whether or not it came from the
+/// tray.
+async fn refresh_tray(app: &tauri::AppHandle) {
+    #[cfg(desktop)]
+    crate::tray::update_tray_async(app.clone()).await;
+    #[cfg(not(desktop))]
+    let _ = app;
+}
+
 #[tauri::command]
-pub async fn connect_profile(profile_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.connect_profile_inner(&profile_id).await
+pub async fn connect_profile(
+    app: tauri::AppHandle,
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let result = state.connect_profile_inner(&profile_id).await;
+    refresh_tray(&app).await;
+    result
 }
 
 #[tauri::command]
@@ -1122,10 +1144,13 @@ pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), 
 
 #[tauri::command]
 pub async fn delete_profile(
+    app: tauri::AppHandle,
     profile_id: String,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
-    state.delete_profile_synced(&profile_id).await
+    let result = state.delete_profile_synced(&profile_id).await;
+    refresh_tray(&app).await;
+    result
 }
 
 /// Why yipd is not applying the active profile's split rules, if it is not.
@@ -1199,13 +1224,16 @@ pub async fn get_split_tunnel_config(
 
 #[tauri::command]
 pub async fn update_split_tunnel_config(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
     config: SplitTunnelConfig,
 ) -> Result<SplitTunnelUpdate, String> {
-    state
+    let result = state
         .update_split_tunnel_config_inner(&profile_id, config)
-        .await
+        .await;
+    refresh_tray(&app).await;
+    result
 }
 
 #[tauri::command]
@@ -1420,6 +1448,7 @@ pub fn verify_key_backup(
 
 #[tauri::command]
 pub async fn restore_node_from_mnemonic(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     phrase: String,
     passphrase: Option<String>,
@@ -1440,6 +1469,7 @@ pub async fn restore_node_from_mnemonic(
     )?;
     // Restoring over the active profile may change its split rules.
     state.resync_if_active(&result.profile_id).await;
+    refresh_tray(&app).await;
     Ok(result)
 }
 
@@ -1751,7 +1781,7 @@ mod tests {
         bad.split_tunnel = Some(SplitTunnelConfig {
             enabled: true,
             mode: SplitMode::Exclude,
-            cidrs: vec!["10.0.0.0/33".into()],
+            cidrs: vec!["10.0.0.0/33\u{202e}".into()],
             domains: vec![],
             apps: vec![],
         });
@@ -1771,6 +1801,11 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("Invalid CIDR"), "{err}");
+        // The bad value from the file is shown escaped, like the preview.
+        assert!(
+            err.contains("\\u{202e}") && !err.contains('\u{202e}'),
+            "{err}"
+        );
         assert!(state.list_profiles_inner().unwrap().is_empty());
 
         // Same name (or network) as another profile with a different id:
@@ -2365,7 +2400,7 @@ mod tests {
             "ca_server",
             "relays",
             "dns_upstreams",
-            "split_rules",
+            "split_cidrs",
             "auto_connect",
             "device_name",
         ] {

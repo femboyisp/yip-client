@@ -737,7 +737,7 @@
             <tbody>
               {#each preview.settings as setting (setting.field)}
                 <tr class="border-t border-neutral-900">
-                  <td class="py-0.5 pr-3 text-neutral-500 whitespace-nowrap uppercase">{setting.field.replaceAll('_', ' ')}</td>
+                  <td class="py-0.5 pr-3 text-neutral-500 whitespace-nowrap uppercase">{setting.field.replaceAll('_', ' ').toUpperCase()}</td>
                   <td class="py-0.5 text-neutral-200 break-all whitespace-pre-wrap">{setting.value}</td>
                 </tr>
               {/each}
@@ -779,7 +779,7 @@
                 <tbody>
                   {#each preview.existing.differences as d (d.field)}
                     <tr class="border-t border-neutral-900">
-                      <td class="py-0.5 pr-3 text-neutral-400 uppercase whitespace-nowrap">{d.field.replaceAll('_', ' ')}</td>
+                      <td class="py-0.5 pr-3 text-neutral-400 uppercase whitespace-nowrap">{d.field.replaceAll('_', ' ').toUpperCase()}</td>
                       <td class="py-0.5 pr-3 text-neutral-300 break-all whitespace-pre-wrap">{d.current}</td>
                       <td class="py-0.5 text-red-300 break-all whitespace-pre-wrap">{d.backup}</td>
                     </tr>

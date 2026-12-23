@@ -901,6 +901,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
         w.__failRead ? Promise.reject(new Error('Document is not focused')) : orig();
     });
     await page.goto('/');
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(24);
     const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
     const phrase = words.join(' ');
     await page.getByRole('button', { name: /COPY 24 WORDS/i }).click();
@@ -951,6 +952,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
   test('32. Restore preview: replacing a profile needs the checkbox; a look-alike profile is flagged', async ({ page }) => {
     await page.goto('/');
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(24);
     const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
     const phrase = words.join(' ');
     // The preview build's stand-in for the seal (see previewSealTag in api.ts).
@@ -993,6 +995,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.getByTestId('confirm-replace').check();
     await restoreBtn.click();
     await expect(page.getByText(/PROFILE AND KEYS RESTORED IN THE APP/)).toBeVisible();
+    await expect(page.locator('#recovery-phrase')).toHaveValue('');
 
     // Different id but the same name as an existing profile: flagged, and
     // nothing is replaced.
