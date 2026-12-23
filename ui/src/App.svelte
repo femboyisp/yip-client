@@ -4,6 +4,7 @@
     getStatus,
     listProfiles,
     connectProfile,
+    getSplitPushWarning,
     disconnect,
     listPeers,
     getTelemetry,
@@ -71,7 +72,33 @@
   }
   let telemetry = $state<TelemetrySnapshot>(emptyTelemetry());
 
+  // Why yipd is not applying the active profile's split rules, if so, and
+  // the last profile-switch error. Kept until a later switch succeeds.
+  let splitWarning = $state<string | null>(null);
+  let switchError = $state<string | null>(null);
+
+  // Every profile switch goes through here: a failure (yipd down, or yipd
+  // refusing the split rules) is shown, and the caller still refreshes.
+  async function switchTo(id: string) {
+    try {
+      await connectProfile(id);
+      switchError = null;
+    } catch (e) {
+      switchError = e instanceof Error ? e.message : String(e);
+      console.warn('Profile switch incomplete:', e);
+    }
+  }
+
+  async function refreshSplitWarning() {
+    try {
+      splitWarning = await getSplitPushWarning();
+    } catch (e) {
+      console.warn('Failed to read the split-rule status:', e);
+    }
+  }
+
   async function refreshData() {
+    void refreshSplitWarning();
     try {
       const [newStatus, newPeers, newTelemetry, newCert] = await Promise.all([
         getStatus(),
@@ -146,7 +173,7 @@
       await disconnect();
     } else {
       const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-      await connectProfile(targetId);
+      await switchTo(targetId);
     }
     await refreshData();
   }
@@ -154,7 +181,7 @@
   async function handleSelectProfile(id: string) {
     activeProfileId = id;
     if (status.connected) {
-      await connectProfile(id);
+      await switchTo(id);
     }
     await refreshData();
   }
@@ -164,7 +191,7 @@
     profiles = await listProfiles();
     activeProfileId = profile.id;
     if (status.connected) {
-      await connectProfile(profile.id);
+      await switchTo(profile.id);
     }
     await refreshData();
   }
@@ -173,7 +200,7 @@
     await saveProfile(profile);
     profiles = await listProfiles();
     if (status.connected && profile.id === activeProfileId) {
-      await connectProfile(profile.id);
+      await switchTo(profile.id);
     }
     await refreshData();
   }
@@ -270,6 +297,17 @@
       </div>
     {/if}
 
+    {#if switchError}
+      <div
+        role="alert"
+        data-testid="switch-error"
+        class="px-6 py-2 bg-red-950/40 border-b border-red-700 text-[11px] font-mono font-bold text-red-300 flex items-center justify-between gap-3"
+      >
+        <span>PROFILE SWITCH INCOMPLETE: {switchError}</span>
+        <button type="button" class="px-2 py-0.5 border border-red-700 text-[10px]" onclick={() => (switchError = null)}>DISMISS</button>
+      </div>
+    {/if}
+
     <!-- Top System Header Bar -->
     <header class="border-b border-cardBorder bg-neutral-950/40 px-6 py-3 flex items-center justify-between text-xs font-mono">
       <div class="flex items-center gap-3">
@@ -312,7 +350,7 @@
           const prev = profiles.find((p) => p.id === updated.id);
           profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
           if (status.connected && prev && prev.route_mode !== updated.route_mode) {
-            await connectProfile(updated.id);
+            await switchTo(updated.id);
             await refreshData();
           }
         }}
@@ -332,6 +370,7 @@
       <!-- 5. Split-Tunnel Application & Route Exclusion Engine -->
       <SplitTunnelCard
         {activeProfile}
+        {splitWarning}
         bypassStats={telemetry.bypass_stats}
         onupdate={handleUpdateSplitTunnel}
       />

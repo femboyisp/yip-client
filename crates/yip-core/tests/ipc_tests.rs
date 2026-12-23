@@ -427,7 +427,7 @@ fn test_jitter_histogram_and_diagnostics() {
     engine.set_routes(routes.clone());
 
     let snap = engine.snapshot(50.0, 10.0, 20.0);
-    assert_eq!(snap.fec_counters, fec);
+    assert_eq!(snap.fec_counters, Some(fec));
     assert_eq!(snap.routes, routes);
     assert_eq!(snap.histogram.buckets.len(), 6);
 

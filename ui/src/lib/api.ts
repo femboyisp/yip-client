@@ -304,6 +304,7 @@ export interface Profile {
   crypto_workers?: number;
   device_name?: string | null;
   mdns_enabled?: boolean;
+  relays?: string[];
 }
 
 export interface MnemonicGenerationResult {
@@ -390,6 +391,15 @@ export interface KeyBackupPreview {
   backup_hash: string;
   /** Set when a profile with the same id already exists. */
   existing: ExistingProfileInfo | null;
+  /** Other profiles (different id) with the same name or network ID. */
+  similar_profiles: SimilarProfile[];
+}
+
+/** A profile with a different id that shares the backup's name or network. */
+export interface SimilarProfile {
+  profile_name: string;
+  same_name: boolean;
+  same_network: boolean;
 }
 
 /** Largest backup file the app reads, in bytes (matches the Rust side). */
@@ -757,6 +767,26 @@ function previewYipdOffline(): boolean {
   );
 }
 
+/**
+ * Browser preview only: set `window.__YIP_PREVIEW_SPLIT_PUSH_FAILS__ = true`
+ * to make yipd refuse split rules on a profile switch (E2E suite).
+ */
+function previewSplitPushFails(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_SPLIT_PUSH_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_PUSH_FAILS__ === true
+  );
+}
+let mockSplitWarning: string | null = null;
+
+/** Why yipd is not applying the active profile's split rules, if it is not. */
+export async function getSplitPushWarning(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('get_split_push_warning');
+  }
+  return mockSplitWarning;
+}
+
 function assertPreviewYipdOnline() {
   if (previewYipdOffline()) {
     throw new Error('yipd is not running (preview)');
@@ -780,8 +810,15 @@ export async function connectProfile(profileId: string): Promise<void> {
     await invoke('connect_profile', { profileId });
     return;
   }
+  assertPreviewYipdOnline();
   mockConnected = true;
   mockActiveProfileId = profileId;
+  if (previewSplitPushFails()) {
+    mockSplitWarning =
+      "yipd did not apply this network's split rules (preview: refused); split tunnel was turned off in yipd instead, so no split rules are enforced";
+    throw new Error(`Switched profile, but ${mockSplitWarning}`);
+  }
+  mockSplitWarning = null;
 }
 
 export async function disconnect(): Promise<void> {
@@ -1864,11 +1901,22 @@ function previewSealTag(phrase: string, passphrase: string): string {
   return h.toString(16);
 }
 
-function parsePreviewBackup(contents: string): { profile_id?: string; seal?: string } {
+/**
+ * Preview backup files are plain JSON. `overrides` stands in for a backup
+ * whose sealed profile differs from the one saved here (E2E suite).
+ */
+interface PreviewBackupFile {
+  format?: string;
+  profile_id?: string;
+  seal?: string;
+  overrides?: Partial<Pick<Profile, 'id' | 'name' | 'network_id' | 'endpoint' | 'relays'>>;
+}
+
+function parsePreviewBackup(contents: string): PreviewBackupFile {
   if (contents.length > MAX_BACKUP_BYTES) {
     throw new Error(`Not a yip key backup file: larger than ${MAX_BACKUP_BYTES} bytes`);
   }
-  let parsed: { format?: string; profile_id?: string; seal?: string };
+  let parsed: PreviewBackupFile;
   try {
     parsed = JSON.parse(contents);
   } catch {
@@ -1897,29 +1945,58 @@ export async function previewKeyBackup(
   if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {
     throw new Error('Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed');
   }
-  const prof = mockProfiles.find((p) => p.id === parsed.profile_id);
+  const { backup, existing } = previewBackupProfile(parsed);
+  const differences = existing
+    ? PREVIEW_SETTING_FIELDS.filter(
+        (f) => JSON.stringify(existing[f] ?? null) !== JSON.stringify(backup[f] ?? null)
+      ).map((f) => ({ field: f, current: previewValue(existing[f]), backup: previewValue(backup[f]) }))
+    : [];
+  const loose = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, '');
   return {
-    profile_id: parsed.profile_id ?? '',
-    profile_name: prof?.name ?? 'restored',
-    network_id: prof?.network_id ?? '',
+    profile_id: backup.id,
+    profile_name: backup.name,
+    network_id: backup.network_id,
     fingerprint: PREVIEW_FINGERPRINT,
     created_at: new Date().toISOString(),
-    settings: [
-      { field: 'endpoint', value: prof?.endpoint ?? 'none' },
-      { field: 'route_mode', value: prof?.route_mode ?? 'none' },
-    ],
+    settings: PREVIEW_SETTING_FIELDS.map((f) => ({ field: f, value: previewValue(backup[f]) })),
     backup_hash: previewSealTag(backupContents, ''),
-    existing: prof
+    existing: existing
       ? {
-          profile_name: prof.name,
+          profile_name: existing.name,
           fingerprint: PREVIEW_FINGERPRINT,
           same_keys: true,
-          differences: [],
-          profile_hash: previewSealTag(JSON.stringify(prof), ''),
-          needs_confirmation: false,
+          differences,
+          profile_hash: previewSealTag(JSON.stringify(existing), ''),
+          needs_confirmation: differences.length > 0,
         }
       : null,
+    similar_profiles: mockProfiles
+      .filter((p) => p.id !== backup.id)
+      .map((p) => ({
+        profile_name: p.name,
+        same_name: p.name === backup.name || (loose(backup.name) !== '' && loose(p.name) === loose(backup.name)),
+        same_network: p.network_id.toLowerCase() === backup.network_id.toLowerCase(),
+      }))
+      .filter((s) => s.same_name || s.same_network),
   };
+}
+
+const PREVIEW_SETTING_FIELDS = ['name', 'network_id', 'endpoint', 'route_mode', 'relays'] as const;
+
+/** Display form like the Rust side's: lists one entry per line. */
+function previewValue(v: unknown): string {
+  if (v === null || v === undefined) return 'none';
+  if (Array.isArray(v)) return v.length === 0 ? 'none' : v.map(String).join('\n');
+  return String(v);
+}
+
+function previewBackupProfile(parsed: PreviewBackupFile): { backup: Profile; existing: Profile | undefined } {
+  const base = mockProfiles.find((p) => p.id === parsed.profile_id);
+  const backup = {
+    ...(base ?? { id: parsed.profile_id ?? '', name: 'restored', network_id: '', route_mode: 'MeshOnly' }),
+    ...parsed.overrides,
+  } as Profile;
+  return { backup, existing: mockProfiles.find((p) => p.id === backup.id) };
 }
 
 /**
@@ -1953,13 +2030,23 @@ export async function restoreNodeFromMnemonic(
   if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {
     throw new Error('Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed');
   }
-  const prof = mockProfiles.find((p) => p.id === parsed.profile_id);
+  const { backup, existing } = previewBackupProfile(parsed);
+  const preview = await previewKeyBackup(phrase, backupContents, passphrase);
+  if ((preview.existing ? preview.existing.profile_hash : null) !== existingProfileHash) {
+    throw new Error('The existing profile changed since the preview; open the backup again before restoring');
+  }
+  if (existing && preview.existing?.needs_confirmation && !replaceExisting) {
+    throw new Error(
+      `A profile with this id ("${existing.name}") already exists with different keys or settings; confirm replacing it to restore`
+    );
+  }
+  mockProfiles = [...mockProfiles.filter((p) => p.id !== backup.id), { ...backup }];
   return {
     success: true,
-    profile_id: parsed.profile_id ?? '',
-    profile_name: prof?.name ?? 'restored',
-    network_id: prof?.network_id ?? '',
-    overlay_ipv6: prof?.assigned_ip ?? '',
+    profile_id: backup.id,
+    profile_name: backup.name,
+    network_id: backup.network_id,
+    overlay_ipv6: backup.assigned_ip ?? '',
     fingerprint: PREVIEW_FINGERPRINT,
   };
 }

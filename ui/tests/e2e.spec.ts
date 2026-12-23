@@ -925,4 +925,86 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('');
     await expect(page.getByTestId('clipboard-notice')).toHaveCount(0);
   });
+
+  test('31. A switch whose split rules yipd refuses is shown on the split card, and the refresh still runs', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByText('NET: femboy-mesh-primary')).toBeVisible();
+    await page.evaluate(() => {
+      (window as unknown as { __YIP_PREVIEW_SPLIT_PUSH_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_PUSH_FAILS__ = true;
+    });
+    await page.getByRole('button', { name: /lab-quantum-net/i }).click();
+    await expect(page.getByText('NET: lab-pqc-net')).toBeVisible();
+    await expect(page.getByTestId('switch-error')).toContainText('PROFILE SWITCH INCOMPLETE');
+    await expect(page.getByTestId('split-push-warning')).toContainText('SPLIT RULES NOT APPLIED');
+    await expect(page.getByTestId('split-push-warning')).toContainText('turned off in yipd');
+    await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
+
+    // yipd accepts the next switch: both warnings go away.
+    await page.evaluate(() => {
+      (window as unknown as { __YIP_PREVIEW_SPLIT_PUSH_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_PUSH_FAILS__ = false;
+    });
+    await page.getByRole('button', { name: /us-east-exit/i }).click();
+    await expect(page.getByText('NET: us-east-egress')).toBeVisible();
+    await expect(page.getByTestId('split-push-warning')).toHaveCount(0);
+    await expect(page.getByTestId('switch-error')).toHaveCount(0);
+  });
+
+  test('32. Restore preview: replacing a profile needs the checkbox; a look-alike profile is flagged', async ({ page }) => {
+    await page.goto('/');
+    const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
+    const phrase = words.join(' ');
+    // The preview build's stand-in for the seal (see previewSealTag in api.ts).
+    let h = 2166136261;
+    for (const ch of `${phrase}\u0000`) {
+      h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+    }
+    const seal = h.toString(16);
+    const file = (overrides: Record<string, unknown>) => ({
+      name: 'backup.yipkeys',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({ format: 'yip-key-backup', preview: true, profile_id: 'femboy-core', seal, overrides })
+      ),
+    });
+
+    await page.getByRole('button', { name: 'RECOVERY IMPORTER' }).click();
+    await page.locator('#recovery-phrase').fill(phrase);
+    await expect(page.getByText('CHECKSUM VALID (BIP-39)')).toBeVisible();
+
+    // Same id, different settings: warning, differences, and the restore
+    // waits for the checkbox.
+    await page
+      .getByTestId('restore-backup-file')
+      .setInputFiles(file({ endpoint: 'evil.example:443', relays: ['r1:443', 'r2:443'] }));
+    await page.getByRole('button', { name: 'OPEN BACKUP' }).click();
+    await expect(page.getByTestId('restore-replace-warning')).toContainText('RESTORING REPLACES "femboy-mesh"');
+    const diffs = page.getByTestId('restore-differences');
+    await expect(diffs).toContainText('ENDPOINT');
+    await expect(diffs).toContainText('evil.example:443');
+    // Lists show one entry per line.
+    const relays = diffs.locator('tr', { hasText: 'RELAYS' }).locator('td').nth(2);
+    expect(await relays.innerText()).toBe('r1:443\nr2:443');
+    const restoreBtn = page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i });
+    await expect(restoreBtn).toBeDisabled();
+    await page.getByTestId('confirm-replace').check();
+    await expect(restoreBtn).toBeEnabled();
+    await page.getByTestId('confirm-replace').uncheck();
+    await expect(restoreBtn).toBeDisabled();
+    await page.getByTestId('confirm-replace').check();
+    await restoreBtn.click();
+    await expect(page.getByText(/PROFILE AND KEYS RESTORED IN THE APP/)).toBeVisible();
+
+    // Different id but the same name as an existing profile: flagged, and
+    // nothing is replaced.
+    await page.locator('#recovery-phrase').fill(phrase);
+    await page
+      .getByTestId('restore-backup-file')
+      .setInputFiles(file({ id: 'lookalike-1', name: 'FEMBOY-MESH', network_id: 'elsewhere' }));
+    await page.getByRole('button', { name: 'OPEN BACKUP' }).click();
+    await expect(page.getByTestId('restore-similar-warning')).toContainText(
+      'NOT THE SAME PROFILE AS "femboy-mesh", WHICH HAS THE SAME NAME'
+    );
+    await expect(page.getByTestId('restore-replace-warning')).toHaveCount(0);
+    await expect(page.getByTestId('confirm-replace')).toHaveCount(0);
+  });
 });

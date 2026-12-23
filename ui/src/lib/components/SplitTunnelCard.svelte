@@ -12,9 +12,11 @@
     activeProfile: Profile | undefined;
     bypassStats?: BypassStats;
     onupdate: (config: SplitTunnelConfig) => Promise<SplitTunnelUpdate>;
+    /** Why yipd is not applying the active profile's split rules, if so. */
+    splitWarning?: string | null;
   }
 
-  let { activeProfile, onupdate }: Props = $props();
+  let { activeProfile, onupdate, splitWarning = null }: Props = $props();
 
   let config = $state<SplitTunnelConfig>({
     enabled: false,
@@ -207,6 +209,12 @@
       </button>
     </div>
   </div>
+
+  {#if splitWarning}
+    <div class="p-2.5 rounded bg-red-950/40 border border-red-700 text-red-300 text-[11px] font-bold leading-snug" data-testid="split-push-warning">
+      SPLIT RULES NOT APPLIED: {splitWarning}
+    </div>
+  {/if}
 
   <!-- What yipd really does with these rules today (femboyisp/yip#559). -->
   <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">

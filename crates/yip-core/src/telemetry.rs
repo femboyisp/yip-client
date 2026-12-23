@@ -161,8 +161,10 @@ pub struct TelemetrySnapshot {
     pub fec_recovery_rate: f64,
     pub avg_rtt_ms: f64,
     pub sparkline_samples: Vec<u8>, // Scaled 0..100
-    #[serde(default)]
-    pub fec_counters: FecCounters,
+    /// `None` until something reports counters: shown as no data, never
+    /// as zeros (#110).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec_counters: Option<FecCounters>,
     #[serde(default)]
     pub routes: Vec<RouteEntry>,
     #[serde(default)]
@@ -205,7 +207,7 @@ pub struct TelemetryEngine {
     max_samples: usize,
     rtt_samples: Vec<f64>,
     max_rtt_samples: usize,
-    fec_counters: FecCounters,
+    fec_counters: Option<FecCounters>,
     routes: Vec<RouteEntry>,
     active_kem: String,
     pqc_handshakes: u64,
@@ -223,7 +225,7 @@ impl TelemetryEngine {
             max_samples,
             rtt_samples: Vec::with_capacity(60),
             max_rtt_samples: 60,
-            fec_counters: FecCounters::default(),
+            fec_counters: None,
             routes: Vec::new(),
             active_kem: default_active_kem(),
             pqc_handshakes: 1,
@@ -288,7 +290,7 @@ impl TelemetryEngine {
 
     /// Update FEC symbol transmission, recovery, and burst drop counters.
     pub fn set_fec_counters(&mut self, counters: FecCounters) {
-        self.fec_counters = counters;
+        self.fec_counters = Some(counters);
     }
 
     /// Update active overlay routes.

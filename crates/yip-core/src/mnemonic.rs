@@ -100,6 +100,19 @@ pub struct KeyBackupPreview {
     /// Hash of the exact backup file text: the restore must present it.
     pub backup_hash: String,
     pub existing: Option<ExistingProfileInfo>,
+    /// Other profiles (different id) with the same name or network ID: the
+    /// backup may be posing as one of them.
+    #[serde(default)]
+    pub similar_profiles: Vec<SimilarProfile>,
+}
+
+/// A profile with a different id that shares the backup's name or network.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SimilarProfile {
+    /// Display-safe (escaped) name of the other profile.
+    pub profile_name: String,
+    pub same_name: bool,
+    pub same_network: bool,
 }
 
 /// The profile a restore would replace.

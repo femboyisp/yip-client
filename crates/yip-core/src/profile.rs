@@ -647,6 +647,25 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Check the settings the app later applies or pushes to yipd (split
+    /// rules, DAITA, FEC, DNS). Used on profiles that did not come through
+    /// the editors, such as one restored from a backup.
+    pub fn validate_settings(&self) -> Result<(), YipError> {
+        if let Some(split) = &self.split_tunnel {
+            split.validate()?;
+        }
+        if let Some(daita) = &self.daita_config {
+            daita.validate()?;
+        }
+        if let Some(fec) = &self.fec_config {
+            fec.validate()?;
+        }
+        if let Some(dns) = &self.magic_dns {
+            dns.validate()?;
+        }
+        Ok(())
+    }
+
     pub fn new(name: String, network_id: String, route_mode: RouteMode) -> Self {
         Self {
             id: blake3::hash(format!("{}:{}", name, network_id).as_bytes())
@@ -707,22 +726,56 @@ pub struct ProfileStore {
 }
 
 /// Create (or truncate) `path` readable and writable by the owner only.
+/// Create `path`, which must not exist yet, owner-only (0600 on Unix).
+/// `create_new` refuses an existing file or a planted symlink.
 fn owner_only_file(path: &Path) -> Result<fs::File, YipError> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let file = options.open(path)?;
-    // A pre-existing file keeps its old mode through open(): force it.
+    // The umask can only remove bits, but be explicit.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+/// Prefix and suffix of the temporary files `save` writes next to `path`.
+fn temp_affixes(path: &Path) -> (String, &'static str) {
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("profile");
+    (format!(".{stem}."), ".tmp")
+}
+
+/// Remove temporary files an interrupted `save` left next to `path`.
+/// Best effort; symlinks and directories are left alone.
+fn remove_stale_temp_files(path: &Path) {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let (prefix, suffix) = temp_affixes(path);
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(&prefix)
+            && name.ends_with(suffix)
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Remove group and other access from an existing file (Unix only).
@@ -760,6 +813,7 @@ impl ProfileStore {
         // left group- or world-readable.
         // Best effort: a file we cannot chmod (another owner) still loads.
         let _ = restrict_to_owner(&path);
+        remove_stale_temp_files(&path);
         let content = fs::read_to_string(&path)?;
         let data: ProfileData = serde_json::from_str(&content)
             .map_err(|e| YipError::Profile(format!("JSON parse error: {e}")))?;
@@ -774,15 +828,20 @@ impl ProfileStore {
         let json = serde_json::to_string_pretty(&self.data)
             .map_err(|e| YipError::Profile(format!("Serialization error: {e}")))?;
 
-        let file_stem = self
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("profile");
+        // An unpredictable name, created with create_new: nobody can plant
+        // a file or symlink there in advance.
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| YipError::Profile(format!("No randomness for a temp file: {e}")))?;
+        let (prefix, suffix) = temp_affixes(&self.path);
+        let name = format!(
+            "{prefix}{}{suffix}",
+            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         let tmp_path = if parent.as_os_str().is_empty() {
-            PathBuf::from(format!(".{file_stem}.{}.tmp", std::process::id()))
+            PathBuf::from(name)
         } else {
-            parent.join(format!(".{file_stem}.{}.tmp", std::process::id()))
+            parent.join(name)
         };
 
         // Created owner-only (0600 on Unix) from the first byte, written in

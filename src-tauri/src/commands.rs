@@ -11,8 +11,9 @@ use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
 };
 use yip_core::key_backup::{
-    backup_text_hash, current_backup_status, key_fingerprint, open_key_backup, profile_differences,
-    profile_hash, profiles_match, seal_profile_keys, trust_settings, SealedKeyBackup,
+    backup_text_hash, current_backup_status, display_safe, key_fingerprint, open_key_backup,
+    profile_differences, profile_hash, profiles_match, seal_profile_keys, similar_profiles,
+    trust_settings, SealedKeyBackup,
 };
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
@@ -54,7 +55,7 @@ fn existing_info(existing: &Profile, backup: &Profile, backup_fp: &str) -> Exist
     let same_keys = fingerprint == backup_fp;
     let differences = profile_differences(existing, backup);
     ExistingProfileInfo {
-        profile_name: existing.name.clone(),
+        profile_name: display_safe(&existing.name),
         // The whole profile is compared, not only the listed settings.
         needs_confirmation: !same_keys || !profiles_match(existing, backup),
         same_keys,
@@ -158,6 +159,12 @@ pub struct AppState {
     pub audit_store: Mutex<CryptoAuditStore>,
     pub mobile_bridge: Arc<MobileVpnBridge>,
     pub last_nat_report: Mutex<Option<NatTraversalReport>>,
+    /// Held across each split-rule push so pushes reach yipd one at a time,
+    /// each with the rules of the profile active when it ran.
+    split_push_lock: tokio::sync::Mutex<()>,
+    /// Why yipd is not applying the active profile's split rules, if it is
+    /// not. Shown on the split card and in the tray.
+    split_warning: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -182,7 +189,81 @@ impl AppState {
             audit_store: Mutex::new(audit_store),
             mobile_bridge,
             last_nat_report: Mutex::new(None),
+            split_push_lock: tokio::sync::Mutex::new(()),
+            split_warning: Mutex::new(None),
         }
+    }
+
+    /// Why yipd is not applying the active profile's split rules, if so.
+    pub fn split_warning(&self) -> Option<String> {
+        self.split_warning.lock().ok().and_then(|w| w.clone())
+    }
+
+    fn set_split_warning(&self, warning: Option<String>) {
+        if let Ok(mut w) = self.split_warning.lock() {
+            *w = warning;
+        }
+    }
+
+    /// Delete a profile; if it was the active one, clear its split rules
+    /// from yipd (a refusal is kept in `split_warning`).
+    pub async fn delete_profile_synced(&self, profile_id: &str) -> Result<bool, String> {
+        let was_active = self.is_active_profile(profile_id);
+        let removed = self.delete_profile_inner(profile_id)?;
+        if was_active && !self.mobile_bridge.is_mobile() {
+            let _ = self.sync_split_to_active().await;
+        }
+        Ok(removed)
+    }
+
+    /// After a profile was replaced (restored from a backup): if it is the
+    /// active one, push its split rules, which may have changed.
+    pub async fn resync_if_active(&self, profile_id: &str) {
+        if self.is_active_profile(profile_id) && !self.mobile_bridge.is_mobile() {
+            let _ = self.sync_split_to_active().await;
+        }
+    }
+
+    pub fn is_active_profile(&self, profile_id: &str) -> bool {
+        self.profiles
+            .lock()
+            .ok()
+            .is_some_and(|s| s.get_active().is_some_and(|a| a.id == profile_id))
+    }
+
+    /// Push the active profile's split rules to yipd ("off" if no profile
+    /// is active or it has none). yipd's rules are global, so this runs on
+    /// every switch, delete and restore of the active profile. Pushes are
+    /// serialised and each reads the active profile only once it holds the
+    /// lock, so quick switches cannot land out of order. If yipd refuses
+    /// the rules, "off" is pushed instead so the previous network's rules do
+    /// not linger; the outcome is kept for the split card and the tray.
+    /// Returns the config yipd now applies. Desktop only.
+    pub async fn sync_split_to_active(&self) -> Result<SplitTunnelConfig, String> {
+        let _turn = self.split_push_lock.lock().await;
+        let config = {
+            let store = self.profiles.lock().map_err(|e| e.to_string())?;
+            store
+                .get_active()
+                .and_then(|p| p.split_tunnel.clone())
+                .unwrap_or_default()
+        };
+        let result = match self.push_split_to_yipd(&config).await {
+            Ok(()) => Ok(config),
+            Err(e) => {
+                let off = SplitTunnelConfig::default();
+                Err(match self.push_split_to_yipd(&off).await {
+                    Ok(()) => format!(
+                        "yipd did not apply this network's split rules ({e}); split tunnel was turned off in yipd instead, so no split rules are enforced"
+                    ),
+                    Err(off_err) => format!(
+                        "yipd did not apply this network's split rules ({e}), and turning split tunnel off failed too ({off_err}): yipd may still apply the previous network's rules"
+                    ),
+                })
+            }
+        };
+        self.set_split_warning(result.as_ref().err().cloned());
+        result
     }
 
     pub fn tray_preferences(&self) -> TrayPreferences {
@@ -225,22 +306,16 @@ impl AppState {
             // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
             // Verify yipd is reachable and mark the profile active in the UI store.
             let _ = self.client.status().await.map_err(|e| e.to_string())?;
-            let split = {
+            let switched = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-                let split = store
-                    .get(profile_id)
-                    .map(|p| p.split_tunnel.clone().unwrap_or_default());
-                let _ = store.set_active(Some(profile_id.to_string()));
-                split
+                store.set_active(Some(profile_id.to_string())).is_ok()
             };
             // yipd's split rules are global: replace the previous network's
             // rules with this profile's (or none), so they don't outlive the
             // switch.
-            if let Some(split) = split {
-                if let Err(e) = self.push_split_to_yipd(&split).await {
-                    return Err(format!(
-                        "Switched profile, but yipd may still apply the previous network's split rules: {e}"
-                    ));
+            if switched {
+                if let Err(e) = self.sync_split_to_active().await {
+                    return Err(format!("Switched profile, but {e}"));
                 }
             }
             Ok(())
@@ -377,9 +452,20 @@ impl AppState {
     }
 
     /// Send `config` to yipd and record how many CIDRs it now enforces.
+    /// Callers hold `split_push_lock`. The config is validated first, and
+    /// domain and app rules are not sent: yipd does not enforce them, and an
+    /// app given as a path is refused for anyone but root and yipd's user.
     async fn push_split_to_yipd(&self, config: &SplitTunnelConfig) -> Result<(), String> {
+        config.validate().map_err(|e| e.to_string())?;
+        let enforced = SplitTunnelConfig {
+            enabled: config.enabled,
+            mode: config.mode,
+            cidrs: config.cidrs.clone(),
+            domains: Vec::new(),
+            apps: Vec::new(),
+        };
         self.client
-            .set_split_tunnel(config)
+            .set_split_tunnel(&enforced)
             .await
             .map_err(|e| e.to_string())?;
         if let Ok(mut telem) = self.telemetry.lock() {
@@ -430,18 +516,16 @@ impl AppState {
                 message: "Saved to profile, not applied: takes effect on the next connect".into(),
             });
         }
-        match self.push_split_to_yipd(&config).await {
-            Ok(()) => Ok(SplitTunnelUpdate {
+        match self.sync_split_to_active().await {
+            Ok(applied) => Ok(SplitTunnelUpdate {
                 profile: updated,
                 applied: true,
-                message: split_effect_message(&config),
+                message: split_effect_message(&applied),
             }),
             Err(e) => Ok(SplitTunnelUpdate {
                 profile: updated,
                 applied: false,
-                message: format!(
-                    "Saved to profile, not applied: yipd refused or is unreachable ({e})"
-                ),
+                message: format!("Saved to profile, not applied: {e}"),
             }),
         }
     }
@@ -788,19 +872,25 @@ impl AppState {
         let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
         let profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
+        profile
+            .validate_settings()
+            .map_err(|e| format!("The backup's settings are invalid: {e}"))?;
         let store = self.profiles.lock().map_err(|e| e.to_string())?;
         let existing = store
             .get(&profile.id)
             .map(|p| existing_info(p, &profile, &backup.fingerprint));
+        let profiles = store.list();
+        // Everything from the file is shown escaped (display_safe).
         Ok(KeyBackupPreview {
-            profile_id: profile.id.clone(),
-            profile_name: profile.name.clone(),
-            network_id: profile.network_id.clone(),
-            fingerprint: backup.fingerprint.clone(),
-            created_at: backup.created_at.clone(),
+            profile_id: display_safe(&profile.id),
+            profile_name: display_safe(&profile.name),
+            network_id: display_safe(&profile.network_id),
+            fingerprint: display_safe(&backup.fingerprint),
+            created_at: display_safe(&backup.created_at),
             settings: trust_settings(&profile),
             backup_hash: backup_text_hash(backup_contents),
             existing,
+            similar_profiles: similar_profiles(&profiles, &profile),
         })
     }
 
@@ -829,6 +919,9 @@ impl AppState {
         let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
         let mut profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
+        profile
+            .validate_settings()
+            .map_err(|e| format!("The backup's settings are invalid: {e}"))?;
         let fingerprint = key_fingerprint(&profile).map_err(|e| e.to_string())?;
         profile.mnemonic_backup = Some(MnemonicBackupStatus {
             profile_id: profile.id.clone(),
@@ -840,9 +933,9 @@ impl AppState {
         let result = NodeRestoreResult {
             success: true,
             profile_id: profile.id.clone(),
-            profile_name: profile.name.clone(),
-            network_id: profile.network_id.clone(),
-            overlay_ipv6: profile.assigned_ip.clone().unwrap_or_default(),
+            profile_name: display_safe(&profile.name),
+            network_id: display_safe(&profile.network_id),
+            overlay_ipv6: display_safe(&profile.assigned_ip.clone().unwrap_or_default()),
             fingerprint: fingerprint.clone(),
         };
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
@@ -860,7 +953,7 @@ impl AppState {
             if info.needs_confirmation && !replace_existing {
                 return Err(format!(
                     "A profile with this id (\"{}\") already exists with different keys or settings; confirm replacing it to restore",
-                    existing.name
+                    display_safe(&existing.name)
                 ));
             }
         }
@@ -1028,8 +1121,17 @@ pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), 
 }
 
 #[tauri::command]
-pub fn delete_profile(profile_id: String, state: State<'_, AppState>) -> Result<bool, String> {
-    state.delete_profile_inner(&profile_id)
+pub async fn delete_profile(
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    state.delete_profile_synced(&profile_id).await
+}
+
+/// Why yipd is not applying the active profile's split rules, if it is not.
+#[tauri::command]
+pub fn get_split_push_warning(state: State<'_, AppState>) -> Option<String> {
+    state.split_warning()
 }
 
 #[tauri::command]
@@ -1328,14 +1430,17 @@ pub async fn restore_node_from_mnemonic(
 ) -> Result<NodeRestoreResult, String> {
     let phrase = Zeroizing::new(phrase);
     let passphrase = passphrase.map(Zeroizing::new);
-    state.restore_node_from_mnemonic_inner(
+    let result = state.restore_node_from_mnemonic_inner(
         &phrase,
         passphrase.as_deref().map(|s| s.as_str()),
         &backup_contents,
         &backup_hash,
         existing_profile_hash.as_deref(),
         replace_existing.unwrap_or(false),
-    )
+    )?;
+    // Restoring over the active profile may change its split rules.
+    state.resync_if_active(&result.profile_id).await;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1474,6 +1579,233 @@ mod tests {
         let none = CertificateInfo::unavailable("no yipd".to_string());
         assert!(!none.available && none.status.is_none());
         assert_eq!(none.error.as_deref(), Some("no yipd"));
+    }
+
+    fn split(enabled: bool, cidrs: &[&str]) -> SplitTunnelConfig {
+        SplitTunnelConfig {
+            enabled,
+            mode: SplitMode::Exclude,
+            cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
+            domains: vec!["*.corp.example".into()],
+            apps: vec!["/usr/bin/curl".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_split_push_on_switch_delete_and_restore() {
+        use yip_core::mock::SplitRefusal;
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        a.split_tunnel = Some(split(true, &["10.0.0.0/8"]));
+        let mut b = Profile::new("B".into(), "net-b".into(), RouteMode::MeshOnly);
+        b.split_tunnel = Some(split(true, &["192.168.0.0/16"]));
+        let (a_id, b_id) = (a.id.clone(), b.id.clone());
+        state.save_profile_inner(a.clone()).unwrap();
+        state.save_profile_inner(b.clone()).unwrap();
+
+        // Only what yipd enforces is sent: an app given as a path would make
+        // yipd refuse the whole push for a normal user.
+        state.connect_profile_inner(&a_id).await.unwrap();
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(d.enabled);
+        assert_eq!(d.cidrs, vec!["10.0.0.0/8".to_string()]);
+        assert!(d.domains.is_empty() && d.apps.is_empty());
+        assert_eq!(state.split_warning(), None);
+
+        // yipd refuses B's rules: the switch still happens, the error says
+        // so, and "off" is pushed so A's rules do not linger.
+        mock.set_split_refusal(SplitRefusal::Enabled);
+        let err = state.connect_profile_inner(&b_id).await.unwrap_err();
+        assert!(err.starts_with("Switched profile, but"), "{err}");
+        assert!(err.contains("turned off in yipd"), "{err}");
+        assert!(state.is_active_profile(&b_id));
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(!d.enabled && d.cidrs.is_empty());
+        assert!(state.split_warning().unwrap().contains("turned off"));
+        // The split card's save reports the same.
+        let upd = state
+            .update_split_tunnel_config_inner(&b_id, split(true, &["192.168.0.0/16"]))
+            .await
+            .unwrap();
+        assert!(!upd.applied);
+        assert!(
+            upd.message.contains("turned off in yipd"),
+            "{}",
+            upd.message
+        );
+
+        // yipd refuses even "off": say the previous rules may remain.
+        mock.set_split_refusal(SplitRefusal::All);
+        let err = state.connect_profile_inner(&a_id).await.unwrap_err();
+        assert!(
+            err.contains("may still apply the previous network's rules"),
+            "{err}"
+        );
+        assert!(state.split_warning().unwrap().contains("failed too"));
+
+        // Accepted again: the warning goes away.
+        mock.set_split_refusal(SplitRefusal::None);
+        state.connect_profile_inner(&a_id).await.unwrap();
+        assert_eq!(state.split_warning(), None);
+
+        // A hand-edited profiles.json with a bad CIDR is never sent.
+        {
+            let mut store = state.profiles.lock().unwrap();
+            let mut bad = b.clone();
+            bad.split_tunnel = Some(split(true, &["10.0.0.0/33"]));
+            store.add(bad).unwrap();
+        }
+        let err = state.connect_profile_inner(&b_id).await.unwrap_err();
+        assert!(err.contains("Invalid CIDR"), "{err}");
+        assert!(!state.client.get_split_tunnel().await.unwrap().enabled);
+        state.save_profile_inner(b.clone()).unwrap();
+
+        // Concurrent switches: yipd ends with the rules of the profile that
+        // ended up active.
+        for _ in 0..10 {
+            let (_, _) = tokio::join!(
+                state.connect_profile_inner(&a_id),
+                state.connect_profile_inner(&b_id)
+            );
+            let active = state.profiles.lock().unwrap().get_active().unwrap().clone();
+            let d = state.client.get_split_tunnel().await.unwrap();
+            assert_eq!(d.cidrs, active.split_tunnel.unwrap().cidrs);
+        }
+
+        // Restoring over the active profile pushes its (new) rules.
+        state.connect_profile_inner(&a_id).await.unwrap();
+        {
+            let mut store = state.profiles.lock().unwrap();
+            let mut restored = a.clone();
+            restored.split_tunnel = Some(split(true, &["172.16.0.0/12"]));
+            store.add(restored).unwrap();
+        }
+        state.resync_if_active(&b_id).await;
+        assert_eq!(
+            state.client.get_split_tunnel().await.unwrap().cidrs,
+            vec!["10.0.0.0/8".to_string()],
+            "not active: nothing pushed"
+        );
+        state.resync_if_active(&a_id).await;
+        assert_eq!(
+            state.client.get_split_tunnel().await.unwrap().cidrs,
+            vec!["172.16.0.0/12".to_string()]
+        );
+
+        // Deleting a non-active profile leaves yipd alone; deleting the
+        // active one clears its rules.
+        assert!(state.delete_profile_synced(&b_id).await.unwrap());
+        assert!(state.client.get_split_tunnel().await.unwrap().enabled);
+        assert!(state.delete_profile_synced(&a_id).await.unwrap());
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(!d.enabled && d.cidrs.is_empty());
+    }
+
+    #[test]
+    fn test_restore_preview_is_safe_and_checked() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let phrase = state.generate_node_mnemonic_inner(None).unwrap().phrase;
+        let keyed = |name: &str, network: &str| {
+            let mut p = Profile::new(name.into(), network.into(), RouteMode::MeshOnly);
+            p.local_private_hex = Some("11".repeat(32));
+            p.member_sign_private_hex = Some("22".repeat(32));
+            p
+        };
+        let sealed = |p: &Profile| {
+            yip_core::key_backup::seal_profile_keys(p, &phrase, "")
+                .unwrap()
+                .to_text()
+                .unwrap()
+        };
+        let printable = |s: &str| s.chars().all(|c| c == '\n' || (' '..='~').contains(&c));
+
+        // Hostile text: every value from the file is shown escaped.
+        let mut hostile = keyed("Home\u{202e}txt.exe\u{200b}", "net-hostile");
+        hostile.relays = vec!["relay\u{0007}:443".into()];
+        let pv = state
+            .preview_key_backup_inner(&phrase, None, &sealed(&hostile))
+            .unwrap();
+        assert_eq!(pv.profile_name, "Home\\u{202e}txt.exe\\u{200b}");
+        assert!(printable(&pv.profile_name) && printable(&pv.created_at));
+        for s in &pv.settings {
+            assert!(printable(&s.value), "{}: {:?}", s.field, s.value);
+        }
+
+        // A backup whose split rules would not pass the editor is refused at
+        // the preview and at the restore.
+        let mut bad = keyed("Bad CIDR", "net-bad");
+        bad.split_tunnel = Some(SplitTunnelConfig {
+            enabled: true,
+            mode: SplitMode::Exclude,
+            cidrs: vec!["10.0.0.0/33".into()],
+            domains: vec![],
+            apps: vec![],
+        });
+        let bad_text = sealed(&bad);
+        let err = state
+            .preview_key_backup_inner(&phrase, None, &bad_text)
+            .unwrap_err();
+        assert!(err.contains("settings are invalid"), "{err}");
+        let err = state
+            .restore_node_from_mnemonic_inner(
+                &phrase,
+                None,
+                &bad_text,
+                &yip_core::key_backup::backup_text_hash(&bad_text),
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert!(err.contains("Invalid CIDR"), "{err}");
+        assert!(state.list_profiles_inner().unwrap().is_empty());
+
+        // Same name (or network) as another profile with a different id:
+        // the preview warns, and the existing profile is not "replaced".
+        let mine = keyed("Home", "net-mine");
+        state.save_profile_inner(mine.clone()).unwrap();
+        let lookalike = keyed("home", "net-other");
+        assert_ne!(lookalike.id, mine.id);
+        let pv = state
+            .preview_key_backup_inner(&phrase, None, &sealed(&lookalike))
+            .unwrap();
+        assert!(pv.existing.is_none());
+        assert_eq!(pv.similar_profiles.len(), 1);
+        assert!(pv.similar_profiles[0].same_name && !pv.similar_profiles[0].same_network);
+        let same_net = keyed("Elsewhere", "net-mine");
+        let pv = state
+            .preview_key_backup_inner(&phrase, None, &sealed(&same_net))
+            .unwrap();
+        assert!(pv.similar_profiles[0].same_network);
+        let unrelated = keyed("Unrelated", "net-unrelated");
+        let pv = state
+            .preview_key_backup_inner(&phrase, None, &sealed(&unrelated))
+            .unwrap();
+        assert!(pv.similar_profiles.is_empty());
+    }
+
+    #[test]
+    fn test_tray_shows_split_warning() {
+        let tip = crate::tray::with_split_warning("yip: Mesh".into(), Some("refused"));
+        assert!(tip.contains("split rules NOT applied"));
+        assert_eq!(crate::tray::with_split_warning("yip".into(), None), "yip");
+        let long = "x".repeat(200);
+        let label = crate::tray::split_warning_label(&long);
+        assert!(label.starts_with("Split rules NOT applied: "));
+        assert!(label.ends_with('…') && label.chars().count() < 120);
     }
 
     #[tokio::test]
@@ -1806,9 +2138,10 @@ mod tests {
             FecMode::HostileWan
         );
 
-        // Saved only: yipd's live FEC counters are not overwritten (#110).
+        // Saved only: nothing reports FEC counters, so there are none,
+        // not zeros and not the saved preset (#110).
         let snap_fec = state.get_telemetry_inner().unwrap();
-        assert_ne!(snap_fec.fec_counters.current_redundancy_pct, 30);
+        assert_eq!(snap_fec.fec_counters, None);
 
         // Simulate 2 drops on 10+2 block -> 100% recovered
         let sim_res = state.simulate_fec_loss_inner(10, 2, &[2, 5]).unwrap();
@@ -2031,7 +2364,7 @@ mod tests {
             "control_url",
             "ca_server",
             "relays",
-            "dns",
+            "dns_upstreams",
             "split_rules",
             "auto_connect",
             "device_name",

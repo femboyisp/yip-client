@@ -67,13 +67,8 @@
     }
   );
 
-  const fec = $derived(
-    telemetry.fec_counters ?? {
-      transmitted_symbols: 0,
-      recovered_packets: 0,
-      unrecoverable_burst_drops: 0,
-    }
-  );
+  // Absent until something reports counters: shown as NO DATA, not zeros.
+  const fec = $derived(connected ? telemetry.fec_counters ?? null : null);
 
   const routes = $derived(telemetry.routes ?? []);
 
@@ -222,7 +217,7 @@
               TRANSMITTED SYMBOLS
             </div>
             <div class="text-sm font-bold {connected ? 'text-white' : 'text-neutral-500'}">
-              {connected ? formatNumber(fec.transmitted_symbols) : 0}
+              {fec ? formatNumber(fec.transmitted_symbols) : 'NO DATA'}
             </div>
             <div class="text-[9px] text-neutral-600 mt-1">Data + Parity Shards</div>
           </div>
@@ -233,7 +228,7 @@
               RECOVERED PACKETS
             </div>
             <div class="text-sm font-bold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-              {connected ? formatNumber(fec.recovered_packets) : 0}
+              {fec ? formatNumber(fec.recovered_packets) : 'NO DATA'}
             </div>
             <div class="text-[9px] text-neutral-600 mt-1">Zero-Loss Reconstructed</div>
           </div>
@@ -254,8 +249,8 @@
             <div class="text-[9px] text-neutral-500 uppercase tracking-wider mb-1">
               BURST DROP EVENTS
             </div>
-            <div class="text-sm font-bold {fec.unrecoverable_burst_drops > 0 ? 'text-red-400' : connected ? 'text-neutral-300' : 'text-neutral-500'}">
-              {connected ? formatNumber(fec.unrecoverable_burst_drops) : 0}
+            <div class="text-sm font-bold {fec && fec.unrecoverable_burst_drops > 0 ? 'text-red-400' : fec ? 'text-neutral-300' : 'text-neutral-500'}">
+              {fec ? formatNumber(fec.unrecoverable_burst_drops) : 'NO DATA'}
             </div>
             <div class="text-[9px] text-neutral-600 mt-1">Exceeded Erasure Margin</div>
           </div>
@@ -357,9 +352,8 @@
 
       <div class="bg-neutral-950/80 border border-cardBorder p-2 rounded">
         <div class="text-[9px] text-neutral-500 uppercase tracking-wider">CRYPTO POOL</div>
-        <div class="text-xs font-bold text-neonOrange">
-          {cryptoWorkers > 0 ? `${cryptoWorkers} PARALLEL WORKERS` : 'SINGLE WORKER'}
-        </div>
+        <!-- yipd does not report its worker count; the selector only saves a preference. -->
+        <div class="text-xs font-bold text-neutral-500" data-testid="crypto-pool">NO DATA</div>
       </div>
     </div>
 

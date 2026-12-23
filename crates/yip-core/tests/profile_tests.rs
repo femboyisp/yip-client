@@ -610,4 +610,19 @@ fn test_profiles_json_is_owner_only() {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(leftovers.is_empty());
+
+    // A leftover from an interrupted save is removed on load; a save still
+    // works next to it, and a symlink with a matching name is left alone.
+    let stale = dir.path().join(".profiles.json.1234.tmp");
+    std::fs::write(&stale, b"partial").unwrap();
+    let other = dir.path().join("unrelated.tmp");
+    std::fs::write(&other, b"keep").unwrap();
+    let link = dir.path().join(".profiles.json.link.tmp");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let store = ProfileStore::load(path.clone()).unwrap();
+    assert!(!stale.exists());
+    assert!(other.exists());
+    assert!(std::fs::symlink_metadata(&link).is_ok());
+    store.save().unwrap();
+    assert_eq!(mode(&path), 0o600);
 }

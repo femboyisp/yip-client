@@ -192,8 +192,12 @@
     }
     working = true;
     backupError = null;
+    const profileId = activeProfile.id;
     try {
-      backupFile = await createKeyBackup(activeProfile.id, mnemonicData.phrase, answers, sealPassphrase || undefined);
+      const file = await createKeyBackup(profileId, mnemonicData.phrase, answers, sealPassphrase || undefined);
+      // Another profile was selected meanwhile: this file is not for it.
+      if (activeProfile?.id !== profileId) return;
+      backupFile = file;
       // From here on the phrase lives only on paper: the verify step asks
       // for it (and the passphrase) again, so a typo is caught now.
       clearBackupSecrets();
@@ -203,6 +207,14 @@
     } finally {
       working = false;
     }
+  }
+
+  // From the verify step: lost the paper copy or mistyped the passphrase
+  // when sealing? Drop this file and start again with a new phrase.
+  async function startOver() {
+    backupFile = null;
+    backupError = null;
+    await newPhrase();
   }
 
   function downloadBackup() {
@@ -243,13 +255,17 @@
       return;
     }
     working = true;
+    const profileId = activeProfile.id;
     try {
-      backupStatus = await verifyKeyBackup(
-        activeProfile.id,
+      const status = await verifyKeyBackup(
+        profileId,
         picked.text,
         verifyPhraseInput,
         verifyPassphraseInput || undefined
       );
+      // Only show the status for the profile it belongs to.
+      if (activeProfile?.id !== profileId) return;
+      backupStatus = status;
       backupStep = 'confirmed';
       backupFile = null;
       clearBackupSecrets();
@@ -610,6 +626,14 @@
               {working ? 'VERIFYING...' : 'VERIFY SAVED FILE'}
               <input type="file" accept=".yipkeys,application/json" class="hidden" data-testid="verify-backup-file" onchange={verifySavedFile} />
             </label>
+            <button
+              type="button"
+              class="px-4 py-2 bg-neutral-900 border border-neutral-700 text-neutral-300 text-xs"
+              onclick={startOver}
+              disabled={working}
+            >
+              START OVER WITH A NEW PHRASE
+            </button>
           </div>
         </div>
       {:else if backupStep === 'confirmed'}
@@ -714,11 +738,22 @@
               {#each preview.settings as setting (setting.field)}
                 <tr class="border-t border-neutral-900">
                   <td class="py-0.5 pr-3 text-neutral-500 whitespace-nowrap uppercase">{setting.field.replaceAll('_', ' ')}</td>
-                  <td class="py-0.5 text-neutral-200 break-all">{setting.value}</td>
+                  <td class="py-0.5 text-neutral-200 break-all whitespace-pre-wrap">{setting.value}</td>
                 </tr>
               {/each}
             </tbody>
           </table>
+          {#if preview.similar_profiles.length > 0}
+            <div class="pt-1 text-amber-400 font-bold" data-testid="restore-similar-warning">
+              {#each preview.similar_profiles as similar, i (i)}
+                <div>
+                  NOT THE SAME PROFILE AS "{similar.profile_name}", WHICH HAS THE SAME
+                  {similar.same_name && similar.same_network ? 'NAME AND NETWORK ID' : similar.same_name ? 'NAME' : 'NETWORK ID'}
+                  BUT A DIFFERENT ID: RESTORING ADDS A SEPARATE PROFILE AND LEAVES "{similar.profile_name}" AS IT IS.
+                </div>
+              {/each}
+            </div>
+          {/if}
           {#if preview.existing && !preview.existing.needs_confirmation}
             <div class="text-neutral-400 pt-1">
               "{preview.existing.profile_name}" already holds these keys and settings: restoring rewrites it with the
@@ -728,7 +763,8 @@
             <div class="pt-1 text-red-400 font-bold" data-testid="restore-replace-warning">
               RESTORING REPLACES "{preview.existing.profile_name}" (SAME ID):
               {#if !preview.existing.same_keys}
-                ITS KEYS DIFFER ({preview.existing.fingerprint || 'NO KEYS'} NOW).
+                ITS KEY FINGERPRINT DIFFERS ({preview.existing.fingerprint || 'NO KEYS'} NOW): DIFFERENT KEYS, OR THE SAME
+                KEYS WITH A RENEWED CERTIFICATE, TICKET OR ROOTS.
               {/if}
             </div>
             {#if preview.existing.differences.length > 0}
@@ -744,8 +780,8 @@
                   {#each preview.existing.differences as d (d.field)}
                     <tr class="border-t border-neutral-900">
                       <td class="py-0.5 pr-3 text-neutral-400 uppercase whitespace-nowrap">{d.field.replaceAll('_', ' ')}</td>
-                      <td class="py-0.5 pr-3 text-neutral-300 break-all">{d.current}</td>
-                      <td class="py-0.5 text-red-300 break-all">{d.backup}</td>
+                      <td class="py-0.5 pr-3 text-neutral-300 break-all whitespace-pre-wrap">{d.current}</td>
+                      <td class="py-0.5 text-red-300 break-all whitespace-pre-wrap">{d.backup}</td>
                     </tr>
                   {/each}
                 </tbody>

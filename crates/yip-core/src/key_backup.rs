@@ -310,30 +310,73 @@ pub fn profile_hash(profile: &Profile) -> String {
     hex_encode(blake3::derive_key(PROFILE_HASH_CONTEXT, &encoded).as_slice())
 }
 
-fn opt(v: &Option<String>) -> String {
-    v.as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("none")
-        .to_string()
+/// Longest piece of text shown per entry, and most entries shown per list.
+const MAX_ENTRY_CHARS: usize = 160;
+const MAX_LIST_ENTRIES: usize = 32;
+
+/// `s` made safe to show: printable ASCII is kept, everything else
+/// (control, bidi, zero-width and any non-ASCII character) is shown as an
+/// escape such as `\u{202e}`, and a backslash as `\\`. Long text is cut.
+pub fn display_safe(s: &str) -> String {
+    let total = s.chars().count();
+    let mut out = String::new();
+    for c in s.chars().take(MAX_ENTRY_CHARS) {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(c),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+        }
+    }
+    if total > MAX_ENTRY_CHARS {
+        use std::fmt::Write as _;
+        let _ = write!(out, "... (+{} chars)", total - MAX_ENTRY_CHARS);
+    }
+    out
 }
 
-/// Compact JSON of an optional nested config, so every one of its fields is
-/// shown and compared.
-fn json_or_none<T: Serialize>(v: &Option<T>) -> String {
+/// One entry of a list or object, on one line.
+fn render_inline(v: &serde_json::Value) -> String {
     match v {
-        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "unprintable".into()),
-        None => "none".into(),
+        serde_json::Value::Null => "none".into(),
+        serde_json::Value::String(s) if s.is_empty() => "(empty)".into(),
+        serde_json::Value::String(s) => display_safe(s),
+        other => display_safe(&other.to_string()),
     }
+}
+
+/// A setting's raw value in display form: lists one entry per line, objects
+/// one key per line, every piece escaped and capped.
+fn render_value(v: &serde_json::Value) -> String {
+    let lines: Vec<String> = match v {
+        serde_json::Value::Array(items) if items.is_empty() => vec!["none".into()],
+        serde_json::Value::Array(items) => items.iter().map(render_inline).collect(),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| format!("{}: {}", display_safe(k), render_inline(v)))
+            .collect(),
+        other => vec![render_inline(other)],
+    };
+    let more = lines.len().saturating_sub(MAX_LIST_ENTRIES);
+    let mut shown: Vec<String> = lines.into_iter().take(MAX_LIST_ENTRIES).collect();
+    if more > 0 {
+        shown.push(format!("... (+{more} more)"));
+    }
+    shown.join("\n")
 }
 
 /// Field label used when settings differ outside the listed ones.
 pub const OTHER_SETTINGS: &str = "other settings";
 
-/// Every profile setting in display form. `Profile` is destructured without
-/// `..`: a new field does not compile until someone decides whether it is a
-/// setting to show or a secret compared through [`key_fingerprint`]. Private
-/// keys and tickets are never listed.
-pub fn trust_settings(profile: &Profile) -> Vec<crate::mnemonic::ProfileSetting> {
+/// Every profile setting with its raw value. `Profile` and
+/// `MagicDnsConfig` are destructured without `..`: a new field does not
+/// compile until someone decides whether it is a setting to show or a
+/// secret compared through [`key_fingerprint`]. Private keys and tickets
+/// are never listed.
+fn setting_values(profile: &Profile) -> Vec<(&'static str, serde_json::Value)> {
+    use serde_json::{json, Value};
     let Profile {
         id,
         name,
@@ -373,50 +416,113 @@ pub fn trust_settings(profile: &Profile) -> Vec<crate::mnemonic::ProfileSetting>
         mnemonic_backup: _,
         created_at: _,
     } = profile;
-    let fields: Vec<(&str, String)> = vec![
-        ("id", id.clone()),
-        ("name", name.clone()),
-        ("network_id", network_id.clone()),
-        ("endpoint", opt(endpoint)),
-        ("assigned_ip", opt(assigned_ip)),
-        ("route_mode", route_mode.as_str().to_string()),
-        ("exit_gateway_endpoint", opt(exit_gateway_endpoint)),
-        ("exit_gateway_public_key", opt(exit_gateway_public_key)),
+    let dns_fields = |d: &crate::dns::MagicDnsConfig| {
+        let crate::dns::MagicDnsConfig {
+            enabled,
+            magic_domain,
+            search_domains,
+            upstreams,
+            doh_provider,
+            route_all_dns,
+            mdns_enabled,
+            records,
+        } = d;
+        [
+            json!(enabled),
+            json!(magic_domain),
+            json!(search_domains),
+            json!(upstreams),
+            json!(doh_provider),
+            json!(route_all_dns),
+            json!(mdns_enabled),
+            json!(records),
+        ]
+    };
+    let [dns_enabled, magic_domain, search_domains, dns_upstreams, doh_provider, route_all_dns, dns_mdns, dns_records] =
+        match magic_dns {
+            Some(d) => dns_fields(d),
+            None => std::array::from_fn(|_| Value::Null),
+        };
+    vec![
+        ("id", json!(id)),
+        ("name", json!(name)),
+        ("network_id", json!(network_id)),
+        ("endpoint", json!(endpoint)),
+        ("assigned_ip", json!(assigned_ip)),
+        ("route_mode", json!(route_mode.as_str())),
+        ("exit_gateway_endpoint", json!(exit_gateway_endpoint)),
+        ("exit_gateway_public_key", json!(exit_gateway_public_key)),
         (
             "exit_gateway_pq_public_key",
-            opt(exit_gateway_pq_public_key),
+            json!(exit_gateway_pq_public_key),
         ),
-        ("control_url", opt(control_url)),
-        ("control_mesh_id", opt(control_mesh_id)),
-        ("control_node_id", opt(control_node_id)),
-        ("ca_server", opt(ca_server)),
-        ("ca_root_pubkey", opt(ca_root_pubkey)),
-        ("roots", opt(roots_hex)),
-        ("member_cert", opt(member_cert_hex)),
-        ("certificate", json_or_none(certificate)),
-        (
-            "relays",
-            if relays.is_empty() {
-                "none".into()
-            } else {
-                relays.join(", ")
-            },
-        ),
-        ("dns", json_or_none(magic_dns)),
-        ("mdns_enabled", mdns_enabled.to_string()),
-        ("split_rules", json_or_none(split_tunnel)),
-        ("daita_enabled", daita_enabled.to_string()),
-        ("daita", json_or_none(daita_config)),
-        ("fec", json_or_none(fec_config)),
-        ("auto_connect", auto_connect.to_string()),
-        ("device_name", opt(device_name)),
-        ("crypto_workers", crypto_workers.to_string()),
-    ];
-    fields
+        ("control_url", json!(control_url)),
+        ("control_mesh_id", json!(control_mesh_id)),
+        ("control_node_id", json!(control_node_id)),
+        ("ca_server", json!(ca_server)),
+        ("ca_root_pubkey", json!(ca_root_pubkey)),
+        ("roots", json!(roots_hex)),
+        ("member_cert", json!(member_cert_hex)),
+        ("certificate", json!(certificate)),
+        ("relays", json!(relays)),
+        ("dns_enabled", dns_enabled),
+        ("magic_domain", magic_domain),
+        ("search_domains", search_domains),
+        ("dns_upstreams", dns_upstreams),
+        ("doh_provider", doh_provider),
+        ("route_all_dns", route_all_dns),
+        ("dns_mdns_enabled", dns_mdns),
+        ("dns_records", dns_records),
+        ("mdns_enabled", json!(mdns_enabled)),
+        ("split_rules", json!(split_tunnel)),
+        ("daita_enabled", json!(daita_enabled)),
+        ("daita", json!(daita_config)),
+        ("fec", json!(fec_config)),
+        ("auto_connect", json!(auto_connect)),
+        ("device_name", json!(device_name)),
+        ("crypto_workers", json!(crypto_workers)),
+    ]
+}
+
+/// Every profile setting in display form (see [`display_safe`]).
+pub fn trust_settings(profile: &Profile) -> Vec<crate::mnemonic::ProfileSetting> {
+    setting_values(profile)
         .into_iter()
         .map(|(field, value)| crate::mnemonic::ProfileSetting {
             field: field.to_string(),
-            value,
+            value: render_value(&value),
+        })
+        .collect()
+}
+
+/// Names compared loosely for the look-alike warning: case and anything but
+/// ASCII letters and digits are ignored.
+fn loose_name(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Profiles with a different id that share `backup`'s name (compared
+/// loosely) or network ID.
+pub fn similar_profiles<'a>(
+    profiles: impl IntoIterator<Item = &'a Profile>,
+    backup: &Profile,
+) -> Vec<crate::mnemonic::SimilarProfile> {
+    let name = loose_name(&backup.name);
+    profiles
+        .into_iter()
+        .filter(|p| p.id != backup.id)
+        .filter_map(|p| {
+            let same_name =
+                p.name == backup.name || (!name.is_empty() && loose_name(&p.name) == name);
+            let same_network = p.network_id.eq_ignore_ascii_case(&backup.network_id);
+            (same_name || same_network).then(|| crate::mnemonic::SimilarProfile {
+                profile_name: display_safe(&p.name),
+                same_name,
+                same_network,
+            })
         })
         .collect()
 }
@@ -446,14 +552,16 @@ pub fn profile_differences(
     current: &Profile,
     backup: &Profile,
 ) -> Vec<crate::mnemonic::ProfileDifference> {
-    let mut diffs: Vec<_> = trust_settings(current)
+    // Raw values are compared, not their display form: two values that
+    // escape or cut to the same text still count as different.
+    let mut diffs: Vec<_> = setting_values(current)
         .into_iter()
-        .zip(trust_settings(backup))
-        .filter(|(a, b)| a.value != b.value)
-        .map(|(a, b)| crate::mnemonic::ProfileDifference {
-            field: a.field,
-            current: a.value,
-            backup: b.value,
+        .zip(setting_values(backup))
+        .filter(|((_, a), (_, b))| a != b)
+        .map(|((field, a), (_, b))| crate::mnemonic::ProfileDifference {
+            field: field.to_string(),
+            current: render_value(&a),
+            backup: render_value(&b),
         })
         .collect();
     // The only fields not listed are secrets (and the normalised
@@ -595,6 +703,29 @@ mod tests {
         other_fp.fingerprint = "00".repeat(16);
         assert!(open_key_backup(&other_fp, PHRASE, "").is_err());
 
+        // profile_name and created_at are not compared after decryption:
+        // only the AEAD tag catches them. Changed in the file text, opening
+        // fails at authentication, not at the header check.
+        let aead_err = "Cannot open the backup";
+        let text = backup.to_text().unwrap();
+        for (field, forged) in [
+            ("profile_name", "someone else"),
+            ("created_at", "2030-01-01T00:00:00Z"),
+        ] {
+            let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(v.get(field).is_some(), "{field} is a header field");
+            v[field] = serde_json::Value::String(forged.into());
+            let forged_text = serde_json::to_string(&v).unwrap();
+            let forged_backup = SealedKeyBackup::from_text(&forged_text).unwrap();
+            let err = open_key_backup(&forged_backup, PHRASE, "")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(aead_err), "{field}: {err}");
+        }
+        // The untouched text still opens, so the failures above are the tag.
+        let reread = SealedKeyBackup::from_text(&text).unwrap();
+        assert!(open_key_backup(&reread, PHRASE, "").is_ok());
+
         let mut bad_nonce = backup.clone();
         bad_nonce.nonce_hex = "zz".into();
         assert!(open_key_backup(&bad_nonce, PHRASE, "").is_err());
@@ -656,7 +787,13 @@ mod tests {
             "ca_server",
             "ca_root_pubkey",
             "relays",
-            "dns",
+            "roots",
+            "magic_domain",
+            "search_domains",
+            "dns_upstreams",
+            "doh_provider",
+            "route_all_dns",
+            "dns_records",
             "mdns_enabled",
             "split_rules",
             "daita_enabled",
@@ -691,7 +828,7 @@ mod tests {
             "relays",
             "route_mode",
             "split_rules",
-            "dns",
+            "route_all_dns",
             "daita_enabled",
             "daita",
         ] {
@@ -699,13 +836,96 @@ mod tests {
         }
         let relays = diffs.iter().find(|d| d.field == "relays").unwrap();
         assert_eq!(relays.current, "none");
-        assert_eq!(relays.backup, "r1:443, r2:443");
+        assert_eq!(relays.backup, "r1:443\nr2:443", "one entry per line");
         assert!(
             !trust_settings(&changed)
                 .iter()
                 .any(|s| s.value.contains(&"11".repeat(32))),
             "private keys are never listed"
         );
+    }
+
+    #[test]
+    fn preview_text_is_escaped_capped_and_compared_raw() {
+        let mut p = keyed_profile();
+        p.name = "evil\u{202e}gnp.exe\u{200b}\x1b[31m\\".into();
+        p.relays = vec!["a:1".into(), "b\nc:2".into()];
+        let shown = trust_settings(&p);
+        let value = |f: &str| shown.iter().find(|s| s.field == f).unwrap().value.clone();
+        assert_eq!(
+            value("name"),
+            "evil\\u{202e}gnp.exe\\u{200b}\\u{001b}[31m\\\\"
+        );
+        assert_eq!(value("relays"), "a:1\nb\\u{000a}c:2");
+        for s in &shown {
+            assert!(
+                s.value
+                    .chars()
+                    .all(|c| c == '\n' || (' '..='~').contains(&c)),
+                "{}: {:?}",
+                s.field,
+                s.value
+            );
+        }
+
+        // Capped: long text and long lists are cut, and say how much.
+        p.endpoint = Some("x".repeat(10_000));
+        p.relays = (0..100).map(|i| format!("r{i}:443")).collect();
+        let shown = trust_settings(&p);
+        let value = |f: &str| shown.iter().find(|s| s.field == f).unwrap().value.clone();
+        assert!(value("endpoint").len() < 200);
+        assert!(value("endpoint").ends_with("(+9840 chars)"));
+        let relays = value("relays");
+        assert_eq!(relays.lines().count(), MAX_LIST_ENTRIES + 1);
+        assert!(relays.ends_with("(+68 more)"));
+
+        // Compared raw: values that differ only past the cut still differ.
+        let mut a = keyed_profile();
+        a.endpoint = Some("x".repeat(500));
+        let mut b = a.clone();
+        b.endpoint = Some(format!("{}y", "x".repeat(499)));
+        let shown_a = trust_settings(&a);
+        let shown_b = trust_settings(&b);
+        let ep = |v: &[crate::mnemonic::ProfileSetting]| {
+            v.iter()
+                .find(|s| s.field == "endpoint")
+                .unwrap()
+                .value
+                .clone()
+        };
+        assert_eq!(ep(&shown_a), ep(&shown_b), "same display text");
+        let diffs = profile_differences(&a, &b);
+        assert!(diffs.iter().any(|d| d.field == "endpoint"), "{diffs:?}");
+    }
+
+    #[test]
+    fn similar_profiles_are_flagged() {
+        let backup = keyed_profile();
+        let mut same_name = Profile::new(
+            "  HOME-Mesh ".into(),
+            "other-net".into(),
+            crate::profile::RouteMode::MeshOnly,
+        );
+        let mut base = backup.clone();
+        base.name = "home mesh".into();
+        same_name.id = "other-id".into();
+        let mut same_net = Profile::new(
+            "Work".into(),
+            backup.network_id.to_uppercase(),
+            crate::profile::RouteMode::MeshOnly,
+        );
+        same_net.id = "third-id".into();
+        let unrelated = Profile::new(
+            "Unrelated".into(),
+            "elsewhere".into(),
+            crate::profile::RouteMode::MeshOnly,
+        );
+        // The same id is the replace case, not a look-alike.
+        let found = similar_profiles([&base, &same_name, &same_net, &unrelated], &base);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].same_name && !found[0].same_network);
+        assert!(found[1].same_network && !found[1].same_name);
+        assert_eq!(found[1].profile_name, "Work");
     }
 
     #[test]
