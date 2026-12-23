@@ -118,4 +118,120 @@ final class ModelsTests: XCTestCase {
         let decoded = try JSONDecoder().decode(Profile.self, from: encoded)
         XCTAssertEqual(decoded, profile)
     }
+
+    func testYipmeshHostDetection() {
+        XCTAssertTrue(YipmeshDirectory.isYipmeshHost("rendezvous.yipmesh.tech:443"))
+        XCTAssertTrue(YipmeshDirectory.isYipmeshHost("yipmesh.tech"))
+        XCTAssertTrue(YipmeshDirectory.isYipmeshHost("https://ctrl.yipmesh.tech/api"))
+        XCTAssertTrue(YipmeshDirectory.isYipmeshHost(" Rendezvous.YIPMESH.tech. "))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost("192.0.2.1:443"))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost("evilyipmesh.tech:443"))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost("yipmesh.tech.example.com:443"))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost("[2001:db8::1]:443"))
+        XCTAssertFalse(YipmeshDirectory.isYipmeshHost(""))
+    }
+
+    func testOnlyYipmeshIssuedProfilesWithKeysMayRegister() {
+        var managed = Profile(
+            id: "p1", name: "Cloud", networkId: "net", overlayIp: "fd00::1/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "deadbeef", memberSignPrivate: String(repeating: "42", count: 32)
+        )
+        XCTAssertTrue(managed.isYipmeshIssued)
+        XCTAssertTrue(managed.canRegisterWithYipmeshDirectory)
+
+        managed.cert = nil
+        XCTAssertFalse(managed.canRegisterWithYipmeshDirectory, "no unsigned heartbeat")
+
+        let selfHosted = Profile(
+            id: "p2", name: "Home", networkId: "net", overlayIp: "fd00::2/64",
+            endpoint: "203.0.113.9:443",
+            cert: "deadbeef", memberSignPrivate: String(repeating: "42", count: 32)
+        )
+        XCTAssertFalse(selfHosted.isYipmeshIssued)
+        XCTAssertFalse(selfHosted.canRegisterWithYipmeshDirectory)
+
+        // A self-hosted yip-ctrl network that borrows yipmesh.tech's rendezvous
+        // is still self-hosted: the control URL decides.
+        let selfHostedCtrl = Profile(
+            id: "p3", name: "Ctrl", networkId: "net", overlayIp: "fd00::3/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "deadbeef", memberSignPrivate: String(repeating: "42", count: 32),
+            controlUrl: "https://ctrl.example.org"
+        )
+        XCTAssertFalse(selfHostedCtrl.isYipmeshIssued)
+        XCTAssertFalse(selfHostedCtrl.canRegisterWithYipmeshDirectory)
+    }
+
+    func testDirectorySessionFollowsTheRunningTunnelNotTheSelection() {
+        let cloudA = Profile(
+            id: "a", name: "A", networkId: "net-a", overlayIp: "fd00::a/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "cert-a", memberSignPrivate: String(repeating: "aa", count: 32)
+        )
+        let cloudB = Profile(
+            id: "b", name: "B", networkId: "net-b", overlayIp: "fd00::b/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "cert-b", memberSignPrivate: String(repeating: "bb", count: 32)
+        )
+        var session = TunnelDirectorySession()
+        XCTAssertNil(session.registrant, "no tunnel, no heartbeat")
+
+        session.begin(cloudA)
+        guard let sent = session.registrant else { return XCTFail("A may register") }
+        XCTAssertEqual(sent.profile.networkId, "net-a")
+        XCTAssertEqual(sent.profile.cert, "cert-a")
+
+        // Selecting B in the UI does not touch the session: still A's keys.
+        XCTAssertEqual(session.registrant?.profile.id, "a")
+        XCTAssertTrue(session.isCurrent(generation: sent.generation, profileId: "a"))
+
+        // Reconnecting with B invalidates A's in-flight reply.
+        session.end()
+        XCTAssertNil(session.registrant)
+        session.begin(cloudB)
+        XCTAssertFalse(session.isCurrent(generation: sent.generation, profileId: "a"))
+        XCTAssertEqual(session.registrant?.profile.networkId, "net-b")
+
+        // A tunnel started from a raw config has no profile: nothing is sent.
+        session.begin(nil)
+        XCTAssertNil(session.registrant)
+    }
+
+    func testDirectorySessionAdoptsTheRunningTunnelAfterRelaunch() {
+        let cloudA = Profile(
+            id: "a", name: "A", networkId: "net-a", overlayIp: "fd00::a/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "cert-a", memberSignPrivate: String(repeating: "aa", count: 32)
+        )
+        let cloudB = Profile(
+            id: "b", name: "B", networkId: "net-b", overlayIp: "fd00::b/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "cert-b", memberSignPrivate: String(repeating: "bb", count: 32)
+        )
+        let profiles = [cloudB, cloudA]
+
+        // Relaunch: the tunnel was started with A; the selection may be B.
+        var session = TunnelDirectorySession()
+        session.adoptRunningTunnel(configJson: #"{"id": "a", "network_id": "net-a"}"#, profiles: profiles)
+        XCTAssertEqual(session.registrant?.profile.id, "a")
+        XCTAssertTrue(session.isTracking)
+
+        // Once tracking, a later adopt does not replace the running profile.
+        session.adoptRunningTunnel(configJson: #"{"id": "b"}"#, profiles: profiles)
+        XCTAssertEqual(session.registrant?.profile.id, "a")
+
+        // Unknown id, raw config without id, no saved config: nothing is sent.
+        for config in [#"{"id": "gone"}"#, #"{"peers": []}"#, "not json", nil] as [String?] {
+            var fresh = TunnelDirectorySession()
+            fresh.adoptRunningTunnel(configJson: config, profiles: profiles)
+            XCTAssertNil(fresh.registrant, String(describing: config))
+            XCTAssertTrue(fresh.isTracking)
+        }
+
+        // Stopping clears tracking, so the next relaunch adopts again.
+        session.end()
+        XCTAssertFalse(session.isTracking)
+        XCTAssertNil(session.registrant)
+    }
 }
