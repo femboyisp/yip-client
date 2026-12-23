@@ -71,10 +71,16 @@ fn existing_info(existing: &Profile, backup: &Profile, backup_fp: &str) -> Exist
 pub struct TicketImportPreview {
     pub profile_name: String,
     pub network_id: String,
+    pub route_mode: String,
     /// True when the ticket carries this node's private keys. (No key
     /// fingerprint: it covers the profile id, which is assigned on import.)
     pub has_keys: bool,
+    /// Every setting that differs from a fresh profile for this network,
+    /// as the profile will hold it (escaped and capped, as in #113).
     pub settings: Vec<yip_core::mnemonic::ProfileSetting>,
+    /// Settings beyond what a ticket normally carries (exit gateway,
+    /// control URL, relays, DNS, split rules, ...): each needs confirming.
+    pub unusual_settings: Vec<String>,
     /// Profiles with the same name or network ID: importing adds another.
     pub similar_profiles: Vec<yip_core::mnemonic::SimilarProfile>,
     /// Hash of the exact ticket text: the import must present it.
@@ -88,14 +94,10 @@ pub struct TicketImportPreview {
 fn profile_from_ticket(ticket: &str) -> Result<Profile, String> {
     let json = yip_core::mobile::parse_mobile_ticket(ticket)?;
     let mut profile: Profile = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    // A ticket may also be a whole profile JSON: never let it pick an id
-    // (it would silently replace that profile) or claim a backup status.
-    profile.id = Profile::new(
-        profile.name.clone(),
-        profile.network_id.clone(),
-        profile.route_mode,
-    )
-    .id;
+    // A fresh random id: never one derived from the name and network (which
+    // an existing profile may have) or taken from a pasted profile JSON.
+    // Adding refuses an existing id anyway, so an import never replaces.
+    profile.id = yip_core::profile::random_profile_id().map_err(|e| e.to_string())?;
     profile.mnemonic_backup = None;
     profile.validate_settings().map_err(|e| {
         format!(
@@ -128,6 +130,46 @@ pub fn yipd_network_mismatch(
         display_safe(yipd),
         display_safe(profile)
     ))
+}
+
+/// Fields a ticket normally carries; any other non-default setting in an
+/// import needs the user's confirmation.
+const TICKET_FIELDS: &[&str] = &[
+    "endpoint",
+    "assigned_ip",
+    "ca_root_pubkey",
+    "roots",
+    "member_cert",
+    "private keys or tickets",
+];
+
+/// The settings of an imported profile that differ from a fresh profile
+/// for the same network, and which of them are unusual for a ticket.
+fn ticket_settings(profile: &Profile) -> (Vec<yip_core::mnemonic::ProfileSetting>, Vec<String>) {
+    let mut baseline = Profile::new(
+        profile.name.clone(),
+        profile.network_id.clone(),
+        profile.route_mode,
+    );
+    baseline.id = profile.id.clone();
+    let diffs = profile_differences(&baseline, profile);
+    let unusual = diffs
+        .iter()
+        .filter(|d| !TICKET_FIELDS.contains(&d.field.as_str()))
+        .map(|d| d.field.clone())
+        .collect();
+    let settings = diffs
+        .into_iter()
+        .map(|d| yip_core::mnemonic::ProfileSetting {
+            value: if d.field == "private keys or tickets" {
+                "present (not shown)".into()
+            } else {
+                d.backup
+            },
+            field: d.field,
+        })
+        .collect();
+    (settings, unusual)
 }
 
 /// What yipd does with an applied split config. yipd drops what its rules
@@ -526,10 +568,24 @@ impl AppState {
         Ok(store.list())
     }
 
+    /// Save an edited profile: replaces the profile with the same id.
     pub fn save_profile_inner(&self, profile: Profile) -> Result<(), String> {
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        store.add(profile).map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
+        let mut next = store.clone();
+        next.replace(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
+        Ok(())
+    }
+
+    /// Add a new profile (the enrol dialog). An existing id is refused, so
+    /// adding never replaces a profile or its keys.
+    pub fn add_profile_inner(&self, profile: Profile) -> Result<(), String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let mut next = store.clone();
+        next.add(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
         Ok(())
     }
 
@@ -1161,8 +1217,9 @@ impl AppState {
                 ));
             }
         }
+        // Replacing is explicit here: confirmed above, bound to the preview.
         let mut next = store.clone();
-        next.add(profile).map_err(|e| e.to_string())?;
+        next.replace(profile).map_err(|e| e.to_string())?;
         next.save().map_err(|e| e.to_string())?;
         *store = next;
         Ok(result)
@@ -1173,12 +1230,15 @@ impl AppState {
         let profile = profile_from_ticket(ticket)?;
         let store = self.profiles.lock().map_err(|e| e.to_string())?;
         let similar = similar_profiles(&store.list(), &profile);
+        let (settings, unusual_settings) = ticket_settings(&profile);
         Ok(TicketImportPreview {
             profile_name: display_safe(&profile.name),
             network_id: display_safe(&profile.network_id),
+            route_mode: profile.route_mode.as_str().to_string(),
             has_keys: profile.local_private_hex.is_some(),
-            settings: trust_settings(&profile),
-            needs_confirmation: !similar.is_empty(),
+            settings,
+            needs_confirmation: !similar.is_empty() || !unusual_settings.is_empty(),
+            unusual_settings,
             similar_profiles: similar,
             ticket_hash: backup_text_hash(ticket),
         })
@@ -1208,6 +1268,16 @@ impl AppState {
                 "A profile with this name or network ID already exists; confirm adding another"
                     .into(),
             );
+        }
+        let (_, unusual) = ticket_settings(&profile);
+        if !unusual.is_empty() && !confirm {
+            return Err(format!(
+                "The ticket sets more than a network ticket normally does ({}); confirm to import it",
+                unusual.join(", ")
+            ));
+        }
+        if store.get(&profile.id).is_some() {
+            return Err("Refusing to import over an existing profile".into());
         }
         let mut next = store.clone();
         next.add(profile).map_err(|e| e.to_string())?;
@@ -1386,6 +1456,11 @@ pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<Profile>, String>
 #[tauri::command]
 pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), String> {
     state.save_profile_inner(profile)
+}
+
+#[tauri::command]
+pub fn add_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), String> {
+    state.add_profile_inner(profile)
 }
 
 #[tauri::command]
@@ -2113,7 +2188,7 @@ mod tests {
             let mut store = state.profiles.lock().unwrap();
             let mut bad = b.clone();
             bad.split_tunnel = Some(split(true, &["10.0.0.0/33"]));
-            store.add(bad).unwrap();
+            store.replace(bad).unwrap();
         }
         let err = state.connect_profile_inner(&b_id).await.unwrap_err();
         assert!(err.contains("Invalid CIDR"), "{err}");
@@ -2138,7 +2213,7 @@ mod tests {
             let mut store = state.profiles.lock().unwrap();
             let mut restored = a.clone();
             restored.split_tunnel = Some(split(true, &["172.16.0.0/12"]));
-            store.add(restored).unwrap();
+            store.replace(restored).unwrap();
         }
         state.resync_if_active(&b_id).await;
         assert_eq!(
@@ -2323,8 +2398,59 @@ mod tests {
         })
         .to_string();
 
+        // An existing profile with the same name and network ID (so the same
+        // `Profile::new` id) and its own keys: the import must not touch it.
+        let mut existing = Profile::new(
+            "Office".into(),
+            "00112233445566778899aabbccddeeff".into(),
+            RouteMode::MeshOnly,
+        );
+        existing.local_private_hex = Some("aa".repeat(32));
+        existing.member_sign_private_hex = Some("bb".repeat(32));
+        let existing_id = existing.id.clone();
+        state.save_profile_inner(existing.clone()).unwrap();
+        let pv = state.preview_ticket_import_inner(&ticket).unwrap();
+        assert!(pv.needs_confirmation && pv.similar_profiles[0].same_name);
+        assert!(state
+            .import_ticket_inner(&ticket, &pv.ticket_hash, false)
+            .is_err());
+        let other = state
+            .import_ticket_inner(&ticket, &pv.ticket_hash, true)
+            .unwrap();
+        assert_ne!(other, existing_id);
+        let kept = state.list_profiles_inner().unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            kept.iter().find(|p| p.id == existing_id).unwrap(),
+            &existing,
+            "untouched"
+        );
+        assert!(state.delete_profile_inner(&existing_id).unwrap());
+        assert!(state.delete_profile_inner(&other).unwrap());
+        // Adding never replaces, whoever calls it.
+        state.add_profile_inner(existing.clone()).unwrap();
+        assert!(state.add_profile_inner(existing.clone()).is_err());
+        assert!(state.delete_profile_inner(&existing_id).unwrap());
+
         let pv = state.preview_ticket_import_inner(&ticket).unwrap();
         assert!(pv.has_keys);
+        assert_eq!(pv.route_mode, "MeshOnly");
+        assert!(pv.unusual_settings.is_empty(), "{:?}", pv.unusual_settings);
+        // Every non-default setting is listed; keys only as present.
+        let fields: Vec<&str> = pv.settings.iter().map(|s| s.field.as_str()).collect();
+        for f in [
+            "endpoint",
+            "assigned_ip",
+            "ca_root_pubkey",
+            "roots",
+            "member_cert",
+        ] {
+            assert!(fields.contains(&f), "{f}: {fields:?}");
+        }
+        assert!(pv
+            .settings
+            .iter()
+            .all(|s| !s.value.contains(&"11".repeat(32))));
         assert!(!pv.needs_confirmation && pv.similar_profiles.is_empty());
         assert!(
             state.list_profiles_inner().unwrap().is_empty(),
@@ -2417,6 +2543,50 @@ mod tests {
             .preview_ticket_import_inner(&bad_split)
             .unwrap_err()
             .contains("settings are invalid"));
+
+        // A parameter or field given twice is refused.
+        let dup_param = "yip://join?name=a&net=b&network_id=c";
+        assert!(state
+            .preview_ticket_import_inner(dup_param)
+            .unwrap_err()
+            .contains("Duplicate parameter"));
+        let dup_field = format!(
+            r#"{{"name":"x","network_id":"y","local_private":"{}","local_private":"{}"}}"#,
+            "11".repeat(32),
+            "aa".repeat(32)
+        );
+        assert!(state
+            .preview_ticket_import_inner(&dup_field)
+            .unwrap_err()
+            .contains("duplicate field"));
+        let dup_unknown = r#"{"name":"x","network_id":"y","relays":["a:1"],"relays":["b:2"]}"#;
+        assert!(state.preview_ticket_import_inner(dup_unknown).is_err());
+
+        // Settings beyond a normal ticket (here an exit gateway) are shown
+        // and need confirming.
+        let exit = serde_json::json!({
+            "name": "Exit",
+            "network_id": "1234",
+            "exit_gateway_endpoint": "203.0.113.9:51820",
+        })
+        .to_string();
+        let pv = state.preview_ticket_import_inner(&exit).unwrap();
+        assert!(pv.needs_confirmation);
+        assert_eq!(
+            pv.unusual_settings,
+            vec!["exit_gateway_endpoint".to_string()]
+        );
+        assert!(pv
+            .settings
+            .iter()
+            .any(|s| s.field == "exit_gateway_endpoint" && s.value == "203.0.113.9:51820"));
+        let err = state
+            .import_ticket_inner(&exit, &pv.ticket_hash, false)
+            .unwrap_err();
+        assert!(err.contains("exit_gateway_endpoint"), "{err}");
+        assert!(state
+            .import_ticket_inner(&exit, &pv.ticket_hash, true)
+            .is_ok());
     }
 
     #[test]

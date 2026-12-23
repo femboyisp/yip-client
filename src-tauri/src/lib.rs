@@ -268,6 +268,7 @@ pub fn run() {
             commands::get_yipd_network_warning,
             commands::preview_ticket_import,
             commands::import_ticket,
+            commands::add_profile,
             commands::get_mnemonic_backup_status,
             commands::create_key_backup,
             commands::verify_key_backup,

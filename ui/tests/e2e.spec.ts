@@ -222,10 +222,11 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Click Enroll Network button
     await page.getByRole('button', { name: 'Enroll Network' }).click();
 
-    // Verify modal closed and new network is enrolled and active
+    // Verify modal closed and the new network is enrolled, not switched to
     await expect(page.getByText('ENROLL MESH NETWORK')).not.toBeVisible();
     await expect(page.getByText('[4]')).toBeVisible();
-    await expect(page.getByText('quantum-tokyo-link').first()).toBeVisible();
+    await expect(page.getByText('NET: tokyo-9988-pqc')).toHaveCount(0);
+    await page.getByRole('button', { name: /quantum-tokyo-link/i }).click();
     await expect(page.getByText('NET: tokyo-9988-pqc')).toBeVisible();
   });
 
@@ -1093,6 +1094,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('ticket-keys')).toContainText('KEYS: IN THE TICKET');
     await expect(page.getByTestId('ticket-similar-warning')).toHaveCount(0);
     await page.getByRole('button', { name: 'Enroll Network' }).click();
+    // Imported, not switched to.
+    await expect(page.getByText('NET: office-net-115')).toHaveCount(0);
+    await page.getByRole('button', { name: /keyed-office/i }).click();
     await expect(page.getByText('NET: office-net-115')).toBeVisible();
     // The imported profile holds keys, so it can be backed up.
     await expect(page.getByTestId('backup-keyless')).toHaveCount(0);
@@ -1100,6 +1104,48 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     await openImport();
     await expect(page.getByTestId('ticket-similar-warning')).toContainText('"keyed-office" ALREADY HAS THE SAME NAME AND NETWORK ID');
+    const enroll = page.getByRole('button', { name: 'Enroll Network' });
+    await expect(enroll).toBeDisabled();
+    await page.getByTestId('confirm-import').check();
+    await expect(enroll).toBeEnabled();
+  });
+
+  test("34. Ticket dialog shows Rust's reading of the ticket; duplicates and unusual settings are flagged", async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: /Join Network/i }).click();
+    await page.getByRole('button', { name: 'Import / Scan QR' }).click();
+    const input = page.locator('#ticket-input');
+
+    // A parameter given twice is refused.
+    await input.fill('yip://join?name=a&net=b&network_id=c');
+    await expect(page.getByText(/Duplicate parameter 'net'/)).toBeVisible();
+    await expect(page.getByTestId('ticket-preview')).toHaveCount(0);
+
+    // The Rust side reads the ticket differently from decodeTicket: only
+    // its reading is shown.
+    await page.evaluate(() => {
+      (window as unknown as { __YIP_PREVIEW_TICKET_PREVIEW__?: unknown }).__YIP_PREVIEW_TICKET_PREVIEW__ = {
+        profile_name: 'rust-name',
+        network_id: 'rust-net',
+        route_mode: 'ExitNode',
+        has_keys: false,
+        settings: [{ field: 'exit_gateway_endpoint', value: '203.0.113.9:51820' }],
+        unusual_settings: ['exit_gateway_endpoint'],
+        similar_profiles: [],
+        ticket_hash: 'h',
+        needs_confirmation: true,
+      };
+    });
+    const js = `yip://join?ticket=${Buffer.from(
+      JSON.stringify({ v: 1, name: 'js-name', network_id: 'js-net', route_mode: 'MeshOnly' })
+    ).toString('base64')}`;
+    await input.fill(js);
+    const preview = page.getByTestId('ticket-preview');
+    await expect(preview).toContainText('rust-name');
+    await expect(preview).toContainText('rust-net');
+    await expect(preview).not.toContainText('js-name');
+    await expect(page.getByTestId('ticket-settings')).toContainText('203.0.113.9:51820');
+    await expect(page.getByTestId('ticket-unusual-warning')).toContainText('EXIT GATEWAY ENDPOINT');
     const enroll = page.getByRole('button', { name: 'Enroll Network' });
     await expect(enroll).toBeDisabled();
     await page.getByTestId('confirm-import').check();

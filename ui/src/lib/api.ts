@@ -805,9 +805,13 @@ export interface SplitPushWarning {
 export interface TicketImportPreview {
   profile_name: string;
   network_id: string;
+  route_mode: string;
   /** True when the ticket carries this node's private keys. */
   has_keys: boolean;
+  /** Every non-default setting the profile will hold (escaped, capped). */
   settings: ProfileSetting[];
+  /** Settings beyond a normal ticket (exit gateway, DNS, ...): need confirming. */
+  unusual_settings: string[];
   similar_profiles: SimilarProfile[];
   /** Hash of the exact ticket text: passed back to `importTicket`. */
   ticket_hash: string;
@@ -818,6 +822,10 @@ export async function previewTicketImport(ticket: string): Promise<TicketImportP
   if (isTauriEnvironment()) {
     return await invoke<TicketImportPreview>('preview_ticket_import', { ticket });
   }
+  // E2E hook: stand in for a Rust reading that differs from decodeTicket's.
+  const override = (window as unknown as { __YIP_PREVIEW_TICKET_PREVIEW__?: TicketImportPreview })
+    .__YIP_PREVIEW_TICKET_PREVIEW__;
+  if (override) return override;
   const t = decodeTicket(ticket);
   const similar = mockProfiles
     .filter((p) => p.name.toLowerCase() === t.name.toLowerCase() || p.network_id === t.network_id)
@@ -826,14 +834,16 @@ export async function previewTicketImport(ticket: string): Promise<TicketImportP
       same_name: p.name.toLowerCase() === t.name.toLowerCase(),
       same_network: p.network_id === t.network_id,
     }));
+  const settings: ProfileSetting[] = [];
+  if (t.endpoint) settings.push({ field: 'endpoint', value: t.endpoint });
+  if (t.local_private) settings.push({ field: 'private keys or tickets', value: 'present (not shown)' });
   return {
     profile_name: t.name,
     network_id: t.network_id,
+    route_mode: t.route_mode,
     has_keys: !!t.local_private,
-    settings: [
-      { field: 'endpoint', value: t.endpoint ?? 'none' },
-      { field: 'route_mode', value: t.route_mode },
-    ],
+    settings,
+    unusual_settings: [],
     similar_profiles: similar,
     ticket_hash: previewSealTag(ticket, ''),
     needs_confirmation: similar.length > 0,
@@ -935,6 +945,18 @@ export async function listProfiles(): Promise<Profile[]> {
     return await invoke<Profile[]>('list_profiles');
   }
   return [...mockProfiles];
+}
+
+/** Add a new profile; an existing id is refused (adding never replaces). */
+export async function addProfile(profile: Profile): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke('add_profile', { profile });
+    return;
+  }
+  if (mockProfiles.some((p) => p.id === profile.id)) {
+    throw new Error(`A profile with id ${profile.id} already exists`);
+  }
+  mockProfiles.push({ ...profile, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
 }
 
 export async function saveProfile(profile: Profile): Promise<void> {

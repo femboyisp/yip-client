@@ -268,6 +268,32 @@ fn default_ticket_route_mode() -> String {
     "MeshOnly".to_string()
 }
 
+/// Refuse a ticket JSON object that names a field twice: parsers disagree on
+/// which copy wins (serde rejects duplicates of its own fields, but ignores
+/// unknown ones). Checks the top level; nested structs are checked by serde.
+fn reject_duplicate_keys(json: &str) -> Result<(), String> {
+    struct Keys;
+    impl<'de> serde::de::Visitor<'de> for Keys {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(k) = map.next_key::<String>()? {
+                if !seen.insert(k.clone()) {
+                    return Err(serde::de::Error::custom(format!("duplicate field `{k}`")));
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(json);
+    serde::Deserializer::deserialize_map(&mut de, Keys)
+        .map_err(|e| format!("Invalid ticket JSON: {e}"))
+}
+
 /// Parses a raw ticket string, `yip://` URI, or Base64 payload into a validated JSON Profile string.
 pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -302,8 +328,26 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
             let mut exit_gw_pk_param = None;
             let mut exit_gw_pq_param = None;
 
+            // A parameter given twice (under any of its names) is refused:
+            // which copy wins would differ between parsers.
+            let mut seen = std::collections::HashSet::new();
             for (k, v) in parsed_url.query_pairs() {
-                match k.to_ascii_lowercase().as_str() {
+                let key = k.to_ascii_lowercase();
+                let canonical = match key.as_str() {
+                    "net" | "network_id" | "networkid" => "net",
+                    "mode" | "route_mode" | "routemode" => "mode",
+                    "ctrl" | "control_url" => "ctrl",
+                    "control_ticket" | "enroll_ticket" => "control_ticket",
+                    "exit_gateway" | "exit_gateway_endpoint" => "exit_gateway",
+                    "exit_gateway_public_key" | "exit_gateway_pk" => "exit_gateway_pk",
+                    "exit_gateway_pq_public_key" | "exit_gateway_pq" => "exit_gateway_pq",
+                    "ip" | "overlay_ipv6" | "overlay_ip" | "overlayip" => "ip",
+                    other => other,
+                };
+                if !seen.insert(canonical.to_string()) {
+                    return Err(format!("Duplicate parameter '{canonical}' in yip:// link"));
+                }
+                match key.as_str() {
                     "ticket" => ticket_param = Some(v.to_string()),
                     "name" => name_param = Some(v.to_string()),
                     "net" | "network_id" | "networkid" => net_param = Some(v.to_string()),
@@ -380,6 +424,8 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     } else {
         decode_b64(cleaned)?
     };
+
+    reject_duplicate_keys(&json_str)?;
 
     // If it is already a full Profile, return it or validate and re-serialize
     if let Ok(profile) = serde_json::from_str::<crate::profile::Profile>(&json_str) {

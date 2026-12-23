@@ -9,6 +9,7 @@
     subscribeProfileChanged,
     getYipdNetworkWarning,
     importTicket,
+    addProfile,
     disconnect,
     listPeers,
     getTelemetry,
@@ -249,7 +250,7 @@
   }
 
   async function handleAddProfile(profile: Profile) {
-    await saveProfile(profile);
+    await addProfile(profile);
     profiles = await listProfiles();
     activeProfileId = profile.id;
     if (status.connected) {
@@ -259,12 +260,9 @@
   }
 
   async function handleImportTicket(ticket: string, ticketHash: string, confirm: boolean) {
-    const id = await importTicket(ticket, ticketHash, confirm);
+    // Added, not switched to: the user picks it from the list.
+    await importTicket(ticket, ticketHash, confirm);
     profiles = await listProfiles();
-    activeProfileId = id;
-    if (status.connected) {
-      await switchTo(id);
-    }
     await refreshData();
   }
 
