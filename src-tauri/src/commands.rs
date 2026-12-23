@@ -1446,6 +1446,9 @@ pub fn verify_key_backup(
     )
 }
 
+// Tauri passes each argument by name from the UI; the app handle and state
+// are injected, so the count is not a design smell here.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn restore_node_from_mnemonic(
     app: tauri::AppHandle,
