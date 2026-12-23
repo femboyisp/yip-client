@@ -13,7 +13,7 @@
 use crate::key_backup::{
     backup_text_hash, display_safe, existing_profile_info, key_fingerprint, open_key_backup,
     profile_differences, profile_hash, seal_profile_keys, similar_profiles, trust_settings,
-    SealedKeyBackup, OTHER_SETTINGS,
+    SealedKeyBackup,
 };
 use crate::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, verify_quiz_answers, KeyBackupFile,
@@ -257,10 +257,10 @@ fn open_for_device(backup: &str, phrase: &str, passphrase: &str) -> Result<Devic
                 .into(),
         );
     }
-    let not_kept = profile_differences(&restored, &kept)
-        .into_iter()
-        .filter(|d| d.field != OTHER_SETTINGS)
-        .collect();
+    // `current` is what this device keeps, `backup` the backup's value. An
+    // unlisted difference stays in as "other settings", so nothing dropped
+    // is hidden.
+    let not_kept = profile_differences(&kept, &restored);
     Ok(DeviceRestore {
         kept,
         fingerprint: sealed.fingerprint,
@@ -636,6 +636,21 @@ mod tests {
             .map(|d| d["field"].as_str().unwrap())
             .collect();
         assert!(dropped.len() >= 2, "{dropped:?}");
+        // The backup's value is under `backup`, the device default under
+        // `current`.
+        let default =
+            NativeProfile::from_profile(&Profile::new("x".into(), "y".into(), RouteMode::MeshOnly))
+                .to_profile()
+                .unwrap()
+                .daita_enabled;
+        let daita = pv["not_kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["field"] == "daita_enabled")
+            .expect("daita listed");
+        assert_eq!(daita["current"], default.to_string());
+        assert_eq!(daita["backup"], (!default).to_string());
         let restored = call(serde_json::json!({
             "op": "restore", "backup": text, "phrase": phrase,
             "backup_hash": pv["backup_hash"], "existing_profile_hash": null, "profiles": []
