@@ -211,6 +211,18 @@ impl std::fmt::Debug for TelemetrySubscription {
 impl TelemetrySubscription {
     /// Read the next [`TelemetryFrame`] pushed by `yipd`. Returns `Ok(None)` on EOF.
     pub async fn next_frame(&mut self) -> Result<Option<TelemetryFrame>, YipError> {
+        Ok(self
+            .next_frame_with_fec_rate()
+            .await?
+            .map(|(frame, _)| frame))
+    }
+
+    /// [`Self::next_frame`], with `recovery_rate_ratio` as yipd sent it:
+    /// `None` when it was `null` or missing (no FEC data), see
+    /// [`telemetry_frame_from_json`].
+    pub async fn next_frame_with_fec_rate(
+        &mut self,
+    ) -> Result<Option<(TelemetryFrame, Option<f64>)>, YipError> {
         while let Some(line) = self
             .lines
             .next_line()
@@ -227,9 +239,7 @@ impl TelemetrySubscription {
                 return Err(YipError::Ipc(msg.to_string()));
             }
             if let Some(telem) = val.get("telemetry") {
-                let frame: TelemetryFrame = serde_json::from_value(telem.clone())
-                    .map_err(|e| YipError::Ipc(format!("Invalid telemetry frame: {e}")))?;
-                return Ok(Some(frame));
+                return telemetry_frame_from_json(telem.clone()).map(Some);
             }
         }
         Ok(None)
@@ -248,6 +258,29 @@ impl TelemetrySubscription {
             .map_err(|e| YipError::Ipc(format!("Failed to flush unsubscribe: {e}")))?;
         Ok(())
     }
+}
+
+/// Parse a `telemetry` object from yipd's stream. `recovery_rate_ratio`
+/// may be a number, `null` or missing: newer yipd sends `null` when nothing
+/// was lost (yip #579), older yipd sends 1.0. The ratio is returned as sent,
+/// `None` for the last two; the frame holds 0.0 then.
+pub fn telemetry_frame_from_json(
+    mut telem: serde_json::Value,
+) -> Result<(TelemetryFrame, Option<f64>), YipError> {
+    let rate = telem
+        .pointer("/snapshot/fec/recovery_rate_ratio")
+        .and_then(|v| v.as_f64());
+    if rate.is_none() {
+        if let Some(fec) = telem
+            .pointer_mut("/snapshot/fec")
+            .and_then(|f| f.as_object_mut())
+        {
+            fec.insert("recovery_rate_ratio".into(), serde_json::json!(0.0));
+        }
+    }
+    let frame: TelemetryFrame = serde_json::from_value(telem)
+        .map_err(|e| YipError::Ipc(format!("Invalid telemetry frame: {e}")))?;
+    Ok((frame, rate))
 }
 
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.

@@ -193,11 +193,14 @@
             ? 'border-optimalGreen/50 bg-optimalGreen/10 text-optimalGreen'
             : 'border-neutral-800 bg-neutral-900 text-neutral-500'}"
         >
-          {config.enabled ? 'MAGICDNS ACTIVE' : 'MAGICDNS DISABLED'}
+          {config.enabled ? 'MAGICDNS ON' : 'MAGICDNS DISABLED'}
         </span>
       </div>
       <p class="text-[11px] font-mono text-neutral-500">
-        YIP MESH NAME RESOLUTION (.YIP), DOH/DOT UPSTREAM FALLBACK, AND LEAK KILLSWITCH
+        YIP MESH NAME RESOLUTION (.YIP) AND DOH/DOT UPSTREAMS (SAVED SETTINGS)
+      </p>
+      <p class="text-[11px] font-mono text-neutral-500">
+        STATUS: <span class="text-neonOrange" data-testid="dns-apply-status">SAVED TO PROFILE, NOT APPLIED BY YIPD YET</span>
       </p>
     </div>
 
@@ -210,7 +213,7 @@
           ? 'bg-optimalGreen/10 border-optimalGreen text-optimalGreen'
           : 'bg-black border-neutral-700 text-neutral-400 hover:border-neutral-500'}"
       >
-        {config.enabled ? 'MAGICDNS ACTIVE' : 'ENABLE MAGICDNS'}
+        {config.enabled ? 'MAGICDNS ON' : 'ENABLE MAGICDNS'}
       </button>
 
       <button
@@ -220,7 +223,7 @@
           ? 'bg-neonOrange/10 border-neonOrange text-neonOrange shadow-glow-orange'
           : 'bg-black border-neutral-700 text-neutral-400 hover:border-neutral-500'}"
       >
-        {config.route_all_dns ? 'LEAK SHIELD ACTIVE' : 'ROUTE ALL DNS'}
+        {config.route_all_dns ? 'ROUTE ALL DNS: ON' : 'ROUTE ALL DNS'}
       </button>
 
       <button
@@ -439,9 +442,9 @@
           </div>
         </div>
 
-        <div class="pt-1 flex items-center gap-2 text-[10px] text-optimalGreen">
-          <span class="w-1.5 h-1.5 rounded-full bg-optimalGreen"></span>
-          <span>DNSSEC AUTHENTICATED & CRYPTOGRAPHICALLY PINNED</span>
+        <div class="pt-1 flex items-center gap-2 text-[10px] text-neutral-500">
+          <span class="w-1.5 h-1.5 rounded-full bg-neutral-600"></span>
+          <span>SIMULATED FROM THE SAVED CONFIG — NO DNS QUERY WAS SENT</span>
         </div>
       </div>
     {/if}

@@ -4,6 +4,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
   test('1. Initial render & branding: renders YIP, overlay address, zero emojis, and cryptographic badges', async ({ page }) => {
     await page.goto('/');
 
+    // Demo mocks answer only in the browser preview, under a visible banner (#110).
+    await expect(page.getByTestId('preview-banner')).toBeVisible();
+
     // Verify strict branding
     const brandTitle = page.locator('aside span', { hasText: 'YIP' });
     await expect(brandTitle).toBeVisible();
@@ -124,12 +127,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Check Telemetry & Equalizer Sparkline section
     await expect(page.getByText('THROUGHPUT, LOSS & FEC TELEMETRY')).toBeVisible();
     await expect(page.getByText('DOWN:')).toBeVisible();
-    await expect(page.getByText('UP:')).toBeVisible();
+    await expect(page.getByText('UP:', { exact: true })).toBeVisible();
     await expect(page.getByText('RTT:', { exact: true })).toBeVisible();
     await expect(page.getByText('FEC RECOVERED:')).toBeVisible();
     await expect(page.getByText('FEC RECOVERY RATE (1 HZ)')).toBeVisible();
     await expect(page.getByText('ANTI-DPI:')).toBeVisible();
-    await expect(page.getByText(/DNS SHIELD:/)).toBeVisible();
+    await expect(page.getByText(/DNS VIA TUNNEL:/)).toBeVisible();
+    await expect(page.getByTestId('quick-controls-apply-status')).toHaveText('ROUTE, ANTI-DPI AND DNS ARE SAVED TO THE PROFILE, NOT APPLIED BY YIPD');
 
     // Check Active Mesh Peers Matrix
     await expect(page.getByText('ACTIVE MESH PEERS')).toBeVisible();
@@ -302,7 +306,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // Check FEC Counters Section
     await expect(page.getByText('FEC LOSS RECOVERY COUNTERS')).toBeVisible();
-    await expect(page.getByText('NOT REPORTED BY YIPD YET')).toBeVisible();
+    await expect(page.getByText('NOT REPORTED BY YIPD YET', { exact: true })).toBeVisible();
 
     // Check Individual Counters
     await expect(page.getByText('TRANSMITTED SYMBOLS').first()).toBeVisible();
@@ -416,8 +420,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // 5. Confirm rekey completed and fingerprint is displayed
     await expect(page.getByText('REKEY COMPLETE!')).toBeVisible();
-    await expect(page.getByText('ACTIVE SESSION FINGERPRINT:')).toBeVisible();
-    await expect(page.getByText('● QUANTUM RESISTANT')).toBeVisible();
+    await expect(page.getByText("SIMULATED SESSION FINGERPRINT (LOCAL TEST, NOT YIPD'S SESSION):")).toBeVisible();
+    await expect(page.getByText('● QUANTUM RESISTANT')).toHaveCount(0);
 
     // 6. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -468,22 +472,32 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // 1. Verify Split-Tunnel Card renders
     await expect(page.getByText('SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE')).toBeVisible();
-    await expect(page.getByText('// REAL-TIME BYPASS TELEMETRY')).toBeVisible();
+    await expect(page.getByText('// SPLIT RULE COUNTERS')).toBeVisible();
 
     // 2. Toggle Split Tunnel enable
-    const splitToggle = page.getByRole('button', { name: /ENABLE SPLIT TUNNEL|SPLIT TUNNEL ACTIVE/i });
+    // Off: nothing is enforced, and the card does not warn about blocking.
+    await expect(page.getByText('Split tunnel is off: no split rules are enforced.')).toBeVisible();
+    await expect(page.getByText(/yipd currently BLOCKS/)).toHaveCount(0);
+    // The counters are not fed by yipd: no invented zeros.
+    await expect(page.getByTestId('split-counters')).toContainText('NO DATA');
+    const splitToggle = page.getByRole('button', { name: /ENABLE SPLIT TUNNEL|SPLIT TUNNEL ON/i });
     await expect(splitToggle).toBeVisible();
     await splitToggle.click();
-    await expect(page.getByRole('button', { name: 'SPLIT TUNNEL ACTIVE' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'SPLIT TUNNEL ON' })).toBeVisible();
+    // On: the card says what yipd really does with the rules (yip#559).
+    await expect(page.getByText(/yipd currently BLOCKS traffic to the listed CIDRs/)).toBeVisible();
+    // The preview has no yipd: saved, not applied.
+    await expect(page.getByTestId('split-apply-status')).toHaveText('SAVED TO PROFILE, NOT APPLIED');
 
     // 3. Switch between Exclude and Include modes
     const includeBtn = page.getByRole('button', { name: 'INCLUDE' });
     const excludeBtn = page.getByRole('button', { name: 'EXCLUDE' });
     await includeBtn.click();
-    await expect(page.getByText('POLICY: INCLUDE / MESH OVERLAY')).toBeVisible();
+    await expect(page.getByText('POLICY: INCLUDE / BLOCKS ALL OTHER TRAFFIC')).toBeVisible();
+    await expect(page.getByText(/yipd currently BLOCKS all traffic outside the listed CIDRs/)).toBeVisible();
 
     await excludeBtn.click();
-    await expect(page.getByText('POLICY: EXCLUDE / DIRECT EGRESS')).toBeVisible();
+    await expect(page.getByText('POLICY: EXCLUDE / BLOCKS LISTED CIDRS')).toBeVisible();
 
     // 4. Add a new CIDR rule
     const cidrInput = page.getByPlaceholder('e.g. 192.168.1.0/24');
@@ -510,12 +524,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('172.16.0.0/16')).not.toBeVisible();
 
     // 8. Run Live Route Decision Probe
+    await expect(page.getByText('// RULE MATCH CHECK')).toBeVisible();
     const testProbeBtn = page.getByRole('button', { name: 'TEST ROUTE DECISION' });
     await expect(testProbeBtn).toBeVisible();
     await testProbeBtn.click();
 
     // Result badge should appear (matching *.netflix.com or steam under Exclude mode => BYPASS)
-    await expect(page.getByText(/● OVERLAY \(ROUTED INTO MESH\)|○ BYPASS \(DIRECT EGRESS\)/)).toBeVisible();
+    await expect(page.getByText(/● SENT THROUGH THE TUNNEL|○ OUTSIDE THE TUNNEL: YIPD DROPS IT/)).toBeVisible();
 
     // 9. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -545,13 +560,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // 4. Preset Switching: Disabled
     const disabledBtn = page.getByRole('button', { name: 'DISABLED 0% OVR Raw payload sizes on wire. Zero padding or decoy overhead. High vulnerability to DPI packet size profiling.' });
     await disabledBtn.click();
-    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET')).toBeVisible();
+    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET').first()).toBeVisible();
     await expect(page.getByText('NONE (RAW LENGTHS)')).toBeVisible();
 
     // 5. Preset Switching: Balanced
     const balancedBtn = page.getByRole('button', { name: /BALANCED/i });
     await balancedBtn.click();
-    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET')).toBeVisible();
+    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET').first()).toBeVisible();
     await expect(page.getByText('256, 512, 1024, 1420 B')).toBeVisible();
 
     // 6. Cover interval and burst selector
@@ -692,7 +707,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('TRANSMITTED SYMBOLS').nth(1)).toBeVisible();
     await expect(page.getByText('RECOVERED PACKETS').nth(1)).toBeVisible();
     await expect(page.getByText('UNRECOVERABLE DROPS')).toBeVisible();
-    await expect(page.getByText('PARITY RATIO', { exact: true })).toBeVisible();
+    await expect(page.getByText('SAVED PARITY (NOT APPLIED)', { exact: true })).toBeVisible();
 
     // 10. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -701,46 +716,33 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
 
-  test('26. NAT Traversal Debugger & ICE Candidate Matrix: verifies NAT classification, reflexive endpoint discovery, interactive STUN probe, and RFC 8445 priority matrix', async ({ page }) => {
+  test('26. NAT card: nothing until a STUN probe runs, no default server, no canned values', async ({ page }) => {
     await page.goto('/');
 
-    // 1. Verify Card Header & Classification Badge
     await expect(page.getByText('NAT TRAVERSAL & CANDIDATE MATRIX')).toBeVisible();
-    await expect(page.getByText('STUN REFLEXIVE PROBING, UPNP / NAT-PMP IGD ALLOCATION, AND RFC 8445 ICE PATH RANKING')).toBeVisible();
-    await expect(page.getByText('FULL CONE')).toBeVisible();
+    await expect(page.getByText("RFC 5389 STUN BINDING FROM THIS APP'S OWN UDP SOCKET (NOT YIPD'S)")).toBeVisible();
+    await expect(page.getByText('NOT PROBED')).toBeVisible();
+    await expect(page.getByText(/NO PROBE RUN YET/)).toBeVisible();
 
-    // 2. Verify Diagnostic Reflexive Grid
-    await expect(page.getByText('EXTERNAL REFLEXIVE IP')).toBeVisible();
-    await expect(page.getByText('198.51.100.77', { exact: true })).toBeVisible();
-    await expect(page.getByText('PORT MAPPING', { exact: true })).toBeVisible();
-    await expect(page.getByText('UPNP :443')).toBeVisible();
-    await expect(page.getByText('HAIRPIN TRANSLATION')).toBeVisible();
-    await expect(page.getByText('SUPPORTED', { exact: true })).toBeVisible();
-    await expect(page.getByText('ROUTABLE IPV6')).toBeVisible();
-    await expect(page.getByText('DIRECT DUAL-STACK')).toBeVisible();
-    await expect(page.getByText('P2P TRAVERSAL')).toBeVisible();
-    await expect(page.getByText('DIRECT P2P READY')).toBeVisible();
-
-    // 3. Verify Candidate Table Headings and Initial Rows
-    await expect(page.getByText('CANDIDATE TYPE')).toBeVisible();
-    await expect(page.getByText('RFC 8445 PRIORITY')).toBeVisible();
-    await expect(page.getByText('HOST').first()).toBeVisible();
-    await expect(page.getByText('SRFLX (STUN)').first()).toBeVisible();
-    await expect(page.getByText('RELAY (DERP)').first()).toBeVisible();
-
-    // 4. Test Interactive STUN Probe Execution
+    // No server entered: the probe refuses instead of contacting a default.
     const probeBtn = page.getByRole('button', { name: /RUN STUN PROBE/i });
-    await expect(probeBtn).toBeVisible();
     await probeBtn.click();
+    await expect(page.getByText('ENTER A STUN SERVER (HOST:PORT) FIRST')).toBeVisible();
 
-    // 5. Verify Probe Completion Banner and Candidate Count
-    await expect(page.getByText(/PROBE COMPLETE — \d+ CANDIDATES DISCOVERED/i)).toBeVisible();
+    await page.getByLabel('STUN server').fill('stun.example.net:3478');
+    await probeBtn.click();
+    await expect(page.getByText('REFLEXIVE IP (SEEN BY SERVER)')).toBeVisible();
+    await expect(page.getByText('SRFLX (STUN)').first()).toBeVisible();
+    await expect(page.getByText('NOT TESTED').first()).toBeVisible();
+    await expect(page.getByText(/SERVER: stun\.example\.net:3478/)).toBeVisible();
 
-    // 6. Strict Zero-Emoji Rule check
-    const bodyContent = await page.textContent('body');
+    // The old canned report is gone.
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('198.51.100.77');
+    expect(body).not.toContain('PROBE COMPLETE');
+    expect(body).not.toContain('2026-10-28T21:00:00Z');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
-    expect(bodyContent).not.toBeNull();
-    expect(emojiRegex.test(bodyContent!)).toBe(false);
+    expect(emojiRegex.test(body)).toBe(false);
   });
 
   test('27. MagicDNS Overlay Splitter & DoH Resolver: verifies MagicDNS toggle, leak shield killswitch, DoH provider switching, interactive domain lookup, and zero emojis', async ({ page }) => {
@@ -748,17 +750,17 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // 1. Verify Card Header & Badges
     await expect(page.getByText('MAGICDNS OVERLAY SPLITTER & ENCRYPTED RESOLVER')).toBeVisible();
-    await expect(page.getByText('YIP MESH NAME RESOLUTION (.YIP), DOH/DOT UPSTREAM FALLBACK, AND LEAK KILLSWITCH')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'MAGICDNS ACTIVE' })).toBeVisible();
-    await expect(page.getByText('LEAK SHIELD ACTIVE')).toBeVisible();
+    await expect(page.getByText('YIP MESH NAME RESOLUTION (.YIP) AND DOH/DOT UPSTREAMS (SAVED SETTINGS)')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'MAGICDNS ON' })).toBeVisible();
+    await expect(page.getByTestId('dns-apply-status')).toHaveText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET');
 
-    // 2. Toggle Leak Shield Killswitch
-    const leakBtn = page.getByRole('button', { name: /LEAK SHIELD ACTIVE/i });
+    // 2. Toggle route-all-DNS
+    const leakBtn = page.getByRole('button', { name: 'ROUTE ALL DNS: ON' });
     await expect(leakBtn).toBeVisible();
     await leakBtn.click();
-    await expect(page.getByRole('button', { name: /ROUTE ALL DNS/i })).toBeVisible();
-    await page.getByRole('button', { name: /ROUTE ALL DNS/i }).click();
-    await expect(page.getByRole('button', { name: /LEAK SHIELD ACTIVE/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'ROUTE ALL DNS', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS: ON' })).toBeVisible();
 
     // 3. Switch DoH Provider to QUAD9
     const quad9Btn = page.getByRole('button', { name: /QUAD9 9\.9\.9\.9/i });
@@ -772,7 +774,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     await expect(page.getByText('MAGICDNS STATIC RECORD')).toBeVisible();
     await expect(page.locator('div').filter({ hasText: /^fd00:yip:4f9a::1$/ })).toBeVisible();
-    await expect(page.getByText('DNSSEC AUTHENTICATED & CRYPTOGRAPHICALLY PINNED')).toBeVisible();
+    await expect(page.getByText('SIMULATED FROM THE SAVED CONFIG — NO DNS QUERY WAS SENT')).toBeVisible();
 
     // 5. Test Interactive Query for quad9.net (Upstream DoH Fallback)
     const quad9Chip = page.getByRole('button', { name: 'quad9.net' });
@@ -789,93 +791,282 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
 
-  test('28. BIP-39 Mnemonic Seed Phrase Backup & Hardware Key Recovery Wizard: verifies 24-word reveal, screen blur toggle, interactive paper quiz, real-time checksum validation, identity recovery, and zero emojis', async ({ page }) => {
+  test('28. Key backup: phrase seals the keys into a file, verified with the phrase typed again, restored after a preview', async ({ page }) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     await page.goto('/');
 
-    // 1. Verify Card Header & Badges
-    await expect(page.getByText('BIP-39 HARDWARE KEY & MNEMONIC VAULT')).toBeVisible();
-    await expect(page.getByText('ED25519 IDENTITY SEED PHRASE PAPER BACKUP')).toBeVisible();
-    await expect(page.getByText('256-BIT ENTROPY')).toBeVisible();
-    await expect(page.getByText('BACKUP STATUS:')).toBeVisible();
-
-    // 2. Verify 24-Word Seed Grid and Slot Numbers
+    await expect(page.getByText('// KEY BACKUP: RECOVERY PHRASE + SEALED FILE')).toBeVisible();
+    await expect(page.getByText('NOT BACKED UP')).toBeVisible();
     await expect(page.getByText('01', { exact: true })).toBeVisible();
     await expect(page.getByText('24', { exact: true })).toBeVisible();
-    await expect(page.getByText('DERIVED OVERLAY IPV6')).toBeVisible();
-    await expect(page.getByText('ED25519 IDENTITY PUBKEY')).toBeVisible();
-    await expect(page.getByText('VALID (256-BIT SHA-256 CSUM)')).toBeVisible();
+    const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
+    expect(words.length).toBe(24);
+    const phrase = words.join(' ');
 
-    // 3. Test Blur Words Toggle
-    const blurBtn = page.getByRole('button', { name: /BLUR WORDS/i });
-    await expect(blurBtn).toBeVisible();
-    await blurBtn.click();
-    await expect(page.getByRole('button', { name: /REVEAL WORDS/i })).toBeVisible();
+    await page.getByRole('button', { name: /BLUR WORDS/i }).click();
     await page.getByRole('button', { name: /REVEAL WORDS/i }).click();
+    await page.getByRole('button', { name: /COPY 24 WORDS/i }).click();
+    await expect(page.getByRole('button', { name: /COPIED: CLEARED AT THE QUIZ OR IN 30 S/i })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(phrase);
 
-    // 4. Test Copy 24 Words
-    const copyBtn = page.getByRole('button', { name: /COPY 24 WORDS/i });
-    await expect(copyBtn).toBeVisible();
-    await copyBtn.click();
-    await expect(page.getByRole('button', { name: /COPIED TO CLIPBOARD/i })).toBeVisible();
-
-    // 5. Start Verification Quiz
-    const startQuizBtn = page.getByRole('button', { name: /START VERIFICATION QUIZ/i });
-    await expect(startQuizBtn).toBeVisible();
-    await startQuizBtn.click();
-
-    await expect(page.getByText('VERIFY YOUR PAPER BACKUP: SELECT THE CORRECT WORD FOR EACH SPECIFIED SLOT.')).toBeVisible();
+    await page.locator('#seal-passphrase').fill('hunter2');
+    await page.getByRole('button', { name: /START VERIFICATION QUIZ/i }).click();
+    // Starting the quiz takes the phrase off the clipboard.
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('');
+    await expect(page.getByTestId('clipboard-notice')).toHaveCount(0);
     await expect(page.getByText(/QUESTION 1 OF \d+/i)).toBeVisible();
-
-    // Select options for quiz questions
-    const questionOptions = page.locator('button').filter({ hasText: /^abandon$/ });
-    const count = await questionOptions.count();
+    const options = page.locator('button').filter({ hasText: /^abandon$/ });
+    const count = await options.count();
     expect(count).toBeGreaterThanOrEqual(1);
     for (let i = 0; i < count; i++) {
-      await questionOptions.nth(i).click();
+      await options.nth(i).click();
     }
+    await page.getByRole('button', { name: /SEAL KEYS INTO BACKUP FILE/i }).click();
 
-    // Submit Quiz
-    const confirmBackupBtn = page.getByRole('button', { name: /CONFIRM & LOCK BACKUP/i });
-    await expect(confirmBackupBtn).toBeVisible();
-    await confirmBackupBtn.click();
+    // The words are gone from the screen: the verify step needs the paper copy.
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(0);
+    const downloadPromise = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'DOWNLOAD BACKUP FILE' }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/\.yipkeys$/);
+    const saved = (await download.path())!;
 
-    // 6. Verify Backup Confirmed Status
-    await expect(page.getByText('BACKUP VERIFIED & CRYPTOGRAPHICALLY SECURED')).toBeVisible();
-    await expect(page.getByText('SEED FINGERPRINT')).toBeVisible();
+    // A mistyped passphrase is caught now, not at restore time.
+    await page.locator('#verify-phrase').fill(phrase);
+    await page.locator('#verify-passphrase').fill('hunter3');
+    await page.getByTestId('verify-backup-file').setInputFiles(saved);
+    await expect(page.getByText(/DID NOT OPEN WITH WHAT YOU TYPED/)).toBeVisible();
+    await expect(page.getByText('NOT BACKED UP')).toBeVisible();
 
-    // 7. Test Recovery Importer Tab
-    const recoverTabBtn = page.getByRole('button', { name: 'RECOVERY IMPORTER' });
-    await expect(recoverTabBtn).toBeVisible();
-    await recoverTabBtn.click();
+    await page.locator('#verify-passphrase').fill('hunter2');
+    await page.getByTestId('verify-backup-file').setInputFiles(saved);
+    await expect(page.getByText('BACKUP FILE VERIFIED').first()).toBeVisible();
+    await expect(page.getByText('VERIFIED AT')).toBeVisible();
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('CRYPTOGRAPHICALLY SECURED');
+    expect(body).not.toContain('2026-10-28T22:00:00Z');
+    expect(body).not.toContain('verified-bip39');
 
-    await expect(page.getByText('INPUT YOUR 12, 18, OR 24-WORD BIP-39 SEED PHRASE TO RESTORE YOUR NODE IDENTITY')).toBeVisible();
-
-    // Test Incomplete Phrase Validation
+    // Restore: phrase + file + passphrase, then a preview, then the restore.
+    await page.getByRole('button', { name: 'RECOVERY IMPORTER' }).click();
+    await expect(page.getByTestId('restore-yipd-note')).toContainText('YIPD DOES NOT GET THESE KEYS');
+    await expect(page.locator('#recovery-pin')).toHaveCount(0);
     const textarea = page.locator('#recovery-phrase');
-    await expect(textarea).toBeVisible();
     await textarea.fill('abandon abandon abandon');
-    await expect(page.getByText('WORDS: 3')).toBeVisible();
-    await expect(page.getByText(/Invalid word count: 3/i)).toBeVisible();
+    await expect(page.getByText('WORDS: 3', { exact: false })).toBeVisible();
+    await textarea.fill(phrase);
+    await expect(page.getByText('CHECKSUM VALID (BIP-39)')).toBeVisible();
+    const openBtn = page.getByRole('button', { name: 'OPEN BACKUP' });
+    await expect(openBtn).toBeDisabled();
+    await page.getByTestId('restore-backup-file').setInputFiles(saved);
+    await page.locator('#recovery-passphrase').fill('hunter2');
+    await openBtn.click();
+    await expect(page.getByTestId('restore-preview')).toContainText('KEY FINGERPRINT');
+    await expect(page.getByTestId('restore-preview')).toContainText('ROUTE MODE');
+    // Any input change drops the preview: the restore must match what was shown.
+    await page.locator('#recovery-passphrase').fill('hunter');
+    await expect(page.getByTestId('restore-preview')).toHaveCount(0);
+    await page.locator('#recovery-passphrase').fill('hunter2');
+    await page.getByRole('button', { name: 'OPEN BACKUP' }).click();
+    await expect(page.getByTestId('restore-preview')).toBeVisible();
+    await page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i }).click();
+    await expect(page.getByText(/PROFILE AND KEYS RESTORED IN THE APP/)).toBeVisible();
+    await expect(textarea).toHaveValue('');
 
-    // Test Valid 24-Word Phrase
-    const valid24Words = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art';
-    await textarea.fill(valid24Words);
-    await expect(page.getByText('WORDS: 24')).toBeVisible();
+    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    expect(emojiRegex.test((await page.textContent('body'))!)).toBe(false);
+  });
+
+  test('29. yipd stops: the last telemetry, peers and certificate are cleared, not shown as current', async ({ page }) => {
+    await page.goto('/');
+    const rtt = page.getByText('RTT:', { exact: true }).locator('..');
+    await expect(rtt).toContainText(' ms');
+
+    await page.evaluate(() => {
+      (window as unknown as { __YIP_PREVIEW_YIPD_OFFLINE__?: boolean }).__YIP_PREVIEW_YIPD_OFFLINE__ = true;
+    });
+    await expect(rtt).toContainText('NO DATA', { timeout: 5000 });
+    await expect(page.getByText('DOWN:', { exact: true }).locator('..')).toContainText('0.0');
+  });
+
+  test('30. Clipboard: a clear that cannot read the clipboard stays pending, warns, and retries on focus', async ({ page }) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    // Simulate a window without focus: readText rejects while the flag is set.
+    await page.addInitScript(() => {
+      const w = window as unknown as { __failRead?: boolean; __origRead?: () => Promise<string> };
+      const orig = navigator.clipboard.readText.bind(navigator.clipboard);
+      w.__origRead = orig;
+      w.__failRead = false;
+      navigator.clipboard.readText = () =>
+        w.__failRead ? Promise.reject(new Error('Document is not focused')) : orig();
+    });
+    await page.goto('/');
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(24);
+    const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
+    const phrase = words.join(' ');
+    await page.getByRole('button', { name: /COPY 24 WORDS/i }).click();
+    await expect(page.getByRole('button', { name: /COPIED: CLEARED AT THE QUIZ OR IN 30 S/i })).toBeVisible();
+
+    await page.evaluate(() => {
+      (window as unknown as { __failRead?: boolean }).__failRead = true;
+    });
+    await page.getByRole('button', { name: /START VERIFICATION QUIZ/i }).click();
+    await expect(page.getByTestId('clipboard-notice')).toContainText('MAY STILL BE ON THE CLIPBOARD');
+    // Not wiped blindly: the phrase is still there.
+    const stillThere = await page.evaluate(() =>
+      (window as unknown as { __origRead: () => Promise<string> }).__origRead()
+    );
+    expect(stillThere).toBe(phrase);
+
+    // Focus comes back and the clipboard can be read: the clear completes.
+    await page.evaluate(() => {
+      (window as unknown as { __failRead?: boolean }).__failRead = false;
+      window.dispatchEvent(new Event('focus'));
+    });
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('');
+    await expect(page.getByTestId('clipboard-notice')).toHaveCount(0);
+  });
+
+  test('31. A switch whose split rules yipd refuses is shown on the split card, and the refresh still runs', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByText('NET: femboy-mesh-primary')).toBeVisible();
+    await page.evaluate(() => {
+      (window as unknown as { __YIP_PREVIEW_SPLIT_PUSH_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_PUSH_FAILS__ = true;
+    });
+    await page.getByRole('button', { name: /lab-quantum-net/i }).click();
+    await expect(page.getByText('NET: lab-pqc-net')).toBeVisible();
+    await expect(page.getByTestId('switch-error')).toContainText('PROFILE SWITCH INCOMPLETE');
+    await expect(page.getByTestId('split-push-warning')).toContainText('SPLIT RULES NOT APPLIED');
+    await expect(page.getByTestId('split-push-warning')).toContainText('turned off in yipd');
+    await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
+
+    // yipd accepts the next switch: both warnings go away.
+    await page.evaluate(() => {
+      (window as unknown as { __YIP_PREVIEW_SPLIT_PUSH_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_PUSH_FAILS__ = false;
+    });
+    await page.getByRole('button', { name: /us-east-exit/i }).click();
+    await expect(page.getByText('NET: us-east-egress')).toBeVisible();
+    await expect(page.getByTestId('split-push-warning')).toHaveCount(0);
+    await expect(page.getByTestId('switch-error')).toHaveCount(0);
+  });
+
+  test('32. Restore preview: replacing a profile needs the checkbox; a look-alike profile is flagged', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(24);
+    const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
+    const phrase = words.join(' ');
+    // The preview build's stand-in for the seal (see previewSealTag in api.ts).
+    let h = 2166136261;
+    for (const ch of `${phrase}\u0000`) {
+      h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+    }
+    const seal = h.toString(16);
+    const file = (overrides: Record<string, unknown>) => ({
+      name: 'backup.yipkeys',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({ format: 'yip-key-backup', preview: true, profile_id: 'femboy-core', seal, overrides })
+      ),
+    });
+
+    await page.getByRole('button', { name: 'RECOVERY IMPORTER' }).click();
+    await page.locator('#recovery-phrase').fill(phrase);
     await expect(page.getByText('CHECKSUM VALID (BIP-39)')).toBeVisible();
 
-    // Execute Restore
-    const restoreBtn = page.getByRole('button', { name: /RESTORE IDENTITY FROM SEED/i });
-    await expect(restoreBtn).toBeVisible();
+    // Same id, different settings: warning, differences, and the restore
+    // waits for the checkbox.
+    await page
+      .getByTestId('restore-backup-file')
+      .setInputFiles(file({ endpoint: 'evil.example:443', relays: ['r1:443', 'r2:443'] }));
+    await page.getByRole('button', { name: 'OPEN BACKUP' }).click();
+    await expect(page.getByTestId('restore-replace-warning')).toContainText('RESTORING REPLACES "femboy-mesh"');
+    const diffs = page.getByTestId('restore-differences');
+    await expect(diffs).toContainText('ENDPOINT');
+    await expect(diffs).toContainText('evil.example:443');
+    // Lists show one entry per line.
+    const relays = diffs.locator('tr', { hasText: 'RELAYS' }).locator('td').nth(2);
+    expect(await relays.innerText()).toBe('r1:443\nr2:443');
+    const restoreBtn = page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i });
+    await expect(restoreBtn).toBeDisabled();
+    await page.getByTestId('confirm-replace').check();
+    await expect(restoreBtn).toBeEnabled();
+    await page.getByTestId('confirm-replace').uncheck();
+    await expect(restoreBtn).toBeDisabled();
+    await page.getByTestId('confirm-replace').check();
     await restoreBtn.click();
+    await expect(page.getByText(/PROFILE AND KEYS RESTORED IN THE APP/)).toBeVisible();
+    await expect(page.locator('#recovery-phrase')).toHaveValue('');
 
-    // Verify Restoration Success Banner
-    await expect(page.getByText('IDENTITY RESTORED SUCCESSFULLY')).toBeVisible();
-    await expect(page.getByText('restored-node').first()).toBeVisible();
+    // Different id but the same name as an existing profile: flagged, and
+    // nothing is replaced.
+    await page.locator('#recovery-phrase').fill(phrase);
+    await page
+      .getByTestId('restore-backup-file')
+      .setInputFiles(file({ id: 'lookalike-1', name: 'FEMBOY-MESH', network_id: 'elsewhere' }));
+    await page.getByRole('button', { name: 'OPEN BACKUP' }).click();
+    await expect(page.getByTestId('restore-similar-warning')).toContainText(
+      'NOT THE SAME PROFILE AS "femboy-mesh", WHICH HAS THE SAME NAME'
+    );
+    await expect(page.getByTestId('restore-replace-warning')).toHaveCount(0);
+    await expect(page.getByTestId('confirm-replace')).toHaveCount(0);
+  });
 
-    // 8. Strict Zero-Emoji Rule check
-    const bodyContent = await page.textContent('body');
-    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
-    expect(bodyContent).not.toBeNull();
-    expect(emojiRegex.test(bodyContent!)).toBe(false);
+  test('33. A profile restored while connected is shown as not active until it is selected again', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByText('NET: femboy-mesh-primary')).toBeVisible();
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(24);
+    const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
+    const phrase = words.join(' ');
+    let h = 2166136261;
+    for (const ch of `${phrase}\u0000`) {
+      h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+    }
+    const seal = h.toString(16);
+    await page.getByRole('button', { name: 'RECOVERY IMPORTER' }).click();
+    await page.locator('#recovery-phrase').fill(phrase);
+    await page.getByTestId('restore-backup-file').setInputFiles({
+      name: 'backup.yipkeys',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: 'yip-key-backup',
+          preview: true,
+          profile_id: 'femboy-core',
+          seal,
+          overrides: { id: 'restored-1', name: 'restored-net', network_id: 'restored-net-id' },
+        })
+      ),
+    });
+    await page.getByRole('button', { name: 'OPEN BACKUP' }).click();
+    await page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i }).click();
+    await expect(page.getByText(/PROFILE AND KEYS RESTORED IN THE APP/)).toBeVisible();
+
+    // The window shows the restored profile; yipd still has the old one's rules.
+    const warning = page.getByTestId('split-push-warning');
+    await expect(warning).toContainText('This is not the active network');
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('yipd currently BLOCKS');
+    expect(body).not.toContain('no split rules are enforced');
+
+    // Selecting it again switches.
+    await page.getByRole('button', { name: /restored-net/i }).first().click();
+    await expect(warning).toHaveCount(0);
+  });
+
+  test('34. With no saved active profile, the first profile is shown as not active until it is selected', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_NO_ACTIVE_PROFILE__?: boolean }).__YIP_PREVIEW_NO_ACTIVE_PROFILE__ = true;
+    });
+    await page.goto('/');
+    const warning = page.getByTestId('split-push-warning');
+    await expect(warning).toContainText('This is not the active network');
+    await expect(warning).toContainText('Select it again to switch');
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('yipd currently BLOCKS');
+    expect(body).not.toContain('BLOCKS LISTED CIDRS');
+
+    // A click on the profile already shown still switches.
+    await page.getByRole('button', { name: /femboy-mesh/i }).first().click();
+    await expect(warning).toHaveCount(0);
   });
 });

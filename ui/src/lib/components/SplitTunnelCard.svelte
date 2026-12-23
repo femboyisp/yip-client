@@ -5,15 +5,20 @@
     type SplitMode,
     type SplitTunnelConfig,
     type BypassStats,
+    type SplitTunnelUpdate,
   } from '$lib/api';
 
   interface Props {
     activeProfile: Profile | undefined;
     bypassStats?: BypassStats;
-    onupdate: (config: SplitTunnelConfig) => Promise<void>;
+    onupdate: (config: SplitTunnelConfig) => Promise<SplitTunnelUpdate>;
+    /** Why yipd is not applying the active profile's split rules, if so. */
+    splitWarning?: string | null;
+    /** The profile shown is not the active one: yipd does not get its rules. */
+    notApplied?: boolean;
   }
 
-  let { activeProfile, bypassStats, onupdate }: Props = $props();
+  let { activeProfile, onupdate, splitWarning = null, notApplied = false }: Props = $props();
 
   let config = $state<SplitTunnelConfig>({
     enabled: false,
@@ -28,6 +33,17 @@
   let newApp = $state('');
   let validationError = $state<string | null>(null);
   let saveSuccess = $state(false);
+  // What yipd did with the last save: applied, or saved to the profile only.
+  let applyResult = $state<SplitTunnelUpdate | null>(null);
+  // An apply result belongs to one profile: drop it when the profile changes.
+  let applyResultFor: string | undefined = undefined;
+  $effect(() => {
+    const id = activeProfile?.id;
+    if (id !== applyResultFor) {
+      applyResultFor = id;
+      applyResult = null;
+    }
+  });
   let saving = $state(false);
 
   // Probe state
@@ -57,18 +73,11 @@
     }
   });
 
-  function formatBytes(bytes: number): string {
-    if (bytes <= 0) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(1024));
-    return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
-  }
-
   async function persistConfig(updated: SplitTunnelConfig) {
     saving = true;
     validationError = null;
     try {
-      await onupdate(updated);
+      applyResult = await onupdate(updated);
       saveSuccess = true;
       setTimeout(() => (saveSuccess = false), 2000);
     } catch (e: any) {
@@ -158,12 +167,6 @@
     }
   }
 
-  const totalBypassPkts = $derived(bypassStats?.bypassed_packets ?? 0);
-  const totalBypassBytes = $derived(bypassStats?.bypassed_bytes ?? 0);
-  const totalOverlayPkts = $derived(bypassStats?.overlay_routed_packets ?? 0);
-  const totalOverlayBytes = $derived(bypassStats?.overlay_routed_bytes ?? 0);
-  const totalPkts = $derived(totalBypassPkts + totalOverlayPkts);
-  const bypassPct = $derived(totalPkts > 0 ? (totalBypassPkts / totalPkts) * 100 : 0);
 </script>
 
 <div class="bg-card border border-cardBorder rounded-lg p-5 space-y-5 font-mono">
@@ -176,7 +179,7 @@
           SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE
         </h2>
         <div class="text-[10px] text-neutral-500">
-          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{config.mode === 'Exclude' ? 'EXCLUDE / DIRECT EGRESS' : 'INCLUDE / MESH OVERLAY'}</span>
+          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{notApplied ? (config.mode === 'Exclude' ? 'EXCLUDE' : 'INCLUDE') : config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
         </div>
       </div>
     </div>
@@ -187,6 +190,16 @@
           SAVED
         </span>
       {/if}
+      {#if applyResult}
+        <span
+          data-testid="split-apply-status"
+          class="text-[10px] px-2 py-0.5 border rounded {applyResult.applied
+            ? 'text-amber-400 border-amber-500/40 bg-amber-500/10'
+            : 'text-neutral-400 border-neutral-700 bg-neutral-900'}"
+        >
+          {applyResult.applied ? 'APPLIED BY YIPD' : 'SAVED TO PROFILE, NOT APPLIED'}
+        </span>
+      {/if}
       <button
         onclick={toggleEnabled}
         disabled={saving}
@@ -194,9 +207,36 @@
           ? 'border-optimalGreen bg-optimalGreen/10 text-optimalGreen hover:bg-optimalGreen/20 glow-green'
           : 'border-cardBorder bg-neutral-900 text-neutral-400 hover:text-neutral-200 hover:border-neutral-600'}"
       >
-        {config.enabled ? 'SPLIT TUNNEL ACTIVE' : 'ENABLE SPLIT TUNNEL'}
+        {config.enabled ? 'SPLIT TUNNEL ON' : 'ENABLE SPLIT TUNNEL'}
       </button>
     </div>
+  </div>
+
+  {#if splitWarning}
+    <div class="p-2.5 rounded bg-red-950/40 border border-red-700 text-red-300 text-[11px] font-bold leading-snug" data-testid="split-push-warning">
+      SPLIT RULES NOT APPLIED: {splitWarning}
+    </div>
+  {/if}
+
+  <!-- What yipd really does with these rules today (femboyisp/yip#559). -->
+  <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">
+    {#if notApplied}
+      These rules are saved to this profile only: this is not the active network.
+    {:else if !activeProfile?.split_tunnel}
+      This profile has no split rules on.
+    {:else if !config.enabled}
+      Split tunnel is off: no split rules are enforced.
+    {:else if config.mode === 'Exclude'}
+      yipd currently BLOCKS traffic to the listed CIDRs instead of bypassing the tunnel
+      (femboyisp/yip#559).
+    {:else}
+      yipd currently BLOCKS all traffic outside the listed CIDRs instead of sending it
+      outside the tunnel (femboyisp/yip#559).
+    {/if} Domain and app rules are saved to the profile only: yipd does not
+    enforce them. Rules reach yipd only for the active network.
+    {#if applyResult}
+      <div class="mt-1 text-neutral-300">{applyResult.message}</div>
+    {/if}
   </div>
 
   {#if validationError}
@@ -233,15 +273,15 @@
       </div>
       <p class="text-[10px] text-neutral-500 leading-tight">
         {config.mode === 'Exclude'
-          ? 'Matched rules BYPASS the mesh and use local gateway directly. Unmatched traffic routes through mesh.'
-          : 'ONLY matched rules route into the overlay mesh. All other flows bypass to default local gateway.'}
+          ? 'Intended: matched CIDRs skip the mesh. Today yipd blocks traffic to them (yip#559).'
+          : 'Intended: only matched CIDRs route into the mesh. Today yipd blocks all traffic to other addresses (yip#559).'}
       </p>
     </div>
 
     <!-- Active Filter Counter Matrix -->
     <div class="bg-neutral-950/60 border border-cardBorder p-3 rounded space-y-2">
       <div class="text-[10px] text-neutral-500 uppercase tracking-wider">
-        // ACTIVE EXCLUSION FILTERS
+        // SAVED RULES
       </div>
       <div class="grid grid-cols-3 gap-2 text-center">
         <div class="bg-card p-1.5 rounded border border-cardBorder">
@@ -266,20 +306,15 @@
     <!-- Live Bypass Telemetry -->
     <div class="bg-neutral-950/60 border border-cardBorder p-3 rounded space-y-2">
       <div class="text-[10px] text-neutral-500 uppercase tracking-wider">
-        // REAL-TIME BYPASS TELEMETRY
+        // SPLIT RULE COUNTERS
       </div>
       <div class="space-y-1.5 text-[11px]">
-        <div class="flex items-center justify-between">
-          <span class="text-neutral-400">BYPASSED FLOWS:</span>
-          <span class="text-neonOrange font-bold">{formatBytes(totalBypassBytes)} ({totalBypassPkts} pkts)</span>
+        <div class="flex items-center justify-between" data-testid="split-counters">
+          <span class="text-neutral-400">DROPPED BY SPLIT RULES:</span>
+          <span class="text-neutral-500 font-bold">NO DATA</span>
         </div>
-        <div class="flex items-center justify-between">
-          <span class="text-neutral-400">OVERLAY FLOWS:</span>
-          <span class="text-optimalGreen font-bold">{formatBytes(totalOverlayBytes)} ({totalOverlayPkts} pkts)</span>
-        </div>
-        <div class="w-full bg-neutral-900 rounded h-1.5 overflow-hidden flex border border-cardBorder">
-          <div class="bg-neonOrange h-full transition-all duration-300" style="width: {bypassPct}%"></div>
-          <div class="bg-optimalGreen h-full transition-all duration-300" style="width: {100 - bypassPct}%"></div>
+        <div class="text-[10px] text-neutral-500">
+          The app does not read yipd's split counters yet.
         </div>
       </div>
     </div>
@@ -291,7 +326,7 @@
     <div class="bg-neutral-950/40 border border-cardBorder p-3.5 rounded space-y-3">
       <div class="flex items-center justify-between">
         <span class="text-xs font-bold text-neutral-300">// IP CIDRS</span>
-        <span class="text-[10px] text-neutral-500">{config.cidrs.length} ACTIVE</span>
+        <span class="text-[10px] text-neutral-500">{config.cidrs.length} SAVED</span>
       </div>
 
       <div class="flex gap-1.5">
@@ -334,7 +369,7 @@
     <div class="bg-neutral-950/40 border border-cardBorder p-3.5 rounded space-y-3">
       <div class="flex items-center justify-between">
         <span class="text-xs font-bold text-neutral-300">// DOMAINS & WILDCARDS</span>
-        <span class="text-[10px] text-neutral-500">{config.domains.length} ACTIVE</span>
+        <span class="text-[10px] text-neutral-500">{config.domains.length} SAVED · NOT ENFORCED</span>
       </div>
 
       <div class="flex gap-1.5">
@@ -377,7 +412,7 @@
     <div class="bg-neutral-950/40 border border-cardBorder p-3.5 rounded space-y-3">
       <div class="flex items-center justify-between">
         <span class="text-xs font-bold text-neutral-300">// APPLICATIONS & BINARIES</span>
-        <span class="text-[10px] text-neutral-500">{config.apps.length} ACTIVE</span>
+        <span class="text-[10px] text-neutral-500">{config.apps.length} SAVED · NOT ENFORCED</span>
       </div>
 
       <div class="flex gap-1.5">
@@ -421,14 +456,14 @@
   <div class="bg-neutral-950/60 border border-cardBorder p-4 rounded space-y-3">
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-cardBorder/60 pb-2">
       <div class="flex items-center gap-2">
-        <span class="text-xs font-bold text-neutral-200">// LIVE ROUTE DECISION PROBE</span>
-        <span class="text-[10px] text-neutral-500">• TEST PACKET POLICY</span>
+        <span class="text-xs font-bold text-neutral-200">// RULE MATCH CHECK</span>
+        <span class="text-[10px] text-neutral-500">• EVALUATES THE SAVED RULES LOCALLY, NOT YIPD</span>
       </div>
       {#if probeResult}
         <div class="text-xs font-bold px-2 py-0.5 rounded border {probeResult === 'OVERLAY'
           ? 'border-optimalGreen bg-optimalGreen/15 text-optimalGreen glow-green'
           : 'border-neonOrange bg-neonOrange/15 text-neonOrange glow-orange'}">
-          {probeResult === 'OVERLAY' ? '● OVERLAY (ROUTED INTO MESH)' : '○ BYPASS (DIRECT EGRESS)'}
+          {probeResult === 'OVERLAY' ? '● SENT THROUGH THE TUNNEL' : '○ OUTSIDE THE TUNNEL: YIPD DROPS IT (YIP#559)'}
         </div>
       {/if}
     </div>

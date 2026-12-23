@@ -59,14 +59,110 @@ pub struct MnemonicBackupStatus {
     pub fingerprint: String,
 }
 
-/// Result of restoring a node profile from mnemonic phrase.
+/// Result of restoring a profile from a sealed key backup and its phrase.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeRestoreResult {
     pub success: bool,
-    pub overlay_ipv6: String,
-    pub ed25519_pubkey: String,
-    pub mlkem768_fingerprint: String,
+    pub profile_id: String,
     pub profile_name: String,
+    pub network_id: String,
+    pub overlay_ipv6: String,
+    /// [`crate::key_backup::key_fingerprint`] of the restored keys.
+    pub fingerprint: String,
+    /// Settings sections that were invalid and reset to defaults so the
+    /// keys could still be restored. Display-safe.
+    #[serde(default)]
+    pub reset_settings: Vec<String>,
+}
+
+/// One setting that affects traffic or trust, as shown to the user.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileSetting {
+    pub field: String,
+    pub value: String,
+    /// The whole value, escaped but not cut, when `value` was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_value: Option<String>,
+}
+
+/// A setting whose value differs between the existing profile and a backup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileDifference {
+    pub field: String,
+    pub current: String,
+    pub backup: String,
+    /// The whole values, escaped but not cut, when either side was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_current: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_backup: Option<String>,
+}
+
+/// What a backup holds, shown before anything is restored. `existing` is set
+/// when a profile with the same id is already present.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyBackupPreview {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub network_id: String,
+    pub fingerprint: String,
+    pub created_at: String,
+    /// Everything in the backup that affects traffic or trust.
+    pub settings: Vec<ProfileSetting>,
+    /// Hash of the exact backup file text: the restore must present it.
+    pub backup_hash: String,
+    pub existing: Option<ExistingProfileInfo>,
+    /// Other profiles (different id) with the same name or network ID: the
+    /// backup may be posing as one of them.
+    #[serde(default)]
+    pub similar_profiles: Vec<SimilarProfile>,
+    /// Settings sections that are invalid and will be reset to defaults on
+    /// restore; the keys are restored regardless. Display-safe.
+    #[serde(default)]
+    pub reset_settings: Vec<String>,
+    /// Sealed fields this version does not know and will drop (written by
+    /// a newer app). Display-safe.
+    #[serde(default)]
+    pub unknown_fields: Vec<String>,
+    /// Secrets in the backup besides the two private keys (obfuscation key,
+    /// control ticket, control signing key), named, never shown.
+    #[serde(default)]
+    pub extra_secrets: Vec<String>,
+}
+
+/// A profile with a different id that shares the backup's name or network.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SimilarProfile {
+    /// Display-safe (escaped) name of the other profile.
+    pub profile_name: String,
+    pub same_name: bool,
+    pub same_network: bool,
+}
+
+/// The profile a restore would replace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExistingProfileInfo {
+    pub profile_name: String,
+    /// Empty when the existing profile holds no keys.
+    pub fingerprint: String,
+    /// True when the existing profile already holds exactly these keys.
+    pub same_keys: bool,
+    /// Settings that differ from the backup's.
+    pub differences: Vec<ProfileDifference>,
+    /// Hash of the existing profile as previewed: the restore must present
+    /// it, so a profile changed since the preview is not silently replaced.
+    pub profile_hash: String,
+    /// True when restoring needs the user's explicit confirmation: the keys
+    /// or any setting differ.
+    pub needs_confirmation: bool,
+}
+
+/// A sealed key backup file, ready to save.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyBackupFile {
+    pub file_name: String,
+    pub contents: String,
+    pub fingerprint: String,
     pub network_id: String,
 }
 

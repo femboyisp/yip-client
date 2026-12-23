@@ -158,14 +158,16 @@
   });
 
   // Telemetry bandwidth calculations
-  const authenticBytes = $derived(daitaStats?.authentic_bytes ?? 18450000);
-  const paddingBytes = $derived(daitaStats?.padding_bytes ?? 3240000);
-  const coverBytes = $derived(daitaStats?.cover_bytes ?? 640000);
+  // Only counters yipd actually reported: no invented traffic (#110).
+  const authenticBytes = $derived(daitaStats?.authentic_bytes ?? 0);
+  const paddingBytes = $derived(daitaStats?.padding_bytes ?? 0);
+  const coverBytes = $derived(daitaStats?.cover_bytes ?? 0);
   const totalBytes = $derived(authenticBytes + paddingBytes + coverBytes);
-  const authenticPct = $derived(totalBytes > 0 ? (authenticBytes / totalBytes) * 100 : 100);
-  const paddingPct = $derived(totalBytes > 0 ? (paddingBytes / totalBytes) * 100 : 0);
-  const coverPct = $derived(totalBytes > 0 ? (coverBytes / totalBytes) * 100 : 0);
-  const overheadPct = $derived(daitaStats?.overhead_percent ?? 17.4);
+  const hasCounters = $derived(totalBytes > 0);
+  const authenticPct = $derived(hasCounters ? (authenticBytes / totalBytes) * 100 : 0);
+  const paddingPct = $derived(hasCounters ? (paddingBytes / totalBytes) * 100 : 0);
+  const coverPct = $derived(hasCounters ? (coverBytes / totalBytes) * 100 : 0);
+  const overheadPct = $derived(hasCounters ? (daitaStats?.overhead_percent ?? null) : null);
 </script>
 
 <div class="bg-card border border-cardBorder rounded-lg p-5 space-y-5 font-mono">
@@ -196,7 +198,7 @@
           ? 'border-optimalGreen bg-optimalGreen/10 text-optimalGreen hover:bg-optimalGreen/20 glow-green'
           : 'border-cardBorder bg-neutral-900 text-neutral-400 hover:text-neutral-200 hover:border-neutral-600'}"
       >
-        {config.mode !== 'Disabled' && config.mode !== 'Off' ? 'DEFENSE ENGAGED' : 'ENGAGE DAITA DEFENSE'}
+        {config.mode !== 'Disabled' && config.mode !== 'Off' ? 'DAITA ON (SAVED, NOT APPLIED)' : 'TURN ON DAITA (SAVED ONLY)'}
       </button>
     </div>
   </div>
@@ -349,7 +351,7 @@
       <div class="flex items-center justify-between">
         <span class="text-[10px] text-neutral-500 uppercase tracking-wider">// OVERHEAD TELEMETRY</span>
         <span class="text-xs font-bold px-2 py-0.5 rounded border border-neonOrange/40 bg-neonOrange/10 text-neonOrange glow-orange">
-          {overheadPct.toFixed(1)}% OVERHEAD
+          {overheadPct != null ? `${overheadPct.toFixed(1)}% OVERHEAD` : 'NO DATA'}
         </span>
       </div>
 
@@ -359,7 +361,7 @@
             <span class="w-2 h-2 rounded-full bg-optimalGreen"></span>
             <span class="text-neutral-400">Authentic Payloads:</span>
           </div>
-          <span class="text-neutral-200 font-bold">{formatBytes(authenticBytes)} ({authenticPct.toFixed(1)}%)</span>
+          <span class="text-neutral-200 font-bold">{hasCounters ? `${formatBytes(authenticBytes)} (${authenticPct.toFixed(1)}%)` : 'NO DATA'}</span>
         </div>
 
         <div class="flex items-center justify-between">
@@ -367,7 +369,7 @@
             <span class="w-2 h-2 rounded-full bg-neonOrange"></span>
             <span class="text-neutral-400">Length Padding:</span>
           </div>
-          <span class="text-neonOrange font-bold">{formatBytes(paddingBytes)} ({paddingPct.toFixed(1)}%)</span>
+          <span class="text-neonOrange font-bold">{hasCounters ? `${formatBytes(paddingBytes)} (${paddingPct.toFixed(1)}%)` : 'NO DATA'}</span>
         </div>
 
         <div class="flex items-center justify-between">
@@ -375,7 +377,7 @@
             <span class="w-2 h-2 rounded-full bg-neutral-400"></span>
             <span class="text-neutral-400">Decoy Cover Bursts:</span>
           </div>
-          <span class="text-neutral-400 font-bold">{formatBytes(coverBytes)} ({coverPct.toFixed(1)}%)</span>
+          <span class="text-neutral-400 font-bold">{hasCounters ? `${formatBytes(coverBytes)} (${coverPct.toFixed(1)}%)` : 'NO DATA'}</span>
         </div>
 
         <!-- Stacked Distribution Bar -->
@@ -386,8 +388,8 @@
         </div>
 
         <div class="flex items-center justify-between text-[10px] text-neutral-500 pt-1">
-          <span>BURST MICRO-JITTER: <strong class="text-neutral-300">{daitaStats?.current_burst_jitter_ms ?? 2} ms</strong></span>
-          <span>OBF WIRE KEY: <strong class="text-optimalGreen">SIPHASH-CTR MASKED</strong></span>
+          <span>BURST MICRO-JITTER: <strong class="text-neutral-300">{hasCounters && daitaStats?.current_burst_jitter_ms != null ? `${daitaStats.current_burst_jitter_ms} ms` : 'NO DATA'}</strong></span>
+          <span>{hasCounters ? '' : 'yipd does not report DAITA counters to the app yet'}</span>
         </div>
       </div>
     </div>

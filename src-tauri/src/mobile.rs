@@ -13,6 +13,12 @@ use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
 
 static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
+/// The embedded mobile engine here runs on an in-memory `MockPacketChannel`
+/// with no system tunnel, so it is a preview only: it exists in tests and in
+/// builds with the `mobile-preview` feature, never in a release (#110). The
+/// shipped mobile apps are the native iOS and Android ones.
+pub const MOBILE_PREVIEW: bool = cfg!(any(test, feature = "mobile-preview"));
+
 /// Default Apple App Group identifier for cross-process coordination with NetworkExtension.
 pub const DEFAULT_IOS_APP_GROUP: &str = "group.com.femboyisp.yip";
 
@@ -56,7 +62,10 @@ pub fn derive_overlay_ipv6(profile: &Profile) -> String {
     std::net::Ipv6Addr::from(ip_bytes).to_string()
 }
 
-/// Resolves peers configured in the profile or generates fallback mock peer.
+/// The profile's rendezvous as the initial peer. The traffic secret is a
+/// zeroed placeholder: no key material is ever derived from `network_id`
+/// (#74). The engine cannot transmit until a real PQNoise IK session exists.
+/// A profile without a parseable endpoint yields no peers.
 pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, String> {
     let mut peers = Vec::new();
     if let Some(ref ep) = profile.endpoint {
@@ -64,22 +73,8 @@ pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, Strin
             let hash = blake3::hash(profile.network_id.as_bytes());
             let mut peer_id = [0u8; 8];
             peer_id.copy_from_slice(&hash.as_bytes()[..8]);
-            let mut traffic_secret = [0u8; 32];
-            traffic_secret.copy_from_slice(hash.as_bytes());
-            peers.push(MobilePeer::new(peer_id, addr, traffic_secret));
+            peers.push(MobilePeer::new(peer_id, addr, [0u8; 32]));
         }
-    }
-
-    if peers.is_empty() {
-        let fallback_addr: SocketAddr = "127.0.0.1:0"
-            .parse()
-            .map_err(|e| format!("Invalid fallback address: {e}"))?;
-        let hash = blake3::hash(profile.network_id.as_bytes());
-        let mut peer_id = [0u8; 8];
-        peer_id.copy_from_slice(&hash.as_bytes()[..8]);
-        let mut traffic_secret = [0u8; 32];
-        traffic_secret.copy_from_slice(hash.as_bytes());
-        peers.push(MobilePeer::new(peer_id, fallback_addr, traffic_secret));
     }
     Ok(peers)
 }
@@ -155,7 +150,7 @@ impl MobileVpnBridge {
     #[allow(dead_code)]
     pub fn with_platform(is_mobile: bool, platform: PlatformMobileTarget) -> Self {
         Self {
-            is_mobile: AtomicBool::new(is_mobile),
+            is_mobile: AtomicBool::new(is_mobile && MOBILE_PREVIEW),
             platform: Mutex::new(platform),
             tunnel_handle: Mutex::new(None),
             active_profile: Mutex::new(None),
@@ -189,7 +184,8 @@ impl MobileVpnBridge {
     /// Sets whether mobile VPN dispatch mode is active.
     #[allow(dead_code)]
     pub fn set_mobile_mode(&self, enabled: bool) {
-        self.is_mobile.store(enabled, Ordering::SeqCst);
+        self.is_mobile
+            .store(enabled && MOBILE_PREVIEW, Ordering::SeqCst);
     }
 
     /// Returns default iOS App Group container identifier.
@@ -266,6 +262,12 @@ impl MobileVpnBridge {
 
     /// Launches a live embedded tunnel engine for the given profile.
     pub fn connect_mobile_profile(&self, profile: &Profile) -> Result<(), String> {
+        if !MOBILE_PREVIEW {
+            return Err(
+                "The embedded mobile engine is a preview with no system tunnel; use the native yip app"
+                    .to_string(),
+            );
+        }
         self.disconnect_mobile()?;
 
         let peers = resolve_profile_peers(profile)?;
@@ -430,27 +432,18 @@ impl MobileVpnBridge {
             .map_err(|_| "Failed to lock tunnel handle".to_string())?;
         let is_running = handle_guard.as_ref().is_some_and(|h| h.is_running());
 
-        let mut telem = self
+        let telem = self
             .telemetry
             .lock()
             .map_err(|_| "Failed to lock telemetry engine".to_string())?;
 
         if is_running {
             let stats = handle_guard.as_ref().map(|h| h.stats()).unwrap_or_default();
-            let down_mbps = if stats.rx_bytes > 0 {
-                (stats.rx_bytes as f64 * 8.0) / 1_000_000.0
-            } else {
-                24.8
-            };
-            let up_mbps = if stats.tx_bytes > 0 {
-                (stats.tx_bytes as f64 * 8.0) / 1_000_000.0
-            } else {
-                12.4
-            };
-            let rtt_ms = 6.2;
-            telem.record_sample(down_mbps, 100.0);
-            telem.record_rtt_sample(rtt_ms);
-            Ok(telem.snapshot(down_mbps, up_mbps, rtt_ms))
+            // Only measured values: no traffic reads as zero, and there is no
+            // RTT or FEC measurement here, so those stay zero.
+            let down_mbps = (stats.rx_bytes as f64 * 8.0) / 1_000_000.0;
+            let up_mbps = (stats.tx_bytes as f64 * 8.0) / 1_000_000.0;
+            Ok(telem.snapshot(down_mbps, up_mbps, 0.0))
         } else {
             Ok(telem.snapshot(0.0, 0.0, 0.0))
         }
@@ -533,6 +526,26 @@ mod tests {
 
         bridge.set_platform(PlatformMobileTarget::GenericMock);
         assert_eq!(bridge.platform(), PlatformMobileTarget::GenericMock);
+    }
+
+    #[test]
+    fn test_peers_never_derive_key_material_from_network_id() {
+        let mut profile = Profile::new("n".into(), "net-secret".into(), RouteMode::MeshOnly);
+        assert!(resolve_profile_peers(&profile).unwrap().is_empty());
+        profile.endpoint = Some("203.0.113.5:443".into());
+        let peers = resolve_profile_peers(&profile).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].traffic_secret, [0u8; 32]);
+        assert_ne!(
+            peers[0].traffic_secret,
+            *blake3::hash(b"net-secret").as_bytes()
+        );
+    }
+
+    #[test]
+    fn test_mock_engine_is_preview_only() {
+        let bridge = MobileVpnBridge::new(true);
+        assert!(bridge.is_mobile());
     }
 
     #[test]

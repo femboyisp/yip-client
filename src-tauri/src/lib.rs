@@ -23,7 +23,8 @@ struct TelemetryStreamEvent {
     seq: u64,
     down_mbps: f64,
     up_mbps: f64,
-    fec_recovery_rate: f64,
+    /// `None` (shown as NO DATA) until yipd has recovered or lost something.
+    fec_recovery_rate: Option<f64>,
     avg_rtt_ms: f64,
     peers: Option<Vec<yip_core::ipc::PeerInfo>>,
 }
@@ -31,6 +32,7 @@ struct TelemetryStreamEvent {
 #[cfg(desktop)]
 fn normalize_telemetry_frame(
     frame: &yip_core::ipc::TelemetryFrame,
+    fec_rate: Option<f64>,
     prev_bytes: &mut Option<(u64, u64, std::time::Instant)>,
 ) -> TelemetryStreamEvent {
     let now = std::time::Instant::now();
@@ -53,7 +55,11 @@ fn normalize_telemetry_frame(
     };
     *prev_bytes = Some((rx, tx, now));
 
-    let fec_recovery_rate = (frame.snapshot.fec.recovery_rate_ratio * 100.0).clamp(0.0, 100.0);
+    let fec_recovery_rate = fec_recovery_percent(
+        frame.snapshot.fec.recovered_symbols,
+        frame.snapshot.fec.unrecoverable_bursts,
+        fec_rate,
+    );
     let rtt_samples: Vec<f64> = frame
         .peers
         .as_ref()
@@ -110,6 +116,19 @@ fn normalize_telemetry_frame(
     }
 }
 
+/// The FEC recovery rate in percent, or `None` when there is nothing to
+/// report: yipd sent no ratio, or nothing was recovered or lost (yipd then
+/// sends 1.0, which is not a measurement).
+#[cfg(desktop)]
+fn fec_recovery_percent(recovered: u64, bursts: u64, ratio: Option<f64>) -> Option<f64> {
+    if recovered.saturating_add(bursts) == 0 {
+        return None;
+    }
+    ratio
+        .filter(|r| r.is_finite())
+        .map(|r| (r * 100.0).clamp(0.0, 100.0))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_minimized = std::env::args().any(|arg| arg == "--minimized" || arg == "-m");
@@ -148,10 +167,26 @@ pub fn run() {
                     loop {
                         let mut got_frame = false;
                         if let Ok(mut sub) = ipc.subscribe(1000, true).await {
-                            while let Ok(Some(frame)) = sub.next_frame().await {
+                            while let Ok(Some((frame, fec_rate))) =
+                                sub.next_frame_with_fec_rate().await
+                            {
+                                if !got_frame {
+                                    // First frame of this subscription: the
+                                    // app just started, or the stream ended
+                                    // (yipd may have restarted, even quickly)
+                                    // and yipd keeps split rules in memory
+                                    // only. Push them again; a failed push
+                                    // sets the warning.
+                                    let state = stream_app.state::<AppState>();
+                                    if state.resync_split_after_gap().await.is_some() {
+                                        tray::update_tray_async(stream_app.clone()).await;
+                                        let _ = stream_app.emit("status-changed", ());
+                                    }
+                                }
                                 got_frame = true;
                                 backoff_ms = 500;
-                                let ev = normalize_telemetry_frame(&frame, &mut prev_bytes);
+                                let ev =
+                                    normalize_telemetry_frame(&frame, fec_rate, &mut prev_bytes);
                                 let _ = stream_app.emit("yip-telemetry", &ev);
                             }
                         }
@@ -227,8 +262,12 @@ pub fn run() {
             commands::create_mnemonic_quiz,
             commands::verify_mnemonic_quiz,
             commands::restore_node_from_mnemonic,
+            commands::preview_key_backup,
+            commands::get_split_push_warning,
+            commands::get_active_profile_id,
             commands::get_mnemonic_backup_status,
-            commands::set_mnemonic_backup_status,
+            commands::create_key_backup,
+            commands::verify_key_backup,
             commands::get_audit_logs,
             commands::record_audit_event,
             commands::export_audit_logs,
@@ -244,4 +283,66 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+    use yip_core::ipc::telemetry_frame_from_json;
+
+    fn frame_json(
+        recovered: u64,
+        bursts: u64,
+        ratio: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let frame = yip_core::ipc::TelemetryFrame {
+            seq: 0,
+            snapshot: Default::default(),
+            peers: None,
+        };
+        let mut v = serde_json::to_value(frame).unwrap();
+        let fec = v["snapshot"]["fec"].as_object_mut().unwrap();
+        fec.insert("recovered_symbols".into(), recovered.into());
+        fec.insert("unrecoverable_bursts".into(), bursts.into());
+        match ratio {
+            Some(r) => {
+                fec.insert("recovery_rate_ratio".into(), r);
+            }
+            None => {
+                fec.remove("recovery_rate_ratio");
+            }
+        }
+        v
+    }
+
+    fn rate(v: serde_json::Value) -> Option<f64> {
+        let (frame, ratio) = telemetry_frame_from_json(v).unwrap();
+        normalize_telemetry_frame(&frame, ratio, &mut None).fec_recovery_rate
+    }
+
+    #[test]
+    fn nothing_recovered_or_lost_is_no_data_not_100_percent() {
+        // Older yipd sends 1.0 with nothing to report.
+        assert_eq!(rate(frame_json(0, 0, Some(1.0.into()))), None);
+    }
+
+    #[test]
+    fn recovered_only_and_dropped_only_are_reported() {
+        assert_eq!(rate(frame_json(5, 0, Some(1.0.into()))), Some(100.0));
+        assert_eq!(rate(frame_json(0, 3, Some(0.0.into()))), Some(0.0));
+        assert_eq!(rate(frame_json(1, 1, Some(0.5.into()))), Some(50.0));
+    }
+
+    #[test]
+    fn a_null_or_missing_ratio_is_accepted_as_no_data() {
+        // Newer yipd (yip #579) sends null with no data; the frame still
+        // parses, so the live figures keep working.
+        assert_eq!(rate(frame_json(0, 0, Some(serde_json::Value::Null))), None);
+        assert_eq!(rate(frame_json(0, 0, None)), None);
+        assert_eq!(rate(frame_json(2, 1, Some(serde_json::Value::Null))), None);
+        assert_eq!(rate(frame_json(2, 1, None)), None);
+        let (frame, ratio) = telemetry_frame_from_json(frame_json(0, 0, None)).unwrap();
+        assert_eq!(ratio, None);
+        assert_eq!(frame.snapshot.fec.recovery_rate_ratio, 0.0);
+    }
 }

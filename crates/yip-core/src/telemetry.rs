@@ -161,8 +161,10 @@ pub struct TelemetrySnapshot {
     pub fec_recovery_rate: f64,
     pub avg_rtt_ms: f64,
     pub sparkline_samples: Vec<u8>, // Scaled 0..100
-    #[serde(default)]
-    pub fec_counters: FecCounters,
+    /// `None` until something reports counters: shown as no data, never
+    /// as zeros (#110).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec_counters: Option<FecCounters>,
     #[serde(default)]
     pub routes: Vec<RouteEntry>,
     #[serde(default)]
@@ -177,14 +179,12 @@ pub struct TelemetrySnapshot {
     pub bypass_stats: BypassStats,
     #[serde(default)]
     pub daita_stats: DaitaStats,
-    #[serde(default = "default_clean_loss_pct")]
-    pub clean_loss_pct: f64,
+    /// Path loss before FEC. yipd does not report it yet, so this is `None`
+    /// ("no data") rather than an invented 0.00% (#110).
+    #[serde(default)]
+    pub clean_loss_pct: Option<f64>,
     #[serde(default)]
     pub crypto_workers: usize,
-}
-
-fn default_clean_loss_pct() -> f64 {
-    0.0
 }
 
 /// No KEM has been reported: do not claim one.
@@ -207,7 +207,7 @@ pub struct TelemetryEngine {
     max_samples: usize,
     rtt_samples: Vec<f64>,
     max_rtt_samples: usize,
-    fec_counters: FecCounters,
+    fec_counters: Option<FecCounters>,
     routes: Vec<RouteEntry>,
     active_kem: String,
     pqc_handshakes: u64,
@@ -225,7 +225,7 @@ impl TelemetryEngine {
             max_samples,
             rtt_samples: Vec::with_capacity(60),
             max_rtt_samples: 60,
-            fec_counters: FecCounters::default(),
+            fec_counters: None,
             routes: Vec::new(),
             active_kem: default_active_kem(),
             pqc_handshakes: 1,
@@ -290,7 +290,7 @@ impl TelemetryEngine {
 
     /// Update FEC symbol transmission, recovery, and burst drop counters.
     pub fn set_fec_counters(&mut self, counters: FecCounters) {
-        self.fec_counters = counters;
+        self.fec_counters = Some(counters);
     }
 
     /// Update active overlay routes.
@@ -324,9 +324,10 @@ impl TelemetryEngine {
         JitterHistogram::compute(&self.rtt_samples)
     }
 
-    /// Produce an immutable snapshot of current telemetry state with 100% FEC recovery rate default.
+    /// Produce an immutable snapshot of current telemetry state. With no FEC
+    /// measurement the recovery rate is 0 (no data), never an assumed 100%.
     pub fn snapshot(&self, down_mbps: f64, up_mbps: f64, avg_rtt_ms: f64) -> TelemetrySnapshot {
-        self.snapshot_with_fec(down_mbps, up_mbps, 100.0, avg_rtt_ms)
+        self.snapshot_with_fec(down_mbps, up_mbps, 0.0, avg_rtt_ms)
     }
 
     /// Produce an immutable snapshot of current telemetry state with custom FEC recovery rate and diagnostics.
@@ -351,7 +352,7 @@ impl TelemetryEngine {
             hybrid_security_bits: self.hybrid_security_bits,
             bypass_stats: self.bypass_stats.clone(),
             daita_stats: self.daita_stats.clone(),
-            clean_loss_pct: 0.0,
+            clean_loss_pct: None,
             crypto_workers: self.crypto_workers,
         }
     }

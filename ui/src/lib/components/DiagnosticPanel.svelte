@@ -3,20 +3,20 @@
     exportDiagnostics,
     negotiateHybridHandshake,
     setCryptoWorkers,
-    HERO_BENCHMARK_MATRIX_2GBPS,
     type TelemetrySnapshot,
-    type BenchmarkContender,
   } from '$lib/api';
 
   interface Props {
     telemetry: TelemetrySnapshot;
     connected: boolean;
+    /** The FEC rate is a measurement (live frame or reported counters). */
+    fecRateKnown?: boolean;
   }
 
-  let { telemetry, connected }: Props = $props();
+  let { telemetry, connected, fecRateKnown = false }: Props = $props();
+  const fecKnown = $derived(connected && fecRateKnown && Number.isFinite(telemetry.fec_recovery_rate));
 
   let showRouteTable = $state(true);
-  let showBenchmarkMatrix = $state(true);
   let copiedDiagnostics = $state(false);
   let rekeying = $state(false);
   let rekeySuccess = $state(false);
@@ -70,13 +70,8 @@
     }
   );
 
-  const fec = $derived(
-    telemetry.fec_counters ?? {
-      transmitted_symbols: 0,
-      recovered_packets: 0,
-      unrecoverable_burst_drops: 0,
-    }
-  );
+  // Absent until something reports counters: shown as NO DATA, not zeros.
+  const fec = $derived(connected ? telemetry.fec_counters ?? null : null);
 
   const routes = $derived(telemetry.routes ?? []);
 
@@ -225,7 +220,7 @@
               TRANSMITTED SYMBOLS
             </div>
             <div class="text-sm font-bold {connected ? 'text-white' : 'text-neutral-500'}">
-              {connected ? formatNumber(fec.transmitted_symbols) : 0}
+              {fec ? formatNumber(fec.transmitted_symbols) : 'NO DATA'}
             </div>
             <div class="text-[9px] text-neutral-600 mt-1">Data + Parity Shards</div>
           </div>
@@ -236,7 +231,7 @@
               RECOVERED PACKETS
             </div>
             <div class="text-sm font-bold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-              {connected ? formatNumber(fec.recovered_packets) : 0}
+              {fec ? formatNumber(fec.recovered_packets) : 'NO DATA'}
             </div>
             <div class="text-[9px] text-neutral-600 mt-1">Zero-Loss Reconstructed</div>
           </div>
@@ -247,9 +242,9 @@
               CLEAN UDP LOSS
             </div>
             <div class="text-sm font-bold text-optimalGreen">
-              {telemetry.clean_loss_pct !== undefined ? telemetry.clean_loss_pct.toFixed(2) : '0.00'}%
+              {telemetry.clean_loss_pct != null ? `${telemetry.clean_loss_pct.toFixed(2)}%` : 'NO DATA'}
             </div>
-            <div class="text-[9px] text-neutral-600 mt-1">0.00% Clean Loss (No Artifact)</div>
+            <div class="text-[9px] text-neutral-600 mt-1">Path loss before FEC (not reported by yipd yet)</div>
           </div>
 
           <!-- Unrecoverable Drops -->
@@ -257,8 +252,8 @@
             <div class="text-[9px] text-neutral-500 uppercase tracking-wider mb-1">
               BURST DROP EVENTS
             </div>
-            <div class="text-sm font-bold {fec.unrecoverable_burst_drops > 0 ? 'text-red-400' : connected ? 'text-neutral-300' : 'text-neutral-500'}">
-              {connected ? formatNumber(fec.unrecoverable_burst_drops) : 0}
+            <div class="text-sm font-bold {fec && fec.unrecoverable_burst_drops > 0 ? 'text-red-400' : fec ? 'text-neutral-300' : 'text-neutral-500'}">
+              {fec ? formatNumber(fec.unrecoverable_burst_drops) : 'NO DATA'}
             </div>
             <div class="text-[9px] text-neutral-600 mt-1">Exceeded Erasure Margin</div>
           </div>
@@ -272,11 +267,10 @@
           <span class="text-neutral-400 uppercase tracking-wider">
             RECOVERY EFFICIENCY:
           </span>
-          <span class="font-bold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-            {connected ? telemetry.fec_recovery_rate.toFixed(1) : 0.0}%
+          <span class="font-bold {fecKnown ? 'text-optimalGreen' : 'text-neutral-500'}">
+            {fecKnown ? `${Math.max(0, Math.min(100, telemetry.fec_recovery_rate)).toFixed(1)}%` : 'NO DATA'}
           </span>
         </div>
-        <span class="text-neutral-500">DAITA RESILIENT OVERLAY • 0.00% CLEAN BASELINE</span>
       </div>
     </div>
   </div>
@@ -339,7 +333,7 @@
     <!-- PQC Metrics Grid -->
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
       <div class="bg-neutral-950/80 border border-cardBorder p-2 rounded">
-        <div class="text-[9px] text-neutral-500 uppercase tracking-wider">ACTIVE KEM</div>
+        <div class="text-[9px] text-neutral-500 uppercase tracking-wider">SIMULATED KEM</div>
         <div class="text-xs font-bold text-indigo-300">
           {selectedKem} (FIPS 203)
         </div>
@@ -361,17 +355,15 @@
 
       <div class="bg-neutral-950/80 border border-cardBorder p-2 rounded">
         <div class="text-[9px] text-neutral-500 uppercase tracking-wider">CRYPTO POOL</div>
-        <div class="text-xs font-bold text-neonOrange">
-          {cryptoWorkers > 0 ? `${cryptoWorkers} PARALLEL WORKERS` : 'SINGLE WORKER'}
-        </div>
+        <!-- yipd does not report its worker count; the selector only saves a preference. -->
+        <div class="text-xs font-bold text-neutral-500" data-testid="crypto-pool">NO DATA</div>
       </div>
     </div>
 
     {#if lastFingerprint}
       <div class="text-[10px] text-neutral-400 flex items-center gap-2 pt-1 border-t border-neutral-900">
-        <span class="text-neutral-500">ACTIVE SESSION FINGERPRINT:</span>
+        <span class="text-neutral-500">SIMULATED SESSION FINGERPRINT (LOCAL TEST, NOT YIPD'S SESSION):</span>
         <span class="text-neutral-200 font-bold">{lastFingerprint}</span>
-        <span class="text-optimalGreen text-[9px]">● QUANTUM RESISTANT</span>
       </div>
     {/if}
   </div>
@@ -470,120 +462,4 @@
     {/if}
   </div>
 
-  <!-- Panel 5: 2 Gbps 10-Contender Benchmark Matrix (Collapsible) -->
-  <div class="border border-cardBorder rounded bg-black font-mono overflow-hidden">
-    <!-- Collapsible Toggle Header -->
-    <button
-      type="button"
-      onclick={() => (showBenchmarkMatrix = !showBenchmarkMatrix)}
-      class="w-full flex items-center justify-between px-4 py-2.5 bg-neutral-950/80 hover:bg-neutral-900 border-b border-cardBorder text-left cursor-pointer transition-colors"
-    >
-      <div class="flex items-center gap-2">
-        <span class="text-[10px] text-optimalGreen transition-transform duration-200 {showBenchmarkMatrix ? 'rotate-90' : ''}">
-          ▶
-        </span>
-        <span class="text-xs font-bold text-neutral-200 uppercase tracking-wider">
-          2 GBPS WIRE BENCHMARK MATRIX & LOSS SWEEP (10 CONTENDERS)
-        </span>
-        <span class="text-[10px] px-1.5 py-0.5 rounded bg-optimalGreen/10 border border-optimalGreen/30 text-optimalGreen font-bold">
-          0.00% CLEAN LOSS BASELINE
-        </span>
-      </div>
-      <span class="text-[10px] text-neutral-500 uppercase tracking-wider">
-        {showBenchmarkMatrix ? 'Collapse Matrix' : 'Expand Matrix'}
-      </span>
-    </button>
-
-    {#if showBenchmarkMatrix}
-      <div class="overflow-x-auto">
-        <table class="w-full text-left text-xs">
-          <thead>
-            <tr class="border-b border-cardBorder text-neutral-500 text-[10px] tracking-wider uppercase bg-neutral-950">
-              <th class="py-2.5 px-3 font-medium">CONTENDER</th>
-              <th class="py-2.5 px-3 font-medium">ARCHITECTURE</th>
-              <th class="py-2.5 px-3 font-medium text-right">0% LOSS (CLEAN)</th>
-              <th class="py-2.5 px-3 font-medium text-right">1% LOSS</th>
-              <th class="py-2.5 px-3 font-medium text-right">3% LOSS</th>
-              <th class="py-2.5 px-3 font-medium text-right text-optimalGreen font-bold">5% LOSS</th>
-              <th class="py-2.5 px-3 font-medium text-right">10% LOSS</th>
-              <th class="py-2.5 px-3 font-medium text-right">CLEAN UDP LOSS</th>
-              <th class="py-2.5 px-3 font-medium text-right">APP LOSS @ 5%</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-cardBorder/60">
-            {#each HERO_BENCHMARK_MATRIX_2GBPS as c (c.name)}
-              {@const isHero = c.name === 'yip'}
-              <tr class="transition-colors {isHero ? 'bg-optimalGreen/5 hover:bg-optimalGreen/10 font-medium' : 'hover:bg-neutral-950/60'}">
-                <!-- Contender Name -->
-                <td class="py-2.5 px-3 whitespace-nowrap">
-                  {#if isHero}
-                    <div class="flex items-center gap-1.5">
-                      <span class="w-2 h-2 rounded-full bg-optimalGreen"></span>
-                      <span class="text-optimalGreen font-bold tracking-wide uppercase text-sm">yip (hero)</span>
-                    </div>
-                  {:else}
-                    <span class="text-neutral-300 font-medium">{c.name}</span>
-                  {/if}
-                </td>
-
-                <!-- Architecture -->
-                <td class="py-2.5 px-3 whitespace-nowrap text-neutral-400 text-[11px]">
-                  {c.architecture}
-                </td>
-
-                <!-- 0% Loss -->
-                <td class="py-2.5 px-3 text-right whitespace-nowrap {isHero ? 'text-white font-bold' : 'text-neutral-300'}">
-                  {formatNumber(c.clean_mbps)} Mbit/s
-                </td>
-
-                <!-- 1% Loss -->
-                <td class="py-2.5 px-3 text-right whitespace-nowrap {isHero ? 'text-optimalGreen font-bold' : c.loss_1pct_mbps < 50 ? 'text-red-400' : 'text-neutral-300'}">
-                  {formatNumber(c.loss_1pct_mbps)} Mbit/s
-                </td>
-
-                <!-- 3% Loss -->
-                <td class="py-2.5 px-3 text-right whitespace-nowrap {isHero ? 'text-optimalGreen font-bold' : c.loss_3pct_mbps < 50 ? 'text-red-400' : 'text-neutral-300'}">
-                  {formatNumber(c.loss_3pct_mbps)} Mbit/s
-                </td>
-
-                <!-- 5% Loss -->
-                <td class="py-2.5 px-3 text-right whitespace-nowrap {isHero ? 'text-optimalGreen font-bold text-sm bg-optimalGreen/10 px-2 py-0.5 rounded' : 'text-red-400'}">
-                  {formatNumber(c.loss_5pct_mbps)} Mbit/s
-                </td>
-
-                <!-- 10% Loss -->
-                <td class="py-2.5 px-3 text-right whitespace-nowrap {isHero ? 'text-optimalGreen font-bold' : 'text-red-500'}">
-                  {formatNumber(c.loss_10pct_mbps)} Mbit/s
-                </td>
-
-                <!-- Clean UDP Loss Baseline -->
-                <td class="py-2.5 px-3 text-right whitespace-nowrap text-optimalGreen font-bold">
-                  {c.clean_udp_loss_pct.toFixed(2)}%
-                </td>
-
-                <!-- App Loss @ 5% -->
-                <td class="py-2.5 px-3 text-right whitespace-nowrap {isHero ? 'text-optimalGreen font-bold' : 'text-red-400'}">
-                  {c.app_loss_at_5pct_loss_pct > 0 ? `${c.app_loss_at_5pct_loss_pct.toFixed(1)}% (Collapse)` : '0.0% (Zero Freeze)'}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-
-      <!-- Matrix Summary Footnote -->
-      <div class="p-3 bg-neutral-950 border-t border-cardBorder text-[10px] text-neutral-400 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <span class="w-1.5 h-1.5 rounded-full bg-optimalGreen"></span>
-          <span>
-            <strong class="text-neutral-200">2 Gbps WAN Evaluation:</strong>
-            Clean baseline loss measured strictly at 0.00% across all 10 contenders.
-          </span>
-        </div>
-        <div class="text-neutral-500">
-          At 5% packet loss, yip delivers 1,880 Mbit/s (134x over WireGuard kernel module 14 Mbit/s) via RS-FEC erasure repair.
-        </div>
-      </div>
-    {/if}
-  </div>
 </div>

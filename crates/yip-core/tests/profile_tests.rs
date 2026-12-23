@@ -578,3 +578,51 @@ fn test_fec_presets_and_profile_store_update() {
     let res = store.update_fec_config("unknown-id", FecConfig::default());
     assert!(matches!(res, Err(YipError::Profile(_))));
 }
+
+#[cfg(unix)]
+#[test]
+fn test_profiles_json_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("profiles.json");
+
+    // Created 0600.
+    let mut store = ProfileStore::new(path.clone());
+    store
+        .add(Profile::new("a".into(), "net".into(), RouteMode::MeshOnly))
+        .unwrap();
+    store.save().unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+
+    // A file an older build left 0644 is tightened on load and on save.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let store = ProfileStore::load(path.clone()).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    store.save().unwrap();
+    assert_eq!(mode(&path), 0o600);
+
+    // No temp file is left behind.
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    // A leftover from an interrupted save is removed on load; a save still
+    // works next to it, and a symlink with a matching name is left alone.
+    let stale = dir.path().join(".profiles.json.1234.tmp");
+    std::fs::write(&stale, b"partial").unwrap();
+    let other = dir.path().join("unrelated.tmp");
+    std::fs::write(&other, b"keep").unwrap();
+    let link = dir.path().join(".profiles.json.link.tmp");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let store = ProfileStore::load(path.clone()).unwrap();
+    assert!(!stale.exists());
+    assert!(other.exists());
+    assert!(std::fs::symlink_metadata(&link).is_ok());
+    store.save().unwrap();
+    assert_eq!(mode(&path), 0o600);
+}

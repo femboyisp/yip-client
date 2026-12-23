@@ -91,9 +91,14 @@
 
               <!-- Latency -->
               <td class="py-2.5 px-3 text-right whitespace-nowrap">
-                <span class="{peer.rtt_ms < 30 ? 'text-optimalGreen' : peer.rtt_ms < 80 ? 'text-neutral-300' : 'text-amber-400'} font-semibold">
-                  {peer.rtt_ms.toFixed(1)} ms
-                </span>
+                <!-- 0 means yipd has no RTT sample yet: not a perfect link. -->
+                {#if peer.rtt_ms > 0}
+                  <span class="{peer.rtt_ms < 30 ? 'text-optimalGreen' : peer.rtt_ms < 80 ? 'text-neutral-300' : 'text-amber-400'} font-semibold">
+                    {peer.rtt_ms.toFixed(1)} ms
+                  </span>
+                {:else}
+                  <span class="text-neutral-500 font-semibold">NO DATA</span>
+                {/if}
               </td>
 
               <!-- Transfer -->

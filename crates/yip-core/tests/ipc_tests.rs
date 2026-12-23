@@ -327,7 +327,10 @@ fn test_telemetry_snapshot_and_serde() {
     let snap = engine.snapshot(42.5, 12.3, 5.8);
     assert_eq!(snap.down_mbps, 42.5);
     assert_eq!(snap.up_mbps, 12.3);
-    assert_eq!(snap.fec_recovery_rate, 100.0);
+    assert_eq!(
+        snap.fec_recovery_rate, 0.0,
+        "no FEC measurement reads as no data"
+    );
     assert_eq!(snap.avg_rtt_ms, 5.8);
     assert_eq!(snap.sparkline_samples, vec![40, 80]);
     assert_eq!(snap.active_kem, "ML-KEM-512");
@@ -424,7 +427,7 @@ fn test_jitter_histogram_and_diagnostics() {
     engine.set_routes(routes.clone());
 
     let snap = engine.snapshot(50.0, 10.0, 20.0);
-    assert_eq!(snap.fec_counters, fec);
+    assert_eq!(snap.fec_counters, Some(fec));
     assert_eq!(snap.routes, routes);
     assert_eq!(snap.histogram.buckets.len(), 6);
 
