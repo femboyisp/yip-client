@@ -9,9 +9,12 @@
   interface Props {
     telemetry: TelemetrySnapshot;
     connected: boolean;
+    /** The FEC rate is a measurement (live frame or reported counters). */
+    fecRateKnown?: boolean;
   }
 
-  let { telemetry, connected }: Props = $props();
+  let { telemetry, connected, fecRateKnown = false }: Props = $props();
+  const fecKnown = $derived(connected && fecRateKnown && Number.isFinite(telemetry.fec_recovery_rate));
 
   let showRouteTable = $state(true);
   let copiedDiagnostics = $state(false);
@@ -264,8 +267,8 @@
           <span class="text-neutral-400 uppercase tracking-wider">
             RECOVERY EFFICIENCY:
           </span>
-          <span class="font-bold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-            {connected ? telemetry.fec_recovery_rate.toFixed(1) : 0.0}%
+          <span class="font-bold {fecKnown ? 'text-optimalGreen' : 'text-neutral-500'}">
+            {fecKnown ? `${Math.max(0, Math.min(100, telemetry.fec_recovery_rate)).toFixed(1)}%` : 'NO DATA'}
           </span>
         </div>
       </div>

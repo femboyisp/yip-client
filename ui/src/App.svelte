@@ -73,6 +73,13 @@
     };
   }
   let telemetry = $state<TelemetrySnapshot>(emptyTelemetry());
+  // When yipd last pushed a telemetry frame; while frames arrive, the live
+  // figures come from them, never from the polled snapshot (zeros).
+  let lastStreamMs = 0;
+  // The FEC rate shown is a measurement: from a live frame, or from a
+  // snapshot that carries counters. Otherwise it is shown as NO DATA.
+  let fecRateKnown = $state(false);
+  const STREAM_FRESH_MS = 3000;
 
   // Why yipd is not applying the active profile's split rules, if so, and
   // the last profile-switch error. Kept until a later switch succeeds.
@@ -112,13 +119,33 @@
       ]);
       status = newStatus;
       peers = newPeers;
-      telemetry = newTelemetry;
-      certInfo = newCert;
-      if (newStatus.connected) {
-        fecSamples = [...fecSamples.slice(-29), clampFec(newTelemetry.fec_recovery_rate)];
+      if (newStatus.connected && Date.now() - lastStreamMs < STREAM_FRESH_MS) {
+        // Frames are arriving: keep their figures and graph, take only
+        // what the frames do not carry from the snapshot.
+        telemetry = {
+          ...newTelemetry,
+          down_mbps: telemetry.down_mbps,
+          up_mbps: telemetry.up_mbps,
+          avg_rtt_ms: telemetry.avg_rtt_ms,
+          fec_recovery_rate: telemetry.fec_recovery_rate,
+          sparkline_samples: telemetry.sparkline_samples,
+        };
+      } else {
+        telemetry = newTelemetry;
+        // The desktop poll has no measured rate (zeros, no counters).
+        fecRateKnown = newStatus.connected && !!newTelemetry.fec_counters;
+        if (fecRateKnown) {
+          fecSamples = [...fecSamples.slice(-29), clampFec(newTelemetry.fec_recovery_rate)];
+        }
       }
+      certInfo = newCert;
     } catch (e) {
       console.warn('Failed to poll telemetry or status (daemon offline):', e);
+      // Frames still arriving: yipd is up, keep the live figures. The poll
+      // clears them once frames have stopped.
+      if (Date.now() - lastStreamMs < STREAM_FRESH_MS) {
+        return;
+      }
       // yipd stopped: drop everything it last reported instead of showing
       // stale figures as if they were current.
       status = {
@@ -130,6 +157,7 @@
       telemetry = emptyTelemetry();
       certInfo = null;
       fecSamples = Array(30).fill(0);
+      fecRateKnown = false;
     }
   }
 
@@ -220,7 +248,6 @@
     let destroyed = false;
     let unlistenTelemetry: (() => void) | null = null;
     let unlistenProfileChanged: (() => void) | null = null;
-    let lastStreamMs = 0;
     let lastStatusRefreshMs = 0;
 
     async function init() {
@@ -259,6 +286,7 @@
           const unlisten = await subscribeTelemetry((frame) => {
             const now = Date.now();
             lastStreamMs = now;
+            fecRateKnown = true;
             const totalMbps = Math.round((frame.down_mbps + frame.up_mbps) * 10) / 10;
             telemetry = {
               ...telemetry,
@@ -294,7 +322,7 @@
     init();
     timer = window.setInterval(() => {
       // Skip 1s poll when yipd `subscribe` frames are arriving live (#88).
-      if (Date.now() - lastStreamMs >= 3000) {
+      if (Date.now() - lastStreamMs >= STREAM_FRESH_MS) {
         lastStatusRefreshMs = Date.now();
         refreshData();
       }
@@ -383,6 +411,7 @@
       <EqualizerSparkline
         {telemetry}
         {fecSamples}
+        {fecRateKnown}
         connected={status.connected}
         {activeProfile}
         onupdateprofile={async (updated) => {
@@ -398,6 +427,7 @@
       <!-- 4. Mesh Diagnostics & Telemetry Jitter Engine -->
       <DiagnosticPanel
         {telemetry}
+        {fecRateKnown}
         connected={status.connected}
       />
 

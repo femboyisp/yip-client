@@ -11,6 +11,8 @@
   interface Props {
     telemetry: TelemetrySnapshot;
     fecSamples?: number[];
+    /** The FEC rate is a measurement (live frame or reported counters). */
+    fecRateKnown?: boolean;
     connected: boolean;
     activeProfile?: Profile;
     onupdateprofile?: (updated: Profile) => void | Promise<void>;
@@ -19,6 +21,7 @@
   let {
     telemetry,
     fecSamples = Array(30).fill(0),
+    fecRateKnown = false,
     connected,
     activeProfile,
     onupdateprofile,
@@ -27,6 +30,7 @@
   let savingControl = $state(false);
   let controlError = $state<string | null>(null);
 
+  const fecKnown = $derived(connected && fecRateKnown);
   const safeFecRate = $derived(
     Number.isFinite(telemetry.fec_recovery_rate)
       ? Math.max(0, Math.min(100, telemetry.fec_recovery_rate))
@@ -163,7 +167,7 @@
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">FEC RECOVERED:</span>
         <span class="font-semibold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-          {connected && telemetry.fec_counters ? `${safeFecRate.toFixed(1)}%` : 'NO DATA'}
+          {fecKnown ? `${safeFecRate.toFixed(1)}%` : 'NO DATA'}
         </span>
       </div>
     </div>
@@ -195,7 +199,7 @@
     <div class="relative bg-black border border-cardBorder rounded p-3 overflow-hidden">
       <div class="text-[10px] font-mono text-neutral-500 uppercase mb-2 flex justify-between">
         <span>FEC RECOVERY RATE (1 HZ)</span>
-        <span class="text-optimalGreen">{connected ? `${safeFecRate.toFixed(1)}%` : 'IDLE'}</span>
+        <span class="text-optimalGreen">{fecKnown ? `${safeFecRate.toFixed(1)}%` : 'NO DATA'}</span>
       </div>
       <div class="relative flex items-end justify-between gap-1 h-20">
         {#each fecSamples as sample, idx (idx)}

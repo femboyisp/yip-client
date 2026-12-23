@@ -162,6 +162,9 @@ pub struct AppState {
     /// Held across each split-rule push so pushes reach yipd one at a time,
     /// each with the rules of the profile active when it ran.
     split_push_lock: tokio::sync::Mutex<()>,
+    /// The profile whose split rules yipd last accepted (`Some(None)`: "off"
+    /// with no profile active). Read and written under `split_push_lock`.
+    split_pushed_for: Mutex<Option<Option<String>>>,
     /// Why yipd is not applying the active profile's split rules, if it is
     /// not. Shown on the split card and in the tray.
     /// The last split-push problem, with the profile it was about (`None`
@@ -193,6 +196,7 @@ impl AppState {
             mobile_bridge,
             last_nat_report: Mutex::new(None),
             split_push_lock: tokio::sync::Mutex::new(()),
+            split_pushed_for: Mutex::new(None),
             split_warning: Mutex::new(None),
         }
     }
@@ -279,8 +283,16 @@ impl AppState {
             )
         };
         let result = match self.push_split_to_yipd(&config).await {
-            Ok(()) => Ok(config),
+            Ok(()) => {
+                if let Ok(mut done) = self.split_pushed_for.lock() {
+                    *done = Some(about.clone());
+                }
+                Ok(config)
+            }
             Err(e) => {
+                if let Ok(mut done) = self.split_pushed_for.lock() {
+                    *done = None;
+                }
                 let off = SplitTunnelConfig::default();
                 Err(match self.push_split_to_yipd(&off).await {
                     Ok(()) => format!(
@@ -335,36 +347,71 @@ impl AppState {
         } else {
             // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
             // Verify yipd is reachable and mark the profile active in the UI store.
-            if let Err(e) = self.client.status().await {
+            if self.client.status().await.is_err() {
                 // The tray marks the profile active before connecting: if
                 // yipd can't be reached, its split rules were not pushed.
-                // Taken under the push lock, so it can't overwrite the
-                // outcome of a push that runs meanwhile.
+                // Decided under the push lock, with yipd asked again, so a
+                // push that succeeded meanwhile is never overwritten.
                 let _turn = self.split_push_lock.lock().await;
-                if self.is_active_profile(profile_id) {
-                    self.set_split_warning(
-                        Some(profile_id.to_string()),
-                        Some(format!(
+                if let Err(e) = self.client.status().await {
+                    let pushed_for = self.split_pushed_for.lock().ok().and_then(|d| d.clone());
+                    let warning = match pushed_for {
+                        // yipd already holds this profile's rules
+                        // (connecting again to the active one).
+                        Some(Some(id)) if id == profile_id => None,
+                        // yipd last held another network's rules.
+                        Some(Some(_)) => Some(format!(
                             "yipd could not be reached ({e}), so this network's split rules were not applied: yipd may still apply the previous network's rules"
                         )),
-                    );
+                        // Not known what yipd holds (app just started, or
+                        // the last push failed): say only what is known,
+                        // and keep a warning already given for this profile.
+                        None | Some(None) => {
+                            let has_own = self.split_warning.lock().ok().is_some_and(|w| {
+                                w.as_ref()
+                                    .is_some_and(|(about, _)| about.as_deref() == Some(profile_id))
+                            });
+                            (!has_own).then(|| {
+                                format!(
+                                    "yipd could not be reached ({e}), so this network's split rules were not applied"
+                                )
+                            })
+                        }
+                    };
+                    if let Some(w) = warning {
+                        if self.is_active_profile(profile_id) {
+                            self.set_split_warning(Some(profile_id.to_string()), Some(w));
+                        }
+                    }
+                    return Err(e.to_string());
                 }
-                return Err(e.to_string());
             }
-            let switched = {
+            let (switched, save_error) = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-                // Saved, so the window and the tray start on it next time.
-                store.set_active(Some(profile_id.to_string())).is_ok() && store.save().is_ok()
+                match store.set_active(Some(profile_id.to_string())) {
+                    // Saved, so the window and the tray start on it next time.
+                    Ok(()) => (true, store.save().err().map(|e| e.to_string())),
+                    Err(_) => (false, None),
+                }
             };
             // yipd's split rules are global: replace the previous network's
             // rules with this profile's (or none), so they don't outlive the
-            // switch.
-            if switched {
-                if let Err(e) = self.sync_split_to_active().await {
-                    return Err(format!("Switched profile, but {e}"));
-                }
+            // switch. Pushed even if saving failed: the switch happened.
+            let push_error = if switched {
+                self.sync_split_to_active().await.err()
+            } else {
+                None
+            };
+            match (save_error, push_error) {
+                (None, None) => Ok(()),
+                (None, Some(push)) => Err(format!("Switched profile, but {push}")),
+                (Some(save), None) => Err(format!(
+                    "Switched, but could not save the active profile: {save}"
+                )),
+                (Some(save), Some(push)) => Err(format!(
+                    "Switched, but could not save the active profile: {save}; and {push}"
+                )),
             }
-            Ok(())
         }
     }
 
@@ -1699,6 +1746,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_switch_pushes_rules_even_if_saving_fails() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        // profiles.json under a regular file: every save fails.
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path),
+            ProfileStore::new(blocker.join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        a.split_tunnel = Some(split(true, &["10.0.0.0/8"]));
+        state.profiles.lock().unwrap().add(a.clone()).unwrap();
+        let err = state.connect_profile_inner(&a.id).await.unwrap_err();
+        assert!(
+            err.starts_with("Switched, but could not save the active profile"),
+            "{err}"
+        );
+        assert!(state.is_active_profile(&a.id));
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(
+            d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()],
+            "rules pushed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconnecting_the_active_profile_with_yipd_down_does_not_warn() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        state.save_profile_inner(a.clone()).unwrap();
+        state.connect_profile_inner(&a.id).await.unwrap();
+        drop(mock);
+        assert!(state.connect_profile_inner(&a.id).await.is_err());
+        assert_eq!(state.split_warning(), None, "yipd already holds A's rules");
+    }
+
+    #[tokio::test]
     async fn test_split_push_on_switch_delete_and_restore() {
         use yip_core::mock::SplitRefusal;
         let dir = tempdir().unwrap();
@@ -2005,6 +2101,29 @@ mod tests {
             .unwrap();
         assert!(state.connect_profile_inner(&a.id).await.is_err());
         assert!(state.split_warning().unwrap().contains("not applied"));
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_yipd_on_a_fresh_start_does_not_blame_another_network() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        {
+            let mut store = ProfileStore::new(path.clone());
+            store.add(a.clone()).unwrap();
+            store.set_active(Some(a.id.clone())).unwrap();
+            store.save().unwrap();
+        }
+        // The app starts with A already active and yipd down.
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::load(path).unwrap(),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        assert!(state.connect_profile_inner(&a.id).await.is_err());
+        let w = state.split_warning().unwrap_or_default();
+        assert!(!w.contains("previous network"), "{w}");
     }
 
     #[test]
