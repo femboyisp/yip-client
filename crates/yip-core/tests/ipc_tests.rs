@@ -1103,3 +1103,24 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
     // EOF on next_frame returns Ok(None).
     assert!(err_sub.next_frame().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_a_hung_yipd_times_out_instead_of_blocking() {
+    let dir = tempdir().unwrap();
+    let socket_path = dir.path().join("hung.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    // Accepts connections and never answers.
+    let _hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let client = IpcClient::new(socket_path).with_timeout(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let err = client.status().await.unwrap_err().to_string();
+    assert!(err.contains("did not answer"), "{err}");
+    assert!(client.subscribe(1000, false).await.is_err());
+    assert!(client.get_split_tunnel().await.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}

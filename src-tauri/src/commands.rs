@@ -8,7 +8,8 @@ use yip_core::audit::{
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
-    DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
+    DaemonCertRenew, DaemonCertStatus, DaemonSplitTunnelStatus, DaemonStatus, IpcClient,
+    PeerCryptoStatus, PeerInfo,
 };
 use yip_core::key_backup::{
     backup_text_hash, current_backup_status, display_safe, extra_secrets, key_fingerprint,
@@ -164,6 +165,94 @@ fn profile_from_ticket(ticket: &str) -> Result<Profile, String> {
         key_fingerprint(&profile).map_err(|e| format!("The ticket's keys are invalid: {e}"))?;
     }
     Ok(profile)
+}
+
+/// How yipd's split rules differ from the active profile's (display-safe).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SplitDrift {
+    pub profile_id: String,
+    pub yipd_enabled: bool,
+    pub yipd_mode: String,
+    pub yipd_cidrs: Vec<String>,
+    pub profile_enabled: bool,
+    pub profile_mode: String,
+    pub profile_cidrs: Vec<String>,
+}
+
+/// What to do with the split rules when yipd is back after a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapAction {
+    /// yipd already holds the profile's rules, or the profile has none.
+    Nothing,
+    /// yipd's split tunnel is off (a restarted yipd): push the profile's.
+    Push,
+    /// yipd holds other rules: show the difference, let the user choose.
+    AskUser,
+}
+
+fn split_mode_name(mode: SplitMode) -> &'static str {
+    match mode {
+        SplitMode::Exclude => "exclude",
+        SplitMode::Include => "include",
+    }
+}
+
+/// yipd enforces enabled, mode and CIDRs (not domains or apps). Two
+/// disabled configs match whatever they list.
+pub fn split_matches(yipd: &DaemonSplitTunnelStatus, profile: &SplitTunnelConfig) -> bool {
+    if !yipd.enabled && !profile.enabled {
+        return true;
+    }
+    let mut a: Vec<&str> = yipd.cidrs.iter().map(|c| c.trim()).collect();
+    let mut b: Vec<&str> = profile.cidrs.iter().map(|c| c.trim()).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    yipd.enabled == profile.enabled
+        && yipd
+            .mode
+            .trim()
+            .eq_ignore_ascii_case(split_mode_name(profile.mode))
+        && a == b
+}
+
+/// The decision after a gap: `profile` is the active profile's split
+/// settings (`None`: it has none).
+pub fn gap_action(
+    profile: Option<&SplitTunnelConfig>,
+    yipd: &DaemonSplitTunnelStatus,
+) -> GapAction {
+    let Some(profile) = profile else {
+        return GapAction::Nothing;
+    };
+    if split_matches(yipd, profile) {
+        GapAction::Nothing
+    } else if !yipd.enabled {
+        GapAction::Push
+    } else {
+        GapAction::AskUser
+    }
+}
+
+/// Tracks whether yipd has been seen since the last gap, so the split
+/// rules are checked once each time it comes back: the first telemetry
+/// frame of a subscription, or, for a yipd without `subscribe`, the first
+/// status that answers.
+#[derive(Debug, Default)]
+pub struct YipdGapTracker {
+    seen: bool,
+}
+
+impl YipdGapTracker {
+    /// yipd answered. True the first time after a gap (or at start).
+    pub fn yipd_seen(&mut self) -> bool {
+        !std::mem::replace(&mut self.seen, true)
+    }
+
+    /// The stream ended or yipd did not answer: it may restart, and a
+    /// restart, however quick, loses its split rules.
+    pub fn gap(&mut self) {
+        self.seen = false;
+    }
 }
 
 /// yipd joins the network its own yipd.conf names: it has no command that
@@ -335,6 +424,8 @@ pub struct AppState {
     /// Set when the selected profile is for another network than the one
     /// yipd runs (#115).
     network_warning: Mutex<Option<String>>,
+    /// The last tray action that failed, until the window has shown it.
+    tray_error: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -362,6 +453,7 @@ impl AppState {
             split_push_lock: tokio::sync::Mutex::new(()),
             split_warning: Mutex::new(None),
             network_warning: Mutex::new(None),
+            tray_error: Mutex::new(None),
         }
     }
 
@@ -470,27 +562,77 @@ impl AppState {
     }
 
     /// yipd is back after a gap (its stream ended, or the app just
-    /// started): push the active profile's split rules again, since a
-    /// restarted yipd holds none. A failed push sets the warning.
-    ///
-    /// Nothing is pushed when no profile is active or the active one has no
-    /// split settings, and no split warning is shown: that would send "off"
-    /// and clear rules set with the yipd CLI (perhaps used as a kill
-    /// switch), and a restarted yipd is off already. With a warning shown,
-    /// the push clears it. A connect or a rule edit still pushes.
+    /// started): yipd keeps split rules in memory only, so a restarted yipd
+    /// holds none. yipd's rules are compared with the active profile's
+    /// first (see [`gap_action`]): pushed only when yipd's are off; rules
+    /// that differ (set with the CLI, say) are never overwritten here, the
+    /// window shows the difference and the user chooses. A failed push sets
+    /// the warning. `None`: nothing was pushed.
     pub async fn resync_split_after_gap(&self) -> Option<Result<SplitTunnelConfig, String>> {
-        let has_own_rules = self
+        let own = self
             .profiles
             .lock()
             .ok()?
             .get_active()
-            .is_some_and(|p| p.split_tunnel.is_some());
-        // A warning (say "not applied" from a connect while yipd was down)
-        // is cleared by a push once yipd is back, even without settings.
-        if !has_own_rules && self.split_warning().is_none() {
-            return None;
+            .and_then(|p| p.split_tunnel.clone());
+        // No split settings: pushing would send "off" and clear rules set
+        // with the CLI (perhaps a kill switch); a restarted yipd is off.
+        let own = own?;
+        let action = match self.client.get_split_tunnel().await {
+            Ok(yipd) => gap_action(Some(&own), &yipd),
+            // yipd cannot say what it holds: push, as a connect would.
+            Err(_) => GapAction::Push,
+        };
+        match action {
+            GapAction::Push => Some(self.sync_split_to_active().await),
+            GapAction::Nothing | GapAction::AskUser => None,
         }
-        Some(self.sync_split_to_active().await)
+    }
+
+    /// How yipd's split rules differ from the active profile's, if they do:
+    /// a change made with the CLI, or rules yipd held when the app started.
+    /// `None` when they match or no profile is active.
+    pub async fn split_drift_inner(&self) -> Result<Option<SplitDrift>, String> {
+        let Some((profile_id, own)) = self.profiles.lock().ok().and_then(|s| {
+            s.get_active()
+                .map(|p| (p.id.clone(), p.split_tunnel.clone().unwrap_or_default()))
+        }) else {
+            return Ok(None);
+        };
+        let yipd = self
+            .client
+            .get_split_tunnel()
+            .await
+            .map_err(|e| e.to_string())?;
+        if split_matches(&yipd, &own) {
+            return Ok(None);
+        }
+        Ok(Some(SplitDrift {
+            profile_id,
+            yipd_enabled: yipd.enabled,
+            yipd_mode: display_safe(&yipd.mode),
+            yipd_cidrs: yipd
+                .cidrs
+                .iter()
+                .take(32)
+                .map(|c| display_safe(c))
+                .collect(),
+            profile_enabled: own.enabled,
+            profile_mode: split_mode_name(own.mode).to_string(),
+            profile_cidrs: own.cidrs.iter().map(|c| display_safe(c)).collect(),
+        }))
+    }
+
+    /// A tray action failed: kept until the window shows it.
+    pub fn report_tray_error(&self, message: String) {
+        if let Ok(mut e) = self.tray_error.lock() {
+            *e = Some(message);
+        }
+    }
+
+    /// The last failed tray action, once.
+    pub fn take_tray_error(&self) -> Option<String> {
+        self.tray_error.lock().ok().and_then(|mut e| e.take())
     }
 
     pub fn tray_preferences(&self) -> TrayPreferences {
@@ -1558,6 +1700,27 @@ pub async fn delete_profile(
     result
 }
 
+/// How yipd's split rules differ from the active profile's, if they do.
+#[tauri::command]
+pub async fn get_split_drift(state: State<'_, AppState>) -> Result<Option<SplitDrift>, String> {
+    state.split_drift_inner().await
+}
+
+/// Replace yipd's split rules with the active profile's (the user chose
+/// this after seeing the difference).
+#[tauri::command]
+pub async fn apply_active_split_rules(
+    state: State<'_, AppState>,
+) -> Result<SplitTunnelConfig, String> {
+    state.sync_split_to_active().await
+}
+
+/// The last failed tray action, once.
+#[tauri::command]
+pub fn take_tray_error(state: State<'_, AppState>) -> Option<String> {
+    state.take_tray_error()
+}
+
 /// Why the selected profile is not the network yipd runs, if it is not.
 #[tauri::command]
 pub fn get_yipd_network_warning(state: State<'_, AppState>) -> Option<String> {
@@ -2146,38 +2309,129 @@ mod tests {
         assert!(d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()]);
         assert_eq!(state.split_warning(), None);
 
-        // A refused push after the gap sets the warning.
+        // yipd already holds them: the next gap pushes nothing.
+        assert!(state.resync_split_after_gap().await.is_none());
+
+        // Another restart, and yipd refuses the push: the warning is set.
+        drop(mock);
+        let mock = MockYipd::bind(&socket_path).await.unwrap();
         mock.set_split_refusal(yip_core::mock::SplitRefusal::Enabled);
         assert!(state.resync_split_after_gap().await.unwrap().is_err());
         assert!(state.split_warning().is_some());
     }
 
     #[tokio::test]
-    async fn test_resync_clears_the_warning_of_a_connect_while_yipd_was_down() {
+    async fn test_rules_set_with_the_cli_are_shown_not_overwritten() {
         let dir = tempdir().unwrap();
         let socket_path = dir.path().join("yipd.sock");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
         let state = AppState::new(
-            IpcClient::new(socket_path.clone()),
+            IpcClient::new(socket_path),
             ProfileStore::new(dir.path().join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
         );
-        // The default case: no split settings, Connect while yipd is stopped.
-        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
-        assert!(a.split_tunnel.is_none());
-        {
-            let mut store = state.profiles.lock().unwrap();
-            store.add(a.clone()).unwrap();
-            store.set_active(Some(a.id.clone())).unwrap();
-        }
-        assert!(state.connect_profile_inner(&a.id).await.is_err());
-        assert!(state.split_warning().unwrap().contains("not applied"));
-        // yipd starts: the resync pushes and the warning goes.
-        let _mock = MockYipd::bind(&socket_path).await.unwrap();
-        assert!(state.resync_split_after_gap().await.unwrap().is_ok());
-        assert_eq!(state.split_warning(), None);
-        // No warning and no settings now: the next gap sends nothing.
+        let mut a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        a.split_tunnel = Some(split(true, &["10.0.0.0/8"]));
+        state.save_profile_inner(a.clone()).unwrap();
+        state.connect_profile_inner(&a.id).await.unwrap();
+        assert_eq!(state.split_drift_inner().await.unwrap(), None);
+
+        // Changed with the CLI: the difference shows up, and a gap does not
+        // overwrite it.
+        let cli = split(true, &["192.168.0.0/16"]);
+        state.push_split_to_yipd(&cli).await.unwrap();
+        let drift = state.split_drift_inner().await.unwrap().expect("differs");
+        assert_eq!(drift.profile_id, a.id);
+        assert_eq!(drift.yipd_cidrs, vec!["192.168.0.0/16".to_string()]);
+        assert_eq!(drift.profile_cidrs, vec!["10.0.0.0/8".to_string()]);
         assert!(state.resync_split_after_gap().await.is_none());
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert_eq!(
+            d.cidrs,
+            vec!["192.168.0.0/16".to_string()],
+            "CLI rules kept"
+        );
+
+        // The user chooses the profile's rules.
+        state.sync_split_to_active().await.unwrap();
+        assert_eq!(state.split_drift_inner().await.unwrap(), None);
+    }
+
+    #[test]
+    fn test_gap_action_compares_first() {
+        let yipd = |enabled: bool, mode: &str, cidrs: &[&str]| DaemonSplitTunnelStatus {
+            enabled,
+            mode: mode.into(),
+            cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        };
+        let own = split(true, &["10.0.0.0/8", "172.16.0.0/12"]);
+        // No split settings: nothing, whatever yipd holds.
+        assert_eq!(
+            gap_action(None, &yipd(true, "exclude", &["1.0.0.0/8"])),
+            GapAction::Nothing
+        );
+        // Same rules (any order): nothing.
+        assert_eq!(
+            gap_action(
+                Some(&own),
+                &yipd(true, "exclude", &["172.16.0.0/12", "10.0.0.0/8"])
+            ),
+            GapAction::Nothing
+        );
+        // yipd off (restarted): push.
+        assert_eq!(
+            gap_action(Some(&own), &yipd(false, "exclude", &[])),
+            GapAction::Push
+        );
+        // Different rules or mode: ask.
+        assert_eq!(
+            gap_action(Some(&own), &yipd(true, "exclude", &["10.0.0.0/8"])),
+            GapAction::AskUser
+        );
+        assert_eq!(
+            gap_action(
+                Some(&own),
+                &yipd(true, "include", &["10.0.0.0/8", "172.16.0.0/12"])
+            ),
+            GapAction::AskUser
+        );
+        // Both off: nothing.
+        assert_eq!(
+            gap_action(
+                Some(&split(false, &["10.0.0.0/8"])),
+                &yipd(false, "exclude", &[])
+            ),
+            GapAction::Nothing
+        );
+    }
+
+    #[test]
+    fn test_gap_tracker_checks_once_per_return_of_yipd() {
+        let mut gap = YipdGapTracker::default();
+        assert!(gap.yipd_seen(), "app start counts as a gap");
+        assert!(!gap.yipd_seen());
+        assert!(!gap.yipd_seen());
+        // The stream ended (even a quick yipd restart): checked again.
+        gap.gap();
+        assert!(gap.yipd_seen());
+        assert!(!gap.yipd_seen());
+    }
+
+    #[tokio::test]
+    async fn test_tray_errors_are_kept_for_the_window_once() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        assert_eq!(state.take_tray_error(), None);
+        state.report_tray_error("Switched, but could not save the active profile: x".into());
+        assert!(state.take_tray_error().unwrap().contains("could not save"));
+        assert_eq!(state.take_tray_error(), None);
     }
 
     #[tokio::test]

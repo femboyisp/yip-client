@@ -8,6 +8,10 @@
     getActiveProfileId,
     subscribeProfileChanged,
     getYipdNetworkWarning,
+    getSplitDrift,
+    applyActiveSplitRules,
+    takeTrayError,
+    subscribeTrayError,
     importTicket,
     addProfile,
     disconnect,
@@ -28,6 +32,7 @@
     type SplitTunnelConfig,
     type DaitaConfig,
     type SplitTunnelUpdate,
+    type SplitDrift,
   } from '$lib/api';
   import HeroCard from '$lib/components/HeroCard.svelte';
   import CertificateStatusCard from '$lib/components/CertificateStatusCard.svelte';
@@ -99,6 +104,9 @@
   // when it was picked, it was just restored, or none is saved): yipd gets
   // the active profile's rules, not the shown one's.
   let shownIsNotActive = $state(false);
+  // yipd runs other split rules than the active profile (a CLI change, or
+  // rules it held when the app started): shown, never overwritten silently.
+  let splitDrift = $state<SplitDrift | null>(null);
   const NOT_ACTIVE_WARNING =
     'This is not the active network: its split rules are not applied. Select it again to switch.';
   // Set when the selected profile is for another network than yipd runs.
@@ -128,6 +136,8 @@
         splitWarning = w && w.profile_id === activeProfileId ? w.message : null;
       }
       networkWarning = await getYipdNetworkWarning();
+      const drift = shownIsNotActive ? null : await getSplitDrift().catch(() => null);
+      splitDrift = drift && drift.profile_id === activeProfileId ? drift : null;
     } catch (e) {
       console.warn('Failed to read the split-rule status:', e);
     }
@@ -280,6 +290,7 @@
     let destroyed = false;
     let unlistenTelemetry: (() => void) | null = null;
     let unlistenProfileChanged: (() => void) | null = null;
+    let unlistenTrayError: (() => void) | null = null;
     let lastStatusRefreshMs = 0;
 
     async function init() {
@@ -311,6 +322,26 @@
           }
         } catch (e) {
           console.warn('Cannot follow profile switches from the tray:', e);
+        }
+        // A failed tray action is shown here, not only on stderr.
+        const showTrayError = (message: string) => {
+          switchError = `TRAY: ${message}`;
+        };
+        try {
+          const pending = await takeTrayError();
+          if (pending) showTrayError(pending);
+          const unlistenTray = await subscribeTrayError(() => {
+            void takeTrayError().then((m) => {
+              if (m) showTrayError(m);
+            });
+          });
+          if (destroyed) {
+            unlistenTray();
+          } else {
+            unlistenTrayError = unlistenTray;
+          }
+        } catch (e) {
+          console.warn('Cannot show tray errors:', e);
         }
         await refreshData();
         lastStatusRefreshMs = Date.now();
@@ -371,6 +402,7 @@
         unlistenTelemetry();
       }
       unlistenProfileChanged?.();
+      unlistenTrayError?.();
     };
   });
 </script>
@@ -488,6 +520,15 @@
         {activeProfile}
         {splitWarning}
         notApplied={shownIsNotActive}
+        {splitDrift}
+        onapplyprofilerules={async () => {
+          try {
+            await applyActiveSplitRules();
+          } catch (e) {
+            switchError = `SPLIT RULES NOT APPLIED: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          await refreshData();
+        }}
         bypassStats={telemetry.bypass_stats}
         onupdate={handleUpdateSplitTunnel}
       />

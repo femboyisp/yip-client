@@ -18,3 +18,14 @@
 - Desktop: when the profile shown in the window is not the active one
   (picked while yipd was stopped, just restored, or none saved), the split
   card says its rules are not applied; select it again to switch (#110).
+- Desktop: before pushing after app start or a stream reconnect, the app
+  compares yipd's split rules with the active profile's. Matching rules are
+  left alone; when yipd's split tunnel is off (a restarted yipd) the
+  profile's rules are pushed; when yipd holds different rules (set with the
+  CLI, say) they are not overwritten: the split card shows both and offers
+  to replace yipd's rules with the profile's (#115).
+- Desktop: every request to yipd has a time limit, and a telemetry stream
+  that goes quiet counts as ended, so a hung yipd cannot block later
+  split-rule pushes (#115).
+- Desktop: a failed tray action (switch, save) is shown in the window, not
+  only on stderr (#115).

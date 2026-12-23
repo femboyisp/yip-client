@@ -259,6 +259,14 @@ pub async fn update_tray_async<R: Runtime>(app: AppHandle<R>) {
     }
 }
 
+/// A tray action failed: kept for the window and sent to it, so it is not
+/// only on stderr.
+fn report_tray_error<R: Runtime>(app: &AppHandle<R>, message: String) {
+    eprintln!("yip tray: {message}");
+    app.state::<AppState>().report_tray_error(message.clone());
+    let _ = app.emit("tray-error", message);
+}
+
 /// Dispatches tray menu item click events.
 pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event_id: &str) {
     match event_id {
@@ -294,7 +302,7 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event_id: &str) {
                     // A refused split push is kept in split_warning, which
                     // the tray and the split card show.
                     if let Err(e) = state.connect_profile_inner(&id).await {
-                        eprintln!("yip tray: {e}");
+                        report_tray_error(&app_clone, e);
                     }
                     update_tray_async(app_clone.clone()).await;
                     let _ = app_clone.emit("status-changed", ());
@@ -306,20 +314,24 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event_id: &str) {
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_clone.state::<AppState>();
-                let should_reconnect = {
+                let save_error = {
                     let mut store = match state.profiles.lock() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
                     let _ = store.set_active(Some(profile_id.clone()));
-                    let _ = store.save();
-                    true
+                    store.save().err().map(|e| e.to_string())
                 };
-
-                if should_reconnect {
-                    if let Err(e) = state.connect_profile_inner(&profile_id).await {
-                        eprintln!("yip tray: {e}");
-                    }
+                // A successful connect saves the active profile again, and
+                // reports its own save failure.
+                if let Err(e) = state.connect_profile_inner(&profile_id).await {
+                    let message = match save_error {
+                        Some(save) => {
+                            format!("{e}; the active profile could not be saved either: {save}")
+                        }
+                        None => e,
+                    };
+                    report_tray_error(&app_clone, message);
                 }
                 update_tray_async(app_clone.clone()).await;
                 let _ = app_clone.emit("profile-changed", profile_id);

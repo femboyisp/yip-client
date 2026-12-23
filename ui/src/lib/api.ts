@@ -900,6 +900,77 @@ export async function getYipdNetworkWarning(): Promise<string | null> {
   return null;
 }
 
+/** How yipd's split rules differ from the active profile's (display-safe). */
+export interface SplitDrift {
+  profile_id: string;
+  yipd_enabled: boolean;
+  yipd_mode: string;
+  yipd_cidrs: string[];
+  profile_enabled: boolean;
+  profile_mode: string;
+  profile_cidrs: string[];
+}
+
+/**
+ * Browser preview only: set `window.__YIP_PREVIEW_CLI_SPLIT_RULES__ = true`
+ * to have the mock yipd run other split rules than the active profile, as
+ * after a change with the yipd CLI, until the profile's are applied.
+ */
+let mockCliRulesReplaced = false;
+function previewCliSplitRules(): boolean {
+  return (
+    !mockCliRulesReplaced &&
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_CLI_SPLIT_RULES__?: boolean }).__YIP_PREVIEW_CLI_SPLIT_RULES__ === true
+  );
+}
+
+/** How yipd's split rules differ from the active profile's, if they do (#115). */
+export async function getSplitDrift(): Promise<SplitDrift | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<SplitDrift | null>('get_split_drift');
+  }
+  if (!previewCliSplitRules()) return null;
+  const active = mockProfiles.find((p) => p.id === mockActiveProfileId);
+  return {
+    profile_id: mockActiveProfileId,
+    yipd_enabled: true,
+    yipd_mode: 'exclude',
+    yipd_cidrs: ['0.0.0.0/0'],
+    profile_enabled: active?.split_tunnel?.enabled ?? false,
+    profile_mode: (active?.split_tunnel?.mode ?? 'Exclude').toLowerCase(),
+    profile_cidrs: active?.split_tunnel?.cidrs ?? [],
+  };
+}
+
+/** Replace yipd's split rules with the active profile's (#115). */
+export async function applyActiveSplitRules(): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke('apply_active_split_rules');
+    return;
+  }
+  assertPreviewYipdOnline();
+  mockCliRulesReplaced = true;
+}
+
+/** The last failed tray action, once (#115). */
+export async function takeTrayError(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('take_tray_error');
+  }
+  return null;
+}
+
+/** Called when a tray action fails (#115). */
+export async function subscribeTrayError(onError: (message: string) => void): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<string>('tray-error', (event) => {
+    onError(event.payload);
+  });
+}
+
 /** Why yipd is not applying the active profile's split rules, if it is not. */
 export async function getSplitPushWarning(): Promise<SplitPushWarning | null> {
   if (isTauriEnvironment()) {
@@ -935,6 +1006,8 @@ export async function connectProfile(profileId: string): Promise<void> {
   mockConnected = true;
   mockActiveProfileId = profileId;
   mockSwitchedSinceLoad = true;
+  // A connect pushes the profile's split rules.
+  mockCliRulesReplaced = true;
   if (previewSplitPushFails()) {
     mockSplitWarning =
       "yipd did not apply this network's split rules (preview: refused); split tunnel was turned off in yipd instead, so no split rules are enforced";

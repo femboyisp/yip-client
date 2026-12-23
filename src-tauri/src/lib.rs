@@ -129,6 +129,17 @@ fn fec_recovery_percent(recovered: u64, bursts: u64, ratio: Option<f64>) -> Opti
         .map(|r| (r * 100.0).clamp(0.0, 100.0))
 }
 
+/// yipd is back after a gap: check its split rules against the active
+/// profile's (see `AppState::resync_split_after_gap`), then refresh the tray.
+#[cfg(desktop)]
+async fn resync_split_after_gap(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state.resync_split_after_gap().await.is_some() {
+        tray::update_tray_async(app.clone()).await;
+        let _ = app.emit("status-changed", ());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_minimized = std::env::args().any(|arg| arg == "--minimized" || arg == "-m");
@@ -164,30 +175,43 @@ pub fn run() {
                     let ipc = IpcClient::new(stream_sock);
                     let mut backoff_ms: u64 = 500;
                     let mut prev_bytes: Option<(u64, u64, std::time::Instant)> = None;
+                    // yipd keeps split rules in memory only: each time it
+                    // comes back (app start, the stream ended, even for a
+                    // quick restart) they are checked once.
+                    let mut gap = commands::YipdGapTracker::default();
                     loop {
                         let mut got_frame = false;
-                        if let Ok(mut sub) = ipc.subscribe(1000, true).await {
-                            while let Ok(Some((frame, fec_rate))) =
-                                sub.next_frame_with_fec_rate().await
-                            {
-                                if !got_frame {
-                                    // First frame of this subscription: the
-                                    // app just started, or the stream ended
-                                    // (yipd may have restarted, even quickly)
-                                    // and yipd keeps split rules in memory
-                                    // only. Push them again; a failed push
-                                    // sets the warning.
-                                    let state = stream_app.state::<AppState>();
-                                    if state.resync_split_after_gap().await.is_some() {
-                                        tray::update_tray_async(stream_app.clone()).await;
-                                        let _ = stream_app.emit("status-changed", ());
+                        match ipc.subscribe(1000, true).await {
+                            Ok(mut sub) => {
+                                // Every IPC call has a time limit, and a
+                                // stream that goes quiet counts as ended.
+                                while let Ok(Some((frame, fec_rate))) =
+                                    sub.next_frame_with_fec_rate().await
+                                {
+                                    if gap.yipd_seen() {
+                                        resync_split_after_gap(&stream_app).await;
                                     }
+                                    got_frame = true;
+                                    backoff_ms = 500;
+                                    let ev = normalize_telemetry_frame(
+                                        &frame,
+                                        fec_rate,
+                                        &mut prev_bytes,
+                                    );
+                                    let _ = stream_app.emit("yip-telemetry", &ev);
                                 }
-                                got_frame = true;
-                                backoff_ms = 500;
-                                let ev =
-                                    normalize_telemetry_frame(&frame, fec_rate, &mut prev_bytes);
-                                let _ = stream_app.emit("yip-telemetry", &ev);
+                                gap.gap();
+                            }
+                            // A yipd without `subscribe` sends no frames: its
+                            // status says when it is back instead.
+                            Err(_) => {
+                                if ipc.status().await.is_ok() {
+                                    if gap.yipd_seen() {
+                                        resync_split_after_gap(&stream_app).await;
+                                    }
+                                } else {
+                                    gap.gap();
+                                }
                             }
                         }
                         if !got_frame {
@@ -266,6 +290,9 @@ pub fn run() {
             commands::get_split_push_warning,
             commands::get_active_profile_id,
             commands::get_yipd_network_warning,
+            commands::get_split_drift,
+            commands::apply_active_split_rules,
+            commands::take_tray_error,
             commands::preview_ticket_import,
             commands::import_ticket,
             commands::add_profile,

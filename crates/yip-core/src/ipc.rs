@@ -223,10 +223,15 @@ impl TelemetrySubscription {
     pub async fn next_frame_with_fec_rate(
         &mut self,
     ) -> Result<Option<(TelemetryFrame, Option<f64>)>, YipError> {
-        while let Some(line) = self
-            .lines
-            .next_line()
+        // A hung yipd sends nothing: the subscription then counts as ended.
+        while let Some(line) = tokio::time::timeout(FRAME_TIMEOUT, self.lines.next_line())
             .await
+            .map_err(|_| {
+                YipError::Ipc(format!(
+                    "yipd sent no telemetry frame for {} s",
+                    FRAME_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|e| YipError::Ipc(format!("Failed to read telemetry frame: {e}")))?
         {
             let val: serde_json::Value = serde_json::from_str(&line)
@@ -287,6 +292,29 @@ pub fn telemetry_frame_from_json(
 #[derive(Debug, Clone)]
 pub struct IpcClient {
     socket_path: PathBuf,
+    /// Limit for one request, from connecting to the reply, so a hung yipd
+    /// cannot block a caller (and a lock it holds) for ever.
+    timeout: std::time::Duration,
+}
+
+/// Default limit for one IPC request.
+pub const IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Limit for `cert_renew`, which waits for yipd to reach its CA.
+pub const CERT_RENEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// A subscription that sends no frame for this long is treated as ended.
+pub const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn within<T>(
+    limit: std::time::Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, YipError>>,
+) -> Result<T, YipError> {
+    tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+        Err(YipError::Ipc(format!(
+            "yipd did not answer {what} within {} s",
+            limit.as_secs()
+        )))
+    })
 }
 
 impl Default for IpcClient {
@@ -328,7 +356,14 @@ impl IpcClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            timeout: IPC_TIMEOUT,
         }
+    }
+
+    /// The same client with another limit per request.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Returns the socket path this client connects to.
@@ -488,6 +523,10 @@ impl IpcClient {
 
     /// Negotiates protocol v1 with `yipd` (`hello`) and returns the agreed version.
     pub async fn hello(&self) -> Result<u32, YipError> {
+        within(self.timeout, "hello", self.hello_inner()).await
+    }
+
+    async fn hello_inner(&self) -> Result<u32, YipError> {
         let (reader, mut writer) = self.connect_io().await?;
         let mut lines = BufReader::new(reader).lines();
         match Self::negotiate_hello_io(&mut lines, &mut writer).await? {
@@ -503,6 +542,26 @@ impl IpcClient {
     /// Send a JSON command payload (after negotiating `hello` v1) and await the
     /// single-line JSON response.
     pub async fn send_query(&self, cmd: &serde_json::Value) -> Result<serde_json::Value, YipError> {
+        self.send_query_within(cmd, self.timeout).await
+    }
+
+    async fn send_query_within(
+        &self,
+        cmd: &serde_json::Value,
+        limit: std::time::Duration,
+    ) -> Result<serde_json::Value, YipError> {
+        let what = cmd
+            .get("cmd")
+            .and_then(|c| c.as_str())
+            .unwrap_or("a request")
+            .to_string();
+        within(limit, &what, self.send_query_inner(cmd)).await
+    }
+
+    async fn send_query_inner(
+        &self,
+        cmd: &serde_json::Value,
+    ) -> Result<serde_json::Value, YipError> {
         let (reader, mut writer) = self.connect_io().await?;
         let mut lines = BufReader::new(reader).lines();
         if cmd.get("cmd").and_then(|c| c.as_str()) != Some("hello") {
@@ -513,6 +572,19 @@ impl IpcClient {
 
     /// Open a persistent v1 telemetry subscription (`hello` + `subscribe`).
     pub async fn subscribe(
+        &self,
+        interval_ms: u64,
+        peers: bool,
+    ) -> Result<TelemetrySubscription, YipError> {
+        within(
+            self.timeout,
+            "subscribe",
+            self.subscribe_inner(interval_ms, peers),
+        )
+        .await
+    }
+
+    async fn subscribe_inner(
         &self,
         interval_ms: u64,
         peers: bool,
@@ -584,7 +656,10 @@ impl IpcClient {
     /// (e.g. the caller lacks the admin grant); the error says why.
     pub async fn cert_renew(&self) -> Result<DaemonCertRenew, YipError> {
         let res = self
-            .send_query(&serde_json::json!({ "cmd": "cert_renew" }))
+            .send_query_within(
+                &serde_json::json!({ "cmd": "cert_renew" }),
+                CERT_RENEW_TIMEOUT,
+            )
             .await?;
         serde_json::from_value(res)
             .map_err(|e| YipError::Ipc(format!("Invalid cert_renew response: {e}")))

@@ -1151,4 +1151,17 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.getByTestId('confirm-import').check();
     await expect(enroll).toBeEnabled();
   });
+
+  test('36. Split rules set with the yipd CLI are shown, not overwritten, until the user replaces them', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_CLI_SPLIT_RULES__?: boolean }).__YIP_PREVIEW_CLI_SPLIT_RULES__ = true;
+    });
+    await page.goto('/');
+    const drift = page.getByTestId('split-drift');
+    await expect(drift).toContainText('YIPD RUNS OTHER SPLIT RULES THAN THIS PROFILE');
+    await expect(drift).toContainText('yipd: exclude 0.0.0.0/0');
+    expect((await page.textContent('body'))!).not.toContain('yipd currently BLOCKS');
+    await page.getByTestId('apply-profile-split-rules').click();
+    await expect(drift).toHaveCount(0);
+  });
 });
