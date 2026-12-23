@@ -227,6 +227,7 @@ pub fn run() {
             commands::create_mnemonic_quiz,
             commands::verify_mnemonic_quiz,
             commands::restore_node_from_mnemonic,
+            commands::preview_key_backup,
             commands::get_mnemonic_backup_status,
             commands::create_key_backup,
             commands::verify_key_backup,

@@ -113,8 +113,9 @@
 
   {#if !report}
     <div class="mt-4 p-4 rounded bg-black border border-cardBorder text-xs font-mono text-neutral-500">
-      NO PROBE RUN YET. ENTER A STUN SERVER YOU TRUST AND RUN THE PROBE: THE APP SENDS ONE BINDING
-      REQUEST PER ADDRESS FAMILY AND SHOWS ONLY WHAT THE SERVER ANSWERS.
+      NO PROBE RUN YET. ENTER A STUN SERVER YOU TRUST AND RUN THE PROBE: THE APP SENDS STUN BINDING
+      REQUESTS (UP TO 3 TRIES PER ADDRESS, IPV4 AND IPV6, PLUS ONE TO A SECOND SERVER ADDRESS IF THE NAME HAS
+      ONE) AND SHOWS ONLY WHAT THE SERVER ANSWERS. THIS IS NOT YIPD'S NAT TRAVERSAL.
     </div>
   {:else}
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4 text-xs font-mono">

@@ -60,13 +60,16 @@
   }
 
   // No data until yipd reports some: zeros, never a canned sample (#110).
-  let telemetry = $state<TelemetrySnapshot>({
-    down_mbps: 0,
-    up_mbps: 0,
-    fec_recovery_rate: 0,
-    avg_rtt_ms: 0,
-    sparkline_samples: [],
-  });
+  function emptyTelemetry(): TelemetrySnapshot {
+    return {
+      down_mbps: 0,
+      up_mbps: 0,
+      fec_recovery_rate: 0,
+      avg_rtt_ms: 0,
+      sparkline_samples: [],
+    };
+  }
+  let telemetry = $state<TelemetrySnapshot>(emptyTelemetry());
 
   async function refreshData() {
     try {
@@ -85,12 +88,17 @@
       }
     } catch (e) {
       console.warn('Failed to poll telemetry or status (daemon offline):', e);
+      // yipd stopped: drop everything it last reported instead of showing
+      // stale figures as if they were current.
       status = {
         connected: false,
         overlay_ip: null,
         network_id: null,
       };
       peers = [];
+      telemetry = emptyTelemetry();
+      certInfo = null;
+      fecSamples = Array(30).fill(0);
     }
   }
 
@@ -379,7 +387,7 @@
       <div class="flex items-center gap-3">
         <span>KEM: {telemetry.active_kem && telemetry.active_kem !== 'unknown' ? telemetry.active_kem.split(' ')[0] : 'unknown'}</span>
         <span class="text-neutral-700">•</span>
-        <span>KEY STORE: OS KEYRING</span>
+        <span title="Private keys are stored in profiles.json, not in the OS keyring">PROFILE KEYS: PROFILES.JSON (OWNER-ONLY ON UNIX), NOT THE OS KEYRING</span>
       </div>
     </footer>
   </main>

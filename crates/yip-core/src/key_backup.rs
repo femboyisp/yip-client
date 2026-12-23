@@ -25,6 +25,9 @@ pub const BACKUP_FORMAT: &str = "yip-key-backup";
 /// Current backup file version.
 pub const BACKUP_VERSION: u32 = 1;
 
+/// Largest backup file accepted, in bytes. A real one is a few KiB.
+pub const MAX_BACKUP_BYTES: usize = 256 * 1024;
+
 const SEAL_KEY_CONTEXT: &str = "yip-client 2026-12-22 key-backup seal key v1";
 const FINGERPRINT_CONTEXT: &str = "yip-client 2026-12-22 key-backup fingerprint v1";
 
@@ -53,6 +56,11 @@ impl SealedKeyBackup {
 
     /// Parse a backup file's text.
     pub fn from_text(text: &str) -> Result<Self, YipError> {
+        if text.len() > MAX_BACKUP_BYTES {
+            return Err(YipError::Crypto(format!(
+                "Not a yip key backup file: larger than {MAX_BACKUP_BYTES} bytes"
+            )));
+        }
         let backup: Self = serde_json::from_str(text.trim())
             .map_err(|e| YipError::Crypto(format!("Not a yip key backup file: {e}")))?;
         if backup.format != BACKUP_FORMAT || backup.version != BACKUP_VERSION {
@@ -122,9 +130,13 @@ fn decode_key32(hex: Option<&str>, what: &str) -> Result<Zeroizing<[u8; 32]>, Yi
     Ok(out)
 }
 
-/// Fingerprint of a profile's real keys: the first 16 bytes of a BLAKE3
-/// `derive_key` over the X25519 public key of `local_private_hex` and the
-/// Ed25519 public key of `member_sign_private_hex`, as hex.
+/// Fingerprint of a profile's key material: the first 16 bytes of a BLAKE3
+/// `derive_key` over the X25519 public key of `local_private_hex`, the
+/// Ed25519 public key of `member_sign_private_hex`, and a hash of every other
+/// sealed credential (control signing key, obfuscation key, member cert, CA
+/// key, roots, control ticket and identity, network and profile id), as hex.
+/// Changing any of them changes the fingerprint, so an older backup no longer
+/// counts as current. Names and settings are not covered.
 pub fn key_fingerprint(profile: &Profile) -> Result<String, YipError> {
     let local = decode_key32(profile.local_private_hex.as_deref(), "local private key")?;
     let sign = decode_key32(
@@ -133,11 +145,35 @@ pub fn key_fingerprint(profile: &Profile) -> Result<String, YipError> {
     )?;
     let x_pub = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*local));
     let e_pub = ed25519_dalek::SigningKey::from_bytes(&sign).verifying_key();
-    let mut input = [0u8; 64];
-    input[..32].copy_from_slice(x_pub.as_bytes());
-    input[32..].copy_from_slice(e_pub.as_bytes());
-    let digest = blake3::derive_key(FINGERPRINT_CONTEXT, &input);
-    Ok(hex_encode(&digest[..16]))
+    let mut hasher = blake3::Hasher::new_derive_key(FINGERPRINT_CONTEXT);
+    hasher.update(x_pub.as_bytes());
+    hasher.update(e_pub.as_bytes());
+    let others: [Option<&str>; 10] = [
+        Some(profile.id.as_str()),
+        Some(profile.network_id.as_str()),
+        profile.control_sign_private_hex.as_deref(),
+        profile.obf_psk_hex.as_deref(),
+        profile.member_cert_hex.as_deref(),
+        profile.ca_root_pubkey.as_deref(),
+        profile.roots_hex.as_deref(),
+        profile.control_ticket.as_deref(),
+        profile.control_mesh_id.as_deref(),
+        profile.control_node_id.as_deref(),
+    ];
+    for field in others {
+        match field {
+            Some(v) => {
+                hasher.update(&[1]);
+                hasher.update(&(v.len() as u64).to_le_bytes());
+                hasher.update(v.as_bytes());
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    Ok(hex_encode(&digest.as_bytes()[..16]))
 }
 
 fn seal_key(phrase: &str, passphrase: &str) -> Result<Zeroizing<[u8; 32]>, YipError> {
@@ -160,9 +196,10 @@ pub fn seal_profile_keys(
 
     let mut sealed = profile.clone();
     sealed.mnemonic_backup = None;
+    let encoded = serde_json::to_vec(&sealed);
+    wipe_secrets(&mut sealed);
     let plaintext = Zeroizing::new(
-        serde_json::to_vec(&sealed)
-            .map_err(|e| YipError::Crypto(format!("Cannot encode profile: {e}")))?,
+        encoded.map_err(|e| YipError::Crypto(format!("Cannot encode profile: {e}")))?,
     );
 
     let mut nonce = [0u8; 24];
@@ -226,17 +263,35 @@ pub fn open_key_backup(
                 )
             })?,
     );
-    let profile: Profile = serde_json::from_slice(&plaintext)
+    let mut profile: Profile = serde_json::from_slice(&plaintext)
         .map_err(|e| YipError::Crypto(format!("Backup holds no valid profile: {e}")))?;
-    if profile.id != backup.profile_id
-        || profile.network_id != backup.network_id
-        || key_fingerprint(&profile)? != backup.fingerprint
-    {
+    let matches = profile.id == backup.profile_id
+        && profile.network_id == backup.network_id
+        && key_fingerprint(&profile).is_ok_and(|fp| fp == backup.fingerprint);
+    if !matches {
+        wipe_secrets(&mut profile);
         return Err(YipError::Crypto(
             "Backup header does not match its sealed keys".into(),
         ));
     }
     Ok(profile)
+}
+
+/// Overwrite a profile copy's secret strings before it is dropped.
+fn wipe_secrets(profile: &mut Profile) {
+    use zeroize::Zeroize;
+    for secret in [
+        &mut profile.local_private_hex,
+        &mut profile.member_sign_private_hex,
+        &mut profile.control_sign_private_hex,
+        &mut profile.obf_psk_hex,
+        &mut profile.control_ticket,
+    ] {
+        if let Some(s) = secret.as_mut() {
+            s.zeroize();
+        }
+        *secret = None;
+    }
 }
 
 /// The backup status to show for `profile`. A stored status counts only if
@@ -331,6 +386,20 @@ mod tests {
             .push(if last == '0' { '1' } else { '0' });
         assert!(open_key_backup(&flipped, PHRASE, "").is_err());
 
+        // Every header field is bound as associated data.
+        let mut later = backup.clone();
+        later.created_at = "2030-01-01T00:00:00Z".into();
+        assert!(open_key_backup(&later, PHRASE, "").is_err());
+        let mut renamed_profile = backup.clone();
+        renamed_profile.profile_name = "someone else".into();
+        assert!(open_key_backup(&renamed_profile, PHRASE, "").is_err());
+        let mut other_id = backup.clone();
+        other_id.profile_id = "other".into();
+        assert!(open_key_backup(&other_id, PHRASE, "").is_err());
+        let mut other_fp = backup.clone();
+        other_fp.fingerprint = "00".repeat(16);
+        assert!(open_key_backup(&other_fp, PHRASE, "").is_err());
+
         let mut bad_nonce = backup.clone();
         bad_nonce.nonce_hex = "zz".into();
         assert!(open_key_backup(&bad_nonce, PHRASE, "").is_err());
@@ -353,8 +422,40 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_covers_every_sealed_credential() {
+        let base = keyed_profile();
+        let fp = key_fingerprint(&base).unwrap();
+        let changes: [fn(&mut Profile); 9] = [
+            |p| p.control_sign_private_hex = Some("77".repeat(32)),
+            |p| p.obf_psk_hex = None,
+            |p| p.member_cert_hex = Some("beefdead".into()),
+            |p| p.ca_root_pubkey = Some("66".repeat(32)),
+            |p| p.roots_hex = Some("f00d".into()),
+            |p| p.control_ticket = Some("ticket".into()),
+            |p| p.network_id = "ffffffffffffffffffffffffffffffff".into(),
+            |p| p.id = "other".into(),
+            |p| p.member_sign_private_hex = Some("88".repeat(32)),
+        ];
+        for change in changes {
+            let mut p = base.clone();
+            change(&mut p);
+            assert_ne!(key_fingerprint(&p).unwrap(), fp);
+        }
+        // Names and settings are not key material.
+        let mut renamed = base.clone();
+        renamed.name = "renamed".into();
+        renamed.endpoint = Some("other.example:443".into());
+        assert_eq!(key_fingerprint(&renamed).unwrap(), fp);
+    }
+
+    #[test]
     fn rejects_foreign_files() {
         assert!(SealedKeyBackup::from_text("{}").is_err());
+        let huge = " ".repeat(MAX_BACKUP_BYTES + 1);
+        assert!(SealedKeyBackup::from_text(&huge)
+            .unwrap_err()
+            .to_string()
+            .contains("larger than"));
         let mut b = seal_profile_keys(&keyed_profile(), PHRASE, "").unwrap();
         b.version = 9;
         assert!(SealedKeyBackup::from_text(&b.to_text().unwrap()).is_err());

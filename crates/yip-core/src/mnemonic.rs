@@ -71,6 +71,30 @@ pub struct NodeRestoreResult {
     pub fingerprint: String,
 }
 
+/// What a backup holds, shown before anything is restored. `existing` is set
+/// when a profile with the same id is already present.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyBackupPreview {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub network_id: String,
+    pub endpoint: Option<String>,
+    pub ca_root_pubkey: Option<String>,
+    pub fingerprint: String,
+    pub created_at: String,
+    pub existing: Option<ExistingProfileInfo>,
+}
+
+/// The profile a restore would replace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExistingProfileInfo {
+    pub profile_name: String,
+    /// Empty when the existing profile holds no keys.
+    pub fingerprint: String,
+    /// True when the existing profile already holds exactly these keys.
+    pub same_keys: bool,
+}
+
 /// A sealed key backup file, ready to save.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeyBackupFile {

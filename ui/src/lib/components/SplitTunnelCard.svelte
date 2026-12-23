@@ -14,7 +14,7 @@
     onupdate: (config: SplitTunnelConfig) => Promise<SplitTunnelUpdate>;
   }
 
-  let { activeProfile, bypassStats, onupdate }: Props = $props();
+  let { activeProfile, onupdate }: Props = $props();
 
   let config = $state<SplitTunnelConfig>({
     enabled: false,
@@ -68,13 +68,6 @@
       };
     }
   });
-
-  function formatBytes(bytes: number): string {
-    if (bytes <= 0) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(1024));
-    return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
-  }
 
   async function persistConfig(updated: SplitTunnelConfig) {
     saving = true;
@@ -170,12 +163,6 @@
     }
   }
 
-  const totalBypassPkts = $derived(bypassStats?.bypassed_packets ?? 0);
-  const totalBypassBytes = $derived(bypassStats?.bypassed_bytes ?? 0);
-  const totalOverlayPkts = $derived(bypassStats?.overlay_routed_packets ?? 0);
-  const totalOverlayBytes = $derived(bypassStats?.overlay_routed_bytes ?? 0);
-  const totalPkts = $derived(totalBypassPkts + totalOverlayPkts);
-  const bypassPct = $derived(totalPkts > 0 ? (totalBypassPkts / totalPkts) * 100 : 0);
 </script>
 
 <div class="bg-card border border-cardBorder rounded-lg p-5 space-y-5 font-mono">
@@ -223,7 +210,9 @@
 
   <!-- What yipd really does with these rules today (femboyisp/yip#559). -->
   <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">
-    {#if config.mode === 'Exclude'}
+    {#if !config.enabled}
+      Split tunnel is off: no split rules are enforced.
+    {:else if config.mode === 'Exclude'}
       yipd currently BLOCKS traffic to the listed CIDRs instead of bypassing the tunnel
       (femboyisp/yip#559).
     {:else}
@@ -271,7 +260,7 @@
       <p class="text-[10px] text-neutral-500 leading-tight">
         {config.mode === 'Exclude'
           ? 'Intended: matched CIDRs skip the mesh. Today yipd blocks traffic to them (yip#559).'
-          : 'Intended: only matched CIDRs route into the mesh. Today yipd blocks traffic to them (yip#559).'}
+          : 'Intended: only matched CIDRs route into the mesh. Today yipd blocks all traffic to other addresses (yip#559).'}
       </p>
     </div>
 
@@ -306,17 +295,12 @@
         // SPLIT RULE COUNTERS
       </div>
       <div class="space-y-1.5 text-[11px]">
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between" data-testid="split-counters">
           <span class="text-neutral-400">DROPPED BY SPLIT RULES:</span>
-          <span class="text-neonOrange font-bold">{formatBytes(totalBypassBytes)} ({totalBypassPkts} pkts)</span>
+          <span class="text-neutral-500 font-bold">NO DATA</span>
         </div>
-        <div class="flex items-center justify-between">
-          <span class="text-neutral-400">OVERLAY FLOWS:</span>
-          <span class="text-optimalGreen font-bold">{formatBytes(totalOverlayBytes)} ({totalOverlayPkts} pkts)</span>
-        </div>
-        <div class="w-full bg-neutral-900 rounded h-1.5 overflow-hidden flex border border-cardBorder">
-          <div class="bg-neonOrange h-full transition-all duration-300" style="width: {bypassPct}%"></div>
-          <div class="bg-optimalGreen h-full transition-all duration-300" style="width: {100 - bypassPct}%"></div>
+        <div class="text-[10px] text-neutral-500">
+          The app does not read yipd's split counters yet.
         </div>
       </div>
     </div>

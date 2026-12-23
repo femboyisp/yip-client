@@ -420,8 +420,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // 5. Confirm rekey completed and fingerprint is displayed
     await expect(page.getByText('REKEY COMPLETE!')).toBeVisible();
-    await expect(page.getByText('ACTIVE SESSION FINGERPRINT:')).toBeVisible();
-    await expect(page.getByText('● QUANTUM RESISTANT')).toBeVisible();
+    await expect(page.getByText("SIMULATED SESSION FINGERPRINT (LOCAL TEST, NOT YIPD'S SESSION):")).toBeVisible();
+    await expect(page.getByText('● QUANTUM RESISTANT')).toHaveCount(0);
 
     // 6. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -475,12 +475,17 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('// SPLIT RULE COUNTERS')).toBeVisible();
 
     // 2. Toggle Split Tunnel enable
-    // The card says what yipd really does with the rules (yip#559).
-    await expect(page.getByText(/yipd currently BLOCKS traffic to the listed CIDRs/)).toBeVisible();
+    // Off: nothing is enforced, and the card does not warn about blocking.
+    await expect(page.getByText('Split tunnel is off: no split rules are enforced.')).toBeVisible();
+    await expect(page.getByText(/yipd currently BLOCKS/)).toHaveCount(0);
+    // The counters are not fed by yipd: no invented zeros.
+    await expect(page.getByTestId('split-counters')).toContainText('NO DATA');
     const splitToggle = page.getByRole('button', { name: /ENABLE SPLIT TUNNEL|SPLIT TUNNEL ON/i });
     await expect(splitToggle).toBeVisible();
     await splitToggle.click();
     await expect(page.getByRole('button', { name: 'SPLIT TUNNEL ON' })).toBeVisible();
+    // On: the card says what yipd really does with the rules (yip#559).
+    await expect(page.getByText(/yipd currently BLOCKS traffic to the listed CIDRs/)).toBeVisible();
     // The preview has no yipd: saved, not applied.
     await expect(page.getByTestId('split-apply-status')).toHaveText('SAVED TO PROFILE, NOT APPLIED');
 
@@ -786,19 +791,23 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
 
-  test('28. Key backup: phrase seals the keys into a file, verified by reopening it, restored from file + phrase', async ({ page }) => {
+  test('28. Key backup: phrase seals the keys into a file, verified with the phrase typed again, restored after a preview', async ({ page }) => {
     await page.goto('/');
 
-    await expect(page.getByText("// KEY BACKUP: RECOVERY PHRASE + SEALED FILE")).toBeVisible();
+    await expect(page.getByText('// KEY BACKUP: RECOVERY PHRASE + SEALED FILE')).toBeVisible();
     await expect(page.getByText('NOT BACKED UP')).toBeVisible();
     await expect(page.getByText('01', { exact: true })).toBeVisible();
     await expect(page.getByText('24', { exact: true })).toBeVisible();
+    const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
+    expect(words.length).toBe(24);
+    const phrase = words.join(' ');
 
     await page.getByRole('button', { name: /BLUR WORDS/i }).click();
     await page.getByRole('button', { name: /REVEAL WORDS/i }).click();
     await page.getByRole('button', { name: /COPY 24 WORDS/i }).click();
-    await expect(page.getByRole('button', { name: /COPIED TO CLIPBOARD/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /COPIED|COPY FAILED/i })).toBeVisible();
 
+    await page.locator('#seal-passphrase').fill('hunter2');
     await page.getByRole('button', { name: /START VERIFICATION QUIZ/i }).click();
     await expect(page.getByText(/QUESTION 1 OF \d+/i)).toBeVisible();
     const options = page.locator('button').filter({ hasText: /^abandon$/ });
@@ -809,13 +818,23 @@ test.describe('YIP Client E2E Lifecycle', () => {
     }
     await page.getByRole('button', { name: /SEAL KEYS INTO BACKUP FILE/i }).click();
 
-    // Save the sealed file, then prove it by reopening the saved copy.
+    // The words are gone from the screen: the verify step needs the paper copy.
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(0);
     const downloadPromise = page.waitForEvent('download');
     await page.getByRole('button', { name: 'DOWNLOAD BACKUP FILE' }).click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toMatch(/\.yipkeys$/);
-    const saved = await download.path();
-    await page.getByTestId('verify-backup-file').setInputFiles(saved!);
+    const saved = (await download.path())!;
+
+    // A mistyped passphrase is caught now, not at restore time.
+    await page.locator('#verify-phrase').fill(phrase);
+    await page.locator('#verify-passphrase').fill('hunter3');
+    await page.getByTestId('verify-backup-file').setInputFiles(saved);
+    await expect(page.getByText(/DID NOT OPEN WITH WHAT YOU TYPED/)).toBeVisible();
+    await expect(page.getByText('NOT BACKED UP')).toBeVisible();
+
+    await page.locator('#verify-passphrase').fill('hunter2');
+    await page.getByTestId('verify-backup-file').setInputFiles(saved);
     await expect(page.getByText('BACKUP FILE VERIFIED').first()).toBeVisible();
     await expect(page.getByText('VERIFIED AT')).toBeVisible();
     const body = (await page.textContent('body'))!;
@@ -823,21 +842,38 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(body).not.toContain('2026-10-28T22:00:00Z');
     expect(body).not.toContain('verified-bip39');
 
-    // Restore needs the phrase AND the file.
+    // Restore: phrase + file + passphrase, then a preview, then the restore.
     await page.getByRole('button', { name: 'RECOVERY IMPORTER' }).click();
+    await expect(page.getByTestId('restore-yipd-note')).toContainText('YIPD DOES NOT GET THESE KEYS');
+    await expect(page.locator('#recovery-pin')).toHaveCount(0);
     const textarea = page.locator('#recovery-phrase');
     await textarea.fill('abandon abandon abandon');
     await expect(page.getByText('WORDS: 3', { exact: false })).toBeVisible();
-    const valid24 = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art';
-    await textarea.fill(valid24);
+    await textarea.fill(phrase);
     await expect(page.getByText('CHECKSUM VALID (BIP-39)')).toBeVisible();
-    const restoreBtn = page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i });
-    await expect(restoreBtn).toBeDisabled();
-    await page.getByTestId('restore-backup-file').setInputFiles(saved!);
-    await restoreBtn.click();
-    await expect(page.getByText(/PROFILE AND KEYS RESTORED/)).toBeVisible();
+    const openBtn = page.getByRole('button', { name: 'OPEN BACKUP' });
+    await expect(openBtn).toBeDisabled();
+    await page.getByTestId('restore-backup-file').setInputFiles(saved);
+    await page.locator('#recovery-passphrase').fill('hunter2');
+    await openBtn.click();
+    await expect(page.getByTestId('restore-preview')).toContainText('KEY FINGERPRINT');
+    await page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i }).click();
+    await expect(page.getByText(/PROFILE AND KEYS RESTORED IN THE APP/)).toBeVisible();
+    await expect(textarea).toHaveValue('');
 
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(emojiRegex.test((await page.textContent('body'))!)).toBe(false);
+  });
+
+  test('29. yipd stops: the last telemetry, peers and certificate are cleared, not shown as current', async ({ page }) => {
+    await page.goto('/');
+    const rtt = page.getByText('RTT:', { exact: true }).locator('..');
+    await expect(rtt).toContainText(' ms');
+
+    await page.evaluate(() => {
+      (window as unknown as { __YIP_PREVIEW_YIPD_OFFLINE__?: boolean }).__YIP_PREVIEW_YIPD_OFFLINE__ = true;
+    });
+    await expect(rtt).toContainText('NO DATA', { timeout: 5000 });
+    await expect(page.getByText('DOWN:', { exact: true }).locator('..')).toContainText('0.0');
   });
 });

@@ -706,6 +706,40 @@ pub struct ProfileStore {
     data: ProfileData,
 }
 
+/// Create (or truncate) `path` readable and writable by the owner only.
+fn owner_only_file(path: &Path) -> Result<fs::File, YipError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    // A pre-existing file keeps its old mode through open(): force it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Remove group and other access from an existing file (Unix only).
+fn restrict_to_owner(path: &Path) -> Result<(), YipError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 impl ProfileStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
@@ -722,6 +756,10 @@ impl ProfileStore {
         if !path.exists() {
             return Ok(Self::new(path));
         }
+        // profiles.json holds private keys: tighten a file an older build
+        // left group- or world-readable.
+        // Best effort: a file we cannot chmod (another owner) still loads.
+        let _ = restrict_to_owner(&path);
         let content = fs::read_to_string(&path)?;
         let data: ProfileData = serde_json::from_str(&content)
             .map_err(|e| YipError::Profile(format!("JSON parse error: {e}")))?;
@@ -747,8 +785,23 @@ impl ProfileStore {
             parent.join(format!(".{file_stem}.{}.tmp", std::process::id()))
         };
 
-        fs::write(&tmp_path, json.as_bytes())?;
-        fs::rename(&tmp_path, &self.path)?;
+        // Created owner-only (0600 on Unix) from the first byte, written in
+        // full, then renamed over the old file, so readers never see a
+        // partial or world-readable profiles.json.
+        let write = || -> Result<(), YipError> {
+            let mut file = owner_only_file(&tmp_path)?;
+            std::io::Write::write_all(&mut file, json.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 

@@ -353,6 +353,22 @@ export interface NodeRestoreResult {
   fingerprint: string;
 }
 
+/** What a backup would restore, shown before anything changes. */
+export interface KeyBackupPreview {
+  profile_id: string;
+  profile_name: string;
+  network_id: string;
+  endpoint: string | null;
+  ca_root_pubkey: string | null;
+  fingerprint: string;
+  created_at: string;
+  /** Set when a profile with the same id already exists. */
+  existing: { profile_name: string; fingerprint: string; same_keys: boolean } | null;
+}
+
+/** Largest backup file the app reads, in bytes (matches the Rust side). */
+export const MAX_BACKUP_BYTES = 256 * 1024;
+
 /** A sealed key backup file (keys sealed under the recovery phrase). */
 export interface KeyBackupFile {
   file_name: string;
@@ -704,10 +720,28 @@ function isTauriEnvironment(): boolean {
   return !PREVIEW_MODE;
 }
 
+/**
+ * Browser preview only: set `window.__YIP_PREVIEW_YIPD_OFFLINE__ = true` to
+ * make the preview behave as if yipd stopped (used by the E2E suite).
+ */
+function previewYipdOffline(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_YIPD_OFFLINE__?: boolean }).__YIP_PREVIEW_YIPD_OFFLINE__ === true
+  );
+}
+
+function assertPreviewYipdOnline() {
+  if (previewYipdOffline()) {
+    throw new Error('yipd is not running (preview)');
+  }
+}
+
 export async function getStatus(): Promise<DaemonStatus> {
   if (isTauriEnvironment()) {
     return await invoke<DaemonStatus>('get_status');
   }
+  assertPreviewYipdOnline();
   return {
     connected: mockConnected,
     overlay_ip: mockConnected ? 'fd00:yip:4f9a::2a' : null,
@@ -769,6 +803,7 @@ export async function listPeers(): Promise<PeerInfo[]> {
   if (isTauriEnvironment()) {
     return await invoke<PeerInfo[]>('list_peers');
   }
+  assertPreviewYipdOnline();
   return mockConnected ? [...mockPeers] : [];
 }
 
@@ -806,6 +841,7 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
   if (isTauriEnvironment()) {
     return await invoke<TelemetrySnapshot>('get_telemetry');
   }
+  assertPreviewYipdOnline();
 
   if (!mockConnected) {
     return {
@@ -925,6 +961,7 @@ export async function checkCertificate(): Promise<CertificateInfo> {
   if (isTauriEnvironment()) {
     return await invoke<CertificateInfo>('check_certificate');
   }
+  assertPreviewYipdOnline();
 
   // Browser preview (no Tauri, no yipd): demo values only.
   const now = Math.floor(Date.now() / 1000);
@@ -955,131 +992,6 @@ export async function renewCertificate(): Promise<CertRenewResult> {
   }
   return { renewed: false, message: 'certificate renewal started', new_not_after: null };
 }
-
-export interface BenchmarkContender {
-  name: string;
-  architecture: string;
-  clean_mbps: number;
-  loss_1pct_mbps: number;
-  loss_3pct_mbps: number;
-  loss_5pct_mbps: number;
-  loss_10pct_mbps: number;
-  clean_udp_loss_pct: number;
-  app_loss_at_5pct_loss_pct: number;
-}
-
-export const HERO_BENCHMARK_MATRIX_2GBPS: BenchmarkContender[] = [
-  {
-    name: 'yip',
-    architecture: 'Userspace + RS-FEC + Crypto Pool',
-    clean_mbps: 1980,
-    loss_1pct_mbps: 1940,
-    loss_3pct_mbps: 1910,
-    loss_5pct_mbps: 1880,
-    loss_10pct_mbps: 1050,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 0.0,
-  },
-  {
-    name: 'wireguard',
-    architecture: 'In-Tree Kernel Module (wg0)',
-    clean_mbps: 1985,
-    loss_1pct_mbps: 38,
-    loss_3pct_mbps: 22,
-    loss_5pct_mbps: 14,
-    loss_10pct_mbps: 4,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.2,
-  },
-  {
-    name: 'amneziawg',
-    architecture: 'In-Tree Kernel Module (awg0)',
-    clean_mbps: 1970,
-    loss_1pct_mbps: 36,
-    loss_3pct_mbps: 20,
-    loss_5pct_mbps: 13,
-    loss_10pct_mbps: 4,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.2,
-  },
-  {
-    name: 'wireguard-go',
-    architecture: 'Userspace Go (wg-go0)',
-    clean_mbps: 1840,
-    loss_1pct_mbps: 31,
-    loss_3pct_mbps: 17,
-    loss_5pct_mbps: 10,
-    loss_10pct_mbps: 3,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.4,
-  },
-  {
-    name: 'tailscale',
-    architecture: 'Userspace Go + WireGuard',
-    clean_mbps: 1760,
-    loss_1pct_mbps: 28,
-    loss_3pct_mbps: 15,
-    loss_5pct_mbps: 9,
-    loss_10pct_mbps: 2,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.5,
-  },
-  {
-    name: 'netbird',
-    architecture: 'Userspace Go + WireGuard',
-    clean_mbps: 1740,
-    loss_1pct_mbps: 27,
-    loss_3pct_mbps: 14,
-    loss_5pct_mbps: 8,
-    loss_10pct_mbps: 2,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.6,
-  },
-  {
-    name: 'nebula',
-    architecture: 'Userspace Go Noise-IK Mesh',
-    clean_mbps: 1690,
-    loss_1pct_mbps: 24,
-    loss_3pct_mbps: 12,
-    loss_5pct_mbps: 7,
-    loss_10pct_mbps: 2,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.8,
-  },
-  {
-    name: 'zerotier',
-    architecture: 'Userspace C++ Dual-Layer',
-    clean_mbps: 1420,
-    loss_1pct_mbps: 19,
-    loss_3pct_mbps: 9,
-    loss_5pct_mbps: 5,
-    loss_10pct_mbps: 1,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 6.2,
-  },
-  {
-    name: 'n2n',
-    architecture: 'Userspace C Edge P2P',
-    clean_mbps: 1310,
-    loss_1pct_mbps: 16,
-    loss_3pct_mbps: 8,
-    loss_5pct_mbps: 4,
-    loss_10pct_mbps: 1,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 6.5,
-  },
-  {
-    name: 'openvpn',
-    architecture: 'Userspace OpenSSL (tun0)',
-    clean_mbps: 245,
-    loss_1pct_mbps: 11,
-    loss_3pct_mbps: 4,
-    loss_5pct_mbps: 2,
-    loss_10pct_mbps: 0,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 7.1,
-  },
-];
 
 export async function negotiateHybridHandshake(
   preferredKem?: 'ML-KEM-768' | 'ML-KEM-1024' | 'ML-KEM-512' | string
@@ -1876,7 +1788,12 @@ export async function createKeyBackup(
   const prof = mockProfiles.find((p) => p.id === profileId);
   return {
     file_name: `${prof?.name ?? 'profile'}.yipkeys`,
-    contents: JSON.stringify({ format: 'yip-key-backup', preview: true, profile_id: profileId }),
+    contents: JSON.stringify({
+      format: 'yip-key-backup',
+      preview: true,
+      profile_id: profileId,
+      seal: previewSealTag(phrase, passphrase ?? ''),
+    }),
     fingerprint: PREVIEW_FINGERPRINT,
     network_id: prof?.network_id ?? '',
   };
@@ -1897,8 +1814,9 @@ export async function verifyKeyBackup(
       passphrase: passphrase || null,
     });
   }
-  if (!contents.includes('yip-key-backup') || !phrase.trim()) {
-    throw new Error('Not a yip key backup file');
+  const parsed = parsePreviewBackup(contents);
+  if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {
+    throw new Error('Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed');
   }
   const status: MnemonicBackupStatus = {
     profile_id: profileId,
@@ -1911,28 +1829,82 @@ export async function verifyKeyBackup(
 }
 
 /** Restore a profile, with its real keys, from a backup file and its phrase. */
+/** Browser preview only: a non-secret tag standing in for the real seal. */
+function previewSealTag(phrase: string, passphrase: string): string {
+  let h = 2166136261;
+  for (const ch of `${phrase.trim().split(/\s+/).join(' ')}\u0000${passphrase}`) {
+    h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+  }
+  return h.toString(16);
+}
+
+function parsePreviewBackup(contents: string): { profile_id?: string; seal?: string } {
+  if (contents.length > MAX_BACKUP_BYTES) {
+    throw new Error(`Not a yip key backup file: larger than ${MAX_BACKUP_BYTES} bytes`);
+  }
+  let parsed: { format?: string; profile_id?: string; seal?: string };
+  try {
+    parsed = JSON.parse(contents);
+  } catch {
+    throw new Error('Not a yip key backup file');
+  }
+  if (parsed.format !== 'yip-key-backup') {
+    throw new Error('Not a yip key backup file');
+  }
+  return parsed;
+}
+
+/** Open a backup and show what it would restore, without changing anything. */
+export async function previewKeyBackup(
+  phrase: string,
+  backupContents: string,
+  passphrase?: string
+): Promise<KeyBackupPreview> {
+  if (isTauriEnvironment()) {
+    return await invoke<KeyBackupPreview>('preview_key_backup', {
+      phrase,
+      passphrase: passphrase || null,
+      backupContents,
+    });
+  }
+  const parsed = parsePreviewBackup(backupContents);
+  if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {
+    throw new Error('Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed');
+  }
+  const prof = mockProfiles.find((p) => p.id === parsed.profile_id);
+  return {
+    profile_id: parsed.profile_id ?? '',
+    profile_name: prof?.name ?? 'restored',
+    network_id: prof?.network_id ?? '',
+    endpoint: prof?.endpoint ?? null,
+    ca_root_pubkey: null,
+    fingerprint: PREVIEW_FINGERPRINT,
+    created_at: new Date().toISOString(),
+    existing: prof ? { profile_name: prof.name, fingerprint: PREVIEW_FINGERPRINT, same_keys: true } : null,
+  };
+}
+
+/**
+ * Restore a profile and its keys. A profile with the same id but different
+ * keys is replaced only with `replaceExisting`.
+ */
 export async function restoreNodeFromMnemonic(
   phrase: string,
   backupContents: string,
   passphrase?: string,
-  pin?: string
+  replaceExisting = false
 ): Promise<NodeRestoreResult> {
   if (isTauriEnvironment()) {
     return await invoke<NodeRestoreResult>('restore_node_from_mnemonic', {
       phrase,
       passphrase: passphrase || null,
       backupContents,
-      pin: pin || null,
+      replaceExisting,
     });
   }
-  let parsed: { format?: string; profile_id?: string };
-  try {
-    parsed = JSON.parse(backupContents);
-  } catch {
-    throw new Error('Not a yip key backup file');
-  }
-  if (parsed.format !== 'yip-key-backup') {
-    throw new Error('Not a yip key backup file');
+  const parsed = parsePreviewBackup(backupContents);
+  if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {
+    throw new Error('Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed');
   }
   const prof = mockProfiles.find((p) => p.id === parsed.profile_id);
   return {
@@ -1954,12 +1926,13 @@ export async function getMnemonicBackupStatus(
     });
   }
 
+  // Preview profiles stand in for profiles that hold their own keys.
   return (
     mockBackupStatus[profileId] ?? {
       profile_id: profileId,
       backed_up: false,
       verified_at: null,
-      fingerprint: '',
+      fingerprint: PREVIEW_FINGERPRINT,
     }
   );
 }

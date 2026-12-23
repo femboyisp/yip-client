@@ -4743,6 +4743,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "yip-core",
+ "zeroize",
 ]
 
 [[package]]

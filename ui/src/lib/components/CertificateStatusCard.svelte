@@ -122,7 +122,7 @@
       <div class="bg-black border border-cardBorder p-2.5 rounded">
         <div class="text-neutral-500 uppercase tracking-wider mb-0.5">RENEWALS</div>
         <div class="text-neutral-200 font-semibold">
-          {cert?.renewals ?? 0}{cert?.renewal_in_progress ? ' (renewal running)' : ''}
+          {cert?.renewals ?? 'NO DATA'}{cert?.renewal_in_progress ? ' (renewal running)' : ''}
         </div>
       </div>
     </div>

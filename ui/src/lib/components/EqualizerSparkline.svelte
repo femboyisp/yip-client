@@ -155,8 +155,8 @@
       <span class="text-neutral-700">|</span>
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">RTT:</span>
-        <span class="font-semibold text-optimalGreen">
-          {telemetry.avg_rtt_ms.toFixed(1)} ms
+        <span class="font-semibold {telemetry.avg_rtt_ms > 0 ? 'text-optimalGreen' : 'text-neutral-500'}">
+          {telemetry.avg_rtt_ms > 0 ? `${telemetry.avg_rtt_ms.toFixed(1)} ms` : 'NO DATA'}
         </span>
       </div>
       <span class="text-neutral-700">|</span>

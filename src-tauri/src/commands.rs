@@ -15,8 +15,8 @@ use yip_core::key_backup::{
 };
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
-    BackupQuiz, KeyBackupFile, MnemonicBackupStatus, MnemonicGenerationResult,
-    MnemonicValidationResult, NodeRestoreResult,
+    BackupQuiz, ExistingProfileInfo, KeyBackupFile, KeyBackupPreview, MnemonicBackupStatus,
+    MnemonicGenerationResult, MnemonicValidationResult, NodeRestoreResult,
 };
 use yip_core::nat::NatTraversalReport;
 use yip_core::profile::{
@@ -27,6 +27,7 @@ use yip_core::telemetry::{
     build_mesh_topology, simulate_fec_recovery, FecSimulationResult, MeshTopologyGraph,
     TelemetryEngine, TelemetrySnapshot,
 };
+use zeroize::Zeroizing;
 
 /// Real RFC 5389 binding probe of the server the user named (#110).
 fn probe_stun_server(stun_server: Option<&str>) -> Result<NatTraversalReport, String> {
@@ -44,6 +45,20 @@ pub struct DaitaShapingResult {
     pub padding_bytes: usize,
     pub bucket: usize,
     pub overhead_pct: f64,
+}
+
+/// What yipd does with an applied split config. yipd drops what its rules
+/// call "bypass" (femboyisp/yip#559): the listed CIDRs in Exclude mode,
+/// everything else in Include mode. Domains and apps are never enforced.
+pub fn split_effect_message(config: &SplitTunnelConfig) -> String {
+    if !config.enabled {
+        return "Applied by yipd: split tunnel off, no split rules are enforced".into();
+    }
+    let effect = match config.mode {
+        SplitMode::Exclude => "traffic to these CIDRs is blocked",
+        SplitMode::Include => "all traffic outside these CIDRs is blocked",
+    };
+    format!("Applied by yipd: {effect} (yip#559); domain and app rules are saved only")
 }
 
 /// Outcome of saving a split-tunnel policy: whether yipd applied it.
@@ -193,8 +208,23 @@ impl AppState {
             // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
             // Verify yipd is reachable and mark the profile active in the UI store.
             let _ = self.client.status().await.map_err(|e| e.to_string())?;
-            if let Ok(mut store) = self.profiles.lock() {
+            let split = {
+                let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+                let split = store
+                    .get(profile_id)
+                    .map(|p| p.split_tunnel.clone().unwrap_or_default());
                 let _ = store.set_active(Some(profile_id.to_string()));
+                split
+            };
+            // yipd's split rules are global: replace the previous network's
+            // rules with this profile's (or none), so they don't outlive the
+            // switch.
+            if let Some(split) = split {
+                if let Err(e) = self.push_split_to_yipd(&split).await {
+                    return Err(format!(
+                        "Switched profile, but yipd may still apply the previous network's split rules: {e}"
+                    ));
+                }
             }
             Ok(())
         }
@@ -329,6 +359,27 @@ impl AppState {
         Ok(profile.split_tunnel.clone().unwrap_or_default())
     }
 
+    /// Send `config` to yipd and record how many CIDRs it now enforces.
+    async fn push_split_to_yipd(&self, config: &SplitTunnelConfig) -> Result<(), String> {
+        self.client
+            .set_split_tunnel(config)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut telem) = self.telemetry.lock() {
+            let mut stats = telem.bypass_stats().clone();
+            stats.active_excluded_cidrs = if config.enabled {
+                config.cidrs.len() as u32
+            } else {
+                0
+            };
+            // yipd does not enforce domain or app rules.
+            stats.active_excluded_domains = 0;
+            stats.active_excluded_apps = 0;
+            telem.set_bypass_stats(stats);
+        }
+        Ok(())
+    }
+
     /// Save the split-tunnel policy to the profile and, if it is the active
     /// profile, push it to yipd with `set_split_tunnel`. yipd enforces only
     /// the CIDRs, and today it drops traffic to them rather than bypassing
@@ -362,35 +413,12 @@ impl AppState {
                 message: "Saved to profile, not applied: takes effect on the next connect".into(),
             });
         }
-        match self.client.set_split_tunnel(&config).await {
-            Ok(()) => {
-                if let Ok(mut telem) = self.telemetry.lock() {
-                    let mut stats = telem.bypass_stats().clone();
-                    stats.active_excluded_cidrs = if config.enabled {
-                        config.cidrs.len() as u32
-                    } else {
-                        0
-                    };
-                    // yipd does not enforce domain or app rules.
-                    stats.active_excluded_domains = 0;
-                    stats.active_excluded_apps = 0;
-                    telem.set_bypass_stats(stats);
-                }
-                // yipd drops what its split rules call "bypass" (yip#559):
-                // the listed CIDRs in Exclude mode, everything else in
-                // Include mode.
-                let effect = match config.mode {
-                    SplitMode::Exclude => "traffic to these CIDRs is blocked",
-                    SplitMode::Include => "all traffic outside these CIDRs is blocked",
-                };
-                Ok(SplitTunnelUpdate {
-                    profile: updated,
-                    applied: true,
-                    message: format!(
-                        "Applied by yipd: {effect} (yip#559); domain and app rules are saved only"
-                    ),
-                })
-            }
+        match self.push_split_to_yipd(&config).await {
+            Ok(()) => Ok(SplitTunnelUpdate {
+                profile: updated,
+                applied: true,
+                message: split_effect_message(&config),
+            }),
             Err(e) => Ok(SplitTunnelUpdate {
                 profile: updated,
                 applied: false,
@@ -732,12 +760,48 @@ impl AppState {
     }
 
     /// Restore a profile, with its real keys, from a backup file and its phrase.
+    /// Open a backup and describe what it would restore, without changing
+    /// anything.
+    pub fn preview_key_backup_inner(
+        &self,
+        phrase: &str,
+        passphrase: Option<&str>,
+        backup_contents: &str,
+    ) -> Result<KeyBackupPreview, String> {
+        let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
+        let profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let existing = store.get(&profile.id).map(|p| {
+            let fingerprint = key_fingerprint(p).unwrap_or_default();
+            ExistingProfileInfo {
+                profile_name: p.name.clone(),
+                same_keys: fingerprint == backup.fingerprint,
+                fingerprint,
+            }
+        });
+        Ok(KeyBackupPreview {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            network_id: profile.network_id.clone(),
+            endpoint: profile.endpoint.clone(),
+            ca_root_pubkey: profile.ca_root_pubkey.clone(),
+            fingerprint: backup.fingerprint.clone(),
+            created_at: backup.created_at.clone(),
+            existing,
+        })
+    }
+
+    /// Restore a profile and its keys from a backup. A profile with the same
+    /// id but different keys is replaced only with `replace_existing`. The
+    /// save is transactional: if writing profiles.json fails, nothing in
+    /// memory changes. Nothing is written to the keyring.
     pub fn restore_node_from_mnemonic_inner(
         &self,
         phrase: &str,
         passphrase: Option<&str>,
         backup_contents: &str,
-        pin: Option<&str>,
+        replace_existing: bool,
     ) -> Result<NodeRestoreResult, String> {
         let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
         let mut profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
@@ -750,25 +814,28 @@ impl AppState {
             fingerprint: fingerprint.clone(),
         });
 
-        if let Some(pin_code) = pin {
-            if !pin_code.trim().is_empty() {
-                let _ = self
-                    .keyring
-                    .set_secret(&format!("yip:node:pin:{}", profile.id), pin_code.trim());
-            }
-        }
-
         let result = NodeRestoreResult {
             success: true,
             profile_id: profile.id.clone(),
             profile_name: profile.name.clone(),
             network_id: profile.network_id.clone(),
             overlay_ipv6: profile.assigned_ip.clone().unwrap_or_default(),
-            fingerprint,
+            fingerprint: fingerprint.clone(),
         };
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        store.add(profile).map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
+        if let Some(existing) = store.get(&profile.id) {
+            let existing_fp = key_fingerprint(existing).unwrap_or_default();
+            if existing_fp != fingerprint && !replace_existing {
+                return Err(format!(
+                    "A profile with this id (\"{}\") already exists with different keys; confirm replacing it to restore",
+                    existing.name
+                ));
+            }
+        }
+        let mut next = store.clone();
+        next.add(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
         Ok(result)
     }
 
@@ -1189,7 +1256,14 @@ pub fn create_key_backup(
     passphrase: Option<String>,
     quiz_answers: Vec<(usize, String)>,
 ) -> Result<KeyBackupFile, String> {
-    state.create_key_backup_inner(&profile_id, &phrase, passphrase.as_deref(), &quiz_answers)
+    let phrase = Zeroizing::new(phrase);
+    let passphrase = passphrase.map(Zeroizing::new);
+    state.create_key_backup_inner(
+        &profile_id,
+        &phrase,
+        passphrase.as_deref().map(|s| s.as_str()),
+        &quiz_answers,
+    )
 }
 
 #[tauri::command]
@@ -1200,7 +1274,14 @@ pub fn verify_key_backup(
     phrase: String,
     passphrase: Option<String>,
 ) -> Result<MnemonicBackupStatus, String> {
-    state.verify_key_backup_inner(&profile_id, &contents, &phrase, passphrase.as_deref())
+    let phrase = Zeroizing::new(phrase);
+    let passphrase = passphrase.map(Zeroizing::new);
+    state.verify_key_backup_inner(
+        &profile_id,
+        &contents,
+        &phrase,
+        passphrase.as_deref().map(|s| s.as_str()),
+    )
 }
 
 #[tauri::command]
@@ -1209,13 +1290,31 @@ pub async fn restore_node_from_mnemonic(
     phrase: String,
     passphrase: Option<String>,
     backup_contents: String,
-    pin: Option<String>,
+    replace_existing: Option<bool>,
 ) -> Result<NodeRestoreResult, String> {
+    let phrase = Zeroizing::new(phrase);
+    let passphrase = passphrase.map(Zeroizing::new);
     state.restore_node_from_mnemonic_inner(
         &phrase,
-        passphrase.as_deref(),
+        passphrase.as_deref().map(|s| s.as_str()),
         &backup_contents,
-        pin.as_deref(),
+        replace_existing.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub async fn preview_key_backup(
+    state: State<'_, AppState>,
+    phrase: String,
+    passphrase: Option<String>,
+    backup_contents: String,
+) -> Result<KeyBackupPreview, String> {
+    let phrase = Zeroizing::new(phrase);
+    let passphrase = passphrase.map(Zeroizing::new);
+    state.preview_key_backup_inner(
+        &phrase,
+        passphrase.as_deref().map(|s| s.as_str()),
+        &backup_contents,
     )
 }
 
@@ -1496,7 +1595,7 @@ mod tests {
             apps: vec!["discord".into()],
         };
         let update = state
-            .update_split_tunnel_config_inner(&prof2_id, active_split_cfg)
+            .update_split_tunnel_config_inner(&prof2_id, active_split_cfg.clone())
             .await
             .unwrap();
         assert!(update.profile.split_tunnel.is_some());
@@ -1510,6 +1609,69 @@ mod tests {
         assert_eq!(telem_snap.bypass_stats.active_excluded_cidrs, 1);
         assert_eq!(telem_snap.bypass_stats.active_excluded_domains, 0);
         assert_eq!(telem_snap.bypass_stats.active_excluded_apps, 0);
+
+        // Include mode: yipd blocks everything outside the CIDRs.
+        let mut include_cfg = active_split_cfg.clone();
+        include_cfg.mode = SplitMode::Include;
+        let include = state
+            .update_split_tunnel_config_inner(&prof2_id, include_cfg)
+            .await
+            .unwrap();
+        assert!(include.applied);
+        assert!(
+            include
+                .message
+                .contains("all traffic outside these CIDRs is blocked"),
+            "{}",
+            include.message
+        );
+        assert_eq!(
+            state.client.get_split_tunnel().await.unwrap().mode,
+            "include"
+        );
+
+        // Disabled: nothing is enforced, and the message says so.
+        let mut off_cfg = active_split_cfg.clone();
+        off_cfg.enabled = false;
+        let off = state
+            .update_split_tunnel_config_inner(&prof2_id, off_cfg)
+            .await
+            .unwrap();
+        assert!(off.applied);
+        assert!(off.message.contains("split tunnel off"), "{}", off.message);
+        assert!(!off.message.contains("blocked"));
+        assert!(!state.client.get_split_tunnel().await.unwrap().enabled);
+        assert_eq!(
+            state
+                .get_telemetry_inner()
+                .unwrap()
+                .bypass_stats
+                .active_excluded_cidrs,
+            0
+        );
+
+        // Back to the Exclude rules for the checks below.
+        state
+            .update_split_tunnel_config_inner(&prof2_id, active_split_cfg.clone())
+            .await
+            .unwrap();
+
+        // Switching to another network replaces yipd's split rules with that
+        // profile's (none), and switching back restores prof2's.
+        let other_net = Profile::new(
+            "Other".into(),
+            "aabbccddeeff00112233445566778899".into(),
+            yip_core::profile::RouteMode::MeshOnly,
+        );
+        let other_id = other_net.id.clone();
+        state.save_profile_inner(other_net).unwrap();
+        state.connect_profile_inner(&other_id).await.unwrap();
+        assert!(!state.client.get_split_tunnel().await.unwrap().enabled);
+        state.connect_profile_inner(&prof2_id).await.unwrap();
+        let back = state.client.get_split_tunnel().await.unwrap();
+        assert!(back.enabled);
+        assert_eq!(back.cidrs, vec!["10.0.0.0/8".to_string()]);
+        state.delete_profile_inner(&other_id).unwrap();
 
         // Route evaluation: matching IP -> false (bypass), non-matching IP -> true (overlay)
         let route_match_ip = state
@@ -1750,6 +1912,28 @@ mod tests {
         assert!(state
             .verify_key_backup_inner(&keyed_id, &file.contents, &other_phrase, None)
             .is_err());
+        // Sealed with a passphrase, verified with a mistyped one: refused,
+        // and the profile stays not backed up.
+        let pw_file = state
+            .create_key_backup_inner(&keyed_id, &gen_res.phrase, Some("hunter2"), &user_answers)
+            .unwrap();
+        assert!(state
+            .verify_key_backup_inner(
+                &keyed_id,
+                &pw_file.contents,
+                &gen_res.phrase,
+                Some("hunter3")
+            )
+            .is_err());
+        assert!(state
+            .verify_key_backup_inner(&keyed_id, &pw_file.contents, &gen_res.phrase, None)
+            .is_err());
+        assert!(
+            !state
+                .get_mnemonic_backup_status_inner(&keyed_id)
+                .unwrap()
+                .backed_up
+        );
         let status = state
             .verify_key_backup_inner(&keyed_id, &file.contents, &gen_res.phrase, None)
             .unwrap();
@@ -1764,8 +1948,23 @@ mod tests {
 
         // Lose the profile, then restore it: the same keys come back.
         assert!(state.delete_profile_inner(&keyed_id).unwrap());
+        let preview = state
+            .preview_key_backup_inner(&gen_res.phrase, None, &file.contents)
+            .unwrap();
+        assert_eq!(preview.profile_id, keyed_id);
+        assert_eq!(preview.profile_name, "Recovered Node");
+        assert_eq!(preview.fingerprint, file.fingerprint);
+        assert!(preview.existing.is_none());
+        assert!(
+            state
+                .list_profiles_inner()
+                .unwrap()
+                .iter()
+                .all(|p| p.id != keyed_id),
+            "a preview changes nothing"
+        );
         let restore_res = state
-            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, Some("123456"))
+            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, false)
             .unwrap();
         assert!(restore_res.success);
         assert_eq!(restore_res.fingerprint, file.fingerprint);
@@ -1783,11 +1982,6 @@ mod tests {
         );
         assert_eq!(restored_prof.obf_psk_hex, keyed.obf_psk_hex);
         assert_eq!(restored_prof.member_cert_hex, keyed.member_cert_hex);
-        let saved_pin = state
-            .keyring
-            .get_secret(&format!("yip:node:pin:{}", restored_prof.id))
-            .unwrap();
-        assert_eq!(saved_pin, "123456");
         assert!(
             state
                 .get_mnemonic_backup_status_inner(&keyed_id)
@@ -1795,16 +1989,93 @@ mod tests {
                 .backed_up
         );
         assert!(state
-            .restore_node_from_mnemonic_inner(&other_phrase, None, &file.contents, None)
+            .restore_node_from_mnemonic_inner(&other_phrase, None, &file.contents, false)
             .is_err());
 
-        // A profile whose keys yipd holds cannot be backed up.
-        let keyless = state.list_profiles_inner().unwrap()[0].clone();
-        if keyless.local_private_hex.is_none() {
-            assert!(state
-                .create_key_backup_inner(&keyless.id, &gen_res.phrase, None, &user_answers)
-                .is_err());
-        }
+        // Restoring over the same id with the same keys is allowed.
+        let preview_same = state
+            .preview_key_backup_inner(&gen_res.phrase, None, &file.contents)
+            .unwrap();
+        assert!(preview_same.existing.as_ref().unwrap().same_keys);
+        state
+            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, false)
+            .unwrap();
+
+        // The same id now holds different keys: the preview says so, and a
+        // restore is refused until the user confirms replacing it.
+        let mut rekeyed = state
+            .list_profiles_inner()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == keyed_id)
+            .unwrap();
+        rekeyed.member_sign_private_hex = Some("99".repeat(32));
+        rekeyed.name = "Current Node".into();
+        state.save_profile_inner(rekeyed.clone()).unwrap();
+        let preview_diff = state
+            .preview_key_backup_inner(&gen_res.phrase, None, &file.contents)
+            .unwrap();
+        let existing = preview_diff.existing.unwrap();
+        assert!(!existing.same_keys);
+        assert_eq!(existing.profile_name, "Current Node");
+        let refused = state
+            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, false)
+            .unwrap_err();
+        assert!(refused.contains("different keys"), "{refused}");
+        let current = |state: &AppState| {
+            state
+                .list_profiles_inner()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.id == keyed_id)
+                .unwrap()
+        };
+        assert_eq!(
+            current(&state).member_sign_private_hex,
+            rekeyed.member_sign_private_hex
+        );
+
+        // A failed save changes nothing: profiles.json is replaced by a
+        // directory so the atomic rename fails.
+        let path = state.profiles.lock().unwrap().path().to_path_buf();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(state
+            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, true)
+            .is_err());
+        assert_eq!(
+            current(&state).member_sign_private_hex,
+            rekeyed.member_sign_private_hex
+        );
+        assert_eq!(current(&state).name, "Current Node");
+        std::fs::remove_dir(&path).unwrap();
+
+        // Confirmed: the backup's keys replace the current ones.
+        let replaced = state
+            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, true)
+            .unwrap();
+        assert_eq!(replaced.fingerprint, file.fingerprint);
+        assert_eq!(
+            current(&state).member_sign_private_hex,
+            keyed.member_sign_private_hex
+        );
+        assert!(std::fs::read_to_string(&path).unwrap().contains(&keyed_id));
+
+        // A profile without its own keys (yipd holds them) cannot be backed up.
+        let keyless = Profile::new(
+            "Keyless".into(),
+            "ffeeddccbbaa99887766554433221100".into(),
+            yip_core::profile::RouteMode::MeshOnly,
+        );
+        assert!(keyless.local_private_hex.is_none());
+        state.save_profile_inner(keyless.clone()).unwrap();
+        let err = state
+            .create_key_backup_inner(&keyless.id, &gen_res.phrase, None, &user_answers)
+            .unwrap_err();
+        assert!(err.contains("yipd keeps this node's keys"), "{err}");
+        let keyless_status = state.get_mnemonic_backup_status_inner(&keyless.id).unwrap();
+        assert!(!keyless_status.backed_up);
+        assert_eq!(keyless_status.fingerprint, "");
         assert!(state
             .verify_key_backup_inner("missing", &file.contents, &gen_res.phrase, None)
             .is_err());
