@@ -152,6 +152,7 @@ export interface MeshTopologyGraph {
 }
 
 export type NatType =
+  | 'Unknown'
   | 'DirectPublic'
   | 'FullCone'
   | 'RestrictedCone'
@@ -176,19 +177,23 @@ export interface IceCandidate {
   endpoint: string;
   protocol: string;
   priority: number;
-  rtt_ms: number;
+  /** Measured STUN round trip; null when not measured. */
+  rtt_ms: number | null;
   selected: boolean;
 }
 
+/** A real RFC 5389 binding probe from the app's own socket. */
 export interface NatTraversalReport {
+  stun_server: string;
   nat_type: NatType;
   external_ip: string | null;
   local_endpoint: string;
-  hairpinning: boolean;
-  ipv6_direct: boolean;
-  port_mapping: PortMappingStatus;
+  /** Not tested by a binding request: null. */
+  hairpinning: boolean | null;
+  ipv6_direct: boolean | null;
   candidates: IceCandidate[];
   probe_timestamp: string;
+  notes: string[];
 }
 
 export interface SplitTunnelConfig {
@@ -340,11 +345,27 @@ export interface MnemonicBackupStatus {
 
 export interface NodeRestoreResult {
   success: boolean;
-  overlay_ipv6: string;
-  ed25519_pubkey: string;
-  mlkem768_fingerprint: string;
+  profile_id: string;
   profile_name: string;
   network_id: string;
+  overlay_ipv6: string;
+  /** Hash of the restored public keys. */
+  fingerprint: string;
+}
+
+/** A sealed key backup file (keys sealed under the recovery phrase). */
+export interface KeyBackupFile {
+  file_name: string;
+  contents: string;
+  fingerprint: string;
+  network_id: string;
+}
+
+/** Outcome of saving a split-tunnel policy. */
+export interface SplitTunnelUpdate {
+  profile: Profile;
+  applied: boolean;
+  message: string;
 }
 
 export interface FecCounters {
@@ -664,8 +685,23 @@ let mockCryptoSessions: PeerCryptoStatus[] = [
   }
 ];
 
-function isTauriEnvironment(): boolean {
+function inTauri(): boolean {
   return typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+}
+
+/**
+ * True only in the browser preview: the Vite dev server (`npm run dev`, which
+ * the Playwright suite uses) or a build with `VITE_YIP_PREVIEW=1`, and never
+ * inside the desktop app. Only then do the in-memory demo mocks below answer;
+ * a release bundle opened outside Tauri calls `invoke` and fails, showing no
+ * data rather than invented data (#110). The UI shows a banner while true.
+ */
+export const PREVIEW_MODE: boolean =
+  !inTauri() && (import.meta.env.DEV || import.meta.env.VITE_YIP_PREVIEW === '1');
+
+/** False only in the browser preview, where the demo mocks answer instead. */
+function isTauriEnvironment(): boolean {
+  return !PREVIEW_MODE;
 }
 
 export async function getStatus(): Promise<DaemonStatus> {
@@ -1144,9 +1180,9 @@ export async function getSplitTunnelConfig(
 export async function updateSplitTunnelConfig(
   profileId: string,
   config: SplitTunnelConfig
-): Promise<Profile> {
+): Promise<SplitTunnelUpdate> {
   if (isTauriEnvironment()) {
-    return await invoke<Profile>('update_split_tunnel_config', {
+    return await invoke<SplitTunnelUpdate>('update_split_tunnel_config', {
       profileId,
       config,
     });
@@ -1156,7 +1192,11 @@ export async function updateSplitTunnelConfig(
     throw new Error(`Profile ${profileId} not found`);
   }
   prof.split_tunnel = { ...config };
-  return { ...prof };
+  return {
+    profile: { ...prof },
+    applied: false,
+    message: 'Saved to profile, not applied: browser preview has no yipd',
+  };
 }
 
 export async function evaluateSplitRoute(
@@ -1501,83 +1541,39 @@ export async function simulateFecLoss(
   };
 }
 
-let mockNatReport: NatTraversalReport = {
-  nat_type: 'FullCone',
-  external_ip: '198.51.100.77',
-  local_endpoint: '192.168.1.142:443',
-  hairpinning: true,
-  ipv6_direct: true,
-  port_mapping: {
-    protocol: 'Upnp',
-    external_port: 443,
-    internal_port: 443,
-    lease_duration_secs: 7200,
-    active: true,
-  },
-  candidates: [
-    {
-      id: 'cand-host-v6',
-      candidate_type: 'Host',
-      endpoint: '[2600:1700:8490::42]:443',
-      protocol: 'UDP',
-      priority: 2130706431,
-      rtt_ms: 2.1,
-      selected: true,
-    },
-    {
-      id: 'cand-host-v4',
-      candidate_type: 'Host',
-      endpoint: '192.168.1.142:443',
-      protocol: 'UDP',
-      priority: 2113929215,
-      rtt_ms: 0.8,
-      selected: false,
-    },
-    {
-      id: 'cand-srflx-stun',
-      candidate_type: 'Srflx',
-      endpoint: '198.51.100.77:443',
-      protocol: 'UDP',
-      priority: 1694498815,
-      rtt_ms: 14.8,
-      selected: false,
-    },
-    {
-      id: 'cand-relay-derp',
-      candidate_type: 'Relay',
-      endpoint: 'relay-us-east.yip.mesh:443',
-      protocol: 'DERP/HTTPS',
-      priority: 16777215,
-      rtt_ms: 28.4,
-      selected: false,
-    },
-  ],
-  probe_timestamp: '2026-10-28T21:00:00Z',
-};
+let mockNatReport: NatTraversalReport | null = null;
 
-export async function getNatStatus(): Promise<NatTraversalReport> {
+/** The last real STUN probe, or null if none ran. */
+export async function getNatStatus(): Promise<NatTraversalReport | null> {
   if (isTauriEnvironment()) {
-    return await invoke<NatTraversalReport>('get_nat_status');
+    return await invoke<NatTraversalReport | null>('get_nat_status');
   }
-  return { ...mockNatReport };
+  return mockNatReport ? { ...mockNatReport } : null;
 }
 
-export async function runStunProbe(stunServer?: string): Promise<NatTraversalReport> {
+/** Run a real STUN binding probe against `stunServer` (required). */
+export async function runStunProbe(stunServer: string): Promise<NatTraversalReport> {
   if (isTauriEnvironment()) {
     return await invoke<NatTraversalReport>('run_stun_probe', { stunServer });
   }
-
-  const updatedCandidates = mockNatReport.candidates.map((cand) => ({
-    ...cand,
-    rtt_ms: +(cand.rtt_ms + (Math.random() * 1.5 - 0.7)).toFixed(1),
-  }));
-
+  if (!stunServer.trim()) {
+    throw new Error('Enter a STUN server (host:port) to probe');
+  }
+  // Preview only: documentation addresses (RFC 5737), clearly not a real probe.
   mockNatReport = {
-    ...mockNatReport,
-    candidates: updatedCandidates,
+    stun_server: stunServer.trim(),
+    nat_type: 'Unknown',
+    external_ip: '203.0.113.10',
+    local_endpoint: '192.0.2.10:50000',
+    hairpinning: null,
+    ipv6_direct: null,
+    candidates: [
+      { id: 'host-v4', candidate_type: 'Host', endpoint: '192.0.2.10:50000', protocol: 'UDP', priority: 2130706431, rtt_ms: null, selected: false },
+      { id: 'srflx-v4', candidate_type: 'Srflx', endpoint: '203.0.113.10:50000', protocol: 'UDP', priority: 1694498815, rtt_ms: 12.5, selected: false },
+    ],
     probe_timestamp: new Date().toISOString(),
+    notes: ['Browser preview: demo data, no packet was sent.'],
   };
-
   return { ...mockNatReport };
 }
 
@@ -1852,49 +1848,100 @@ export async function verifyMnemonicQuiz(
   return true;
 }
 
+/** Preview only: the demo "backup file" seals nothing. */
+const PREVIEW_FINGERPRINT = '00000000preview0000000000000000';
+
+/**
+ * Seal the profile's real keys under the phrase and return the backup file.
+ * The backend checks the quiz answers itself; nothing is marked backed up
+ * until {@link verifyKeyBackup} reopens the saved file.
+ */
+export async function createKeyBackup(
+  profileId: string,
+  phrase: string,
+  quizAnswers: [number, string][],
+  passphrase?: string
+): Promise<KeyBackupFile> {
+  if (isTauriEnvironment()) {
+    return await invoke<KeyBackupFile>('create_key_backup', {
+      profileId,
+      phrase,
+      passphrase: passphrase || null,
+      quizAnswers,
+    });
+  }
+  if (!(await verifyMnemonicQuiz(phrase, quizAnswers))) {
+    throw new Error('The quiz answers do not match the recovery phrase');
+  }
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  return {
+    file_name: `${prof?.name ?? 'profile'}.yipkeys`,
+    contents: JSON.stringify({ format: 'yip-key-backup', preview: true, profile_id: profileId }),
+    fingerprint: PREVIEW_FINGERPRINT,
+    network_id: prof?.network_id ?? '',
+  };
+}
+
+/** Reopen a saved backup file with the phrase; marks the profile backed up. */
+export async function verifyKeyBackup(
+  profileId: string,
+  contents: string,
+  phrase: string,
+  passphrase?: string
+): Promise<MnemonicBackupStatus> {
+  if (isTauriEnvironment()) {
+    return await invoke<MnemonicBackupStatus>('verify_key_backup', {
+      profileId,
+      contents,
+      phrase,
+      passphrase: passphrase || null,
+    });
+  }
+  if (!contents.includes('yip-key-backup') || !phrase.trim()) {
+    throw new Error('Not a yip key backup file');
+  }
+  const status: MnemonicBackupStatus = {
+    profile_id: profileId,
+    backed_up: true,
+    verified_at: new Date().toISOString(),
+    fingerprint: PREVIEW_FINGERPRINT,
+  };
+  mockBackupStatus[profileId] = status;
+  return status;
+}
+
+/** Restore a profile, with its real keys, from a backup file and its phrase. */
 export async function restoreNodeFromMnemonic(
   phrase: string,
+  backupContents: string,
   passphrase?: string,
-  pin?: string,
-  profileName?: string,
-  networkId?: string
+  pin?: string
 ): Promise<NodeRestoreResult> {
   if (isTauriEnvironment()) {
     return await invoke<NodeRestoreResult>('restore_node_from_mnemonic', {
       phrase,
       passphrase: passphrase || null,
+      backupContents,
       pin: pin || null,
-      profileName: profileName || null,
-      networkId: networkId || null,
     });
   }
-
-  const name = profileName || 'restored-node';
-  const net = networkId || 'femboy-mesh-primary';
-
-  const restoredProf: Profile = {
-    id: `profile-${Date.now()}`,
-    name,
-    network_id: net,
-    route_mode: 'MeshOnly',
-    assigned_ip: 'fd00:yip:4f9a:2a11:7969:7001:abcd:0024',
-    mnemonic_backup: {
-      profile_id: `profile-${Date.now()}`,
-      backed_up: true,
-      verified_at: new Date().toISOString(),
-      fingerprint: '3a8f...9e21',
-    },
-  };
-
-  mockProfiles.push(restoredProf);
-
+  let parsed: { format?: string; profile_id?: string };
+  try {
+    parsed = JSON.parse(backupContents);
+  } catch {
+    throw new Error('Not a yip key backup file');
+  }
+  if (parsed.format !== 'yip-key-backup') {
+    throw new Error('Not a yip key backup file');
+  }
+  const prof = mockProfiles.find((p) => p.id === parsed.profile_id);
   return {
     success: true,
-    overlay_ipv6: 'fd00:yip:4f9a:2a11:7969:7001:abcd:0024',
-    ed25519_pubkey: 'ed25519_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
-    mlkem768_fingerprint: 'f6b28190c4de1705',
-    profile_name: name,
-    network_id: net,
+    profile_id: parsed.profile_id ?? '',
+    profile_name: prof?.name ?? 'restored',
+    network_id: prof?.network_id ?? '',
+    overlay_ipv6: prof?.assigned_ip ?? '',
+    fingerprint: PREVIEW_FINGERPRINT,
   };
 }
 
@@ -1912,36 +1959,9 @@ export async function getMnemonicBackupStatus(
       profile_id: profileId,
       backed_up: false,
       verified_at: null,
-      fingerprint: '3a8f...9e21',
+      fingerprint: '',
     }
   );
-}
-
-export async function setMnemonicBackupStatus(
-  profileId: string,
-  verified: boolean
-): Promise<MnemonicBackupStatus> {
-  if (isTauriEnvironment()) {
-    return await invoke<MnemonicBackupStatus>('set_mnemonic_backup_status', {
-      profileId,
-      verified,
-    });
-  }
-
-  const updated: MnemonicBackupStatus = {
-    profile_id: profileId,
-    backed_up: verified,
-    verified_at: verified ? new Date().toISOString() : null,
-    fingerprint: '3a8f...9e21',
-  };
-  mockBackupStatus[profileId] = updated;
-
-  const prof = mockProfiles.find((p) => p.id === profileId);
-  if (prof) {
-    prof.mnemonic_backup = updated;
-  }
-
-  return updated;
 }
 
 export async function getAuditLogs(

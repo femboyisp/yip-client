@@ -1,0 +1,392 @@
+//! Mnemonic-sealed backup of a profile's real keys (#110).
+//!
+//! A profile's keys are issued at enrolment (yipmesh.tech or yip-ctrl), so
+//! they cannot be derived from a phrase. Instead the phrase seals them:
+//!
+//! - key: BIP-39 `to_seed(passphrase)` (PBKDF2-HMAC-SHA512, 2048 rounds), then
+//!   BLAKE3 `derive_key` with a fixed context string;
+//! - seal: XChaCha20-Poly1305 with a random 24-byte nonce; every header field
+//!   is bound as associated data.
+//!
+//! The result is a backup file. Restoring needs that file and the phrase.
+//! The phrase itself is never stored anywhere.
+
+use crate::errors::YipError;
+use crate::mnemonic::MnemonicBackupStatus;
+use crate::profile::Profile;
+use bip39::{Language, Mnemonic};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+/// `format` field of every backup file.
+pub const BACKUP_FORMAT: &str = "yip-key-backup";
+/// Current backup file version.
+pub const BACKUP_VERSION: u32 = 1;
+
+const SEAL_KEY_CONTEXT: &str = "yip-client 2026-12-22 key-backup seal key v1";
+const FINGERPRINT_CONTEXT: &str = "yip-client 2026-12-22 key-backup fingerprint v1";
+
+/// A sealed backup file. Only `ciphertext_hex` is secret; the header is
+/// authenticated as associated data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealedKeyBackup {
+    pub format: String,
+    pub version: u32,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub network_id: String,
+    /// [`key_fingerprint`] of the sealed keys.
+    pub fingerprint: String,
+    pub created_at: String,
+    pub nonce_hex: String,
+    pub ciphertext_hex: String,
+}
+
+impl SealedKeyBackup {
+    /// Serialize as the backup file's text.
+    pub fn to_text(&self) -> Result<String, YipError> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| YipError::Crypto(format!("Cannot encode key backup: {e}")))
+    }
+
+    /// Parse a backup file's text.
+    pub fn from_text(text: &str) -> Result<Self, YipError> {
+        let backup: Self = serde_json::from_str(text.trim())
+            .map_err(|e| YipError::Crypto(format!("Not a yip key backup file: {e}")))?;
+        if backup.format != BACKUP_FORMAT || backup.version != BACKUP_VERSION {
+            return Err(YipError::Crypto(format!(
+                "Unsupported key backup format {} v{}",
+                backup.format, backup.version
+            )));
+        }
+        Ok(backup)
+    }
+
+    /// Length-prefixed header fields, bound as AEAD associated data.
+    fn aad(&self) -> Vec<u8> {
+        let fields: [&[u8]; 8] = [
+            self.format.as_bytes(),
+            &self.version.to_le_bytes(),
+            self.profile_id.as_bytes(),
+            self.profile_name.as_bytes(),
+            self.network_id.as_bytes(),
+            self.fingerprint.as_bytes(),
+            self.created_at.as_bytes(),
+            self.nonce_hex.as_bytes(),
+        ];
+        let mut out = Vec::new();
+        for f in fields {
+            out.extend_from_slice(&(f.len() as u64).to_le_bytes());
+            out.extend_from_slice(f);
+        }
+        out
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn decode_key32(hex: Option<&str>, what: &str) -> Result<Zeroizing<[u8; 32]>, YipError> {
+    let raw = hex.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        YipError::Crypto(format!(
+            "This profile holds no {what}: yipd keeps this node's keys, so there is nothing to back up here"
+        ))
+    })?;
+    let bytes = Zeroizing::new(
+        hex_decode(raw).ok_or_else(|| YipError::Crypto(format!("{what} is not hex")))?,
+    );
+    let mut out = Zeroizing::new([0u8; 32]);
+    if bytes.len() != 32 {
+        return Err(YipError::Crypto(format!("{what} must be 32 bytes")));
+    }
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// Fingerprint of a profile's real keys: the first 16 bytes of a BLAKE3
+/// `derive_key` over the X25519 public key of `local_private_hex` and the
+/// Ed25519 public key of `member_sign_private_hex`, as hex.
+pub fn key_fingerprint(profile: &Profile) -> Result<String, YipError> {
+    let local = decode_key32(profile.local_private_hex.as_deref(), "local private key")?;
+    let sign = decode_key32(
+        profile.member_sign_private_hex.as_deref(),
+        "member signing key",
+    )?;
+    let x_pub = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*local));
+    let e_pub = ed25519_dalek::SigningKey::from_bytes(&sign).verifying_key();
+    let mut input = [0u8; 64];
+    input[..32].copy_from_slice(x_pub.as_bytes());
+    input[32..].copy_from_slice(e_pub.as_bytes());
+    let digest = blake3::derive_key(FINGERPRINT_CONTEXT, &input);
+    Ok(hex_encode(&digest[..16]))
+}
+
+fn seal_key(phrase: &str, passphrase: &str) -> Result<Zeroizing<[u8; 32]>, YipError> {
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase)
+        .map_err(|e| YipError::Crypto(format!("Invalid recovery phrase: {e}")))?;
+    let seed = Zeroizing::new(mnemonic.to_seed(passphrase));
+    Ok(Zeroizing::new(blake3::derive_key(SEAL_KEY_CONTEXT, &*seed)))
+}
+
+/// Seal every field of `profile` (keys, cert, CA, roots, obfuscation key,
+/// control-plane identity, endpoint, address) under `phrase` + `passphrase`.
+/// Fails for a profile without its own private keys.
+pub fn seal_profile_keys(
+    profile: &Profile,
+    phrase: &str,
+    passphrase: &str,
+) -> Result<SealedKeyBackup, YipError> {
+    let fingerprint = key_fingerprint(profile)?;
+    let key = seal_key(phrase, passphrase)?;
+
+    let mut sealed = profile.clone();
+    sealed.mnemonic_backup = None;
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&sealed)
+            .map_err(|e| YipError::Crypto(format!("Cannot encode profile: {e}")))?,
+    );
+
+    let mut nonce = [0u8; 24];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| YipError::Crypto(format!("Failed to sample nonce: {e}")))?;
+
+    let mut backup = SealedKeyBackup {
+        format: BACKUP_FORMAT.to_string(),
+        version: BACKUP_VERSION,
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        network_id: profile.network_id.clone(),
+        fingerprint,
+        created_at: crate::clock::now_rfc3339(),
+        nonce_hex: hex_encode(&nonce),
+        ciphertext_hex: String::new(),
+    };
+    let aad = backup.aad();
+    let cipher = XChaCha20Poly1305::new(&Key::from(*key));
+    let ciphertext = cipher
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| YipError::Crypto("Sealing the key backup failed".into()))?;
+    backup.ciphertext_hex = hex_encode(&ciphertext);
+    Ok(backup)
+}
+
+/// Open a backup with `phrase` + `passphrase` and return the sealed profile.
+/// Fails on a wrong phrase or passphrase, or on any change to the file.
+pub fn open_key_backup(
+    backup: &SealedKeyBackup,
+    phrase: &str,
+    passphrase: &str,
+) -> Result<Profile, YipError> {
+    let key = seal_key(phrase, passphrase)?;
+    let nonce: [u8; 24] = hex_decode(&backup.nonce_hex)
+        .and_then(|n| n.try_into().ok())
+        .ok_or_else(|| YipError::Crypto("Backup nonce is malformed".into()))?;
+    let ciphertext = hex_decode(&backup.ciphertext_hex)
+        .ok_or_else(|| YipError::Crypto("Backup ciphertext is malformed".into()))?;
+    let aad = backup.aad();
+    let cipher = XChaCha20Poly1305::new(&Key::from(*key));
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                YipError::Crypto(
+                    "Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed"
+                        .into(),
+                )
+            })?,
+    );
+    let profile: Profile = serde_json::from_slice(&plaintext)
+        .map_err(|e| YipError::Crypto(format!("Backup holds no valid profile: {e}")))?;
+    if profile.id != backup.profile_id
+        || profile.network_id != backup.network_id
+        || key_fingerprint(&profile)? != backup.fingerprint
+    {
+        return Err(YipError::Crypto(
+            "Backup header does not match its sealed keys".into(),
+        ));
+    }
+    Ok(profile)
+}
+
+/// The backup status to show for `profile`. A stored status counts only if
+/// its fingerprint matches the profile's current keys, so statuses written by
+/// the old, key-less backup (`"verified-bip39"`) read as not backed up.
+pub fn current_backup_status(profile: &Profile) -> MnemonicBackupStatus {
+    let current = key_fingerprint(profile).ok();
+    match (&profile.mnemonic_backup, &current) {
+        (Some(stored), Some(fp)) if stored.backed_up && &stored.fingerprint == fp => stored.clone(),
+        _ => MnemonicBackupStatus {
+            profile_id: profile.id.clone(),
+            backed_up: false,
+            verified_at: None,
+            fingerprint: current.unwrap_or_default(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::RouteMode;
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+    fn keyed_profile() -> Profile {
+        let mut p = Profile::new(
+            "home".into(),
+            "00112233445566778899aabbccddeeff".into(),
+            RouteMode::MeshOnly,
+        );
+        p.local_private_hex = Some("11".repeat(32));
+        p.member_sign_private_hex = Some("22".repeat(32));
+        p.obf_psk_hex = Some("33".repeat(32));
+        p.control_sign_private_hex = Some("44".repeat(32));
+        p.member_cert_hex = Some("deadbeef".into());
+        p.ca_root_pubkey = Some("55".repeat(32));
+        p.roots_hex = Some("cafe".into());
+        p.endpoint = Some("rendezvous.example:443".into());
+        p.assigned_ip = Some("fd00:7969:70::42/64".into());
+        p
+    }
+
+    #[test]
+    fn restore_returns_the_same_keys() {
+        let profile = keyed_profile();
+        let backup = seal_profile_keys(&profile, PHRASE, "pw").unwrap();
+        let text = backup.to_text().unwrap();
+        assert!(!text.contains("abandon"), "the phrase is never written");
+        assert!(!text.contains(&"11".repeat(32)), "keys are sealed");
+
+        let restored =
+            open_key_backup(&SealedKeyBackup::from_text(&text).unwrap(), PHRASE, "pw").unwrap();
+        assert_eq!(restored.local_private_hex, profile.local_private_hex);
+        assert_eq!(
+            restored.member_sign_private_hex,
+            profile.member_sign_private_hex
+        );
+        assert_eq!(restored.obf_psk_hex, profile.obf_psk_hex);
+        assert_eq!(
+            restored.control_sign_private_hex,
+            profile.control_sign_private_hex
+        );
+        assert_eq!(restored.member_cert_hex, profile.member_cert_hex);
+        assert_eq!(restored.ca_root_pubkey, profile.ca_root_pubkey);
+        assert_eq!(restored.roots_hex, profile.roots_hex);
+        assert_eq!(restored.endpoint, profile.endpoint);
+        assert_eq!(restored.assigned_ip, profile.assigned_ip);
+        assert_eq!(restored.id, profile.id);
+        assert_eq!(key_fingerprint(&restored).unwrap(), backup.fingerprint);
+    }
+
+    #[test]
+    fn wrong_phrase_passphrase_or_tampering_fails() {
+        let profile = keyed_profile();
+        let backup = seal_profile_keys(&profile, PHRASE, "").unwrap();
+        let other = crate::mnemonic::generate_mnemonic_phrase()
+            .unwrap()
+            .to_string();
+        assert!(open_key_backup(&backup, &other, "").is_err());
+        assert!(open_key_backup(&backup, PHRASE, "wrong").is_err());
+        assert!(open_key_backup(&backup, "not a phrase", "").is_err());
+
+        let mut renamed = backup.clone();
+        renamed.network_id = "ffffffffffffffffffffffffffffffff".into();
+        assert!(open_key_backup(&renamed, PHRASE, "").is_err());
+
+        let mut flipped = backup.clone();
+        let last = flipped.ciphertext_hex.pop().unwrap();
+        flipped
+            .ciphertext_hex
+            .push(if last == '0' { '1' } else { '0' });
+        assert!(open_key_backup(&flipped, PHRASE, "").is_err());
+
+        let mut bad_nonce = backup.clone();
+        bad_nonce.nonce_hex = "zz".into();
+        assert!(open_key_backup(&bad_nonce, PHRASE, "").is_err());
+        let mut bad_ct = backup;
+        bad_ct.ciphertext_hex = "abc".into();
+        assert!(open_key_backup(&bad_ct, PHRASE, "").is_err());
+    }
+
+    #[test]
+    fn keyless_profile_cannot_be_backed_up() {
+        let mut p = keyed_profile();
+        p.local_private_hex = None;
+        assert!(seal_profile_keys(&p, PHRASE, "").is_err());
+        p.local_private_hex = Some("abcd".into());
+        assert!(key_fingerprint(&p).is_err());
+        p.local_private_hex = Some("zz".repeat(32));
+        assert!(key_fingerprint(&p).is_err());
+        p.local_private_hex = Some("abc".into());
+        assert!(key_fingerprint(&p).is_err());
+    }
+
+    #[test]
+    fn rejects_foreign_files() {
+        assert!(SealedKeyBackup::from_text("{}").is_err());
+        let mut b = seal_profile_keys(&keyed_profile(), PHRASE, "").unwrap();
+        b.version = 9;
+        assert!(SealedKeyBackup::from_text(&b.to_text().unwrap()).is_err());
+    }
+
+    #[test]
+    fn legacy_status_reads_as_not_backed_up() {
+        let mut p = keyed_profile();
+        p.mnemonic_backup = Some(MnemonicBackupStatus {
+            profile_id: p.id.clone(),
+            backed_up: true,
+            verified_at: Some("2026-10-28T22:00:00Z".into()),
+            fingerprint: "verified-bip39".into(),
+        });
+        let status = current_backup_status(&p);
+        assert!(!status.backed_up);
+        assert_eq!(status.fingerprint, key_fingerprint(&p).unwrap());
+
+        let real = MnemonicBackupStatus {
+            profile_id: p.id.clone(),
+            backed_up: true,
+            verified_at: Some(crate::clock::now_rfc3339()),
+            fingerprint: key_fingerprint(&p).unwrap(),
+        };
+        p.mnemonic_backup = Some(real.clone());
+        assert_eq!(current_backup_status(&p), real);
+
+        // Keys replaced since the backup: no longer backed up.
+        p.member_sign_private_hex = Some("66".repeat(32));
+        assert!(!current_backup_status(&p).backed_up);
+
+        p.local_private_hex = None;
+        assert_eq!(current_backup_status(&p).fingerprint, "");
+    }
+}

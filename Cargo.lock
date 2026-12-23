@@ -4753,6 +4753,7 @@ dependencies = [
  "base64 0.21.7",
  "bip39",
  "blake3",
+ "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "jni",
@@ -4765,12 +4766,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "x25519-dalek",
  "yip-crypto",
  "yip-membership",
  "yip-proto",
  "yip-rendezvous",
  "yip-transport",
  "yip-wire",
+ "zeroize",
 ]
 
 [[package]]

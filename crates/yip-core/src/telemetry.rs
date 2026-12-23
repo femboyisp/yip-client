@@ -324,9 +324,10 @@ impl TelemetryEngine {
         JitterHistogram::compute(&self.rtt_samples)
     }
 
-    /// Produce an immutable snapshot of current telemetry state with 100% FEC recovery rate default.
+    /// Produce an immutable snapshot of current telemetry state. With no FEC
+    /// measurement the recovery rate is 0 (no data), never an assumed 100%.
     pub fn snapshot(&self, down_mbps: f64, up_mbps: f64, avg_rtt_ms: f64) -> TelemetrySnapshot {
-        self.snapshot_with_fec(down_mbps, up_mbps, 100.0, avg_rtt_ms)
+        self.snapshot_with_fec(down_mbps, up_mbps, 0.0, avg_rtt_ms)
     }
 
     /// Produce an immutable snapshot of current telemetry state with custom FEC recovery rate and diagnostics.

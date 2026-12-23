@@ -4,6 +4,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
   test('1. Initial render & branding: renders YIP, overlay address, zero emojis, and cryptographic badges', async ({ page }) => {
     await page.goto('/');
 
+    // Demo mocks answer only in the browser preview, under a visible banner (#110).
+    await expect(page.getByTestId('preview-banner')).toBeVisible();
+
     // Verify strict branding
     const brandTitle = page.locator('aside span', { hasText: 'YIP' });
     await expect(brandTitle).toBeVisible();
@@ -471,10 +474,14 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('// REAL-TIME BYPASS TELEMETRY')).toBeVisible();
 
     // 2. Toggle Split Tunnel enable
-    const splitToggle = page.getByRole('button', { name: /ENABLE SPLIT TUNNEL|SPLIT TUNNEL ACTIVE/i });
+    // The card says what yipd really does with the rules (yip#559).
+    await expect(page.getByText(/yipd currently BLOCKS traffic to the listed CIDRs/)).toBeVisible();
+    const splitToggle = page.getByRole('button', { name: /ENABLE SPLIT TUNNEL|SPLIT TUNNEL ON/i });
     await expect(splitToggle).toBeVisible();
     await splitToggle.click();
-    await expect(page.getByRole('button', { name: 'SPLIT TUNNEL ACTIVE' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'SPLIT TUNNEL ON' })).toBeVisible();
+    // The preview has no yipd: saved, not applied.
+    await expect(page.getByTestId('split-apply-status')).toHaveText('SAVED TO PROFILE, NOT APPLIED');
 
     // 3. Switch between Exclude and Include modes
     const includeBtn = page.getByRole('button', { name: 'INCLUDE' });
@@ -510,12 +517,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('172.16.0.0/16')).not.toBeVisible();
 
     // 8. Run Live Route Decision Probe
+    await expect(page.getByText('// RULE MATCH CHECK')).toBeVisible();
     const testProbeBtn = page.getByRole('button', { name: 'TEST ROUTE DECISION' });
     await expect(testProbeBtn).toBeVisible();
     await testProbeBtn.click();
 
     // Result badge should appear (matching *.netflix.com or steam under Exclude mode => BYPASS)
-    await expect(page.getByText(/● OVERLAY \(ROUTED INTO MESH\)|○ BYPASS \(DIRECT EGRESS\)/)).toBeVisible();
+    await expect(page.getByText(/● NO RULE MATCHES|○ MATCHES A SPLIT RULE/)).toBeVisible();
 
     // 9. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -701,46 +709,33 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
 
-  test('26. NAT Traversal Debugger & ICE Candidate Matrix: verifies NAT classification, reflexive endpoint discovery, interactive STUN probe, and RFC 8445 priority matrix', async ({ page }) => {
+  test('26. NAT card: nothing until a STUN probe runs, no default server, no canned values', async ({ page }) => {
     await page.goto('/');
 
-    // 1. Verify Card Header & Classification Badge
     await expect(page.getByText('NAT TRAVERSAL & CANDIDATE MATRIX')).toBeVisible();
-    await expect(page.getByText('STUN REFLEXIVE PROBING, UPNP / NAT-PMP IGD ALLOCATION, AND RFC 8445 ICE PATH RANKING')).toBeVisible();
-    await expect(page.getByText('FULL CONE')).toBeVisible();
+    await expect(page.getByText("RFC 5389 STUN BINDING FROM THIS APP'S OWN UDP SOCKET (NOT YIPD'S)")).toBeVisible();
+    await expect(page.getByText('NOT PROBED')).toBeVisible();
+    await expect(page.getByText(/NO PROBE RUN YET/)).toBeVisible();
 
-    // 2. Verify Diagnostic Reflexive Grid
-    await expect(page.getByText('EXTERNAL REFLEXIVE IP')).toBeVisible();
-    await expect(page.getByText('198.51.100.77', { exact: true })).toBeVisible();
-    await expect(page.getByText('PORT MAPPING', { exact: true })).toBeVisible();
-    await expect(page.getByText('UPNP :443')).toBeVisible();
-    await expect(page.getByText('HAIRPIN TRANSLATION')).toBeVisible();
-    await expect(page.getByText('SUPPORTED', { exact: true })).toBeVisible();
-    await expect(page.getByText('ROUTABLE IPV6')).toBeVisible();
-    await expect(page.getByText('DIRECT DUAL-STACK')).toBeVisible();
-    await expect(page.getByText('P2P TRAVERSAL')).toBeVisible();
-    await expect(page.getByText('DIRECT P2P READY')).toBeVisible();
-
-    // 3. Verify Candidate Table Headings and Initial Rows
-    await expect(page.getByText('CANDIDATE TYPE')).toBeVisible();
-    await expect(page.getByText('RFC 8445 PRIORITY')).toBeVisible();
-    await expect(page.getByText('HOST').first()).toBeVisible();
-    await expect(page.getByText('SRFLX (STUN)').first()).toBeVisible();
-    await expect(page.getByText('RELAY (DERP)').first()).toBeVisible();
-
-    // 4. Test Interactive STUN Probe Execution
+    // No server entered: the probe refuses instead of contacting a default.
     const probeBtn = page.getByRole('button', { name: /RUN STUN PROBE/i });
-    await expect(probeBtn).toBeVisible();
     await probeBtn.click();
+    await expect(page.getByText('ENTER A STUN SERVER (HOST:PORT) FIRST')).toBeVisible();
 
-    // 5. Verify Probe Completion Banner and Candidate Count
-    await expect(page.getByText(/PROBE COMPLETE — \d+ CANDIDATES DISCOVERED/i)).toBeVisible();
+    await page.getByLabel('STUN server').fill('stun.example.net:3478');
+    await probeBtn.click();
+    await expect(page.getByText('REFLEXIVE IP (SEEN BY SERVER)')).toBeVisible();
+    await expect(page.getByText('SRFLX (STUN)').first()).toBeVisible();
+    await expect(page.getByText('NOT TESTED').first()).toBeVisible();
+    await expect(page.getByText(/SERVER: stun\.example\.net:3478/)).toBeVisible();
 
-    // 6. Strict Zero-Emoji Rule check
-    const bodyContent = await page.textContent('body');
+    // The old canned report is gone.
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('198.51.100.77');
+    expect(body).not.toContain('PROBE COMPLETE');
+    expect(body).not.toContain('2026-10-28T21:00:00Z');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
-    expect(bodyContent).not.toBeNull();
-    expect(emojiRegex.test(bodyContent!)).toBe(false);
+    expect(emojiRegex.test(body)).toBe(false);
   });
 
   test('27. MagicDNS Overlay Splitter & DoH Resolver: verifies MagicDNS toggle, leak shield killswitch, DoH provider switching, interactive domain lookup, and zero emojis', async ({ page }) => {
@@ -749,16 +744,16 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // 1. Verify Card Header & Badges
     await expect(page.getByText('MAGICDNS OVERLAY SPLITTER & ENCRYPTED RESOLVER')).toBeVisible();
     await expect(page.getByText('YIP MESH NAME RESOLUTION (.YIP), DOH/DOT UPSTREAM FALLBACK, AND LEAK KILLSWITCH')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'MAGICDNS ACTIVE' })).toBeVisible();
-    await expect(page.getByText('LEAK SHIELD ACTIVE')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'MAGICDNS ON' })).toBeVisible();
+    await expect(page.getByTestId('dns-apply-status')).toHaveText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET');
 
-    // 2. Toggle Leak Shield Killswitch
-    const leakBtn = page.getByRole('button', { name: /LEAK SHIELD ACTIVE/i });
+    // 2. Toggle route-all-DNS
+    const leakBtn = page.getByRole('button', { name: 'ROUTE ALL DNS: ON' });
     await expect(leakBtn).toBeVisible();
     await leakBtn.click();
-    await expect(page.getByRole('button', { name: /ROUTE ALL DNS/i })).toBeVisible();
-    await page.getByRole('button', { name: /ROUTE ALL DNS/i }).click();
-    await expect(page.getByRole('button', { name: /LEAK SHIELD ACTIVE/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'ROUTE ALL DNS', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS: ON' })).toBeVisible();
 
     // 3. Switch DoH Provider to QUAD9
     const quad9Btn = page.getByRole('button', { name: /QUAD9 9\.9\.9\.9/i });
@@ -772,7 +767,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     await expect(page.getByText('MAGICDNS STATIC RECORD')).toBeVisible();
     await expect(page.locator('div').filter({ hasText: /^fd00:yip:4f9a::1$/ })).toBeVisible();
-    await expect(page.getByText('DNSSEC AUTHENTICATED & CRYPTOGRAPHICALLY PINNED')).toBeVisible();
+    await expect(page.getByText('SIMULATED FROM THE SAVED CONFIG — NO DNS QUERY WAS SENT')).toBeVisible();
 
     // 5. Test Interactive Query for quad9.net (Upstream DoH Fallback)
     const quad9Chip = page.getByRole('button', { name: 'quad9.net' });
@@ -789,93 +784,58 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
 
-  test('28. BIP-39 Mnemonic Seed Phrase Backup & Hardware Key Recovery Wizard: verifies 24-word reveal, screen blur toggle, interactive paper quiz, real-time checksum validation, identity recovery, and zero emojis', async ({ page }) => {
+  test('28. Key backup: phrase seals the keys into a file, verified by reopening it, restored from file + phrase', async ({ page }) => {
     await page.goto('/');
 
-    // 1. Verify Card Header & Badges
-    await expect(page.getByText('BIP-39 HARDWARE KEY & MNEMONIC VAULT')).toBeVisible();
-    await expect(page.getByText('ED25519 IDENTITY SEED PHRASE PAPER BACKUP')).toBeVisible();
-    await expect(page.getByText('256-BIT ENTROPY')).toBeVisible();
-    await expect(page.getByText('BACKUP STATUS:')).toBeVisible();
-
-    // 2. Verify 24-Word Seed Grid and Slot Numbers
+    await expect(page.getByText("// KEY BACKUP: RECOVERY PHRASE + SEALED FILE")).toBeVisible();
+    await expect(page.getByText('NOT BACKED UP')).toBeVisible();
     await expect(page.getByText('01', { exact: true })).toBeVisible();
     await expect(page.getByText('24', { exact: true })).toBeVisible();
-    await expect(page.getByText('DERIVED OVERLAY IPV6')).toBeVisible();
-    await expect(page.getByText('ED25519 IDENTITY PUBKEY')).toBeVisible();
-    await expect(page.getByText('VALID (256-BIT SHA-256 CSUM)')).toBeVisible();
 
-    // 3. Test Blur Words Toggle
-    const blurBtn = page.getByRole('button', { name: /BLUR WORDS/i });
-    await expect(blurBtn).toBeVisible();
-    await blurBtn.click();
-    await expect(page.getByRole('button', { name: /REVEAL WORDS/i })).toBeVisible();
+    await page.getByRole('button', { name: /BLUR WORDS/i }).click();
     await page.getByRole('button', { name: /REVEAL WORDS/i }).click();
-
-    // 4. Test Copy 24 Words
-    const copyBtn = page.getByRole('button', { name: /COPY 24 WORDS/i });
-    await expect(copyBtn).toBeVisible();
-    await copyBtn.click();
+    await page.getByRole('button', { name: /COPY 24 WORDS/i }).click();
     await expect(page.getByRole('button', { name: /COPIED TO CLIPBOARD/i })).toBeVisible();
 
-    // 5. Start Verification Quiz
-    const startQuizBtn = page.getByRole('button', { name: /START VERIFICATION QUIZ/i });
-    await expect(startQuizBtn).toBeVisible();
-    await startQuizBtn.click();
-
-    await expect(page.getByText('VERIFY YOUR PAPER BACKUP: SELECT THE CORRECT WORD FOR EACH SPECIFIED SLOT.')).toBeVisible();
+    await page.getByRole('button', { name: /START VERIFICATION QUIZ/i }).click();
     await expect(page.getByText(/QUESTION 1 OF \d+/i)).toBeVisible();
-
-    // Select options for quiz questions
-    const questionOptions = page.locator('button').filter({ hasText: /^abandon$/ });
-    const count = await questionOptions.count();
+    const options = page.locator('button').filter({ hasText: /^abandon$/ });
+    const count = await options.count();
     expect(count).toBeGreaterThanOrEqual(1);
     for (let i = 0; i < count; i++) {
-      await questionOptions.nth(i).click();
+      await options.nth(i).click();
     }
+    await page.getByRole('button', { name: /SEAL KEYS INTO BACKUP FILE/i }).click();
 
-    // Submit Quiz
-    const confirmBackupBtn = page.getByRole('button', { name: /CONFIRM & LOCK BACKUP/i });
-    await expect(confirmBackupBtn).toBeVisible();
-    await confirmBackupBtn.click();
+    // Save the sealed file, then prove it by reopening the saved copy.
+    const downloadPromise = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'DOWNLOAD BACKUP FILE' }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/\.yipkeys$/);
+    const saved = await download.path();
+    await page.getByTestId('verify-backup-file').setInputFiles(saved!);
+    await expect(page.getByText('BACKUP FILE VERIFIED').first()).toBeVisible();
+    await expect(page.getByText('VERIFIED AT')).toBeVisible();
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('CRYPTOGRAPHICALLY SECURED');
+    expect(body).not.toContain('2026-10-28T22:00:00Z');
+    expect(body).not.toContain('verified-bip39');
 
-    // 6. Verify Backup Confirmed Status
-    await expect(page.getByText('BACKUP VERIFIED & CRYPTOGRAPHICALLY SECURED')).toBeVisible();
-    await expect(page.getByText('SEED FINGERPRINT')).toBeVisible();
-
-    // 7. Test Recovery Importer Tab
-    const recoverTabBtn = page.getByRole('button', { name: 'RECOVERY IMPORTER' });
-    await expect(recoverTabBtn).toBeVisible();
-    await recoverTabBtn.click();
-
-    await expect(page.getByText('INPUT YOUR 12, 18, OR 24-WORD BIP-39 SEED PHRASE TO RESTORE YOUR NODE IDENTITY')).toBeVisible();
-
-    // Test Incomplete Phrase Validation
+    // Restore needs the phrase AND the file.
+    await page.getByRole('button', { name: 'RECOVERY IMPORTER' }).click();
     const textarea = page.locator('#recovery-phrase');
-    await expect(textarea).toBeVisible();
     await textarea.fill('abandon abandon abandon');
-    await expect(page.getByText('WORDS: 3')).toBeVisible();
-    await expect(page.getByText(/Invalid word count: 3/i)).toBeVisible();
-
-    // Test Valid 24-Word Phrase
-    const valid24Words = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art';
-    await textarea.fill(valid24Words);
-    await expect(page.getByText('WORDS: 24')).toBeVisible();
+    await expect(page.getByText('WORDS: 3', { exact: false })).toBeVisible();
+    const valid24 = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art';
+    await textarea.fill(valid24);
     await expect(page.getByText('CHECKSUM VALID (BIP-39)')).toBeVisible();
-
-    // Execute Restore
-    const restoreBtn = page.getByRole('button', { name: /RESTORE IDENTITY FROM SEED/i });
-    await expect(restoreBtn).toBeVisible();
+    const restoreBtn = page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i });
+    await expect(restoreBtn).toBeDisabled();
+    await page.getByTestId('restore-backup-file').setInputFiles(saved!);
     await restoreBtn.click();
+    await expect(page.getByText(/PROFILE AND KEYS RESTORED/)).toBeVisible();
 
-    // Verify Restoration Success Banner
-    await expect(page.getByText('IDENTITY RESTORED SUCCESSFULLY')).toBeVisible();
-    await expect(page.getByText('restored-node').first()).toBeVisible();
-
-    // 8. Strict Zero-Emoji Rule check
-    const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
-    expect(bodyContent).not.toBeNull();
-    expect(emojiRegex.test(bodyContent!)).toBe(false);
+    expect(emojiRegex.test((await page.textContent('body'))!)).toBe(false);
   });
 });

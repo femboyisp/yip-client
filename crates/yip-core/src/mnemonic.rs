@@ -59,14 +59,24 @@ pub struct MnemonicBackupStatus {
     pub fingerprint: String,
 }
 
-/// Result of restoring a node profile from mnemonic phrase.
+/// Result of restoring a profile from a sealed key backup and its phrase.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeRestoreResult {
     pub success: bool,
-    pub overlay_ipv6: String,
-    pub ed25519_pubkey: String,
-    pub mlkem768_fingerprint: String,
+    pub profile_id: String,
     pub profile_name: String,
+    pub network_id: String,
+    pub overlay_ipv6: String,
+    /// [`crate::key_backup::key_fingerprint`] of the restored keys.
+    pub fingerprint: String,
+}
+
+/// A sealed key backup file, ready to save.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyBackupFile {
+    pub file_name: String,
+    pub contents: String,
+    pub fingerprint: String,
     pub network_id: String,
 }
 

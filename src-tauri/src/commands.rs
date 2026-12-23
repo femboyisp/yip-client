@@ -5,16 +5,18 @@ use tauri::State;
 use yip_core::audit::{
     AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, WiresharkDissectorExporter,
 };
-use yip_core::certificate::hex_encode;
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
 };
+use yip_core::key_backup::{
+    current_backup_status, key_fingerprint, open_key_backup, seal_profile_keys, SealedKeyBackup,
+};
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
-    BackupQuiz, MnemonicBackupStatus, MnemonicGenerationResult, MnemonicValidationResult,
-    NodeRestoreResult,
+    BackupQuiz, KeyBackupFile, MnemonicBackupStatus, MnemonicGenerationResult,
+    MnemonicValidationResult, NodeRestoreResult,
 };
 use yip_core::nat::NatTraversalReport;
 use yip_core::profile::{DaitaConfig, FecConfig, Profile, ProfileStore, SplitTunnelConfig};
@@ -24,6 +26,15 @@ use yip_core::telemetry::{
     TelemetryEngine, TelemetrySnapshot,
 };
 
+/// Real RFC 5389 binding probe of the server the user named (#110).
+fn probe_stun_server(stun_server: Option<&str>) -> Result<NatTraversalReport, String> {
+    let server = stun_server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Enter a STUN server (host:port) to probe".to_string())?;
+    yip_core::nat::probe_stun(server, std::time::Duration::from_secs(3)).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DaitaShapingResult {
     pub raw_len: usize,
@@ -31,6 +42,14 @@ pub struct DaitaShapingResult {
     pub padding_bytes: usize,
     pub bucket: usize,
     pub overhead_pct: f64,
+}
+
+/// Outcome of saving a split-tunnel policy: whether yipd applied it.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct SplitTunnelUpdate {
+    pub profile: Profile,
+    pub applied: bool,
+    pub message: String,
 }
 
 /// The node certificate as yipd reports it. The desktop app has no CA of its
@@ -104,6 +123,7 @@ pub struct AppState {
     pub tray_prefs: Mutex<TrayPreferences>,
     pub audit_store: Mutex<CryptoAuditStore>,
     pub mobile_bridge: Arc<MobileVpnBridge>,
+    pub last_nat_report: Mutex<Option<NatTraversalReport>>,
 }
 
 impl AppState {
@@ -127,6 +147,7 @@ impl AppState {
             tray_prefs: Mutex::new(TrayPreferences::default()),
             audit_store: Mutex::new(audit_store),
             mobile_bridge,
+            last_nat_report: Mutex::new(None),
         }
     }
 
@@ -224,10 +245,10 @@ impl AppState {
         if self.mobile_bridge.is_mobile() {
             self.mobile_bridge.get_mobile_telemetry()
         } else {
-            let mut telem = self.telemetry.lock().map_err(|e| e.to_string())?;
-            telem.record_sample(24.8, 100.0);
-            telem.record_rtt_sample(6.2);
-            Ok(telem.snapshot(24.8, 6.2, 6.2))
+            // Polled only while yipd's telemetry stream is quiet: there is no
+            // measurement then, so report zeros, never a made-up rate (#110).
+            let telem = self.telemetry.lock().map_err(|e| e.to_string())?;
+            Ok(telem.snapshot(0.0, 0.0, 0.0))
         }
     }
 
@@ -242,9 +263,9 @@ impl AppState {
         let peers = self.list_peers_inner().await.unwrap_or_default();
         let telem = self.get_telemetry_inner()?;
         let bundle = serde_json::json!({
-            "client_version": "0.2.1",
+            "client_version": env!("CARGO_PKG_VERSION"),
             "app": "yip",
-            "timestamp": "2026-10-28T18:00:00Z",
+            "timestamp": yip_core::clock::now_rfc3339(),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "status": status,
@@ -306,39 +327,67 @@ impl AppState {
         Ok(profile.split_tunnel.clone().unwrap_or_default())
     }
 
-    pub fn update_split_tunnel_config_inner(
+    /// Save the split-tunnel policy to the profile and, if it is the active
+    /// profile, push it to yipd with `set_split_tunnel`. yipd enforces only
+    /// the CIDRs, and today it drops traffic to them rather than bypassing
+    /// the tunnel (femboyisp/yip#559); domains and apps are saved only.
+    pub async fn update_split_tunnel_config_inner(
         &self,
         profile_id: &str,
         config: SplitTunnelConfig,
-    ) -> Result<Profile, String> {
-        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let updated = store
-            .update_split_tunnel(profile_id, config)
-            .map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
+    ) -> Result<SplitTunnelUpdate, String> {
+        let (updated, is_active) = {
+            let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+            let updated = store
+                .update_split_tunnel(profile_id, config.clone())
+                .map_err(|e| e.to_string())?;
+            store.save().map_err(|e| e.to_string())?;
+            let is_active = store.get_active().is_some_and(|a| a.id == profile_id);
+            (updated, is_active)
+        };
 
-        // Synchronize active excluded telemetry counts
-        if let Some(active) = store.get_active() {
-            if active.id == profile_id {
+        if !is_active {
+            return Ok(SplitTunnelUpdate {
+                profile: updated,
+                applied: false,
+                message: "Saved to profile, not applied: this is not the active network".into(),
+            });
+        }
+        if self.mobile_bridge.is_mobile() {
+            return Ok(SplitTunnelUpdate {
+                profile: updated,
+                applied: false,
+                message: "Saved to profile, not applied: takes effect on the next connect".into(),
+            });
+        }
+        match self.client.set_split_tunnel(&config).await {
+            Ok(()) => {
                 if let Ok(mut telem) = self.telemetry.lock() {
                     let mut stats = telem.bypass_stats().clone();
-                    if let Some(ref st) = active.split_tunnel {
-                        if st.enabled {
-                            stats.active_excluded_cidrs = st.cidrs.len() as u32;
-                            stats.active_excluded_domains = st.domains.len() as u32;
-                            stats.active_excluded_apps = st.apps.len() as u32;
-                        } else {
-                            stats.active_excluded_cidrs = 0;
-                            stats.active_excluded_domains = 0;
-                            stats.active_excluded_apps = 0;
-                        }
-                    }
+                    stats.active_excluded_cidrs = if config.enabled {
+                        config.cidrs.len() as u32
+                    } else {
+                        0
+                    };
+                    // yipd does not enforce domain or app rules.
+                    stats.active_excluded_domains = 0;
+                    stats.active_excluded_apps = 0;
                     telem.set_bypass_stats(stats);
                 }
+                Ok(SplitTunnelUpdate {
+                    profile: updated,
+                    applied: true,
+                    message: "Applied by yipd: traffic to these CIDRs is blocked (yip#559); domain and app rules are saved only".into(),
+                })
             }
+            Err(e) => Ok(SplitTunnelUpdate {
+                profile: updated,
+                applied: false,
+                message: format!(
+                    "Saved to profile, not applied: yipd refused or is unreachable ({e})"
+                ),
+            }),
         }
-
-        Ok(updated)
     }
 
     pub fn evaluate_split_route_inner(
@@ -464,17 +513,8 @@ impl AppState {
             .update_fec_config(profile_id, config.clone())
             .map_err(|e| e.to_string())?;
         store.save().map_err(|e| e.to_string())?;
-
-        if let Some(active) = store.get_active() {
-            if active.id == profile_id {
-                if let Ok(mut telem) = self.telemetry.lock() {
-                    let mut counters = telem.snapshot(0.0, 0.0, 0.0).fec_counters;
-                    counters.current_redundancy_pct = config.redundancy_pct;
-                    telem.set_fec_counters(counters);
-                }
-            }
-        }
-
+        // Saved to the profile only: yipd takes its FEC mode from yipd.conf, so
+        // the live counters are not touched (#110).
         Ok(updated)
     }
 
@@ -491,22 +531,30 @@ impl AppState {
         ))
     }
 
-    pub fn get_nat_status_inner(&self) -> Result<NatTraversalReport, String> {
-        let store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let active_ep = store.get_active().and_then(|p| p.endpoint.as_deref());
-        Ok(NatTraversalReport::probe_environment(active_ep, None, 0.0))
+    /// The last real STUN probe's report, or `None` if none ran yet.
+    pub fn get_nat_status_inner(&self) -> Result<Option<NatTraversalReport>, String> {
+        Ok(self
+            .last_nat_report
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone())
     }
 
+    /// Run a real RFC 5389 binding probe against the server the user named.
+    /// There is no default server: a VPN app does not contact a third party
+    /// unasked. Blocking socket I/O; call from a blocking context.
     pub fn run_stun_probe_inner(
         &self,
         stun_server: Option<&str>,
     ) -> Result<NatTraversalReport, String> {
-        let store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let active_ep = store.get_active().and_then(|p| p.endpoint.as_deref());
-        let _ = stun_server;
-        let mut report = NatTraversalReport::probe_environment(active_ep, None, 1.2);
-        report.sort_candidates_by_priority();
+        let report = probe_stun_server(stun_server)?;
+        self.record_nat_report(report.clone())?;
         Ok(report)
+    }
+
+    fn record_nat_report(&self, report: NatTraversalReport) -> Result<(), String> {
+        *self.last_nat_report.lock().map_err(|e| e.to_string())? = Some(report);
+        Ok(())
     }
 
     pub fn get_dns_config_inner(&self, profile_id: Option<&str>) -> Result<MagicDnsConfig, String> {
@@ -603,39 +651,102 @@ impl AppState {
         verify_quiz_answers(phrase, &answers_ref)
     }
 
+    /// Seal the profile's real keys under `phrase` (+ `passphrase`) and return
+    /// the backup file. The quiz answers are checked here, not trusted from
+    /// the UI. Nothing is marked backed up until [`Self::verify_key_backup_inner`]
+    /// reopens the saved file. The phrase is never stored.
+    pub fn create_key_backup_inner(
+        &self,
+        profile_id: &str,
+        phrase: &str,
+        passphrase: Option<&str>,
+        quiz_answers: &[(usize, String)],
+    ) -> Result<KeyBackupFile, String> {
+        let answers: Vec<(usize, &str)> =
+            quiz_answers.iter().map(|(s, a)| (*s, a.as_str())).collect();
+        if !verify_quiz_answers(phrase, &answers) {
+            return Err("The quiz answers do not match the recovery phrase".into());
+        }
+        let profile = {
+            let store = self.profiles.lock().map_err(|e| e.to_string())?;
+            store
+                .get(profile_id)
+                .cloned()
+                .ok_or_else(|| format!("Profile {profile_id} not found"))?
+        };
+        let backup = seal_profile_keys(&profile, phrase, passphrase.unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        let safe_name: String = profile
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Ok(KeyBackupFile {
+            file_name: format!("{safe_name}.yipkeys"),
+            contents: backup.to_text().map_err(|e| e.to_string())?,
+            fingerprint: backup.fingerprint,
+            network_id: backup.network_id,
+        })
+    }
+
+    /// Reopen a saved backup file with the phrase. Only if it opens and holds
+    /// this profile's current keys is the profile marked backed up.
+    pub fn verify_key_backup_inner(
+        &self,
+        profile_id: &str,
+        contents: &str,
+        phrase: &str,
+        passphrase: Option<&str>,
+    ) -> Result<MnemonicBackupStatus, String> {
+        let backup = SealedKeyBackup::from_text(contents).map_err(|e| e.to_string())?;
+        let opened = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let profile = store
+            .get(profile_id)
+            .ok_or_else(|| format!("Profile {profile_id} not found"))?;
+        let current = key_fingerprint(profile).map_err(|e| e.to_string())?;
+        if opened.id != profile.id
+            || key_fingerprint(&opened).map_err(|e| e.to_string())? != current
+        {
+            return Err("This backup file holds a different profile's keys".into());
+        }
+        let status = MnemonicBackupStatus {
+            profile_id: profile_id.to_string(),
+            backed_up: true,
+            verified_at: Some(yip_core::clock::now_rfc3339()),
+            fingerprint: current,
+        };
+        store
+            .update_mnemonic_backup_status(profile_id, status.clone())
+            .map_err(|e| e.to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+        Ok(status)
+    }
+
+    /// Restore a profile, with its real keys, from a backup file and its phrase.
     pub fn restore_node_from_mnemonic_inner(
         &self,
         phrase: &str,
         passphrase: Option<&str>,
+        backup_contents: &str,
         pin: Option<&str>,
-        profile_name: Option<&str>,
-        network_id: Option<&str>,
     ) -> Result<NodeRestoreResult, String> {
-        let validation = validate_mnemonic_phrase(phrase);
-        if !validation.valid {
-            return Err(validation
-                .error
-                .unwrap_or_else(|| "Invalid mnemonic phrase".into()));
-        }
-
-        let (ipv6, ed25519_pub, mlkem_seed) =
-            yip_core::mnemonic::restore_node_identity(phrase, passphrase)
-                .map_err(|e| e.to_string())?;
-
-        let name = profile_name.unwrap_or("Restored Node").to_string();
-        let net_id = network_id.unwrap_or("yip-mesh-global").to_string();
-
-        let mut profile = Profile::new(
-            name.clone(),
-            net_id.clone(),
-            yip_core::profile::RouteMode::MeshOnly,
-        );
-        profile.assigned_ip = Some(ipv6.to_string());
+        let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
+        let mut profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        let fingerprint = key_fingerprint(&profile).map_err(|e| e.to_string())?;
         profile.mnemonic_backup = Some(MnemonicBackupStatus {
             profile_id: profile.id.clone(),
             backed_up: true,
-            verified_at: Some("2026-10-28T22:00:00Z".to_string()),
-            fingerprint: hex_encode(&ed25519_pub[0..8]),
+            verified_at: Some(yip_core::clock::now_rfc3339()),
+            fingerprint: fingerprint.clone(),
         });
 
         if let Some(pin_code) = pin {
@@ -646,20 +757,21 @@ impl AppState {
             }
         }
 
+        let result = NodeRestoreResult {
+            success: true,
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            network_id: profile.network_id.clone(),
+            overlay_ipv6: profile.assigned_ip.clone().unwrap_or_default(),
+            fingerprint,
+        };
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
         store.add(profile).map_err(|e| e.to_string())?;
         store.save().map_err(|e| e.to_string())?;
-
-        Ok(NodeRestoreResult {
-            success: true,
-            overlay_ipv6: ipv6.to_string(),
-            ed25519_pubkey: hex_encode(&ed25519_pub),
-            mlkem768_fingerprint: hex_encode(&mlkem_seed[0..8]),
-            profile_name: name,
-            network_id: net_id,
-        })
+        Ok(result)
     }
 
+    /// The backup status, recomputed against the profile's current keys.
     pub fn get_mnemonic_backup_status_inner(
         &self,
         profile_id: &str,
@@ -668,42 +780,7 @@ impl AppState {
         let profile = store
             .get(profile_id)
             .ok_or_else(|| format!("Profile {profile_id} not found"))?;
-
-        if let Some(ref status) = profile.mnemonic_backup {
-            Ok(status.clone())
-        } else {
-            Ok(MnemonicBackupStatus {
-                profile_id: profile_id.to_string(),
-                backed_up: false,
-                verified_at: None,
-                fingerprint: "unverified".into(),
-            })
-        }
-    }
-
-    pub fn set_mnemonic_backup_status_inner(
-        &self,
-        profile_id: &str,
-        verified: bool,
-    ) -> Result<MnemonicBackupStatus, String> {
-        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let status = MnemonicBackupStatus {
-            profile_id: profile_id.to_string(),
-            backed_up: verified,
-            verified_at: if verified {
-                Some("2026-10-28T22:00:00Z".to_string())
-            } else {
-                None
-            },
-            fingerprint: "verified-bip39".to_string(),
-        };
-
-        store
-            .update_mnemonic_backup_status(profile_id, status.clone())
-            .map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
-
-        Ok(status)
+        Ok(current_backup_status(profile))
     }
 
     pub fn get_audit_logs_inner(
@@ -923,8 +1000,10 @@ pub async fn update_split_tunnel_config(
     state: State<'_, AppState>,
     profile_id: String,
     config: SplitTunnelConfig,
-) -> Result<Profile, String> {
-    state.update_split_tunnel_config_inner(&profile_id, config)
+) -> Result<SplitTunnelUpdate, String> {
+    state
+        .update_split_tunnel_config_inner(&profile_id, config)
+        .await
 }
 
 #[tauri::command]
@@ -1002,7 +1081,9 @@ pub async fn simulate_fec_loss(
 }
 
 #[tauri::command]
-pub async fn get_nat_status(state: State<'_, AppState>) -> Result<NatTraversalReport, String> {
+pub async fn get_nat_status(
+    state: State<'_, AppState>,
+) -> Result<Option<NatTraversalReport>, String> {
     state.get_nat_status_inner()
 }
 
@@ -1011,7 +1092,12 @@ pub async fn run_stun_probe(
     state: State<'_, AppState>,
     stun_server: Option<String>,
 ) -> Result<NatTraversalReport, String> {
-    state.run_stun_probe_inner(stun_server.as_deref())
+    // Socket I/O runs off the async runtime; no lock is held meanwhile.
+    let report = tokio::task::spawn_blocking(move || probe_stun_server(stun_server.as_deref()))
+        .await
+        .map_err(|e| e.to_string())??;
+    state.record_nat_report(report.clone())?;
+    Ok(report)
 }
 
 #[tauri::command]
@@ -1095,20 +1181,40 @@ pub fn verify_mnemonic_quiz(
 }
 
 #[tauri::command]
+pub fn create_key_backup(
+    state: State<'_, AppState>,
+    profile_id: String,
+    phrase: String,
+    passphrase: Option<String>,
+    quiz_answers: Vec<(usize, String)>,
+) -> Result<KeyBackupFile, String> {
+    state.create_key_backup_inner(&profile_id, &phrase, passphrase.as_deref(), &quiz_answers)
+}
+
+#[tauri::command]
+pub fn verify_key_backup(
+    state: State<'_, AppState>,
+    profile_id: String,
+    contents: String,
+    phrase: String,
+    passphrase: Option<String>,
+) -> Result<MnemonicBackupStatus, String> {
+    state.verify_key_backup_inner(&profile_id, &contents, &phrase, passphrase.as_deref())
+}
+
+#[tauri::command]
 pub async fn restore_node_from_mnemonic(
     state: State<'_, AppState>,
     phrase: String,
     passphrase: Option<String>,
+    backup_contents: String,
     pin: Option<String>,
-    profile_name: Option<String>,
-    network_id: Option<String>,
 ) -> Result<NodeRestoreResult, String> {
     state.restore_node_from_mnemonic_inner(
         &phrase,
         passphrase.as_deref(),
+        &backup_contents,
         pin.as_deref(),
-        profile_name.as_deref(),
-        network_id.as_deref(),
     )
 }
 
@@ -1118,15 +1224,6 @@ pub fn get_mnemonic_backup_status(
     profile_id: String,
 ) -> Result<MnemonicBackupStatus, String> {
     state.get_mnemonic_backup_status_inner(&profile_id)
-}
-
-#[tauri::command]
-pub fn set_mnemonic_backup_status(
-    state: State<'_, AppState>,
-    profile_id: String,
-    verified: bool,
-) -> Result<MnemonicBackupStatus, String> {
-    state.set_mnemonic_backup_status_inner(&profile_id, verified)
 }
 
 #[tauri::command]
@@ -1297,14 +1394,20 @@ mod tests {
         assert!(list_after.is_empty());
 
         // 6. Telemetry & Diagnostics
+        // With yipd's stream quiet there is no data: zeros, no invented samples.
         let telem = state.get_telemetry_inner().unwrap();
-        assert_eq!(telem.sparkline_samples.len(), 1);
-        assert_eq!(telem.fec_recovery_rate, 100.0);
+        assert!(telem.sparkline_samples.is_empty());
+        assert_eq!(telem.down_mbps, 0.0);
+        assert_eq!(telem.up_mbps, 0.0);
+        assert_eq!(telem.avg_rtt_ms, 0.0);
+        assert_eq!(telem.fec_recovery_rate, 0.0);
         assert_eq!(telem.histogram.buckets.len(), 6);
 
         let diag_bundle = state.export_diagnostics_inner().await.unwrap();
         assert!(diag_bundle.contains("yip"));
         assert!(diag_bundle.contains("telemetry"));
+        assert!(!diag_bundle.contains("2026-10-28T18:00:00Z"));
+        assert!(diag_bundle.contains(env!("CARGO_PKG_VERSION")));
 
         // 7. Node certificate from yipd (no local CA)
         let prof2 = Profile::new(
@@ -1391,16 +1494,21 @@ mod tests {
             domains: vec!["*.streaming.corp".into()],
             apps: vec!["discord".into()],
         };
-        let updated_p2 = state
+        let update = state
             .update_split_tunnel_config_inner(&prof2_id, active_split_cfg)
+            .await
             .unwrap();
-        assert!(updated_p2.split_tunnel.is_some());
+        assert!(update.profile.split_tunnel.is_some());
+        assert!(update.applied, "{}", update.message);
+        assert!(update.message.contains("blocked"));
+        let daemon_split = state.client.get_split_tunnel().await.unwrap();
+        assert_eq!(daemon_split.cidrs, vec!["10.0.0.0/8".to_string()]);
 
-        // Since prof2 is active, telemetry bypass counts should be updated
+        // Only what yipd applied is counted: CIDRs, not domains or apps.
         let telem_snap = state.get_telemetry_inner().unwrap();
         assert_eq!(telem_snap.bypass_stats.active_excluded_cidrs, 1);
-        assert_eq!(telem_snap.bypass_stats.active_excluded_domains, 1);
-        assert_eq!(telem_snap.bypass_stats.active_excluded_apps, 1);
+        assert_eq!(telem_snap.bypass_stats.active_excluded_domains, 0);
+        assert_eq!(telem_snap.bypass_stats.active_excluded_apps, 0);
 
         // Route evaluation: matching IP -> false (bypass), non-matching IP -> true (overlay)
         let route_match_ip = state
@@ -1499,9 +1607,9 @@ mod tests {
             FecMode::HostileWan
         );
 
-        // Telemetry redundancy percent should be synchronized (30%)
+        // Saved only: yipd's live FEC counters are not overwritten (#110).
         let snap_fec = state.get_telemetry_inner().unwrap();
-        assert_eq!(snap_fec.fec_counters.current_redundancy_pct, 30);
+        assert_ne!(snap_fec.fec_counters.current_redundancy_pct, 30);
 
         // Simulate 2 drops on 10+2 block -> 100% recovered
         let sim_res = state.simulate_fec_loss_inner(10, 2, &[2, 5]).unwrap();
@@ -1509,17 +1617,34 @@ mod tests {
         assert_eq!(sim_res.recovered_count, 2);
         assert_eq!(sim_res.unrecoverable_count, 0);
 
-        // 14. NAT Traversal & STUN Candidate Diagnostics
-        use yip_core::nat::NatType;
-        let nat_report = state.get_nat_status_inner().unwrap();
-        assert_eq!(nat_report.nat_type, NatType::FullCone);
-        assert!(nat_report.candidates.len() >= 4);
-
+        // 14. NAT: nothing until a real STUN probe runs; no default server.
+        assert!(state.get_nat_status_inner().unwrap().is_none());
+        assert!(state.run_stun_probe_inner(None).is_err());
+        assert!(state.run_stun_probe_inner(Some("  ")).is_err());
+        let stun = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stun_addr = stun.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, from)) = stun.recv_from(&mut buf) {
+                let std::net::SocketAddr::V4(f) = from else {
+                    return;
+                };
+                let mut resp = vec![0x01, 0x01, 0x00, 0x0c];
+                resp.extend_from_slice(&buf[4..20.min(n)]);
+                resp.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+                resp.extend_from_slice(&(f.port() ^ 0x2112).to_be_bytes());
+                for (b, k) in f.ip().octets().iter().zip(0x2112_A442u32.to_be_bytes()) {
+                    resp.push(b ^ k);
+                }
+                let _ = stun.send_to(&resp, from);
+            }
+        });
         let probed_report = state
-            .run_stun_probe_inner(Some("stun.l.google.com:19302"))
+            .run_stun_probe_inner(Some(&stun_addr.to_string()))
             .unwrap();
-        assert_eq!(probed_report.nat_type, NatType::FullCone);
+        assert_eq!(probed_report.external_ip.as_deref(), Some("127.0.0.1"));
         assert!(probed_report.candidates[0].priority >= probed_report.candidates[1].priority);
+        assert_eq!(state.get_nat_status_inner().unwrap(), Some(probed_report));
 
         // 15. MagicDNS & Encrypted DoH/DoT Resolver
         use yip_core::dns::DohProvider;
@@ -1581,42 +1706,108 @@ mod tests {
             .collect();
         assert!(state.verify_mnemonic_quiz_inner(&gen_res.phrase, &user_answers));
 
-        // Restore node from mnemonic with PIN
+        // Sealed key backup: a profile with its own keys round-trips (#110).
+        let mut keyed = Profile::new(
+            "Recovered Node".into(),
+            "00112233445566778899aabbccddeeff".into(),
+            yip_core::profile::RouteMode::MeshOnly,
+        );
+        keyed.local_private_hex = Some("11".repeat(32));
+        keyed.member_sign_private_hex = Some("22".repeat(32));
+        keyed.obf_psk_hex = Some("33".repeat(32));
+        keyed.member_cert_hex = Some("deadbeef".into());
+        keyed.assigned_ip = Some("fd00:7969:70::42/64".into());
+        let keyed_id = keyed.id.clone();
+        state.save_profile_inner(keyed.clone()).unwrap();
+
+        assert!(
+            !state
+                .get_mnemonic_backup_status_inner(&keyed_id)
+                .unwrap()
+                .backed_up
+        );
+        let wrong: Vec<(usize, String)> = user_answers
+            .iter()
+            .map(|(s, _)| (*s, "zzz".into()))
+            .collect();
+        assert!(state
+            .create_key_backup_inner(&keyed_id, &gen_res.phrase, None, &wrong)
+            .is_err());
+        let file = state
+            .create_key_backup_inner(&keyed_id, &gen_res.phrase, None, &user_answers)
+            .unwrap();
+        assert!(file.file_name.ends_with(".yipkeys"));
+        assert!(!file.contents.contains(&gen_res.words[0..3].join(" ")));
+        assert!(
+            !state
+                .get_mnemonic_backup_status_inner(&keyed_id)
+                .unwrap()
+                .backed_up,
+            "not backed up until the saved file is reopened"
+        );
+        let other_phrase = state.generate_node_mnemonic_inner(None).unwrap().phrase;
+        assert!(state
+            .verify_key_backup_inner(&keyed_id, &file.contents, &other_phrase, None)
+            .is_err());
+        let status = state
+            .verify_key_backup_inner(&keyed_id, &file.contents, &gen_res.phrase, None)
+            .unwrap();
+        assert!(status.backed_up);
+        assert_eq!(status.fingerprint, file.fingerprint);
+        assert_ne!(status.verified_at.as_deref(), Some("2026-10-28T22:00:00Z"));
+        let persisted = std::fs::read_to_string(state.profiles.lock().unwrap().path()).unwrap();
+        assert!(
+            !persisted.contains(&gen_res.phrase),
+            "the phrase is never stored"
+        );
+
+        // Lose the profile, then restore it: the same keys come back.
+        assert!(state.delete_profile_inner(&keyed_id).unwrap());
         let restore_res = state
-            .restore_node_from_mnemonic_inner(
-                &gen_res.phrase,
-                None,
-                Some("123456"),
-                Some("Recovered Node"),
-                Some("yip-mesh-global"),
-            )
+            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, Some("123456"))
             .unwrap();
         assert!(restore_res.success);
-        assert_eq!(restore_res.overlay_ipv6, gen_res.overlay_ipv6);
-        assert_eq!(restore_res.ed25519_pubkey, gen_res.node_ed25519_pubkey);
-
-        // Verify PIN was saved in keyring
-        let profiles_list = state.list_profiles_inner().unwrap();
-        let restored_prof = profiles_list
-            .iter()
-            .find(|p| p.name == "Recovered Node")
+        assert_eq!(restore_res.fingerprint, file.fingerprint);
+        assert_eq!(restore_res.overlay_ipv6, "fd00:7969:70::42/64");
+        let restored_prof = state
+            .list_profiles_inner()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == keyed_id)
             .unwrap();
+        assert_eq!(restored_prof.local_private_hex, keyed.local_private_hex);
+        assert_eq!(
+            restored_prof.member_sign_private_hex,
+            keyed.member_sign_private_hex
+        );
+        assert_eq!(restored_prof.obf_psk_hex, keyed.obf_psk_hex);
+        assert_eq!(restored_prof.member_cert_hex, keyed.member_cert_hex);
         let saved_pin = state
             .keyring
             .get_secret(&format!("yip:node:pin:{}", restored_prof.id))
             .unwrap();
         assert_eq!(saved_pin, "123456");
+        assert!(
+            state
+                .get_mnemonic_backup_status_inner(&keyed_id)
+                .unwrap()
+                .backed_up
+        );
+        assert!(state
+            .restore_node_from_mnemonic_inner(&other_phrase, None, &file.contents, None)
+            .is_err());
 
-        // Verify mnemonic backup status
-        let status = state
-            .get_mnemonic_backup_status_inner(&restored_prof.id)
-            .unwrap();
-        assert!(status.backed_up);
-
-        let updated_status = state
-            .set_mnemonic_backup_status_inner(&restored_prof.id, true)
-            .unwrap();
-        assert!(updated_status.backed_up);
+        // A profile whose keys yipd holds cannot be backed up.
+        let keyless = state.list_profiles_inner().unwrap()[0].clone();
+        if keyless.local_private_hex.is_none() {
+            assert!(state
+                .create_key_backup_inner(&keyless.id, &gen_res.phrase, None, &user_answers)
+                .is_err());
+        }
+        assert!(state
+            .verify_key_backup_inner("missing", &file.contents, &gen_res.phrase, None)
+            .is_err());
+        assert!(state.get_mnemonic_backup_status_inner("missing").is_err());
     }
 
     #[tokio::test]
@@ -1761,10 +1952,11 @@ mod tests {
         );
 
         // 6. Verify telemetry snapshot
+        // No traffic on the in-memory channel: zero, not a canned rate (#110).
         let telem = state.get_telemetry_inner().unwrap();
-        assert!(telem.down_mbps > 0.0);
-        assert!(telem.up_mbps > 0.0);
-        assert!(!telem.sparkline_samples.is_empty());
+        assert_eq!(telem.down_mbps, 0.0);
+        assert_eq!(telem.up_mbps, 0.0);
+        assert_eq!(telem.avg_rtt_ms, 0.0);
         assert_eq!(telem.active_kem, "unknown");
 
         // 7. Verify peers via mobile bridge
@@ -1960,8 +2152,8 @@ mod tests {
         assert_eq!(peers[0].ip, "127.0.0.1:51821");
 
         let telem = state.get_telemetry_inner().unwrap();
-        assert!(telem.down_mbps > 0.0);
-        assert!(telem.up_mbps > 0.0);
+        assert_eq!(telem.down_mbps, 0.0);
+        assert_eq!(telem.up_mbps, 0.0);
 
         // 5. Disconnect lifecycle
         state.disconnect_inner().await.unwrap();

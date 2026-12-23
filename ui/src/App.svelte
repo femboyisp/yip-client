@@ -13,6 +13,7 @@
     updateSplitTunnelConfig,
     updateDaitaConfig,
     subscribeTelemetry,
+    PREVIEW_MODE,
     type DaemonStatus,
     type Profile,
     type PeerInfo,
@@ -20,6 +21,7 @@
     type CertificateInfo,
     type SplitTunnelConfig,
     type DaitaConfig,
+    type SplitTunnelUpdate,
   } from '$lib/api';
   import HeroCard from '$lib/components/HeroCard.svelte';
   import CertificateStatusCard from '$lib/components/CertificateStatusCard.svelte';
@@ -37,9 +39,9 @@
   import MnemonicWizardCard from '$lib/components/MnemonicWizardCard.svelte';
 
   let status = $state<DaemonStatus>({
-    connected: true,
-    overlay_ip: 'fd00:yip:4f9a::2a',
-    network_id: 'femboy-mesh-primary',
+    connected: false,
+    overlay_ip: null,
+    network_id: null,
   });
 
   let profiles = $state<Profile[]>([]);
@@ -57,15 +59,13 @@
     return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0;
   }
 
+  // No data until yipd reports some: zeros, never a canned sample (#110).
   let telemetry = $state<TelemetrySnapshot>({
-    down_mbps: 24.8,
-    up_mbps: 6.2,
-    fec_recovery_rate: 100.0,
-    avg_rtt_ms: 6.2,
-    sparkline_samples: [
-      18, 24, 32, 28, 45, 52, 60, 58, 64, 72, 85, 78, 65, 70, 80,
-      88, 92, 85, 76, 79, 84, 91, 95, 88, 82, 86, 90, 94, 92, 89,
-    ],
+    down_mbps: 0,
+    up_mbps: 0,
+    fec_recovery_rate: 0,
+    avg_rtt_ms: 0,
+    sparkline_samples: [],
   });
 
   async function refreshData() {
@@ -100,11 +100,12 @@
     return result.message;
   }
 
-  async function handleUpdateSplitTunnel(config: SplitTunnelConfig) {
+  async function handleUpdateSplitTunnel(config: SplitTunnelConfig): Promise<SplitTunnelUpdate> {
     const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-    const updated = await updateSplitTunnelConfig(targetId, config);
-    profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
+    const result = await updateSplitTunnelConfig(targetId, config);
+    profiles = profiles.map((p) => (p.id === result.profile.id ? result.profile : p));
     await refreshData();
+    return result;
   }
 
   async function handleUpdateDaita(config: DaitaConfig) {
@@ -122,9 +123,11 @@
     profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
   }
 
-  async function handleProfileRestored() {
+  async function handleProfileRestored(result: { profile_id: string }) {
     profiles = await listProfiles();
-    if (profiles.length > 0) {
+    if (profiles.some((p) => p.id === result.profile_id)) {
+      activeProfileId = result.profile_id;
+    } else if (profiles.length > 0) {
       activeProfileId = profiles[profiles.length - 1].id;
     }
     await refreshData();
@@ -249,6 +252,16 @@
 
   <!-- Main View Area -->
   <main class="flex-1 h-full min-h-0 flex flex-col min-w-0 bg-oled overflow-y-auto">
+    {#if PREVIEW_MODE}
+      <div
+        role="status"
+        data-testid="preview-banner"
+        class="px-6 py-2 bg-neonOrange/15 border-b border-neonOrange/50 text-[11px] font-mono font-bold text-neonOrange tracking-wider"
+      >
+        BROWSER PREVIEW — DEMO DATA, NO TUNNEL. RUN THE DESKTOP APP TO SEE YIPD'S REAL STATE.
+      </div>
+    {/if}
+
     <!-- Top System Header Bar -->
     <header class="border-b border-cardBorder bg-neutral-950/40 px-6 py-3 flex items-center justify-between text-xs font-mono">
       <div class="flex items-center gap-3">
@@ -334,10 +347,8 @@
         connected={status.connected}
       />
 
-      <!-- 9. Interactive NAT Traversal Debugger & STUN/UPnP/DERP Candidate Matrix -->
-      <NatTraversalCard
-        connected={status.connected}
-      />
+      <!-- 9. Real STUN binding probe (RFC 5389) -->
+      <NatTraversalCard />
 
       <!-- 10. MagicDNS Overlay Splitter & Encrypted DoH/DoT Resolver -->
       <MagicDnsCard

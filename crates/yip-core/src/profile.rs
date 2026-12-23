@@ -684,7 +684,7 @@ impl Profile {
             mdns_enabled: false,
             mnemonic_backup: None,
             crypto_workers: 0,
-            created_at: "2026-10-27T20:00:00Z".to_string(),
+            created_at: crate::clock::now_rfc3339(),
         }
     }
 
