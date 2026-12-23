@@ -409,10 +409,7 @@ fun KeyBackupSheet(
                             val restored = KeyBackup.restore(
                                 backupText, retyped.trim(), retypedPass, pv, confirmReplace, snapshot
                             )
-                            // The directory node ID is not in the backup: keep
-                            // the replaced profile's.
-                            val keptNodeId = snapshot.firstOrNull { it.id == restored.profile.id }?.nodeId ?: ""
-                            val profile = restored.profile.copy(nodeId = keptNodeId)
+                            val profile = restored.profile
                             val r = repository.saveRestoredProfile(snapshot, profile)
                             // The profile is saved now: a status failure must
                             // not read as a failed restore.
@@ -455,6 +452,12 @@ private fun RestorePreview(pv: JSONObject) {
             val s = settings.getJSONObject(i)
             Body("${s.optString("field").uppercase()}: ${s.optString("value")}")
         }
+    }
+    if (pv.optBoolean("directory_node_id_missing")) {
+        Body(
+            "This backup has no peer-directory ID. After restoring, enrol the profile again so it appears in the yipmesh.tech directory.",
+            WarningYellow
+        )
     }
     val notKept = pv.optJSONArray("not_kept")
     if (notKept != null && notKept.length() > 0) {

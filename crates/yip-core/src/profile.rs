@@ -646,6 +646,11 @@ pub struct Profile {
     pub mnemonic_backup: Option<crate::mnemonic::MnemonicBackupStatus>,
     #[serde(default)]
     pub crypto_workers: usize,
+    /// yipmesh.tech peer-directory node ID (#111), set by the mobile apps.
+    /// Not secret, but sealed in key backups with the rest of the profile
+    /// (#114); the desktop app keeps it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_node_id: Option<String>,
     #[serde(default = "default_created_at")]
     pub created_at: String,
 }
@@ -749,6 +754,7 @@ impl Profile {
             mdns_enabled: false,
             mnemonic_backup: None,
             crypto_workers: 0,
+            directory_node_id: None,
             created_at: crate::clock::now_rfc3339(),
         }
     }

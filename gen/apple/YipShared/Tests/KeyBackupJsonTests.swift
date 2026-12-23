@@ -18,6 +18,7 @@ final class KeyBackupJsonTests: XCTestCase {
         controlUrl: "https://ctl.example",
         controlTicket: "tkt",
         controlNodeId: "node-7",
+        directoryNodeId: "dir-9",
         relays: ["r1:1", "r2:2"]
     )
 
@@ -25,6 +26,7 @@ final class KeyBackupJsonTests: XCTestCase {
         let native = KeyBackupJson.toNative(profile)
         XCTAssertEqual(native["route_mode"] as? String, "SplitTunnel")
         XCTAssertEqual(native["control_node_id"] as? String, "node-7")
+        XCTAssertEqual(native["directory_node_id"] as? String, "dir-9")
         let data = try JSONSerialization.data(withJSONObject: native)
         let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(try KeyBackupJson.fromNative(parsed), profile)
@@ -56,6 +58,7 @@ final class KeyBackupJsonTests: XCTestCase {
         let old = #"{"id":"p","name":"n","networkId":"net","overlayIp":"fd00::1"}"#
         let p = try JSONDecoder().decode(Profile.self, from: Data(old.utf8))
         XCTAssertNil(p.controlNodeId)
+        XCTAssertNil(p.directoryNodeId)
         XCTAssertEqual(p.relays, [])
     }
 }

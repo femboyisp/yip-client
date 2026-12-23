@@ -38,6 +38,7 @@ public enum KeyBackupJson {
             ("control_url", p.controlUrl),
             ("control_ticket", p.controlTicket),
             ("control_node_id", p.controlNodeId),
+            ("directory_node_id", p.directoryNodeId),
         ]
         for (key, value) in optional {
             if let v = nonEmpty(value) { o[key] = v }
@@ -72,6 +73,7 @@ public enum KeyBackupJson {
             controlUrl: str("control_url"),
             controlTicket: str("control_ticket"),
             controlNodeId: str("control_node_id"),
+            directoryNodeId: str("directory_node_id"),
             relays: o["relays"] as? [String] ?? []
         )
     }

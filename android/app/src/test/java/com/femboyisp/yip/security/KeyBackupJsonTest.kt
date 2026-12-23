@@ -33,12 +33,13 @@ class KeyBackupJsonTest {
     fun mapsEveryFieldBothWays() {
         val native = KeyBackupJson.toNative(profile)
         assertEquals("SplitTunnel", native.getString("route_mode"))
-        // The directory node ID is not yip-ctrl's node ID: never sealed as it.
+        // The directory node ID is not yip-ctrl's node ID.
         assertFalse(native.has("control_node_id"))
+        assertEquals("node-7", native.getString("directory_node_id"))
         assertEquals("11".repeat(32), native.getString("local_private"))
         // Through a string, as it crosses the JNI boundary.
         val back = KeyBackupJson.fromNative(JSONObject(native.toString()))
-        assertEquals(profile.copy(nodeId = ""), back)
+        assertEquals(profile, back)
     }
 
     @Test

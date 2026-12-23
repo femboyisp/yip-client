@@ -55,6 +55,9 @@ pub struct NativeProfile {
     pub control_ticket: Option<String>,
     #[serde(default)]
     pub control_node_id: Option<String>,
+    /// yipmesh.tech peer-directory node ID (#111). Optional in the backup.
+    #[serde(default)]
+    pub directory_node_id: Option<String>,
     #[serde(default)]
     pub relays: Vec<String>,
 }
@@ -122,6 +125,7 @@ impl NativeProfile {
         p.control_url = non_empty(&self.control_url);
         p.control_ticket = non_empty(&self.control_ticket);
         p.control_node_id = non_empty(&self.control_node_id);
+        p.directory_node_id = non_empty(&self.directory_node_id);
         p.relays = self.relays.clone();
         // Fixed values, so the same native profile always maps to the same
         // profile (and hash) whatever the device.
@@ -148,6 +152,7 @@ impl NativeProfile {
             control_url: p.control_url.clone(),
             control_ticket: p.control_ticket.clone(),
             control_node_id: p.control_node_id.clone(),
+            directory_node_id: p.directory_node_id.clone(),
             relays: p.relays.clone(),
         }
     }
@@ -283,6 +288,9 @@ pub struct NativeBackupPreview {
     /// Settings in the backup that this app does not keep (backup value in
     /// `backup`, what is kept in `current`). Display-safe.
     pub not_kept: Vec<ProfileDifference>,
+    /// The backup holds no peer-directory node ID: the restored profile
+    /// must be re-enrolled to appear in the yipmesh.tech directory.
+    pub directory_node_id_missing: bool,
 }
 
 /// What a restore returns to the app.
@@ -396,6 +404,7 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
                     similar_profiles: similar_profiles(&others, &device.kept),
                 },
                 not_kept: device.not_kept,
+                directory_node_id_missing: device.kept.directory_node_id.is_none(),
             })
         }
         Request::Restore {
@@ -479,6 +488,7 @@ mod tests {
             "member_sign_private": "22".repeat(32),
             "obf_psk": "33".repeat(32),
             "cert": "deadbeef",
+            "directory_node_id": "node-7",
         })
     }
 
@@ -550,12 +560,14 @@ mod tests {
         }))
         .unwrap();
         assert!(pv["existing"].is_null());
+        assert_eq!(pv["directory_node_id_missing"], false);
         let restored = call(serde_json::json!({
             "op": "restore", "backup": contents, "phrase": phrase, "passphrase": "pw",
             "backup_hash": pv["backup_hash"], "existing_profile_hash": null, "profiles": []
         }))
         .unwrap();
         assert_eq!(restored["profile"]["local_private"], "11".repeat(32));
+        assert_eq!(restored["profile"]["directory_node_id"], "node-7");
         assert_eq!(restored["status"]["backed_up"], true);
 
         // A changed file is refused.
@@ -594,6 +606,7 @@ mod tests {
             .to_string();
         let n: NativeProfile = serde_json::from_value(native()).unwrap();
         let mut p = n.to_profile().unwrap();
+        p.directory_node_id = None;
         edit(&mut p);
         let text = seal_profile_keys(&p, &phrase, "")
             .unwrap()
@@ -641,6 +654,9 @@ mod tests {
             .map(|d| d["field"].as_str().unwrap())
             .collect();
         assert!(dropped.len() >= 2, "{dropped:?}");
+        // desktop_backup clears the directory ID: the preview says so, and
+        // the backup still restores.
+        assert_eq!(pv["directory_node_id_missing"], true);
         // The backup's value is under `backup`, the device default under
         // `current`.
         let default =
