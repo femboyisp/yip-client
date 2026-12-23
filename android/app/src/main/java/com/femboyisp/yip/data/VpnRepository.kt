@@ -302,42 +302,95 @@ class VpnRepository(
         }
     }
 
+    private val persistLock = Any()
+    private var persistGeneration = 0L
+    private var persistedGeneration = 0L
+
+    private fun profilesJson(list: List<Profile>): String {
+        val array = org.json.JSONArray()
+        for (p in list) {
+            val obj = JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("networkId", p.networkId)
+                put("overlayIp", p.overlayIp)
+                put("endpoint", p.endpoint)
+                put("routeMode", p.routeMode.wireValue)
+                if (p.caPublic.isNotBlank()) put("caPublic", p.caPublic)
+                if (p.memberCertHex.isNotBlank()) put("memberCertHex", p.memberCertHex)
+                if (p.rootsHex.isNotBlank()) put("rootsHex", p.rootsHex)
+                if (p.localPrivateHex.isNotBlank()) put("localPrivateHex", p.localPrivateHex)
+                if (p.memberSignPrivateHex.isNotBlank()) put("memberSignPrivateHex", p.memberSignPrivateHex)
+                if (p.obfPskHex.isNotBlank()) put("obfPskHex", p.obfPskHex)
+                if (p.controlUrl.isNotBlank()) put("controlUrl", p.controlUrl)
+                if (p.controlTicket.isNotBlank()) put("controlTicket", p.controlTicket)
+                if (p.nodeId.isNotBlank()) put("nodeId", p.nodeId)
+                if (p.relays.isNotEmpty()) put("relays", org.json.JSONArray(p.relays))
+            }
+            array.put(obj)
+        }
+        return array.toString()
+    }
+
+    /**
+     * Writes `list` unless a later save already wrote. Saves are numbered when
+     * taken, so a slow background save can't overwrite a newer one.
+     */
+    private fun persist(ctx: Context, generation: Long, list: List<Profile>, activeId: String?, sync: Boolean) {
+        synchronized(persistLock) {
+            if (generation < persistedGeneration) return
+            com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "enrolled_profiles", profilesJson(list), sync)
+            activeId?.let { id ->
+                com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "active_profile_id", id, sync)
+            }
+            persistedGeneration = generation
+        }
+    }
+
+    private fun nextGeneration(): Long = synchronized(persistLock) { ++persistGeneration }
+
     private fun savePersistedProfiles() {
         val ctx = appContext ?: return
         val currentProfiles = _profiles.value
         val activeId = _activeProfile.value?.id
+        val generation = nextGeneration()
         scope.launch(Dispatchers.IO) {
             try {
-                val array = org.json.JSONArray()
-                for (p in currentProfiles) {
-                    val obj = JSONObject().apply {
-                        put("id", p.id)
-                        put("name", p.name)
-                        put("networkId", p.networkId)
-                        put("overlayIp", p.overlayIp)
-                        put("endpoint", p.endpoint)
-                        put("routeMode", p.routeMode.wireValue)
-                        if (p.caPublic.isNotBlank()) put("caPublic", p.caPublic)
-                        if (p.memberCertHex.isNotBlank()) put("memberCertHex", p.memberCertHex)
-                        if (p.rootsHex.isNotBlank()) put("rootsHex", p.rootsHex)
-                        if (p.localPrivateHex.isNotBlank()) put("localPrivateHex", p.localPrivateHex)
-                        if (p.memberSignPrivateHex.isNotBlank()) put("memberSignPrivateHex", p.memberSignPrivateHex)
-                        if (p.obfPskHex.isNotBlank()) put("obfPskHex", p.obfPskHex)
-                        if (p.controlUrl.isNotBlank()) put("controlUrl", p.controlUrl)
-                        if (p.controlTicket.isNotBlank()) put("controlTicket", p.controlTicket)
-                        if (p.nodeId.isNotBlank()) put("nodeId", p.nodeId)
-                        if (p.relays.isNotEmpty()) put("relays", org.json.JSONArray(p.relays))
-                    }
-                    array.put(obj)
-                }
-                com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "enrolled_profiles", array.toString())
-                activeId?.let { id ->
-                    com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "active_profile_id", id)
-                }
+                persist(ctx, generation, currentProfiles, activeId, sync = false)
             } catch (e: Exception) {
                 Log.e("VpnRepository", "Failed to persist profiles: ${e.message}", e)
             }
         }
+    }
+
+    /**
+     * Saves a profile restored from a key backup (#114), as one step with the
+     * check that the profiles are still the ones Rust compared against.
+     * Written to disk before returning; throws on any failure, and then
+     * nothing changed. Never switches profile. Returns true when the replaced
+     * profile is the one the running tunnel uses, so it needs a reconnect.
+     * Call off the main thread.
+     */
+    @Synchronized
+    fun saveRestoredProfile(snapshot: List<Profile>, profile: Profile): Boolean {
+        check(_profiles.value == snapshot) {
+            "Your profiles changed while restoring. Open the backup again."
+        }
+        val updated = if (snapshot.any { it.id == profile.id }) {
+            snapshot.map { if (it.id == profile.id) profile else it }
+        } else {
+            snapshot + profile
+        }
+        val ctx = appContext
+        if (ctx != null) {
+            persist(ctx, nextGeneration(), updated, _activeProfile.value?.id, sync = true)
+        }
+        _profiles.value = updated
+        val isActive = _activeProfile.value?.id == profile.id
+        if (isActive) {
+            _activeProfile.value = profile
+        }
+        return isActive && _vpnState.value.connected
     }
 
     private fun loadPersistedProfiles() {

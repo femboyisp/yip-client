@@ -23,10 +23,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AltRoute
 import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
@@ -54,9 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -86,7 +82,6 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     val settings by repository.settings.collectAsStateWithLifecycle()
 
     // Keystore I/O: query the real key state off the main thread.
@@ -98,12 +93,26 @@ fun SettingsScreen(
 
     val scrollState = rememberScrollState()
 
-    var mnemonic by remember { mutableStateOf("") }
-    LaunchedEffect(context) {
-        val gen = withContext(Dispatchers.IO) {
-            KeystoreVault.getOrGenerateMnemonic(context)
+    val activeProfile by repository.activeProfile.collectAsStateWithLifecycle()
+    var statusVersion by remember { mutableStateOf(0) }
+    // Recomputed against the profile's current keys: a rekeyed profile reads
+    // as not backed up even if an older backup was verified.
+    val backupStatus by produceState<String?>(null, activeProfile, statusVersion) {
+        value = withContext(Dispatchers.IO) {
+            val p = activeProfile ?: return@withContext "No profile selected"
+            try {
+                val st = com.femboyisp.yip.security.KeyBackup.status(
+                    p, KeystoreVault.loadBackupStatus(context, p.id)
+                )
+                if (st.backedUp) "Backed up (verified ${st.verifiedAt ?: "?"})" else "NOT backed up"
+            } catch (e: Exception) {
+                "Backup status unavailable: ${e.message}"
+            }
         }
-        mnemonic = gen
+    }
+    var legacyNotice by remember { mutableStateOf(false) }
+    LaunchedEffect(context) {
+        legacyNotice = withContext(Dispatchers.IO) { KeystoreVault.legacyNoticePending(context) }
     }
 
     Column(
@@ -175,8 +184,22 @@ fun SettingsScreen(
                 onImportFileClick()
                 Toast.makeText(context, "Select a .conf network profile file", Toast.LENGTH_SHORT).show()
             },
+            backupSubtitle = backupStatus ?: "Checking backup status...",
             onBackupMnemonic = { showMnemonicSheet = true }
         )
+
+        if (legacyNotice) {
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = "The recovery phrase older versions of this app showed never backed up your keys and could not restore anything. It has been deleted. Make a new key backup.",
+                style = MaterialTheme.typography.bodySmall,
+                color = WarningYellow,
+                modifier = Modifier.clickable {
+                    legacyNotice = false
+                    KeystoreVault.dismissLegacyNotice(context)
+                }
+            )
+        }
 
         Spacer(modifier = Modifier.height(24.dp))
     }
@@ -198,87 +221,12 @@ fun SettingsScreen(
                 )
             }
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Filled.Lock,
-                        contentDescription = "Mnemonic Key",
-                        tint = WarningYellow,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "Post-Quantum Recovery Seed",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Do not share this 24-word phrase with anyone. It is not used for your mesh identity yet: that still comes from the network ticket.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(OledBlack)
-                        .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
-                        .padding(16.dp)
-                ) {
-                    Text(
-                        text = mnemonic,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        lineHeight = 22.sp,
-                        color = TextPrimary
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SurfaceCard)
-                        .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
-                        .clickable {
-                            clipboardManager.setText(AnnotatedString(mnemonic))
-                            Toast.makeText(context, "Recovery seed copied to clipboard", Toast.LENGTH_SHORT).show()
-                        }
-                        .padding(vertical = 12.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.ContentCopy,
-                        contentDescription = "Copy Seed",
-                        tint = NeonOrange,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "COPY RECOVERY SEED",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = NeonOrange
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(24.dp))
-            }
+            KeyBackupSheet(
+                repository = repository,
+                activeProfile = activeProfile,
+                onStatusChanged = { statusVersion++ },
+                onClose = { showMnemonicSheet = false }
+            )
         }
     }
 }
@@ -731,6 +679,7 @@ private fun DaitaTrafficShapingCard(
 private fun NetworkActionsCard(
     onScanQr: () -> Unit,
     onImportFile: () -> Unit,
+    backupSubtitle: String,
     onBackupMnemonic: () -> Unit
 ) {
     Card(
@@ -778,8 +727,8 @@ private fun NetworkActionsCard(
             ActionItemRow(
                 icon = Icons.Filled.Key,
                 iconColor = WarningYellow,
-                title = "Backup Mnemonic",
-                subtitle = "Display 24-word post-quantum seed phrase",
+                title = "Key Backup",
+                subtitle = backupSubtitle,
                 onClick = onBackupMnemonic
             )
         }

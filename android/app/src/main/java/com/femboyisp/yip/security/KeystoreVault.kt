@@ -78,6 +78,7 @@ object KeystoreVault {
     private const val PREFS_NAME = "yip_secure_vault"
     private const val ENCRYPTED_MNEMONIC_KEY = "enc_mnemonic"
     private const val IV_KEY = "enc_mnemonic_iv"
+    private const val LEGACY_NOTICE_KEY = "legacy_phrase_deleted_notice"
 
     init {
         try {
@@ -89,7 +90,10 @@ object KeystoreVault {
         }
     }
 
-    private external fun generateMnemonic(): String
+    private external fun keyBackupCall(request: String): String?
+
+    /** One key-backup request to yip-core (#114); see [KeyBackup]. */
+    fun runKeyBackup(request: String): String? = keyBackupCall(request)
 
     /**
      * Reports where the vault key actually lives, from the Keystore's [KeyInfo].
@@ -166,64 +170,52 @@ object KeystoreVault {
         }
     }
 
+    /**
+     * Deletes the phrase older versions stored (#114). That phrase was never
+     * tied to the profile keys, so it could not restore anything. Returns
+     * true if one was found, so the app can say a new backup is needed.
+     * Only the phrase is removed: the vault key and other secrets stay.
+     */
     @Synchronized
-    fun getOrGenerateMnemonic(context: Context): String {
-        ensureHardwareKey(context)
+    fun deleteLegacyMnemonic(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val encBase64 = prefs.getString(ENCRYPTED_MNEMONIC_KEY, null)
-        val ivBase64 = prefs.getString(IV_KEY, null)
-
-        if (encBase64 != null && ivBase64 != null) {
-            try {
-                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-                if (secretKey != null) {
-                    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-                    val iv = android.util.Base64.decode(ivBase64, android.util.Base64.NO_WRAP)
-                    val spec = javax.crypto.spec.GCMParameterSpec(128, iv)
-                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secretKey, spec)
-                    val decrypted = cipher.doFinal(android.util.Base64.decode(encBase64, android.util.Base64.NO_WRAP))
-                    val phrase = String(decrypted, Charsets.UTF_8)
-                    if (phrase.isNotBlank()) {
-                        return phrase
-                    }
-                }
-            } catch (e: Exception) {
-                android.util.Log.w("KeystoreVault", "Failed to decrypt stored mnemonic: ${e.message}")
-            }
+        val had = prefs.contains(ENCRYPTED_MNEMONIC_KEY) || prefs.contains(IV_KEY)
+        if (had) {
+            prefs.edit()
+                .remove(ENCRYPTED_MNEMONIC_KEY)
+                .remove(IV_KEY)
+                .putBoolean(LEGACY_NOTICE_KEY, true)
+                .commit()
         }
-
-        // Generate real BIP-39 mnemonic from yip-core
-        val rawMnemonic = try {
-            generateMnemonic().trim()
-        } catch (_: Throwable) {
-            ""
-        }
-
-        if (rawMnemonic.isNotBlank()) {
-            try {
-                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-                if (secretKey != null) {
-                    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secretKey)
-                    val iv = cipher.iv
-                    val cipherText = cipher.doFinal(rawMnemonic.toByteArray(Charsets.UTF_8))
-                    prefs.edit()
-                        .putString(ENCRYPTED_MNEMONIC_KEY, android.util.Base64.encodeToString(cipherText, android.util.Base64.NO_WRAP))
-                        .putString(IV_KEY, android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP))
-                        .apply()
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("KeystoreVault", "Failed to encrypt mnemonic: ${e.message}")
-            }
-        }
-
-        return rawMnemonic
+        return had
     }
 
+    /** True until the user dismisses the notice about the deleted old phrase. */
+    fun legacyNoticePending(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(LEGACY_NOTICE_KEY, false)
+
+    fun dismissLegacyNotice(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().remove(LEGACY_NOTICE_KEY).apply()
+    }
+
+    /** Stores the verified backup status for a profile, outside the profile. */
+    fun saveBackupStatus(context: Context, profileId: String, status: org.json.JSONObject) {
+        saveSecureString(context, "key_backup_status_$profileId", status.toString(), sync = true)
+    }
+
+    fun loadBackupStatus(context: Context, profileId: String): org.json.JSONObject? =
+        loadSecureString(context, "key_backup_status_$profileId")?.let {
+            try {
+                org.json.JSONObject(it)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
     @Synchronized
-    fun saveSecureString(context: Context, key: String, value: String) {
+    fun saveSecureString(context: Context, key: String, value: String, sync: Boolean = false) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         ensureHardwareKey(context)
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -239,7 +231,15 @@ object KeystoreVault {
                 .putString("enc_${key}", android.util.Base64.encodeToString(cipherText, android.util.Base64.NO_WRAP))
                 .putString("iv_${key}", android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP))
                 .remove("plain_${key}")
-                .apply()
+                .let { editor ->
+                    if (sync) {
+                        // Written to disk before returning, so a caller can
+                        // report success honestly.
+                        check(editor.commit()) { "Could not write secure key $key to disk" }
+                    } else {
+                        editor.apply()
+                    }
+                }
         } catch (e: Exception) {
             android.util.Log.e("KeystoreVault", "Hardware encryption failed for key $key: ${e.message}", e)
             throw IllegalStateException("Hardware encryption failed for key $key: ${e.message}", e)
