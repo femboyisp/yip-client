@@ -127,7 +127,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Check Telemetry & Equalizer Sparkline section
     await expect(page.getByText('THROUGHPUT, LOSS & FEC TELEMETRY')).toBeVisible();
     await expect(page.getByText('DOWN:')).toBeVisible();
-    await expect(page.getByText('UP:')).toBeVisible();
+    await expect(page.getByText('UP:', { exact: true })).toBeVisible();
     await expect(page.getByText('RTT:', { exact: true })).toBeVisible();
     await expect(page.getByText('FEC RECOVERED:')).toBeVisible();
     await expect(page.getByText('FEC RECOVERY RATE (1 HZ)')).toBeVisible();
@@ -306,7 +306,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // Check FEC Counters Section
     await expect(page.getByText('FEC LOSS RECOVERY COUNTERS')).toBeVisible();
-    await expect(page.getByText('NOT REPORTED BY YIPD YET')).toBeVisible();
+    await expect(page.getByText('NOT REPORTED BY YIPD YET', { exact: true })).toBeVisible();
 
     // Check Individual Counters
     await expect(page.getByText('TRANSMITTED SYMBOLS').first()).toBeVisible();
@@ -555,7 +555,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // 4. Preset Switching: Disabled
     const disabledBtn = page.getByRole('button', { name: 'DISABLED 0% OVR Raw payload sizes on wire. Zero padding or decoy overhead. High vulnerability to DPI packet size profiling.' });
     await disabledBtn.click();
-    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET')).toBeVisible();
+    await expect(page.getByText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET').first()).toBeVisible();
     await expect(page.getByText('NONE (RAW LENGTHS)')).toBeVisible();
 
     // 5. Preset Switching: Balanced
@@ -702,7 +702,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('TRANSMITTED SYMBOLS').nth(1)).toBeVisible();
     await expect(page.getByText('RECOVERED PACKETS').nth(1)).toBeVisible();
     await expect(page.getByText('UNRECOVERABLE DROPS')).toBeVisible();
-    await expect(page.getByText('PARITY RATIO', { exact: true })).toBeVisible();
+    await expect(page.getByText('SAVED PARITY (NOT APPLIED)', { exact: true })).toBeVisible();
 
     // 10. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
