@@ -298,10 +298,20 @@ impl AppState {
 
     /// yipd is back after a gap (its stream ended, or the app just
     /// started): push the active profile's split rules again, since a
-    /// restarted yipd holds none. A failed push sets the warning. Nothing
-    /// is pushed with no profile active.
+    /// restarted yipd holds none. A failed push sets the warning.
+    ///
+    /// Nothing is pushed when no profile is active or the active one has no
+    /// split settings: that would send "off" and clear rules set with the
+    /// yipd CLI (perhaps used as a kill switch), and a restarted yipd is off
+    /// already. A connect or a rule edit still pushes.
     pub async fn resync_split_after_gap(&self) -> Option<Result<SplitTunnelConfig, String>> {
-        if self.active_profile_id().is_none() {
+        let has_own_rules = self
+            .profiles
+            .lock()
+            .ok()?
+            .get_active()
+            .is_some_and(|p| p.split_tunnel.is_some());
+        if !has_own_rules {
             return None;
         }
         Some(self.sync_split_to_active().await)
@@ -1801,6 +1811,38 @@ mod tests {
         mock.set_split_refusal(yip_core::mock::SplitRefusal::Enabled);
         assert!(state.resync_split_after_gap().await.unwrap().is_err());
         assert!(state.split_warning().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_resync_leaves_cli_rules_alone_without_split_settings() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        // Rules set with the CLI, no profile active: left alone.
+        let cli = split(true, &["10.0.0.0/8"]);
+        state.push_split_to_yipd(&cli).await.unwrap();
+        assert!(state.resync_split_after_gap().await.is_none());
+        // Active profile without split settings: still left alone.
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        assert!(a.split_tunnel.is_none());
+        {
+            let mut store = state.profiles.lock().unwrap();
+            store.add(a.clone()).unwrap();
+            store.set_active(Some(a.id.clone())).unwrap();
+        }
+        assert!(state.resync_split_after_gap().await.is_none());
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(
+            d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()],
+            "CLI rules kept"
+        );
+        assert_eq!(state.split_warning(), None);
     }
 
     #[tokio::test]

@@ -520,6 +520,9 @@ export interface PeerCryptoStatus {
 // In-browser mock fallback state for testing and browser preview
 let mockConnected = true;
 let mockActiveProfileId = 'femboy-core';
+// Set by any switch: until then, `__YIP_PREVIEW_NO_ACTIVE_PROFILE__` makes
+// the preview start with no saved active profile.
+let mockSwitchedSinceLoad = false;
 
 let mockProfiles: Profile[] = [
   {
@@ -831,6 +834,7 @@ export async function connectProfile(profileId: string): Promise<void> {
   assertPreviewYipdOnline();
   mockConnected = true;
   mockActiveProfileId = profileId;
+  mockSwitchedSinceLoad = true;
   if (previewSplitPushFails()) {
     mockSplitWarning =
       "yipd did not apply this network's split rules (preview: refused); split tunnel was turned off in yipd instead, so no split rules are enforced";
@@ -2275,6 +2279,10 @@ export async function getActiveProfileId(): Promise<string | null> {
   if (isTauriEnvironment()) {
     return await invoke<string | null>('get_active_profile_id');
   }
+  const noneSaved =
+    !mockSwitchedSinceLoad &&
+    (window as unknown as { __YIP_PREVIEW_NO_ACTIVE_PROFILE__?: boolean }).__YIP_PREVIEW_NO_ACTIVE_PROFILE__ === true;
+  if (noneSaved) return null;
   return mockProfiles.some((p) => p.id === mockActiveProfileId) ? mockActiveProfileId : null;
 }
 

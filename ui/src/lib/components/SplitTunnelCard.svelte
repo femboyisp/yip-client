@@ -14,9 +14,11 @@
     onupdate: (config: SplitTunnelConfig) => Promise<SplitTunnelUpdate>;
     /** Why yipd is not applying the active profile's split rules, if so. */
     splitWarning?: string | null;
+    /** The profile shown is not the active one: yipd does not get its rules. */
+    notApplied?: boolean;
   }
 
-  let { activeProfile, onupdate, splitWarning = null }: Props = $props();
+  let { activeProfile, onupdate, splitWarning = null, notApplied = false }: Props = $props();
 
   let config = $state<SplitTunnelConfig>({
     enabled: false,
@@ -177,7 +179,7 @@
           SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE
         </h2>
         <div class="text-[10px] text-neutral-500">
-          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
+          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{notApplied ? (config.mode === 'Exclude' ? 'EXCLUDE' : 'INCLUDE') : config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
         </div>
       </div>
     </div>
@@ -218,7 +220,9 @@
 
   <!-- What yipd really does with these rules today (femboyisp/yip#559). -->
   <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">
-    {#if !config.enabled}
+    {#if notApplied}
+      These rules are saved to this profile only: this is not the active network.
+    {:else if !config.enabled}
       Split tunnel is off: no split rules are enforced.
     {:else if config.mode === 'Exclude'}
       yipd currently BLOCKS traffic to the listed CIDRs instead of bypassing the tunnel

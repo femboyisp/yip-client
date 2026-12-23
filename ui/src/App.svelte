@@ -92,6 +92,12 @@
   // Why yipd is not applying the active profile's split rules, if so, and
   // the last profile-switch error. Kept until a later switch succeeds.
   let splitWarning = $state<string | null>(null);
+  // The profile shown is not the one the app has active (yipd was down
+  // when it was picked, it was just restored, or none is saved): yipd gets
+  // the active profile's rules, not the shown one's.
+  let shownIsNotActive = $state(false);
+  const NOT_ACTIVE_WARNING =
+    'This is not the active network: its split rules are not applied. Select it again to switch.';
   let switchError = $state<string | null>(null);
 
   // Every profile switch goes through here: a failure (yipd down, or yipd
@@ -108,9 +114,14 @@
 
   async function refreshSplitWarning() {
     try {
-      const w = await getSplitPushWarning();
-      // Never shown next to another profile's rules.
-      splitWarning = w && w.profile_id === activeProfileId ? w.message : null;
+      const [w, active] = await Promise.all([getSplitPushWarning(), getActiveProfileId()]);
+      shownIsNotActive = activeProfileId !== null && active !== activeProfileId;
+      if (shownIsNotActive) {
+        splitWarning = NOT_ACTIVE_WARNING;
+      } else {
+        // Never shown next to another profile's rules.
+        splitWarning = w && w.profile_id === activeProfileId ? w.message : null;
+      }
     } catch (e) {
       console.warn('Failed to read the split-rule status:', e);
     }
@@ -452,6 +463,7 @@
       <SplitTunnelCard
         {activeProfile}
         {splitWarning}
+        notApplied={shownIsNotActive}
         bypassStats={telemetry.bypass_stats}
         onupdate={handleUpdateSplitTunnel}
       />

@@ -1010,4 +1010,63 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('restore-replace-warning')).toHaveCount(0);
     await expect(page.getByTestId('confirm-replace')).toHaveCount(0);
   });
+
+  test('33. A profile restored while connected is shown as not active until it is selected again', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByText('NET: femboy-mesh-primary')).toBeVisible();
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(24);
+    const words = (await page.getByTestId('mnemonic-word').allTextContents()).map((w) => w.trim());
+    const phrase = words.join(' ');
+    let h = 2166136261;
+    for (const ch of `${phrase}\u0000`) {
+      h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+    }
+    const seal = h.toString(16);
+    await page.getByRole('button', { name: 'RECOVERY IMPORTER' }).click();
+    await page.locator('#recovery-phrase').fill(phrase);
+    await page.getByTestId('restore-backup-file').setInputFiles({
+      name: 'backup.yipkeys',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: 'yip-key-backup',
+          preview: true,
+          profile_id: 'femboy-core',
+          seal,
+          overrides: { id: 'restored-1', name: 'restored-net', network_id: 'restored-net-id' },
+        })
+      ),
+    });
+    await page.getByRole('button', { name: 'OPEN BACKUP' }).click();
+    await page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i }).click();
+    await expect(page.getByText(/PROFILE AND KEYS RESTORED IN THE APP/)).toBeVisible();
+
+    // The window shows the restored profile; yipd still has the old one's rules.
+    const warning = page.getByTestId('split-push-warning');
+    await expect(warning).toContainText('This is not the active network');
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('yipd currently BLOCKS');
+    expect(body).not.toContain('no split rules are enforced');
+
+    // Selecting it again switches.
+    await page.getByRole('button', { name: /restored-net/i }).first().click();
+    await expect(warning).toHaveCount(0);
+  });
+
+  test('34. With no saved active profile, the first profile is shown as not active until it is selected', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_NO_ACTIVE_PROFILE__?: boolean }).__YIP_PREVIEW_NO_ACTIVE_PROFILE__ = true;
+    });
+    await page.goto('/');
+    const warning = page.getByTestId('split-push-warning');
+    await expect(warning).toContainText('This is not the active network');
+    await expect(warning).toContainText('Select it again to switch');
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('yipd currently BLOCKS');
+    expect(body).not.toContain('BLOCKS LISTED CIDRS');
+
+    // A click on the profile already shown still switches.
+    await page.getByRole('button', { name: /femboy-mesh/i }).first().click();
+    await expect(warning).toHaveCount(0);
+  });
 });
