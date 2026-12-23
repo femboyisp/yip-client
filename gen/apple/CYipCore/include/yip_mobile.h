@@ -115,15 +115,6 @@ void yip_mobile_stop_proxy(YipMobileHandle *handle);
 int yip_mobile_is_proxy_running(YipMobileHandle *handle);
 
 /**
- * Generates a cryptographically secure 24-word BIP-39 mnemonic phrase and deterministic
- * node identity credentials as a JSON string.
- * The caller MUST free the returned pointer using yip_mobile_tunnel_free_string.
- *
- * @return Null-terminated JSON string, or NULL on failure.
- */
-const char *yip_mobile_generate_mnemonic(void);
-
-/**
  * Runs one key-backup request (#114): a JSON object with an "op" field
  * (generate_phrase, quiz, seal, verify, status, preview, restore). Returns a
  * JSON reply {"ok":true,"value":...} or {"ok":false,"error":"..."}; NULL only

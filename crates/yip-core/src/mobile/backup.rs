@@ -12,11 +12,12 @@
 
 use crate::key_backup::{
     backup_text_hash, display_safe, existing_profile_info, key_fingerprint, open_key_backup,
-    profile_hash, seal_profile_keys, similar_profiles, trust_settings, SealedKeyBackup,
+    profile_differences, profile_hash, seal_profile_keys, similar_profiles, trust_settings,
+    SealedKeyBackup, OTHER_SETTINGS,
 };
 use crate::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, verify_quiz_answers, KeyBackupFile,
-    KeyBackupPreview, MnemonicBackupStatus,
+    KeyBackupPreview, MnemonicBackupStatus, ProfileDifference,
 };
 use crate::profile::{Profile, RouteMode};
 use serde::{Deserialize, Serialize};
@@ -94,11 +95,19 @@ fn non_empty(v: &Option<String>) -> Option<String> {
 impl NativeProfile {
     /// The yip-core profile this stands for: the same fields the desktop
     /// app seals, everything else at its default.
-    pub fn to_profile(&self) -> Profile {
+    /// Fails only for a route mode yip-core does not know.
+    pub fn to_profile(&self) -> Result<Profile, String> {
         let mode = match self.route_mode.as_deref().unwrap_or("MeshOnly") {
+            "MeshOnly" => RouteMode::MeshOnly,
             "ExitNode" | "FullExitNode" => RouteMode::ExitNode,
             "SplitTunnel" => RouteMode::SplitTunnel,
-            _ => RouteMode::MeshOnly,
+            other => {
+                return Err(format!(
+                    "Unknown route mode \"{}\" in profile \"{}\"",
+                    display_safe(other),
+                    display_safe(&self.name)
+                ))
+            }
         };
         let mut p = Profile::new(self.name.clone(), self.network_id.clone(), mode);
         p.id = self.id.clone();
@@ -118,7 +127,7 @@ impl NativeProfile {
         // profile (and hash) whatever the device.
         p.device_name = None;
         p.created_at = String::new();
-        p
+        Ok(p)
     }
 
     /// The native fields of a restored profile.
@@ -218,6 +227,64 @@ impl Drop for Request {
     }
 }
 
+/// A backup's profile as this device would keep it. The native apps hold
+/// fewer fields than the desktop app: a backup whose keys or identity they
+/// cannot hold is refused, and any setting they drop is listed.
+struct DeviceRestore {
+    kept: Profile,
+    fingerprint: String,
+    created_at: String,
+    not_kept: Vec<ProfileDifference>,
+}
+
+fn open_for_device(backup: &str, phrase: &str, passphrase: &str) -> Result<DeviceRestore, String> {
+    let sealed = SealedKeyBackup::from_text(backup).map_err(|e| e.to_string())?;
+    let restored = open_key_backup(&sealed, phrase, passphrase).map_err(|e| e.to_string())?;
+    restored.validate_settings().map_err(|e| {
+        format!(
+            "The backup's settings are invalid: {}",
+            display_safe(&e.to_string())
+        )
+    })?;
+    let kept = NativeProfile::from_profile(&restored).to_profile()?;
+    // The fingerprint covers every key and identity field; the certificate
+    // object is not covered, so it is checked on its own.
+    let same_identity = key_fingerprint(&kept).ok().as_deref() == Some(sealed.fingerprint.as_str())
+        && restored.certificate.is_none();
+    if !same_identity {
+        return Err(
+            "This backup holds keys or an identity this app cannot store (for example a control-plane signing key or certificate from the desktop app); restore it on the desktop app instead"
+                .into(),
+        );
+    }
+    let not_kept = profile_differences(&restored, &kept)
+        .into_iter()
+        .filter(|d| d.field != OTHER_SETTINGS)
+        .collect();
+    Ok(DeviceRestore {
+        kept,
+        fingerprint: sealed.fingerprint,
+        created_at: sealed.created_at,
+        not_kept,
+    })
+}
+
+fn native_profiles(profiles: &[NativeProfile]) -> Result<Vec<Profile>, String> {
+    profiles.iter().map(NativeProfile::to_profile).collect()
+}
+
+/// The preview for the native apps: the desktop app's preview, compared
+/// against the profile as this device would keep it, plus the backup's
+/// settings this device drops.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NativeBackupPreview {
+    #[serde(flatten)]
+    pub preview: KeyBackupPreview,
+    /// Settings in the backup that this app does not keep (backup value in
+    /// `backup`, what is kept in `current`). Display-safe.
+    pub not_kept: Vec<ProfileDifference>,
+}
+
 /// What a restore returns to the app.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NativeRestoreResult {
@@ -273,7 +340,7 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
             if !verify_quiz_answers(phrase, &answers) {
                 return Err("The quiz answers do not match the recovery phrase".into());
             }
-            let p = profile.to_profile();
+            let p = profile.to_profile()?;
             let backup = seal_profile_keys(&p, phrase, passphrase).map_err(|e| e.to_string())?;
             json(&KeyBackupFile {
                 file_name: backup_file_name(&p.name),
@@ -288,7 +355,7 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
             phrase,
             passphrase,
         } => {
-            let p = profile.to_profile();
+            let p = profile.to_profile()?;
             let current = key_fingerprint(&p).map_err(|e| e.to_string())?;
             let sealed = SealedKeyBackup::from_text(backup).map_err(|e| e.to_string())?;
             let opened = open_key_backup(&sealed, phrase, passphrase).map_err(|e| e.to_string())?;
@@ -300,7 +367,7 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
             json(&status_for(&p, current))
         }
         Request::Status { profile, stored } => {
-            let mut p = profile.to_profile();
+            let mut p = profile.to_profile()?;
             p.mnemonic_backup = stored.clone();
             json(&crate::key_backup::current_backup_status(&p))
         }
@@ -310,30 +377,25 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
             passphrase,
             profiles,
         } => {
-            let sealed = SealedKeyBackup::from_text(backup).map_err(|e| e.to_string())?;
-            let restored =
-                open_key_backup(&sealed, phrase, passphrase).map_err(|e| e.to_string())?;
-            restored.validate_settings().map_err(|e| {
-                format!(
-                    "The backup's settings are invalid: {}",
-                    display_safe(&e.to_string())
-                )
-            })?;
-            let others: Vec<Profile> = profiles.iter().map(NativeProfile::to_profile).collect();
+            let device = open_for_device(backup, phrase, passphrase)?;
+            let others = native_profiles(profiles)?;
             let existing = others
                 .iter()
-                .find(|o| o.id == restored.id)
-                .map(|o| existing_profile_info(o, &restored, &sealed.fingerprint));
-            json(&KeyBackupPreview {
-                profile_id: display_safe(&restored.id),
-                profile_name: display_safe(&restored.name),
-                network_id: display_safe(&restored.network_id),
-                fingerprint: display_safe(&sealed.fingerprint),
-                created_at: display_safe(&sealed.created_at),
-                settings: trust_settings(&restored),
-                backup_hash: backup_text_hash(backup),
-                existing,
-                similar_profiles: similar_profiles(&others, &restored),
+                .find(|o| o.id == device.kept.id)
+                .map(|o| existing_profile_info(o, &device.kept, &device.fingerprint));
+            json(&NativeBackupPreview {
+                preview: KeyBackupPreview {
+                    profile_id: display_safe(&device.kept.id),
+                    profile_name: display_safe(&device.kept.name),
+                    network_id: display_safe(&device.kept.network_id),
+                    fingerprint: display_safe(&device.fingerprint),
+                    created_at: display_safe(&device.created_at),
+                    settings: trust_settings(&device.kept),
+                    backup_hash: backup_text_hash(backup),
+                    existing,
+                    similar_profiles: similar_profiles(&others, &device.kept),
+                },
+                not_kept: device.not_kept,
             })
         }
         Request::Restore {
@@ -351,17 +413,9 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
                         .into(),
                 );
             }
-            let sealed = SealedKeyBackup::from_text(backup).map_err(|e| e.to_string())?;
-            let restored =
-                open_key_backup(&sealed, phrase, passphrase).map_err(|e| e.to_string())?;
-            restored.validate_settings().map_err(|e| {
-                format!(
-                    "The backup's settings are invalid: {}",
-                    display_safe(&e.to_string())
-                )
-            })?;
-            let others: Vec<Profile> = profiles.iter().map(NativeProfile::to_profile).collect();
-            let current = others.iter().find(|o| o.id == restored.id);
+            let device = open_for_device(backup, phrase, passphrase)?;
+            let others = native_profiles(profiles)?;
+            let current = others.iter().find(|o| o.id == device.kept.id);
             if current.map(profile_hash).as_deref() != existing_profile_hash.as_deref() {
                 return Err(
                     "The existing profile changed since the preview; open the backup again before restoring"
@@ -369,7 +423,7 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
                 );
             }
             if let Some(existing) = current {
-                let info = existing_profile_info(existing, &restored, &sealed.fingerprint);
+                let info = existing_profile_info(existing, &device.kept, &device.fingerprint);
                 if info.needs_confirmation && !replace_existing {
                     return Err(format!(
                         "A profile with this id (\"{}\") already exists with different keys or settings; confirm replacing it to restore",
@@ -378,8 +432,8 @@ fn handle(request: &Request) -> Result<serde_json::Value, String> {
                 }
             }
             json(&NativeRestoreResult {
-                profile: NativeProfile::from_profile(&restored),
-                status: status_for(&restored, sealed.fingerprint.clone()),
+                profile: NativeProfile::from_profile(&device.kept),
+                status: status_for(&device.kept, device.fingerprint.clone()),
             })
         }
     }
@@ -531,6 +585,75 @@ mod tests {
             .unwrap_err()
             .contains("changed"));
         assert!(restore(true, &hash).is_ok());
+    }
+
+    fn desktop_backup(edit: impl FnOnce(&mut Profile)) -> (String, String) {
+        let phrase = call(serde_json::json!({"op": "generate_phrase"})).unwrap()["phrase"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let n: NativeProfile = serde_json::from_value(native()).unwrap();
+        let mut p = n.to_profile().unwrap();
+        edit(&mut p);
+        let text = seal_profile_keys(&p, &phrase, "")
+            .unwrap()
+            .to_text()
+            .unwrap();
+        (text, phrase)
+    }
+
+    #[test]
+    fn desktop_only_keys_are_refused_and_dropped_settings_listed() {
+        // A control-plane signing key the phone cannot hold: refused, never
+        // restored without it.
+        let (text, phrase) = desktop_backup(|p| {
+            p.control_sign_private_hex = Some("55".repeat(32));
+        });
+        for op in ["preview", "restore"] {
+            let err = call(serde_json::json!({
+                "op": op, "backup": text, "phrase": phrase,
+                "backup_hash": backup_text_hash(&text), "existing_profile_hash": null,
+                "profiles": []
+            }))
+            .unwrap_err();
+            assert!(err.contains("cannot store"), "{op}: {err}");
+        }
+
+        // Settings the phone drops are listed, and the restored profile's
+        // backup status still counts.
+        let (text, phrase) = desktop_backup(|p| {
+            p.daita_enabled = !p.daita_enabled;
+            p.auto_connect = !p.auto_connect;
+        });
+        let pv = call(serde_json::json!({
+            "op": "preview", "backup": text, "phrase": phrase, "profiles": []
+        }))
+        .unwrap();
+        let dropped: Vec<&str> = pv["not_kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["field"].as_str().unwrap())
+            .collect();
+        assert!(dropped.len() >= 2, "{dropped:?}");
+        let restored = call(serde_json::json!({
+            "op": "restore", "backup": text, "phrase": phrase,
+            "backup_hash": pv["backup_hash"], "existing_profile_hash": null, "profiles": []
+        }))
+        .unwrap();
+        let now = call(serde_json::json!({
+            "op": "status", "profile": restored["profile"], "stored": restored["status"]
+        }))
+        .unwrap();
+        assert_eq!(now["backed_up"], true);
+    }
+
+    #[test]
+    fn unknown_route_mode_is_refused() {
+        let mut odd = native();
+        odd["route_mode"] = serde_json::json!("Teleport");
+        let err = call(serde_json::json!({"op": "status", "profile": odd})).unwrap_err();
+        assert!(err.contains("Unknown route mode"), "{err}");
     }
 
     #[test]

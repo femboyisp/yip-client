@@ -394,33 +394,6 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_qr_QrParser_parseTicket(
     })
 }
 
-/// JNI binding for KeystoreVault.generateMnemonic
-///
-/// # Safety
-/// Standard JNI invocation contract; `env` must be a valid pointer to `JNIEnv`.
-#[no_mangle]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn Java_com_femboyisp_yip_security_KeystoreVault_generateMnemonic(
-    mut env: jni::JNIEnv,
-    _class: jni::objects::JClass,
-) -> jni::sys::jstring {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let phrase = match crate::mnemonic::generate_node_mnemonic_full(None) {
-            Ok(res) => res.phrase,
-            Err(_) => String::new(),
-        };
-        match env.new_string(phrase) {
-            Ok(jstr) => jstr.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        }
-    }));
-
-    result.unwrap_or_else(|_| {
-        throw_jni_exception(&mut env, "Panic occurred in generateMnemonic native method");
-        std::ptr::null_mut()
-    })
-}
-
 /// JNI binding for KeystoreVault.keyBackupCall (#114): one key-backup
 /// request as JSON, see [`crate::mobile::backup`]. Returns the JSON reply.
 ///
