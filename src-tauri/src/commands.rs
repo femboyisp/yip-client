@@ -49,6 +49,59 @@ pub struct DaitaShapingResult {
     pub overhead_pct: f64,
 }
 
+/// Which secrets a profile holds, for the UI: presence only, never values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileSecrets {
+    pub local_private_key: bool,
+    pub member_signing_key: bool,
+    pub obfuscation_key: bool,
+    pub control_ticket: bool,
+    pub control_signing_key: bool,
+}
+
+/// A profile as the web view gets it: every setting, no secret values.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileForUi {
+    #[serde(flatten)]
+    pub profile: Profile,
+    pub secrets: ProfileSecrets,
+}
+
+/// `p` without its secrets, and which of them it holds.
+pub fn profile_for_ui(p: &Profile) -> ProfileForUi {
+    let secrets = ProfileSecrets {
+        local_private_key: p.local_private_hex.is_some(),
+        member_signing_key: p.member_sign_private_hex.is_some(),
+        obfuscation_key: p.obf_psk_hex.is_some(),
+        control_ticket: p.control_ticket.is_some(),
+        control_signing_key: p.control_sign_private_hex.is_some(),
+    };
+    let mut profile = p.clone();
+    for secret in [
+        &mut profile.local_private_hex,
+        &mut profile.member_sign_private_hex,
+        &mut profile.obf_psk_hex,
+        &mut profile.control_ticket,
+        &mut profile.control_sign_private_hex,
+    ] {
+        if let Some(mut value) = secret.take() {
+            zeroize::Zeroize::zeroize(&mut value);
+        }
+    }
+    ProfileForUi { profile, secrets }
+}
+
+/// The web view never holds secrets, so a profile it sends back keeps the
+/// stored ones (none for a new profile), and the stored backup status.
+fn keep_stored_secrets(incoming: &mut Profile, stored: Option<&Profile>) {
+    incoming.local_private_hex = stored.and_then(|p| p.local_private_hex.clone());
+    incoming.member_sign_private_hex = stored.and_then(|p| p.member_sign_private_hex.clone());
+    incoming.obf_psk_hex = stored.and_then(|p| p.obf_psk_hex.clone());
+    incoming.control_ticket = stored.and_then(|p| p.control_ticket.clone());
+    incoming.control_sign_private_hex = stored.and_then(|p| p.control_sign_private_hex.clone());
+    incoming.mnemonic_backup = stored.and_then(|p| p.mnemonic_backup.clone());
+}
+
 /// How a restore would change the profile that already has the backup's id.
 fn existing_info(existing: &Profile, backup: &Profile, backup_fp: &str) -> ExistingProfileInfo {
     let fingerprint = key_fingerprint(existing).unwrap_or_default();
@@ -160,13 +213,17 @@ fn ticket_settings(profile: &Profile) -> (Vec<yip_core::mnemonic::ProfileSetting
         .collect();
     let settings = diffs
         .into_iter()
-        .map(|d| yip_core::mnemonic::ProfileSetting {
-            value: if d.field == "private keys or tickets" {
-                "present (not shown)".into()
-            } else {
-                d.backup
-            },
-            field: d.field,
+        .map(|d| {
+            let secret = d.field == "private keys or tickets";
+            yip_core::mnemonic::ProfileSetting {
+                value: if secret {
+                    "present (not shown)".into()
+                } else {
+                    d.backup
+                },
+                full_value: if secret { None } else { d.full_backup },
+                field: d.field,
+            }
         })
         .collect();
     (settings, unusual)
@@ -580,6 +637,33 @@ impl AppState {
 
     /// Add a new profile (the enrol dialog). An existing id is refused, so
     /// adding never replaces a profile or its keys.
+    /// Profiles for the web view: no secret values (see [`profile_for_ui`]).
+    pub fn list_profiles_for_ui_inner(&self) -> Result<Vec<ProfileForUi>, String> {
+        Ok(self
+            .list_profiles_inner()?
+            .iter()
+            .map(profile_for_ui)
+            .collect())
+    }
+
+    /// Save a profile edited in the web view: its secrets are the stored
+    /// ones, whatever it sent.
+    pub fn save_profile_from_ui_inner(&self, mut profile: Profile) -> Result<(), String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        keep_stored_secrets(&mut profile, store.get(&profile.id));
+        let mut next = store.clone();
+        next.replace(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
+        Ok(())
+    }
+
+    /// Add a profile made in the web view: it holds no secrets.
+    pub fn add_profile_from_ui_inner(&self, mut profile: Profile) -> Result<(), String> {
+        keep_stored_secrets(&mut profile, None);
+        self.add_profile_inner(profile)
+    }
+
     pub fn add_profile_inner(&self, profile: Profile) -> Result<(), String> {
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
         let mut next = store.clone();
@@ -1449,18 +1533,18 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<Profile>, String> {
-    state.list_profiles_inner()
+pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileForUi>, String> {
+    state.list_profiles_for_ui_inner()
 }
 
 #[tauri::command]
 pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), String> {
-    state.save_profile_inner(profile)
+    state.save_profile_from_ui_inner(profile)
 }
 
 #[tauri::command]
 pub fn add_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), String> {
-    state.add_profile_inner(profile)
+    state.add_profile_from_ui_inner(profile)
 }
 
 #[tauri::command]
@@ -1626,8 +1710,10 @@ pub async fn update_daita_config(
     state: State<'_, AppState>,
     profile_id: String,
     config: DaitaConfig,
-) -> Result<Profile, String> {
-    state.update_daita_config_inner(&profile_id, config)
+) -> Result<ProfileForUi, String> {
+    state
+        .update_daita_config_inner(&profile_id, config)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1657,8 +1743,10 @@ pub async fn update_fec_config(
     state: State<'_, AppState>,
     profile_id: String,
     config: FecConfig,
-) -> Result<Profile, String> {
-    state.update_fec_config_inner(&profile_id, config)
+) -> Result<ProfileForUi, String> {
+    state
+        .update_fec_config_inner(&profile_id, config)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1704,8 +1792,10 @@ pub async fn update_dns_config(
     state: State<'_, AppState>,
     profile_id: String,
     config: MagicDnsConfig,
-) -> Result<Profile, String> {
-    state.update_dns_config_inner(&profile_id, config)
+) -> Result<ProfileForUi, String> {
+    state
+        .update_dns_config_inner(&profile_id, config)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1713,8 +1803,10 @@ pub async fn rename_profile_device(
     state: State<'_, AppState>,
     profile_id: String,
     device_name: String,
-) -> Result<Profile, String> {
-    state.rename_profile_device_inner(&profile_id, &device_name)
+) -> Result<ProfileForUi, String> {
+    state
+        .rename_profile_device_inner(&profile_id, &device_name)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1722,8 +1814,10 @@ pub async fn set_profile_mdns(
     state: State<'_, AppState>,
     profile_id: String,
     enabled: bool,
-) -> Result<Profile, String> {
-    state.set_profile_mdns_inner(&profile_id, enabled)
+) -> Result<ProfileForUi, String> {
+    state
+        .set_profile_mdns_inner(&profile_id, enabled)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -2587,6 +2681,67 @@ mod tests {
         assert!(state
             .import_ticket_inner(&exit, &pv.ticket_hash, true)
             .is_ok());
+    }
+
+    #[test]
+    fn test_web_view_never_gets_secrets_and_cannot_change_them() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut p = Profile::new("Keyed".into(), "net-k".into(), RouteMode::MeshOnly);
+        p.local_private_hex = Some("11".repeat(32));
+        p.member_sign_private_hex = Some("22".repeat(32));
+        p.obf_psk_hex = Some("33".repeat(32));
+        p.control_ticket = Some("tkt".into());
+        state.save_profile_inner(p.clone()).unwrap();
+
+        let listed = state.list_profiles_for_ui_inner().unwrap();
+        let json = serde_json::to_string(&listed).unwrap();
+        for secret in [
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "tkt".into(),
+        ] {
+            assert!(!json.contains(&secret), "secret sent to the web view");
+        }
+        let s = &listed[0].secrets;
+        assert!(
+            s.local_private_key && s.member_signing_key && s.obfuscation_key && s.control_ticket
+        );
+        assert!(!s.control_signing_key);
+
+        // The UI edits a setting and sends the profile back without keys:
+        // the stored keys stay.
+        let mut edited: Profile =
+            serde_json::from_value(serde_json::to_value(&listed[0]).unwrap()).unwrap();
+        edited.auto_connect = true;
+        state.save_profile_from_ui_inner(edited.clone()).unwrap();
+        let stored = &state.list_profiles_inner().unwrap()[0];
+        assert!(stored.auto_connect);
+        assert_eq!(stored.local_private_hex, p.local_private_hex);
+        assert_eq!(stored.control_ticket, p.control_ticket);
+        // Nor can it set keys.
+        edited.local_private_hex = Some("44".repeat(32));
+        state.save_profile_from_ui_inner(edited).unwrap();
+        assert_eq!(
+            state.list_profiles_inner().unwrap()[0].local_private_hex,
+            p.local_private_hex
+        );
+        let mut new = Profile::new("New".into(), "net-n".into(), RouteMode::MeshOnly);
+        new.local_private_hex = Some("55".repeat(32));
+        state.add_profile_from_ui_inner(new.clone()).unwrap();
+        let added = state
+            .list_profiles_inner()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == new.id)
+            .unwrap();
+        assert_eq!(added.local_private_hex, None);
     }
 
     #[test]

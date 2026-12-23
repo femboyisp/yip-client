@@ -283,7 +283,18 @@ export interface DnsResolutionResult {
   authority: string;
 }
 
+/** Which secrets a profile holds; their values never reach the web view. */
+export interface ProfileSecrets {
+  local_private_key: boolean;
+  member_signing_key: boolean;
+  obfuscation_key: boolean;
+  control_ticket: boolean;
+  control_signing_key: boolean;
+}
+
 export interface Profile {
+  /** Present on profiles from the app; ignored when sent back. */
+  secrets?: ProfileSecrets;
   id: string;
   name: string;
   network_id: string;
