@@ -409,7 +409,7 @@ export interface TelemetrySnapshot {
   hybrid_security_bits?: number;
   bypass_stats?: BypassStats;
   daita_stats?: DaitaStats;
-  clean_loss_pct?: number;
+  clean_loss_pct?: number | null;
   crypto_workers?: number;
 }
 

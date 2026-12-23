@@ -432,7 +432,7 @@ impl MobileVpnBridge {
             .map_err(|_| "Failed to lock tunnel handle".to_string())?;
         let is_running = handle_guard.as_ref().is_some_and(|h| h.is_running());
 
-        let mut telem = self
+        let telem = self
             .telemetry
             .lock()
             .map_err(|_| "Failed to lock telemetry engine".to_string())?;
@@ -526,6 +526,26 @@ mod tests {
 
         bridge.set_platform(PlatformMobileTarget::GenericMock);
         assert_eq!(bridge.platform(), PlatformMobileTarget::GenericMock);
+    }
+
+    #[test]
+    fn test_peers_never_derive_key_material_from_network_id() {
+        let mut profile = Profile::new("n".into(), "net-secret".into(), RouteMode::MeshOnly);
+        assert!(resolve_profile_peers(&profile).unwrap().is_empty());
+        profile.endpoint = Some("203.0.113.5:443".into());
+        let peers = resolve_profile_peers(&profile).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].traffic_secret, [0u8; 32]);
+        assert_ne!(
+            peers[0].traffic_secret,
+            *blake3::hash(b"net-secret").as_bytes()
+        );
+    }
+
+    #[test]
+    fn test_mock_engine_is_preview_only() {
+        let bridge = MobileVpnBridge::new(true);
+        assert!(bridge.is_mobile());
     }
 
     #[test]

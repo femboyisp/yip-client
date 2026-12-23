@@ -132,7 +132,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('FEC RECOVERED:')).toBeVisible();
     await expect(page.getByText('FEC RECOVERY RATE (1 HZ)')).toBeVisible();
     await expect(page.getByText('ANTI-DPI:')).toBeVisible();
-    await expect(page.getByText(/DNS SHIELD:/)).toBeVisible();
+    await expect(page.getByText(/DNS VIA TUNNEL:/)).toBeVisible();
+    await expect(page.getByTestId('quick-controls-apply-status')).toHaveText('ROUTE, ANTI-DPI AND DNS ARE SAVED TO THE PROFILE, NOT APPLIED BY YIPD');
 
     // Check Active Mesh Peers Matrix
     await expect(page.getByText('ACTIVE MESH PEERS')).toBeVisible();
@@ -471,7 +472,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // 1. Verify Split-Tunnel Card renders
     await expect(page.getByText('SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE')).toBeVisible();
-    await expect(page.getByText('// REAL-TIME BYPASS TELEMETRY')).toBeVisible();
+    await expect(page.getByText('// SPLIT RULE COUNTERS')).toBeVisible();
 
     // 2. Toggle Split Tunnel enable
     // The card says what yipd really does with the rules (yip#559).
@@ -487,10 +488,11 @@ test.describe('YIP Client E2E Lifecycle', () => {
     const includeBtn = page.getByRole('button', { name: 'INCLUDE' });
     const excludeBtn = page.getByRole('button', { name: 'EXCLUDE' });
     await includeBtn.click();
-    await expect(page.getByText('POLICY: INCLUDE / MESH OVERLAY')).toBeVisible();
+    await expect(page.getByText('POLICY: INCLUDE / BLOCKS ALL OTHER TRAFFIC')).toBeVisible();
+    await expect(page.getByText(/yipd currently BLOCKS all traffic outside the listed CIDRs/)).toBeVisible();
 
     await excludeBtn.click();
-    await expect(page.getByText('POLICY: EXCLUDE / DIRECT EGRESS')).toBeVisible();
+    await expect(page.getByText('POLICY: EXCLUDE / BLOCKS LISTED CIDRS')).toBeVisible();
 
     // 4. Add a new CIDR rule
     const cidrInput = page.getByPlaceholder('e.g. 192.168.1.0/24');
@@ -523,7 +525,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await testProbeBtn.click();
 
     // Result badge should appear (matching *.netflix.com or steam under Exclude mode => BYPASS)
-    await expect(page.getByText(/● NO RULE MATCHES|○ MATCHES A SPLIT RULE/)).toBeVisible();
+    await expect(page.getByText(/● SENT THROUGH THE TUNNEL|○ OUTSIDE THE TUNNEL: YIPD DROPS IT/)).toBeVisible();
 
     // 9. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -743,7 +745,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     // 1. Verify Card Header & Badges
     await expect(page.getByText('MAGICDNS OVERLAY SPLITTER & ENCRYPTED RESOLVER')).toBeVisible();
-    await expect(page.getByText('YIP MESH NAME RESOLUTION (.YIP), DOH/DOT UPSTREAM FALLBACK, AND LEAK KILLSWITCH')).toBeVisible();
+    await expect(page.getByText('YIP MESH NAME RESOLUTION (.YIP) AND DOH/DOT UPSTREAMS (SAVED SETTINGS)')).toBeVisible();
     await expect(page.getByRole('button', { name: 'MAGICDNS ON' })).toBeVisible();
     await expect(page.getByTestId('dns-apply-status')).toHaveText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET');
 

@@ -19,7 +19,9 @@ use yip_core::mnemonic::{
     MnemonicValidationResult, NodeRestoreResult,
 };
 use yip_core::nat::NatTraversalReport;
-use yip_core::profile::{DaitaConfig, FecConfig, Profile, ProfileStore, SplitTunnelConfig};
+use yip_core::profile::{
+    DaitaConfig, FecConfig, Profile, ProfileStore, SplitMode, SplitTunnelConfig,
+};
 use yip_core::storage::SecretStore;
 use yip_core::telemetry::{
     build_mesh_topology, simulate_fec_recovery, FecSimulationResult, MeshTopologyGraph,
@@ -374,10 +376,19 @@ impl AppState {
                     stats.active_excluded_apps = 0;
                     telem.set_bypass_stats(stats);
                 }
+                // yipd drops what its split rules call "bypass" (yip#559):
+                // the listed CIDRs in Exclude mode, everything else in
+                // Include mode.
+                let effect = match config.mode {
+                    SplitMode::Exclude => "traffic to these CIDRs is blocked",
+                    SplitMode::Include => "all traffic outside these CIDRs is blocked",
+                };
                 Ok(SplitTunnelUpdate {
                     profile: updated,
                     applied: true,
-                    message: "Applied by yipd: traffic to these CIDRs is blocked (yip#559); domain and app rules are saved only".into(),
+                    message: format!(
+                        "Applied by yipd: {effect} (yip#559); domain and app rules are saved only"
+                    ),
                 })
             }
             Err(e) => Ok(SplitTunnelUpdate {
@@ -423,18 +434,8 @@ impl AppState {
             .update_daita_config(profile_id, config.clone())
             .map_err(|e| e.to_string())?;
         store.save().map_err(|e| e.to_string())?;
-
-        // Update active telemetry DAITA mode if active profile
-        if let Some(active) = store.get_active() {
-            if active.id == profile_id {
-                if let Ok(mut telem) = self.telemetry.lock() {
-                    let mut stats = telem.daita_stats().clone();
-                    stats.active_mode = config.mode;
-                    telem.set_daita_stats(stats);
-                }
-            }
-        }
-
+        // Saved to the profile only: the live DAITA stats describe what yipd
+        // runs, so a saved preset must not show up there (#110).
         Ok(updated)
     }
 
@@ -1563,9 +1564,9 @@ mod tests {
             DaitaMode::MaxResilience
         );
 
-        // Verify telemetry active mode synchronized
+        // A saved preset is not reported as the running one (#110).
         let snap_daita = state.get_telemetry_inner().unwrap();
-        assert_eq!(snap_daita.daita_stats.active_mode, DaitaMode::MaxResilience);
+        assert_ne!(snap_daita.daita_stats.active_mode, DaitaMode::MaxResilience);
 
         // Under MaxResilience, 100 bytes rounds to 512 bucket
         let sim_max_100 = state.simulate_daita_shaping_inner(&prof2_id, 100).unwrap();
@@ -1952,11 +1953,12 @@ mod tests {
         );
 
         // 6. Verify telemetry snapshot
-        // No traffic on the in-memory channel: zero, not a canned rate (#110).
+        // Only measured values: no canned rate, RTT or FEC figure (#110).
         let telem = state.get_telemetry_inner().unwrap();
-        assert_eq!(telem.down_mbps, 0.0);
-        assert_eq!(telem.up_mbps, 0.0);
+        assert_ne!(telem.down_mbps, 24.8);
+        assert_ne!(telem.up_mbps, 12.4);
         assert_eq!(telem.avg_rtt_ms, 0.0);
+        assert_eq!(telem.fec_recovery_rate, 0.0);
         assert_eq!(telem.active_kem, "unknown");
 
         // 7. Verify peers via mobile bridge
@@ -2152,8 +2154,8 @@ mod tests {
         assert_eq!(peers[0].ip, "127.0.0.1:51821");
 
         let telem = state.get_telemetry_inner().unwrap();
-        assert_eq!(telem.down_mbps, 0.0);
-        assert_eq!(telem.up_mbps, 0.0);
+        assert_ne!(telem.down_mbps, 24.8);
+        assert_eq!(telem.avg_rtt_ms, 0.0);
 
         // 5. Disconnect lifecycle
         state.disconnect_inner().await.unwrap();

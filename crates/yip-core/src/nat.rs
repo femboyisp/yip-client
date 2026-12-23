@@ -413,9 +413,16 @@ pub fn probe_stun(server: &str, timeout: Duration) -> Result<NatTraversalReport,
                     rtt_ms: Some(b.rtt_ms),
                     selected: false,
                 });
-                if b.mapped == host {
+                if b.mapped == host && is_public_ip(host.ip()) {
                     nat_type = NatType::DirectPublic;
-                    notes.push("IPv4: the server saw this host's own address: no NAT.".into());
+                    notes.push(
+                        "IPv4: the server saw this host's own public address: no NAT.".into(),
+                    );
+                } else if b.mapped == host {
+                    notes.push(format!(
+                        "IPv4: the server saw this host's own non-public address ({}); it is on the same private network, so this says nothing about NAT to the internet.",
+                        host.ip()
+                    ));
                 } else if let Some(&second) = v4.get(1) {
                     match stun_binding_on(&sock, second, timeout) {
                         Ok(b2) if b2.mapped != b.mapped => {
@@ -447,7 +454,9 @@ pub fn probe_stun(server: &str, timeout: Duration) -> Result<NatTraversalReport,
             Ok((b, interface_addr(&sock, addr6)))
         }) {
             Ok((b, host)) => {
-                ipv6_direct = Some(b.mapped == host);
+                // Only meaningful when the server is on the internet and
+                // the address is global.
+                ipv6_direct = is_public_ip(host.ip()).then_some(b.mapped == host);
                 if local_endpoint.is_empty() {
                     local_endpoint = host.to_string();
                 }
@@ -488,6 +497,37 @@ pub fn probe_stun(server: &str, timeout: Duration) -> Result<NatTraversalReport,
     };
     report.sort_candidates_by_priority();
     Ok(report)
+}
+
+/// True for an address routable on the internet: not loopback, private,
+/// shared (CGNAT), link-local, unique-local, documentation or unspecified.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
+        }
+    }
 }
 
 /// RFC 8445 §5.1.2.1 priority with local preference 65535, component 1.

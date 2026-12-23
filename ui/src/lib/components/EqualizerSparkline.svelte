@@ -212,7 +212,7 @@
     </div>
   </div>
 
-  <!-- Quick Route, Anti-DPI & Kill-Switch Toggles (#53) -->
+  <!-- Quick route, anti-DPI and DNS settings (saved to the profile) -->
   {#if activeProfile}
     <div class="pt-3 border-t border-cardBorder/60 flex flex-wrap items-center justify-between gap-3 font-mono text-[10px]">
       <div class="flex items-center gap-1.5 flex-wrap">
@@ -251,17 +251,20 @@
         type="button"
         disabled={savingControl}
         onclick={toggleDnsShield}
-        title="Route all DNS queries through the encrypted tunnel (DNS Leak Shield)"
+        title="Saved to the profile; yipd does not apply DNS settings yet"
         class="px-2.5 py-1 rounded border uppercase transition-colors cursor-pointer {dnsShieldOn
           ? 'border-neonOrange bg-neonOrange/15 text-neonOrange font-bold'
           : 'border-cardBorder bg-black text-neutral-400 hover:border-neutral-600'}"
       >
-        DNS SHIELD: {dnsShieldOn ? 'ON' : 'OFF'}
+        DNS VIA TUNNEL: {dnsShieldOn ? 'ON' : 'OFF'}
       </button>
+    </div>
+    <div class="text-[10px] font-mono text-neutral-500 pt-1" data-testid="quick-controls-apply-status">
+      ROUTE, ANTI-DPI AND DNS ARE SAVED TO THE PROFILE, NOT APPLIED BY YIPD
     </div>
     {#if controlError}
       <div class="text-[10px] font-mono text-red-400 pt-1">
-        Failed to apply setting: {controlError}
+        Failed to save setting: {controlError}
       </div>
     {/if}
   {/if}

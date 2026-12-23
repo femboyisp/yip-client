@@ -177,14 +177,12 @@ pub struct TelemetrySnapshot {
     pub bypass_stats: BypassStats,
     #[serde(default)]
     pub daita_stats: DaitaStats,
-    #[serde(default = "default_clean_loss_pct")]
-    pub clean_loss_pct: f64,
+    /// Path loss before FEC. yipd does not report it yet, so this is `None`
+    /// ("no data") rather than an invented 0.00% (#110).
+    #[serde(default)]
+    pub clean_loss_pct: Option<f64>,
     #[serde(default)]
     pub crypto_workers: usize,
-}
-
-fn default_clean_loss_pct() -> f64 {
-    0.0
 }
 
 /// No KEM has been reported: do not claim one.
@@ -352,7 +350,7 @@ impl TelemetryEngine {
             hybrid_security_bits: self.hybrid_security_bits,
             bypass_stats: self.bypass_stats.clone(),
             daita_stats: self.daita_stats.clone(),
-            clean_loss_pct: 0.0,
+            clean_loss_pct: None,
             crypto_workers: self.crypto_workers,
         }
     }

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import {
     generateNodeMnemonic,
     validateNodeMnemonic,
@@ -59,18 +58,30 @@
   let restoreError = $state<string | null>(null);
   let restoring = $state(false);
 
-  async function loadBackupStatus() {
-    if (!activeProfile) {
-      backupStatus = null;
-      return;
-    }
+  // One flow per selected profile: forget the previous profile's phrase and
+  // file, load the status, and offer a new phrase only if not backed up.
+  async function openProfile(id: string) {
+    mnemonicData = null;
+    quizData = null;
+    userAnswers = {};
+    backupFile = null;
+    backupError = null;
+    sealPassphrase = '';
+    backupStatus = null;
+    backupStep = 'reveal';
+    if (!id) return;
     try {
-      backupStatus = await getMnemonicBackupStatus(activeProfile.id);
-      if (backupStatus.backed_up) {
-        backupStep = 'confirmed';
-      }
+      const status = await getMnemonicBackupStatus(id);
+      if (activeProfile?.id !== id) return;
+      backupStatus = status;
     } catch (e) {
       console.warn('Failed to load backup status:', e);
+    }
+    if (activeProfile?.id !== id) return;
+    if (backupStatus?.backed_up) {
+      backupStep = 'confirmed';
+    } else {
+      await newPhrase();
     }
   }
 
@@ -206,19 +217,13 @@
     }
   }
 
-  // Reload the status whenever the selected profile changes.
-  let statusLoadedFor: string | null = null;
+  let openedFor: string | null = null;
   $effect(() => {
     const id = activeProfile?.id ?? '';
-    if (id !== statusLoadedFor) {
-      statusLoadedFor = id;
-      backupStep = 'reveal';
-      loadBackupStatus();
+    if (id !== openedFor) {
+      openedFor = id;
+      openProfile(id);
     }
-  });
-
-  onMount(() => {
-    newPhrase();
   });
 </script>
 

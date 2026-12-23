@@ -31,6 +31,15 @@
   let saveSuccess = $state(false);
   // What yipd did with the last save: applied, or saved to the profile only.
   let applyResult = $state<SplitTunnelUpdate | null>(null);
+  // An apply result belongs to one profile: drop it when the profile changes.
+  let applyResultFor: string | undefined = undefined;
+  $effect(() => {
+    const id = activeProfile?.id;
+    if (id !== applyResultFor) {
+      applyResultFor = id;
+      applyResult = null;
+    }
+  });
   let saving = $state(false);
 
   // Probe state
@@ -179,7 +188,7 @@
           SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE
         </h2>
         <div class="text-[10px] text-neutral-500">
-          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{config.mode === 'Exclude' ? 'EXCLUDE / DIRECT EGRESS' : 'INCLUDE / MESH OVERLAY'}</span>
+          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
         </div>
       </div>
     </div>
@@ -214,8 +223,13 @@
 
   <!-- What yipd really does with these rules today (femboyisp/yip#559). -->
   <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">
-    yipd currently BLOCKS traffic to the listed CIDRs instead of bypassing the tunnel
-    (femboyisp/yip#559). Domain and app rules are saved to the profile only: yipd does not
+    {#if config.mode === 'Exclude'}
+      yipd currently BLOCKS traffic to the listed CIDRs instead of bypassing the tunnel
+      (femboyisp/yip#559).
+    {:else}
+      yipd currently BLOCKS all traffic outside the listed CIDRs instead of sending it
+      outside the tunnel (femboyisp/yip#559).
+    {/if} Domain and app rules are saved to the profile only: yipd does not
     enforce them. Rules reach yipd only for the active network.
     {#if applyResult}
       <div class="mt-1 text-neutral-300">{applyResult.message}</div>
@@ -289,11 +303,11 @@
     <!-- Live Bypass Telemetry -->
     <div class="bg-neutral-950/60 border border-cardBorder p-3 rounded space-y-2">
       <div class="text-[10px] text-neutral-500 uppercase tracking-wider">
-        // REAL-TIME BYPASS TELEMETRY
+        // SPLIT RULE COUNTERS
       </div>
       <div class="space-y-1.5 text-[11px]">
         <div class="flex items-center justify-between">
-          <span class="text-neutral-400">BYPASSED FLOWS:</span>
+          <span class="text-neutral-400">DROPPED BY SPLIT RULES:</span>
           <span class="text-neonOrange font-bold">{formatBytes(totalBypassBytes)} ({totalBypassPkts} pkts)</span>
         </div>
         <div class="flex items-center justify-between">
@@ -451,7 +465,7 @@
         <div class="text-xs font-bold px-2 py-0.5 rounded border {probeResult === 'OVERLAY'
           ? 'border-optimalGreen bg-optimalGreen/15 text-optimalGreen glow-green'
           : 'border-neonOrange bg-neonOrange/15 text-neonOrange glow-orange'}">
-          {probeResult === 'OVERLAY' ? '● NO RULE MATCHES' : '○ MATCHES A SPLIT RULE'}
+          {probeResult === 'OVERLAY' ? '● SENT THROUGH THE TUNNEL' : '○ OUTSIDE THE TUNNEL: YIPD DROPS IT (YIP#559)'}
         </div>
       {/if}
     </div>

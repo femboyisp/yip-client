@@ -1,10 +1,40 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 use yip_core::nat::{
-    build_binding_request, classify_nat_from_heuristics, parse_binding_response, probe_stun,
-    stun_binding_on, IceCandidateType, NatTraversalReport, NatType, PortMappingProtocol,
-    PortMappingStatus,
+    build_binding_request, classify_nat_from_heuristics, is_public_ip, parse_binding_response,
+    probe_stun, stun_binding_on, IceCandidateType, NatTraversalReport, NatType,
+    PortMappingProtocol, PortMappingStatus,
 };
+
+#[test]
+fn test_is_public_ip() {
+    for public in [
+        "8.8.8.8",
+        "203.0.114.1",
+        "2606:4700::1111",
+        "::ffff:1.1.1.1",
+    ] {
+        assert!(is_public_ip(public.parse().unwrap()), "{public}");
+    }
+    for private in [
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "169.254.1.1",
+        "198.51.100.77",
+        "0.0.0.0",
+        "255.255.255.255",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+        "2001:db8::1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert!(!is_public_ip(private.parse().unwrap()), "{private}");
+    }
+}
 
 #[test]
 fn test_nat_type_attributes_and_descriptions() {
@@ -200,8 +230,13 @@ fn test_real_stun_probe_against_local_responder() {
     let server = spawn_responder();
     let report = probe_stun(&server.to_string(), Duration::from_secs(2)).unwrap();
     assert_eq!(report.stun_server, server.to_string());
-    // The responder sees our own address, so there is no NAT on loopback.
-    assert_eq!(report.nat_type, NatType::DirectPublic);
+    // The responder sees our own address, but it is loopback: that proves
+    // nothing about NAT to the internet, so the type stays Unknown.
+    assert_eq!(report.nat_type, NatType::Unknown);
+    assert!(report
+        .notes
+        .iter()
+        .any(|n| n.contains("non-public address")));
     assert_eq!(report.external_ip.as_deref(), Some("127.0.0.1"));
     assert!(report.local_endpoint.starts_with("127.0.0.1:"));
     assert_eq!(report.hairpinning, None);

@@ -247,9 +247,9 @@
               CLEAN UDP LOSS
             </div>
             <div class="text-sm font-bold text-optimalGreen">
-              {telemetry.clean_loss_pct !== undefined ? telemetry.clean_loss_pct.toFixed(2) : '0.00'}%
+              {telemetry.clean_loss_pct != null ? `${telemetry.clean_loss_pct.toFixed(2)}%` : 'NO DATA'}
             </div>
-            <div class="text-[9px] text-neutral-600 mt-1">0.00% Clean Loss (No Artifact)</div>
+            <div class="text-[9px] text-neutral-600 mt-1">Path loss before FEC (not reported by yipd yet)</div>
           </div>
 
           <!-- Unrecoverable Drops -->

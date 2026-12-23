@@ -197,7 +197,7 @@
         </span>
       </div>
       <p class="text-[11px] font-mono text-neutral-500">
-        YIP MESH NAME RESOLUTION (.YIP), DOH/DOT UPSTREAM FALLBACK, AND LEAK KILLSWITCH
+        YIP MESH NAME RESOLUTION (.YIP) AND DOH/DOT UPSTREAMS (SAVED SETTINGS)
       </p>
       <p class="text-[11px] font-mono text-neutral-500">
         STATUS: <span class="text-neonOrange" data-testid="dns-apply-status">SAVED TO PROFILE, NOT APPLIED BY YIPD YET</span>
