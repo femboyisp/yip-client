@@ -579,9 +579,10 @@ impl AppState {
     /// is active or it has none). yipd's rules are global, so this runs on
     /// every switch, delete and restore of the active profile. Pushes are
     /// serialised and each reads the active profile only once it holds the
-    /// lock, so quick switches cannot land out of order. If yipd refuses
-    /// the rules, "off" is pushed instead so the previous network's rules do
-    /// not linger; the outcome is kept for the split card and the tray.
+    /// lock, so quick switches cannot land out of order. If yipd explicitly
+    /// refuses the rules, "off" is pushed instead so the previous network's
+    /// rules do not linger (see [`Self::sync_split_locked`] for the other
+    /// failures); the outcome is kept for the split card and the tray.
     /// Returns the config yipd now applies. Desktop only.
     pub async fn sync_split_to_active(&self) -> Result<SplitTunnelConfig, String> {
         // An explicit push (connect, rule edit, the split card's button):
@@ -3130,7 +3131,13 @@ mod tests {
         }
         let err = state.connect_profile_inner(&b_id).await.unwrap_err();
         assert!(err.contains("Invalid CIDR"), "{err}");
-        assert!(!state.client.get_split_tunnel().await.unwrap().enabled);
+        // Not sent, and no "off" either: yipd keeps the rules it had.
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()]);
+        assert!(state
+            .split_warning()
+            .unwrap()
+            .contains("yipd keeps the rules it had"));
         state.save_profile_inner(b.clone()).unwrap();
 
         // Concurrent switches: yipd ends with the rules of the profile that
