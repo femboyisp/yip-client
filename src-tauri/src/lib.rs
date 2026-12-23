@@ -229,6 +229,7 @@ pub fn run() {
             commands::restore_node_from_mnemonic,
             commands::preview_key_backup,
             commands::get_split_push_warning,
+            commands::get_active_profile_id,
             commands::get_mnemonic_backup_status,
             commands::create_key_backup,
             commands::verify_key_backup,

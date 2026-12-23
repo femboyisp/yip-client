@@ -352,18 +352,24 @@ export interface NodeRestoreResult {
   overlay_ipv6: string;
   /** Hash of the restored public keys. */
   fingerprint: string;
+  /** Invalid settings sections reset to defaults (display-safe). */
+  reset_settings: string[];
 }
 
 /** What a backup would restore, shown before anything changes. */
 export interface ProfileSetting {
   field: string;
   value: string;
+  /** The uncut (still escaped) value, when `value` was cut. */
+  full_value?: string;
 }
 
 export interface ProfileDifference {
   field: string;
   current: string;
   backup: string;
+  full_current?: string;
+  full_backup?: string;
 }
 
 export interface ExistingProfileInfo {
@@ -393,6 +399,12 @@ export interface KeyBackupPreview {
   existing: ExistingProfileInfo | null;
   /** Other profiles (different id) with the same name or network ID. */
   similar_profiles: SimilarProfile[];
+  /** Invalid sections that the restore resets; the keys still restore. */
+  reset_settings: string[];
+  /** Sealed fields this version does not know and drops. */
+  unknown_fields: string[];
+  /** Secrets besides the private keys, by name (never shown). */
+  extra_secrets: string[];
 }
 
 /** A profile with a different id that shares the backup's name or network. */
@@ -1978,6 +1990,9 @@ export async function previewKeyBackup(
         same_network: p.network_id.toLowerCase() === backup.network_id.toLowerCase(),
       }))
       .filter((s) => s.same_name || s.same_network),
+    reset_settings: [],
+    unknown_fields: [],
+    extra_secrets: [],
   };
 }
 
@@ -2048,6 +2063,7 @@ export async function restoreNodeFromMnemonic(
     network_id: backup.network_id,
     overlay_ipv6: backup.assigned_ip ?? '',
     fingerprint: PREVIEW_FINGERPRINT,
+    reset_settings: [],
   };
 }
 
@@ -2247,6 +2263,24 @@ export interface TelemetryStreamFrame {
  * Subscribe to live `yipd` telemetry frames pushed over the desktop IPC `subscribe` stream (#88).
  * Returns an unlisten function (no-op when running outside Tauri).
  */
+/** The active profile's id (the one the tray and yipd use), if any. */
+export async function getActiveProfileId(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('get_active_profile_id');
+  }
+  return mockProfiles.some((p) => p.id === mockActiveProfileId) ? mockActiveProfileId : null;
+}
+
+/** Calls `onChange` with the new id whenever the tray switches profile. */
+export async function subscribeProfileChanged(onChange: (profileId: string) => void): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<string>('profile-changed', (event) => {
+    onChange(event.payload);
+  });
+}
+
 export async function subscribeTelemetry(
   onFrame: (frame: TelemetryStreamFrame) => void
 ): Promise<() => void> {

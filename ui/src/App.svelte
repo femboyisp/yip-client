@@ -5,6 +5,8 @@
     listProfiles,
     connectProfile,
     getSplitPushWarning,
+    getActiveProfileId,
+    subscribeProfileChanged,
     disconnect,
     listPeers,
     getTelemetry,
@@ -215,6 +217,7 @@
     let timer: number;
     let destroyed = false;
     let unlistenTelemetry: (() => void) | null = null;
+    let unlistenProfileChanged: (() => void) | null = null;
     let lastStreamMs = 0;
     let lastStatusRefreshMs = 0;
 
@@ -222,8 +225,23 @@
       try {
         const loadedProfiles = await listProfiles();
         profiles = loadedProfiles;
-        if (loadedProfiles.length > 0) {
+        // Start on the profile the tray and yipd use, not the first listed.
+        const active = await getActiveProfileId().catch(() => null);
+        if (active && loadedProfiles.some((p) => p.id === active)) {
+          activeProfileId = active;
+        } else if (loadedProfiles.length > 0) {
           activeProfileId = loadedProfiles[0].id;
+        }
+        // Follow switches made from the tray.
+        const unlistenProfile = await subscribeProfileChanged((id) => {
+          activeProfileId = id;
+          void refreshData();
+          void refreshSplitWarning();
+        });
+        if (destroyed) {
+          unlistenProfile();
+        } else {
+          unlistenProfileChanged = unlistenProfile;
         }
         await refreshData();
         lastStatusRefreshMs = Date.now();
@@ -274,6 +292,7 @@
       if (unlistenTelemetry) {
         unlistenTelemetry();
       }
+      unlistenProfileChanged?.();
     };
   });
 </script>

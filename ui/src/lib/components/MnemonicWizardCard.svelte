@@ -74,6 +74,8 @@
   let previewSnapshot: { text: string; phrase: string; passphrase: string } | null = null;
   let confirmReplace = $state(false);
   let restoreResult = $state<NodeRestoreResult | null>(null);
+  // Show the uncut form of long values and lists in the preview.
+  let showFull = $state(false);
   let restoreError = $state<string | null>(null);
   let restoring = $state(false);
 
@@ -87,17 +89,23 @@
   // pending, the user is told, and it is retried when the window regains
   // focus. `copiedText` is forgotten only once the clear has succeeded.
   async function clearCopiedPhrase() {
-    if (copiedText === null) return;
+    // The target is taken before any await: a copy made while this runs
+    // replaces `copiedText`, and that newer copy must stay tracked.
+    const target = copiedText;
+    if (target === null) return;
     window.clearTimeout(clipboardTimer);
     try {
       if (!navigator.clipboard) throw new Error('clipboard unavailable');
       const current = await navigator.clipboard.readText();
-      if (current === copiedText) {
+      if (current === target) {
         await navigator.clipboard.writeText('');
       }
-      copiedText = null;
-      clipboardNotice = null;
+      if (copiedText === target) {
+        copiedText = null;
+        clipboardNotice = null;
+      }
     } catch (e) {
+      if (copiedText !== target) return;
       clipboardNotice = `YOUR RECOVERY PHRASE MAY STILL BE ON THE CLIPBOARD: IT COULD NOT BE CHECKED (${e instanceof Error ? e.message : String(e)}). THE APP RETRIES WHEN ITS WINDOW HAS FOCUS; CLEAR THE CLIPBOARD YOURSELF TO BE SAFE.`;
     }
   }
@@ -285,7 +293,7 @@
       copiedText = phrase;
       window.clearTimeout(clipboardTimer);
       clipboardTimer = window.setTimeout(() => void clearCopiedPhrase(), CLIPBOARD_CLEAR_MS);
-      copyFeedback = 'COPIED: CLEARED AT THE QUIZ OR IN 30 S (YOU ARE TOLD IF IT CANNOT BE)';
+      copyFeedback = 'COPIED: CLEARED AT THE QUIZ OR IN 30 S (YOU ARE TOLD IF IT CANNOT BE). QUITTING THE APP BEFORE THEN LEAVES IT ON THE CLIPBOARD.';
     } catch (e) {
       copyFeedback = `COPY FAILED: ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -382,7 +390,8 @@
   });
 
   // Hiding or closing the window clears a copied phrase (best effort: a
-  // failure is reported on the card).
+  // failure is reported on the card). Quitting the app from the tray ends
+  // the web view without these events, so the label says to clear first.
   function onHidden() {
     if (document.visibilityState === 'hidden') void clearCopiedPhrase();
   }
@@ -733,16 +742,40 @@
             KEY FINGERPRINT: <strong class="text-neutral-200">{preview.fingerprint}</strong> • SEALED AT:
             <strong class="text-neutral-200">{preview.created_at}</strong>
           </div>
+          {#if preview.settings.some((s) => s.full_value) || preview.existing?.differences.some((d) => d.full_current || d.full_backup)}
+            <button type="button" class="text-[10px] text-neutral-400 underline" data-testid="restore-show-full" onclick={() => (showFull = !showFull)}>
+              {showFull ? 'SHOW SHORT VALUES' : 'SOME VALUES ARE CUT: SHOW ALL ENTRIES AND FULL TEXT'}
+            </button>
+          {/if}
           <table class="w-full text-[10px]">
             <tbody>
               {#each preview.settings as setting (setting.field)}
                 <tr class="border-t border-neutral-900">
                   <td class="py-0.5 pr-3 text-neutral-500 whitespace-nowrap uppercase">{setting.field.replaceAll('_', ' ').toUpperCase()}</td>
-                  <td class="py-0.5 text-neutral-200 break-all whitespace-pre-wrap">{setting.value}</td>
+                  <td class="py-0.5 text-neutral-200 break-all whitespace-pre-wrap">{showFull && setting.full_value ? setting.full_value : setting.value}</td>
                 </tr>
               {/each}
             </tbody>
           </table>
+          {#if preview.reset_settings.length > 0}
+            <div class="pt-1 text-amber-400 font-bold" data-testid="restore-reset-warning">
+              SOME SETTINGS IN THIS BACKUP ARE INVALID. THE KEYS ARE RESTORED; THESE SECTIONS ARE RESET:
+              {#each preview.reset_settings as r, i (i)}
+                <div class="font-normal whitespace-pre-wrap break-all">{r}</div>
+              {/each}
+            </div>
+          {/if}
+          {#if preview.unknown_fields.length > 0}
+            <div class="pt-1 text-amber-400 font-bold" data-testid="restore-unknown-warning">
+              THIS BACKUP WAS MADE BY A NEWER APP. THIS VERSION DOES NOT KNOW THESE SETTINGS AND DROPS THEM:
+              <span class="font-normal break-all">{preview.unknown_fields.join(', ')}</span>
+            </div>
+          {/if}
+          {#if !preview.existing && preview.extra_secrets.length > 0}
+            <div class="pt-1 text-neutral-300" data-testid="restore-extra-secrets">
+              BESIDES THE PRIVATE KEYS, THIS BACKUP ALSO HOLDS: {preview.extra_secrets.join(', ').toUpperCase()} (NOT SHOWN).
+            </div>
+          {/if}
           {#if preview.similar_profiles.length > 0}
             <div class="pt-1 text-amber-400 font-bold" data-testid="restore-similar-warning">
               {#each preview.similar_profiles as similar, i (i)}
@@ -780,8 +813,8 @@
                   {#each preview.existing.differences as d (d.field)}
                     <tr class="border-t border-neutral-900">
                       <td class="py-0.5 pr-3 text-neutral-400 uppercase whitespace-nowrap">{d.field.replaceAll('_', ' ').toUpperCase()}</td>
-                      <td class="py-0.5 pr-3 text-neutral-300 break-all whitespace-pre-wrap">{d.current}</td>
-                      <td class="py-0.5 text-red-300 break-all whitespace-pre-wrap">{d.backup}</td>
+                      <td class="py-0.5 pr-3 text-neutral-300 break-all whitespace-pre-wrap">{showFull && d.full_current ? d.full_current : d.current}</td>
+                      <td class="py-0.5 text-red-300 break-all whitespace-pre-wrap">{showFull && d.full_backup ? d.full_backup : d.backup}</td>
                     </tr>
                   {/each}
                 </tbody>
@@ -803,6 +836,14 @@
             <div>OVERLAY IP: <strong class="text-neutral-200">{restoreResult.overlay_ipv6 || 'NONE'}</strong></div>
             <div class="truncate">KEY FINGERPRINT: <strong class="text-neutral-300">{restoreResult.fingerprint}</strong></div>
           </div>
+          {#if restoreResult.reset_settings.length > 0}
+            <div class="text-amber-400" data-testid="restore-result-reset">
+              RESET TO DEFAULTS BECAUSE THEY WERE INVALID:
+              {#each restoreResult.reset_settings as r, i (i)}
+                <div class="whitespace-pre-wrap break-all">{r}</div>
+              {/each}
+            </div>
+          {/if}
         </div>
       {/if}
 

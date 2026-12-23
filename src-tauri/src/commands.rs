@@ -11,9 +11,9 @@ use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
 };
 use yip_core::key_backup::{
-    backup_text_hash, current_backup_status, display_safe, key_fingerprint, open_key_backup,
-    profile_differences, profile_hash, profiles_match, seal_profile_keys, similar_profiles,
-    trust_settings, SealedKeyBackup,
+    backup_text_hash, current_backup_status, display_safe, extra_secrets, key_fingerprint,
+    open_key_backup, open_key_backup_detailed, profile_differences, profile_hash, profiles_match,
+    seal_profile_keys, similar_profiles, trust_settings, SealedKeyBackup,
 };
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
@@ -164,7 +164,10 @@ pub struct AppState {
     split_push_lock: tokio::sync::Mutex<()>,
     /// Why yipd is not applying the active profile's split rules, if it is
     /// not. Shown on the split card and in the tray.
-    split_warning: Mutex<Option<String>>,
+    /// The last split-push problem, with the profile it was about (`None`
+    /// when no profile was active), so it is never shown next to another
+    /// profile's rules.
+    split_warning: Mutex<Option<(Option<String>, String)>>,
 }
 
 impl AppState {
@@ -196,13 +199,28 @@ impl AppState {
 
     /// Why yipd is not applying the active profile's split rules, if so.
     pub fn split_warning(&self) -> Option<String> {
-        self.split_warning.lock().ok().and_then(|w| w.clone())
+        let active = self.active_profile_id();
+        self.split_warning
+            .lock()
+            .ok()
+            .and_then(|w| w.clone())
+            .filter(|(about, _)| *about == active)
+            .map(|(_, msg)| msg)
     }
 
-    fn set_split_warning(&self, warning: Option<String>) {
+    /// Records (or clears) the split-push outcome for profile `about`.
+    fn set_split_warning(&self, about: Option<String>, warning: Option<String>) {
         if let Ok(mut w) = self.split_warning.lock() {
-            *w = warning;
+            *w = warning.map(|msg| (about, msg));
         }
+    }
+
+    /// The active profile's id, if any.
+    pub fn active_profile_id(&self) -> Option<String> {
+        self.profiles
+            .lock()
+            .ok()
+            .and_then(|s| s.get_active().map(|p| p.id.clone()))
     }
 
     /// Delete a profile; if it was the active one, clear its split rules
@@ -241,12 +259,15 @@ impl AppState {
     /// Returns the config yipd now applies. Desktop only.
     pub async fn sync_split_to_active(&self) -> Result<SplitTunnelConfig, String> {
         let _turn = self.split_push_lock.lock().await;
-        let config = {
+        let (about, config) = {
             let store = self.profiles.lock().map_err(|e| e.to_string())?;
-            store
-                .get_active()
-                .and_then(|p| p.split_tunnel.clone())
-                .unwrap_or_default()
+            let active = store.get_active();
+            (
+                active.map(|p| p.id.clone()),
+                active
+                    .and_then(|p| p.split_tunnel.clone())
+                    .unwrap_or_default(),
+            )
         };
         let result = match self.push_split_to_yipd(&config).await {
             Ok(()) => Ok(config),
@@ -262,7 +283,7 @@ impl AppState {
                 })
             }
         };
-        self.set_split_warning(result.as_ref().err().cloned());
+        self.set_split_warning(about, result.as_ref().err().cloned());
         result
     }
 
@@ -305,7 +326,19 @@ impl AppState {
         } else {
             // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
             // Verify yipd is reachable and mark the profile active in the UI store.
-            let _ = self.client.status().await.map_err(|e| e.to_string())?;
+            if let Err(e) = self.client.status().await {
+                // The tray marks the profile active before connecting: if
+                // yipd can't be reached, its split rules were not pushed.
+                if self.is_active_profile(profile_id) {
+                    self.set_split_warning(
+                        Some(profile_id.to_string()),
+                        Some(format!(
+                            "yipd could not be reached ({e}), so this network's split rules were not applied: yipd may still apply the previous network's rules"
+                        )),
+                    );
+                }
+                return Err(e.to_string());
+            }
             let switched = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
                 store.set_active(Some(profile_id.to_string())).is_ok()
@@ -804,6 +837,13 @@ impl AppState {
                 .cloned()
                 .ok_or_else(|| format!("Profile {profile_id} not found"))?
         };
+        // A backup is only made of settings that would restore as they are.
+        profile.validate_settings().map_err(|e| {
+            format!(
+                "Fix this profile's settings before backing it up: {}",
+                display_safe(&e.to_string())
+            )
+        })?;
         let backup = seal_profile_keys(&profile, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
         let safe_name: String = profile
@@ -837,6 +877,13 @@ impl AppState {
         let backup = SealedKeyBackup::from_text(contents).map_err(|e| e.to_string())?;
         let opened = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
+        // Never mark verified a backup that would not restore as it is.
+        opened.validate_settings().map_err(|e| {
+            format!(
+                "This backup's settings are invalid, so it is not marked verified: {}. Make a new backup",
+                display_safe(&e.to_string())
+            )
+        })?;
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
         let profile = store
             .get(profile_id)
@@ -870,14 +917,16 @@ impl AppState {
         backup_contents: &str,
     ) -> Result<KeyBackupPreview, String> {
         let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
-        let profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
-            .map_err(|e| e.to_string())?;
-        profile.validate_settings().map_err(|e| {
-            format!(
-                "The backup's settings are invalid: {}",
-                display_safe(&e.to_string())
-            )
-        })?;
+        let (mut profile, unknown) =
+            open_key_backup_detailed(&backup, phrase, passphrase.unwrap_or(""))
+                .map_err(|e| e.to_string())?;
+        // Invalid settings never keep anyone from their keys: the bad
+        // sections are reset, and the preview says which.
+        let reset_settings: Vec<String> = profile
+            .reset_invalid_settings()
+            .iter()
+            .map(|m| display_safe(m))
+            .collect();
         let store = self.profiles.lock().map_err(|e| e.to_string())?;
         let existing = store
             .get(&profile.id)
@@ -894,6 +943,9 @@ impl AppState {
             backup_hash: backup_text_hash(backup_contents),
             existing,
             similar_profiles: similar_profiles(&profiles, &profile),
+            reset_settings,
+            unknown_fields: unknown.iter().map(|f| display_safe(f)).collect(),
+            extra_secrets: extra_secrets(&profile),
         })
     }
 
@@ -922,12 +974,12 @@ impl AppState {
         let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
         let mut profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
-        profile.validate_settings().map_err(|e| {
-            format!(
-                "The backup's settings are invalid: {}",
-                display_safe(&e.to_string())
-            )
-        })?;
+        // Same reset as the preview, so what is saved is what was shown.
+        let reset_settings: Vec<String> = profile
+            .reset_invalid_settings()
+            .iter()
+            .map(|m| display_safe(m))
+            .collect();
         let fingerprint = key_fingerprint(&profile).map_err(|e| e.to_string())?;
         profile.mnemonic_backup = Some(MnemonicBackupStatus {
             profile_id: profile.id.clone(),
@@ -943,6 +995,7 @@ impl AppState {
             network_id: display_safe(&profile.network_id),
             overlay_ipv6: display_safe(&profile.assigned_ip.clone().unwrap_or_default()),
             fingerprint: fingerprint.clone(),
+            reset_settings,
         };
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
         // Checked under the lock: the profile must be exactly the one shown
@@ -1157,6 +1210,13 @@ pub async fn delete_profile(
 #[tauri::command]
 pub fn get_split_push_warning(state: State<'_, AppState>) -> Option<String> {
     state.split_warning()
+}
+
+/// The active profile's id, so the window starts on (and follows) the
+/// profile the tray and yipd use.
+#[tauri::command]
+pub fn get_active_profile_id(state: State<'_, AppState>) -> Option<String> {
+    state.active_profile_id()
 }
 
 #[tauri::command]
@@ -1778,8 +1838,9 @@ mod tests {
             assert!(printable(&s.value), "{}: {:?}", s.field, s.value);
         }
 
-        // A backup whose split rules would not pass the editor is refused at
-        // the preview and at the restore.
+        // Split rules that would not pass the editor (a hand-edited CIDR):
+        // never sealed, never marked verified, but a restore still returns
+        // the keys with the bad section reset, and says so.
         let mut bad = keyed("Bad CIDR", "net-bad");
         bad.split_tunnel = Some(SplitTunnelConfig {
             enabled: true,
@@ -1788,12 +1849,53 @@ mod tests {
             domains: vec![],
             apps: vec![],
         });
+        let words: Vec<String> = phrase.split_whitespace().map(String::from).collect();
+        let answers: Vec<(usize, String)> = yip_core::mnemonic::create_backup_quiz(&phrase, 3)
+            .unwrap()
+            .questions
+            .iter()
+            .map(|q| (q.slot, words[q.slot - 1].clone()))
+            .collect();
+        state.save_profile_inner(bad.clone()).unwrap();
+        let err = state
+            .create_key_backup_inner(&bad.id, &phrase, None, &answers)
+            .unwrap_err();
+        assert!(
+            err.contains("Invalid CIDR") && !err.contains('\u{202e}'),
+            "{err}"
+        );
         let bad_text = sealed(&bad);
         let err = state
-            .preview_key_backup_inner(&phrase, None, &bad_text)
+            .verify_key_backup_inner(&bad.id, &bad_text, &phrase, None)
             .unwrap_err();
-        assert!(err.contains("settings are invalid"), "{err}");
-        let err = state
+        assert!(err.contains("not marked verified"), "{err}");
+        assert!(
+            !state
+                .get_mnemonic_backup_status_inner(&bad.id)
+                .unwrap()
+                .backed_up
+        );
+        state.delete_profile_inner(&bad.id).unwrap();
+
+        let pv = state
+            .preview_key_backup_inner(&phrase, None, &bad_text)
+            .unwrap();
+        assert_eq!(pv.reset_settings.len(), 1, "{:?}", pv.reset_settings);
+        assert!(pv.reset_settings[0].contains("split tunnel"));
+        // The bad value from the file is shown escaped.
+        assert!(
+            pv.reset_settings[0].contains("\\u{202e}")
+                && !pv.reset_settings[0].contains('\u{202e}'),
+            "{:?}",
+            pv.reset_settings
+        );
+        let split = pv
+            .settings
+            .iter()
+            .find(|s| s.field == "split_enabled")
+            .unwrap();
+        assert_eq!(split.value, "none");
+        let restored = state
             .restore_node_from_mnemonic_inner(
                 &phrase,
                 None,
@@ -1802,13 +1904,16 @@ mod tests {
                 None,
                 true,
             )
-            .unwrap_err();
-        assert!(err.contains("Invalid CIDR"), "{err}");
-        // The bad value from the file is shown escaped, like the preview.
-        assert!(
-            err.contains("\\u{202e}") && !err.contains('\u{202e}'),
-            "{err}"
+            .unwrap();
+        assert_eq!(restored.reset_settings, pv.reset_settings);
+        let saved = state.list_profiles_inner().unwrap();
+        let saved = saved.iter().find(|p| p.id == bad.id).unwrap();
+        assert_eq!(
+            saved.local_private_hex, bad.local_private_hex,
+            "keys restored"
         );
+        assert!(saved.split_tunnel.is_none(), "bad section reset");
+        state.delete_profile_inner(&bad.id).unwrap();
         assert!(state.list_profiles_inner().unwrap().is_empty());
 
         // Same name (or network) as another profile with a different id:
@@ -1833,6 +1938,59 @@ mod tests {
             .preview_key_backup_inner(&phrase, None, &sealed(&unrelated))
             .unwrap();
         assert!(pv.similar_profiles.is_empty());
+    }
+
+    #[test]
+    fn test_split_warning_is_shown_only_for_its_profile() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        let b = Profile::new("B".into(), "net-b".into(), RouteMode::MeshOnly);
+        state.save_profile_inner(a.clone()).unwrap();
+        state.save_profile_inner(b.clone()).unwrap();
+        state
+            .profiles
+            .lock()
+            .unwrap()
+            .set_active(Some(a.id.clone()))
+            .unwrap();
+        state.set_split_warning(Some(a.id.clone()), Some("refused".into()));
+        assert_eq!(state.split_warning().as_deref(), Some("refused"));
+        state
+            .profiles
+            .lock()
+            .unwrap()
+            .set_active(Some(b.id.clone()))
+            .unwrap();
+        assert_eq!(state.split_warning(), None, "not next to B's rules");
+        assert_eq!(state.active_profile_id(), Some(b.id.clone()));
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_yipd_after_a_tray_switch_warns() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        state.save_profile_inner(a.clone()).unwrap();
+        // The tray marks the profile active, then connects.
+        state
+            .profiles
+            .lock()
+            .unwrap()
+            .set_active(Some(a.id.clone()))
+            .unwrap();
+        assert!(state.connect_profile_inner(&a.id).await.is_err());
+        assert!(state.split_warning().unwrap().contains("not applied"));
     }
 
     #[test]

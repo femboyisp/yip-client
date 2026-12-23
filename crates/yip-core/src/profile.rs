@@ -666,6 +666,35 @@ impl Profile {
         Ok(())
     }
 
+    /// Resets every settings section that fails [`Self::validate_settings`]
+    /// to its default, so a backup's keys can always be restored (#113).
+    /// Returns one message per reset section, unescaped: callers escape them
+    /// before display.
+    pub fn reset_invalid_settings(&mut self) -> Vec<String> {
+        let mut reset = Vec::new();
+        if let Some(Err(e)) = self.split_tunnel.as_ref().map(SplitTunnelConfig::validate) {
+            reset.push(format!("split tunnel: {e} (reset: split tunnel off)"));
+            self.split_tunnel = None;
+        }
+        if let Some(Err(e)) = self.daita_config.as_ref().map(DaitaConfig::validate) {
+            reset.push(format!("DAITA: {e} (reset: balanced)"));
+            self.daita_config = Some(DaitaConfig::for_mode(DaitaMode::Balanced));
+        }
+        if let Some(Err(e)) = self.fec_config.as_ref().map(FecConfig::validate) {
+            reset.push(format!("FEC: {e} (reset: adaptive)"));
+            self.fec_config = Some(FecConfig::for_mode(FecMode::Adaptive));
+        }
+        if let Some(Err(e)) = self
+            .magic_dns
+            .as_ref()
+            .map(crate::dns::MagicDnsConfig::validate)
+        {
+            reset.push(format!("DNS: {e} (reset: defaults)"));
+            self.magic_dns = Some(crate::dns::MagicDnsConfig::default());
+        }
+        reset
+    }
+
     pub fn new(name: String, network_id: String, route_mode: RouteMode) -> Self {
         Self {
             id: blake3::hash(format!("{}:{}", name, network_id).as_bytes())
@@ -725,7 +754,6 @@ pub struct ProfileStore {
     data: ProfileData,
 }
 
-/// Create (or truncate) `path` readable and writable by the owner only.
 /// Create `path`, which must not exist yet, owner-only (0600 on Unix).
 /// `create_new` refuses an existing file or a planted symlink.
 fn owner_only_file(path: &Path) -> Result<fs::File, YipError> {
@@ -825,8 +853,11 @@ impl ProfileStore {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(&self.data)
-            .map_err(|e| YipError::Profile(format!("Serialization error: {e}")))?;
+        // The text holds private keys: wiped when this returns.
+        let json = zeroize::Zeroizing::new(
+            serde_json::to_string_pretty(&self.data)
+                .map_err(|e| YipError::Profile(format!("Serialization error: {e}")))?,
+        );
 
         // An unpredictable name, created with create_new: nobody can plant
         // a file or symlink there in advance.

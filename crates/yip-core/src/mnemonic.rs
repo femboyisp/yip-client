@@ -69,6 +69,10 @@ pub struct NodeRestoreResult {
     pub overlay_ipv6: String,
     /// [`crate::key_backup::key_fingerprint`] of the restored keys.
     pub fingerprint: String,
+    /// Settings sections that were invalid and reset to defaults so the
+    /// keys could still be restored. Display-safe.
+    #[serde(default)]
+    pub reset_settings: Vec<String>,
 }
 
 /// One setting that affects traffic or trust, as shown to the user.
@@ -76,6 +80,9 @@ pub struct NodeRestoreResult {
 pub struct ProfileSetting {
     pub field: String,
     pub value: String,
+    /// The whole value, escaped but not cut, when `value` was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_value: Option<String>,
 }
 
 /// A setting whose value differs between the existing profile and a backup.
@@ -84,6 +91,11 @@ pub struct ProfileDifference {
     pub field: String,
     pub current: String,
     pub backup: String,
+    /// The whole values, escaped but not cut, when either side was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_current: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_backup: Option<String>,
 }
 
 /// What a backup holds, shown before anything is restored. `existing` is set
@@ -104,6 +116,18 @@ pub struct KeyBackupPreview {
     /// backup may be posing as one of them.
     #[serde(default)]
     pub similar_profiles: Vec<SimilarProfile>,
+    /// Settings sections that are invalid and will be reset to defaults on
+    /// restore; the keys are restored regardless. Display-safe.
+    #[serde(default)]
+    pub reset_settings: Vec<String>,
+    /// Sealed fields this version does not know and will drop (written by
+    /// a newer app). Display-safe.
+    #[serde(default)]
+    pub unknown_fields: Vec<String>,
+    /// Secrets in the backup besides the two private keys (obfuscation key,
+    /// control ticket, control signing key), named, never shown.
+    #[serde(default)]
+    pub extra_secrets: Vec<String>,
 }
 
 /// A profile with a different id that shares the backup's name or network.

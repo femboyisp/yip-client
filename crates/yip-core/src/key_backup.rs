@@ -64,12 +64,19 @@ impl SealedKeyBackup {
                 "Not a yip key backup file: larger than {MAX_BACKUP_BYTES} bytes"
             )));
         }
-        let backup: Self = serde_json::from_str(text.trim())
-            .map_err(|e| YipError::Crypto(format!("Not a yip key backup file: {e}")))?;
+        // Every error quotes the file escaped: parser messages can echo
+        // its text.
+        let backup: Self = serde_json::from_str(text.trim()).map_err(|e| {
+            YipError::Crypto(format!(
+                "Not a yip key backup file: {}",
+                display_safe(&e.to_string())
+            ))
+        })?;
         if backup.format != BACKUP_FORMAT || backup.version != BACKUP_VERSION {
             return Err(YipError::Crypto(format!(
                 "Unsupported key backup format {} v{}",
-                backup.format, backup.version
+                display_safe(&backup.format),
+                backup.version
             )));
         }
         Ok(backup)
@@ -140,6 +147,13 @@ fn decode_key32(hex: Option<&str>, what: &str) -> Result<Zeroizing<[u8; 32]>, Yi
 /// key, roots, control ticket and identity, network and profile id), as hex.
 /// Changing any of them changes the fingerprint, so an older backup no longer
 /// counts as current. Names and settings are not covered.
+///
+/// FROZEN for backup format v1: the field list, its order and the
+/// present/absent encoding are part of every v1 file (even an absent field
+/// is hashed, as a 0 byte). Adding, removing or reordering a field breaks
+/// every existing backup; that needs a new format version. New non-secret
+/// fields (such as a directory node ID) stay out of it. The
+/// `fixed_v1_file_still_opens` test holds it to a file made outside Rust.
 pub fn key_fingerprint(profile: &Profile) -> Result<String, YipError> {
     let local = decode_key32(profile.local_private_hex.as_deref(), "local private key")?;
     let sign = decode_key32(
@@ -242,6 +256,48 @@ pub fn open_key_backup(
     phrase: &str,
     passphrase: &str,
 ) -> Result<Profile, YipError> {
+    open_key_backup_detailed(backup, phrase, passphrase).map(|(p, _)| p)
+}
+
+/// Overwrite every string in a JSON value (it may hold keys).
+fn wipe_json(v: &mut serde_json::Value) {
+    use zeroize::Zeroize;
+    match v {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(wipe_json),
+        serde_json::Value::Object(map) => map.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+
+/// Top-level sealed fields this version does not know (set, not null),
+/// sorted. A newer app may have written them; this one drops them.
+fn unknown_fields(plaintext: &[u8], profile: &Profile) -> Vec<String> {
+    let Ok(mut sealed) = serde_json::from_slice::<serde_json::Value>(plaintext) else {
+        return Vec::new();
+    };
+    let mut known = serde_json::to_value(profile).unwrap_or_default();
+    let mut out: Vec<String> = match (&sealed, &known) {
+        (serde_json::Value::Object(s), serde_json::Value::Object(k)) => s
+            .iter()
+            .filter(|(key, value)| !value.is_null() && !k.contains_key(key.as_str()))
+            .map(|(key, _)| key.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    wipe_json(&mut sealed);
+    wipe_json(&mut known);
+    out.sort();
+    out
+}
+
+/// [`open_key_backup`], also returning the sealed fields this version does
+/// not know (see [`unknown_fields`]), unescaped.
+pub fn open_key_backup_detailed(
+    backup: &SealedKeyBackup,
+    phrase: &str,
+    passphrase: &str,
+) -> Result<(Profile, Vec<String>), YipError> {
     let key = seal_key(phrase, passphrase)?;
     let nonce: [u8; 24] = hex_decode(&backup.nonce_hex)
         .and_then(|n| n.try_into().ok())
@@ -266,8 +322,12 @@ pub fn open_key_backup(
                 )
             })?,
     );
-    let mut profile: Profile = serde_json::from_slice(&plaintext)
-        .map_err(|e| YipError::Crypto(format!("Backup holds no valid profile: {e}")))?;
+    let mut profile: Profile = serde_json::from_slice(&plaintext).map_err(|e| {
+        YipError::Crypto(format!(
+            "Backup holds no valid profile: {}",
+            display_safe(&e.to_string())
+        ))
+    })?;
     let matches = profile.id == backup.profile_id
         && profile.network_id == backup.network_id
         && key_fingerprint(&profile).is_ok_and(|fp| fp == backup.fingerprint);
@@ -277,7 +337,24 @@ pub fn open_key_backup(
             "Backup header does not match its sealed keys".into(),
         ));
     }
-    Ok(profile)
+    let unknown = unknown_fields(&plaintext, &profile);
+    Ok((profile, unknown))
+}
+
+/// The secrets in `profile` besides the two private keys, by name.
+pub fn extra_secrets(profile: &Profile) -> Vec<String> {
+    [
+        (profile.obf_psk_hex.is_some(), "obfuscation key"),
+        (profile.control_ticket.is_some(), "control ticket"),
+        (
+            profile.control_sign_private_hex.is_some(),
+            "control signing key",
+        ),
+    ]
+    .into_iter()
+    .filter(|(present, _)| *present)
+    .map(|(_, name)| name.to_string())
+    .collect()
 }
 
 /// Overwrite a profile copy's secret strings before it is dropped.
@@ -318,9 +395,18 @@ const MAX_LIST_ENTRIES: usize = 32;
 /// (control, bidi, zero-width and any non-ASCII character) is shown as an
 /// escape such as `\u{202e}`, and a backslash as `\\`. Long text is cut.
 pub fn display_safe(s: &str) -> String {
+    escape_capped(s, MAX_ENTRY_CHARS)
+}
+
+/// [`display_safe`] without the cut, for a "show all" view.
+pub fn display_safe_full(s: &str) -> String {
+    escape_capped(s, usize::MAX)
+}
+
+fn escape_capped(s: &str, cap: usize) -> String {
     let total = s.chars().count();
     let mut out = String::new();
-    for c in s.chars().take(MAX_ENTRY_CHARS) {
+    for c in s.chars().take(cap) {
         match c {
             '\\' => out.push_str("\\\\"),
             ' '..='~' => out.push(c),
@@ -330,41 +416,53 @@ pub fn display_safe(s: &str) -> String {
             }
         }
     }
-    if total > MAX_ENTRY_CHARS {
+    if total > cap {
         use std::fmt::Write as _;
-        let _ = write!(out, "... (+{} chars)", total - MAX_ENTRY_CHARS);
+        let _ = write!(out, "... (+{} chars)", total - cap);
     }
     out
 }
 
-/// One entry of a list or object, on one line.
-fn render_inline(v: &serde_json::Value) -> String {
+/// One entry of a list or object, on one line, escaped and cut at `cap`.
+fn render_inline(v: &serde_json::Value, cap: usize) -> String {
     match v {
         serde_json::Value::Null => "none".into(),
         serde_json::Value::String(s) if s.is_empty() => "(empty)".into(),
-        serde_json::Value::String(s) => display_safe(s),
-        other => display_safe(&other.to_string()),
+        serde_json::Value::String(s) => escape_capped(s, cap),
+        other => escape_capped(&other.to_string(), cap),
     }
 }
 
 /// A setting's raw value in display form: lists one entry per line, objects
-/// one key per line, every piece escaped and capped.
-fn render_value(v: &serde_json::Value) -> String {
+/// one key per line, every piece escaped; entries cut at `cap` chars and
+/// lists at `max_entries`.
+fn render_value_with(v: &serde_json::Value, cap: usize, max_entries: usize) -> String {
     let lines: Vec<String> = match v {
         serde_json::Value::Array(items) if items.is_empty() => vec!["none".into()],
-        serde_json::Value::Array(items) => items.iter().map(render_inline).collect(),
+        serde_json::Value::Array(items) => items.iter().map(|i| render_inline(i, cap)).collect(),
         serde_json::Value::Object(map) => map
             .iter()
-            .map(|(k, v)| format!("{}: {}", display_safe(k), render_inline(v)))
+            .map(|(k, v)| format!("{}: {}", escape_capped(k, cap), render_inline(v, cap)))
             .collect(),
-        other => vec![render_inline(other)],
+        other => vec![render_inline(other, cap)],
     };
-    let more = lines.len().saturating_sub(MAX_LIST_ENTRIES);
-    let mut shown: Vec<String> = lines.into_iter().take(MAX_LIST_ENTRIES).collect();
+    let more = lines.len().saturating_sub(max_entries);
+    let mut shown: Vec<String> = lines.into_iter().take(max_entries).collect();
     if more > 0 {
         shown.push(format!("... (+{more} more)"));
     }
     shown.join("\n")
+}
+
+/// The capped display form.
+fn render_value(v: &serde_json::Value) -> String {
+    render_value_with(v, MAX_ENTRY_CHARS, MAX_LIST_ENTRIES)
+}
+
+/// The whole value, escaped, when the capped form cut it.
+fn render_full_if_cut(v: &serde_json::Value, shown: &str) -> Option<String> {
+    let full = render_value_with(v, usize::MAX, usize::MAX);
+    (full != shown).then_some(full)
 }
 
 /// Field label used when settings differ outside the listed ones.
@@ -512,9 +610,13 @@ fn setting_values(profile: &Profile) -> Vec<(&'static str, serde_json::Value)> {
 pub fn trust_settings(profile: &Profile) -> Vec<crate::mnemonic::ProfileSetting> {
     setting_values(profile)
         .into_iter()
-        .map(|(field, value)| crate::mnemonic::ProfileSetting {
-            field: field.to_string(),
-            value: render_value(&value),
+        .map(|(field, value)| {
+            let shown = render_value(&value);
+            crate::mnemonic::ProfileSetting {
+                field: field.to_string(),
+                full_value: render_full_if_cut(&value, &shown),
+                value: shown,
+            }
         })
         .collect()
 }
@@ -582,10 +684,20 @@ pub fn profile_differences(
         .into_iter()
         .zip(setting_values(backup))
         .filter(|((_, a), (_, b))| a != b)
-        .map(|((field, a), (_, b))| crate::mnemonic::ProfileDifference {
-            field: field.to_string(),
-            current: render_value(&a),
-            backup: render_value(&b),
+        .map(|((field, a), (_, b))| {
+            let (current, backup) = (render_value(&a), render_value(&b));
+            let (full_a, full_b) = (
+                render_full_if_cut(&a, &current),
+                render_full_if_cut(&b, &backup),
+            );
+            let cut = full_a.is_some() || full_b.is_some();
+            crate::mnemonic::ProfileDifference {
+                field: field.to_string(),
+                full_current: cut.then(|| full_a.unwrap_or_else(|| current.clone())),
+                full_backup: cut.then(|| full_b.unwrap_or_else(|| backup.clone())),
+                current,
+                backup,
+            }
         })
         .collect();
     // The only fields not listed are secrets (and the normalised
@@ -609,6 +721,8 @@ pub fn profile_differences(
             field: "private keys or tickets".into(),
             current: "differs".into(),
             backup: "differs".into(),
+            full_current: None,
+            full_backup: None,
         });
     }
     if diffs.is_empty() && !profiles_match(current, backup) {
@@ -616,6 +730,8 @@ pub fn profile_differences(
             field: OTHER_SETTINGS.into(),
             current: "differs".into(),
             backup: "differs".into(),
+            full_current: None,
+            full_backup: None,
         });
     }
     diffs
@@ -1062,5 +1178,64 @@ mod tests {
 
         p.local_private_hex = None;
         assert_eq!(current_backup_status(&p).fingerprint, "");
+    }
+
+    /// A v1 file made by a separate implementation (Python: blake3, PyNaCl,
+    /// BIP-39), with a field this version does not know. If this fails, the
+    /// format or `key_fingerprint` changed and every v1 backup broke.
+    #[test]
+    fn fixed_v1_file_still_opens() {
+        let text = include_str!("../tests/fixtures/key-backup-v1.yipkeys");
+        let phrase = "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware";
+        let backup = SealedKeyBackup::from_text(text).unwrap();
+        assert_eq!(backup.fingerprint, "f0fea10c6118b8810978cb7398d3f83a");
+        let (profile, unknown) = open_key_backup_detailed(&backup, phrase, "fixture").unwrap();
+        assert_eq!(profile.id, "fixture-profile-v1");
+        assert_eq!(
+            profile.local_private_hex.as_deref(),
+            Some("11".repeat(32).as_str())
+        );
+        assert_eq!(
+            key_fingerprint(&profile).unwrap(),
+            "f0fea10c6118b8810978cb7398d3f83a"
+        );
+        assert_eq!(unknown, vec!["future_setting".to_string()]);
+        assert_eq!(extra_secrets(&profile), vec!["obfuscation key".to_string()]);
+        assert!(open_key_backup(&backup, phrase, "wrong").is_err());
+    }
+
+    #[test]
+    fn long_values_have_a_full_form_and_errors_are_escaped() {
+        let mut p = Profile::new("x".into(), "y".into(), crate::profile::RouteMode::MeshOnly);
+        p.relays = (0..40).map(|i| format!("relay-{i}:443")).collect();
+        p.device_name = Some("d".repeat(300));
+        let settings = trust_settings(&p);
+        let relays = settings.iter().find(|s| s.field == "relays").unwrap();
+        assert!(relays.value.contains("(+8 more)"));
+        let full = relays.full_value.as_deref().unwrap();
+        assert_eq!(full.lines().count(), 40);
+        let name = settings.iter().find(|s| s.field == "device_name").unwrap();
+        assert_eq!(name.full_value.as_deref(), Some("d".repeat(300).as_str()));
+        let short = settings.iter().find(|s| s.field == "name").unwrap();
+        assert!(short.full_value.is_none());
+
+        let mut q = p.clone();
+        q.relays.push("extra:1".into());
+        let d = profile_differences(&p, &q);
+        let r = d.iter().find(|d| d.field == "relays").unwrap();
+        assert_eq!(r.full_backup.as_deref().unwrap().lines().count(), 41);
+
+        let err = SealedKeyBackup::from_text("{\"format\": \"x\u{202e}\", \"version\": 1}")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains('\u{202e}'), "{err}");
+        let bad_format = r#"{"format":"evil\u202e","version":1,"profile_id":"a","profile_name":"a","network_id":"a","fingerprint":"a","created_at":"a","nonce_hex":"","ciphertext_hex":""}"#;
+        let err = SealedKeyBackup::from_text(bad_format)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("\\u{202e}") && !err.contains('\u{202e}'),
+            "{err}"
+        );
     }
 }
