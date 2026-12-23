@@ -354,16 +354,42 @@ export interface NodeRestoreResult {
 }
 
 /** What a backup would restore, shown before anything changes. */
+export interface ProfileSetting {
+  field: string;
+  value: string;
+}
+
+export interface ProfileDifference {
+  field: string;
+  current: string;
+  backup: string;
+}
+
+export interface ExistingProfileInfo {
+  profile_name: string;
+  /** Empty when the existing profile holds no keys. */
+  fingerprint: string;
+  same_keys: boolean;
+  /** Settings that differ from the backup's. */
+  differences: ProfileDifference[];
+  /** Hash of the existing profile as previewed: passed back on restore. */
+  profile_hash: string;
+  /** Keys or settings differ: restoring needs explicit confirmation. */
+  needs_confirmation: boolean;
+}
+
 export interface KeyBackupPreview {
   profile_id: string;
   profile_name: string;
   network_id: string;
-  endpoint: string | null;
-  ca_root_pubkey: string | null;
   fingerprint: string;
   created_at: string;
+  /** Everything in the backup that affects traffic or trust. */
+  settings: ProfileSetting[];
+  /** Hash of the exact file text previewed: passed back on restore. */
+  backup_hash: string;
   /** Set when a profile with the same id already exists. */
-  existing: { profile_name: string; fingerprint: string; same_keys: boolean } | null;
+  existing: ExistingProfileInfo | null;
 }
 
 /** Largest backup file the app reads, in bytes (matches the Rust side). */
@@ -1876,22 +1902,38 @@ export async function previewKeyBackup(
     profile_id: parsed.profile_id ?? '',
     profile_name: prof?.name ?? 'restored',
     network_id: prof?.network_id ?? '',
-    endpoint: prof?.endpoint ?? null,
-    ca_root_pubkey: null,
     fingerprint: PREVIEW_FINGERPRINT,
     created_at: new Date().toISOString(),
-    existing: prof ? { profile_name: prof.name, fingerprint: PREVIEW_FINGERPRINT, same_keys: true } : null,
+    settings: [
+      { field: 'endpoint', value: prof?.endpoint ?? 'none' },
+      { field: 'route_mode', value: prof?.route_mode ?? 'none' },
+    ],
+    backup_hash: previewSealTag(backupContents, ''),
+    existing: prof
+      ? {
+          profile_name: prof.name,
+          fingerprint: PREVIEW_FINGERPRINT,
+          same_keys: true,
+          differences: [],
+          profile_hash: previewSealTag(JSON.stringify(prof), ''),
+          needs_confirmation: false,
+        }
+      : null,
   };
 }
 
 /**
- * Restore a profile and its keys. A profile with the same id but different
- * keys is replaced only with `replaceExisting`.
+ * Restore a profile and its keys, bound to a preview: `backupHash` and
+ * `existingProfileHash` come from `previewKeyBackup`, and the restore is
+ * refused if the file or the existing profile changed since. A profile whose
+ * keys or settings differ is replaced only with `replaceExisting`.
  */
 export async function restoreNodeFromMnemonic(
   phrase: string,
   backupContents: string,
-  passphrase?: string,
+  passphrase: string | undefined,
+  backupHash: string,
+  existingProfileHash: string | null,
   replaceExisting = false
 ): Promise<NodeRestoreResult> {
   if (isTauriEnvironment()) {
@@ -1899,8 +1941,13 @@ export async function restoreNodeFromMnemonic(
       phrase,
       passphrase: passphrase || null,
       backupContents,
+      backupHash,
+      existingProfileHash,
       replaceExisting,
     });
+  }
+  if (previewSealTag(backupContents, '') !== backupHash) {
+    throw new Error('The backup file differs from the one previewed; open it again before restoring');
   }
   const parsed = parsePreviewBackup(backupContents);
   if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {

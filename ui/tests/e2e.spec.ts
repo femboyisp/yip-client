@@ -792,6 +792,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
   });
 
   test('28. Key backup: phrase seals the keys into a file, verified with the phrase typed again, restored after a preview', async ({ page }) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     await page.goto('/');
 
     await expect(page.getByText('// KEY BACKUP: RECOVERY PHRASE + SEALED FILE')).toBeVisible();
@@ -805,10 +806,14 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.getByRole('button', { name: /BLUR WORDS/i }).click();
     await page.getByRole('button', { name: /REVEAL WORDS/i }).click();
     await page.getByRole('button', { name: /COPY 24 WORDS/i }).click();
-    await expect(page.getByRole('button', { name: /COPIED|COPY FAILED/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /COPIED: CLEARED IN 30 S/i })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(phrase);
 
     await page.locator('#seal-passphrase').fill('hunter2');
     await page.getByRole('button', { name: /START VERIFICATION QUIZ/i }).click();
+    // Starting the quiz takes the phrase off the clipboard.
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('');
+    await expect(page.getByTestId('clipboard-notice')).toHaveCount(0);
     await expect(page.getByText(/QUESTION 1 OF \d+/i)).toBeVisible();
     const options = page.locator('button').filter({ hasText: /^abandon$/ });
     const count = await options.count();
@@ -857,6 +862,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.locator('#recovery-passphrase').fill('hunter2');
     await openBtn.click();
     await expect(page.getByTestId('restore-preview')).toContainText('KEY FINGERPRINT');
+    await expect(page.getByTestId('restore-preview')).toContainText('ROUTE MODE');
+    // Any input change drops the preview: the restore must match what was shown.
+    await page.locator('#recovery-passphrase').fill('hunter');
+    await expect(page.getByTestId('restore-preview')).toHaveCount(0);
+    await page.locator('#recovery-passphrase').fill('hunter2');
+    await page.getByRole('button', { name: 'OPEN BACKUP' }).click();
+    await expect(page.getByTestId('restore-preview')).toBeVisible();
     await page.getByRole('button', { name: /RESTORE PROFILE FROM BACKUP/i }).click();
     await expect(page.getByText(/PROFILE AND KEYS RESTORED IN THE APP/)).toBeVisible();
     await expect(textarea).toHaveValue('');

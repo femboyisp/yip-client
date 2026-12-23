@@ -11,7 +11,8 @@ use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
 };
 use yip_core::key_backup::{
-    current_backup_status, key_fingerprint, open_key_backup, seal_profile_keys, SealedKeyBackup,
+    backup_text_hash, current_backup_status, key_fingerprint, open_key_backup, profile_differences,
+    profile_hash, seal_profile_keys, trust_settings, SealedKeyBackup,
 };
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
@@ -45,6 +46,21 @@ pub struct DaitaShapingResult {
     pub padding_bytes: usize,
     pub bucket: usize,
     pub overhead_pct: f64,
+}
+
+/// How a restore would change the profile that already has the backup's id.
+fn existing_info(existing: &Profile, backup: &Profile, backup_fp: &str) -> ExistingProfileInfo {
+    let fingerprint = key_fingerprint(existing).unwrap_or_default();
+    let same_keys = fingerprint == backup_fp;
+    let differences = profile_differences(existing, backup);
+    ExistingProfileInfo {
+        profile_name: existing.name.clone(),
+        needs_confirmation: !same_keys || !differences.is_empty(),
+        same_keys,
+        differences,
+        profile_hash: profile_hash(existing),
+        fingerprint,
+    }
 }
 
 /// What yipd does with an applied split config. yipd drops what its rules
@@ -772,37 +788,43 @@ impl AppState {
         let profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
         let store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let existing = store.get(&profile.id).map(|p| {
-            let fingerprint = key_fingerprint(p).unwrap_or_default();
-            ExistingProfileInfo {
-                profile_name: p.name.clone(),
-                same_keys: fingerprint == backup.fingerprint,
-                fingerprint,
-            }
-        });
+        let existing = store
+            .get(&profile.id)
+            .map(|p| existing_info(p, &profile, &backup.fingerprint));
         Ok(KeyBackupPreview {
             profile_id: profile.id.clone(),
             profile_name: profile.name.clone(),
             network_id: profile.network_id.clone(),
-            endpoint: profile.endpoint.clone(),
-            ca_root_pubkey: profile.ca_root_pubkey.clone(),
             fingerprint: backup.fingerprint.clone(),
             created_at: backup.created_at.clone(),
+            settings: trust_settings(&profile),
+            backup_hash: backup_text_hash(backup_contents),
             existing,
         })
     }
 
-    /// Restore a profile and its keys from a backup. A profile with the same
-    /// id but different keys is replaced only with `replace_existing`. The
-    /// save is transactional: if writing profiles.json fails, nothing in
-    /// memory changes. Nothing is written to the keyring.
+    /// Restore a profile and its keys from a backup, bound to what the user
+    /// previewed: `backup_hash` must match the file text, and
+    /// `existing_profile_hash` the profile with the same id as it is now
+    /// (`None` if there was none). A profile whose keys or settings differ
+    /// is replaced only with `replace_existing`. The save is transactional:
+    /// if writing profiles.json fails, nothing in memory changes. Nothing is
+    /// written to the keyring.
     pub fn restore_node_from_mnemonic_inner(
         &self,
         phrase: &str,
         passphrase: Option<&str>,
         backup_contents: &str,
+        backup_hash: &str,
+        existing_profile_hash: Option<&str>,
         replace_existing: bool,
     ) -> Result<NodeRestoreResult, String> {
+        if backup_text_hash(backup_contents) != backup_hash {
+            return Err(
+                "The backup file differs from the one previewed; open it again before restoring"
+                    .into(),
+            );
+        }
         let backup = SealedKeyBackup::from_text(backup_contents).map_err(|e| e.to_string())?;
         let mut profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
@@ -823,11 +845,20 @@ impl AppState {
             fingerprint: fingerprint.clone(),
         };
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        if let Some(existing) = store.get(&profile.id) {
-            let existing_fp = key_fingerprint(existing).unwrap_or_default();
-            if existing_fp != fingerprint && !replace_existing {
+        // Checked under the lock: the profile must be exactly the one shown
+        // in the preview.
+        let current = store.get(&profile.id);
+        if current.map(profile_hash).as_deref() != existing_profile_hash {
+            return Err(
+                "The existing profile changed since the preview; open the backup again before restoring"
+                    .into(),
+            );
+        }
+        if let Some(existing) = current {
+            let info = existing_info(existing, &profile, &fingerprint);
+            if info.needs_confirmation && !replace_existing {
                 return Err(format!(
-                    "A profile with this id (\"{}\") already exists with different keys; confirm replacing it to restore",
+                    "A profile with this id (\"{}\") already exists with different keys or settings; confirm replacing it to restore",
                     existing.name
                 ));
             }
@@ -1290,6 +1321,8 @@ pub async fn restore_node_from_mnemonic(
     phrase: String,
     passphrase: Option<String>,
     backup_contents: String,
+    backup_hash: String,
+    existing_profile_hash: Option<String>,
     replace_existing: Option<bool>,
 ) -> Result<NodeRestoreResult, String> {
     let phrase = Zeroizing::new(phrase);
@@ -1298,6 +1331,8 @@ pub async fn restore_node_from_mnemonic(
         &phrase,
         passphrase.as_deref().map(|s| s.as_str()),
         &backup_contents,
+        &backup_hash,
+        existing_profile_hash.as_deref(),
         replace_existing.unwrap_or(false),
     )
 }
@@ -1946,6 +1981,31 @@ mod tests {
             "the phrase is never stored"
         );
 
+        // Restore as the UI does: preview, then restore bound to the preview.
+        let restore = |state: &AppState,
+                       phrase: &str,
+                       contents: &str,
+                       replace: bool|
+         -> Result<NodeRestoreResult, String> {
+            let pv = state.preview_key_backup_inner(phrase, None, contents)?;
+            state.restore_node_from_mnemonic_inner(
+                phrase,
+                None,
+                contents,
+                &pv.backup_hash,
+                pv.existing.as_ref().map(|e| e.profile_hash.as_str()),
+                replace,
+            )
+        };
+        let current = |state: &AppState| {
+            state
+                .list_profiles_inner()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.id == keyed_id)
+                .unwrap()
+        };
+
         // Lose the profile, then restore it: the same keys come back.
         assert!(state.delete_profile_inner(&keyed_id).unwrap());
         let preview = state
@@ -1955,6 +2015,26 @@ mod tests {
         assert_eq!(preview.profile_name, "Recovered Node");
         assert_eq!(preview.fingerprint, file.fingerprint);
         assert!(preview.existing.is_none());
+        let setting = |pv: &KeyBackupPreview, field: &str| {
+            pv.settings
+                .iter()
+                .find(|s| s.field == field)
+                .map(|s| s.value.clone())
+                .unwrap()
+        };
+        assert_eq!(setting(&preview, "assigned_ip"), "fd00:7969:70::42/64");
+        for field in [
+            "route_mode",
+            "exit_gateway_endpoint",
+            "exit_gateway_public_key",
+            "control_url",
+            "ca_server",
+            "relays",
+            "dns_upstreams",
+            "split_rules",
+        ] {
+            assert!(preview.settings.iter().any(|s| s.field == field), "{field}");
+        }
         assert!(
             state
                 .list_profiles_inner()
@@ -1963,18 +2043,24 @@ mod tests {
                 .all(|p| p.id != keyed_id),
             "a preview changes nothing"
         );
-        let restore_res = state
-            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, false)
-            .unwrap();
+        // The file must be the one previewed.
+        let tampered_text = format!("{}\n", file.contents);
+        assert!(state
+            .restore_node_from_mnemonic_inner(
+                &gen_res.phrase,
+                None,
+                &tampered_text,
+                &preview.backup_hash,
+                None,
+                false
+            )
+            .unwrap_err()
+            .contains("differs from the one previewed"));
+        let restore_res = restore(&state, &gen_res.phrase, &file.contents, false).unwrap();
         assert!(restore_res.success);
         assert_eq!(restore_res.fingerprint, file.fingerprint);
         assert_eq!(restore_res.overlay_ipv6, "fd00:7969:70::42/64");
-        let restored_prof = state
-            .list_profiles_inner()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == keyed_id)
-            .unwrap();
+        let restored_prof = current(&state);
         assert_eq!(restored_prof.local_private_hex, keyed.local_private_hex);
         assert_eq!(
             restored_prof.member_sign_private_hex,
@@ -1988,27 +2074,72 @@ mod tests {
                 .unwrap()
                 .backed_up
         );
-        assert!(state
-            .restore_node_from_mnemonic_inner(&other_phrase, None, &file.contents, false)
-            .is_err());
+        assert!(restore(&state, &other_phrase, &file.contents, false).is_err());
 
-        // Restoring over the same id with the same keys is allowed.
+        // Same id, same keys, same settings: no confirmation needed.
         let preview_same = state
             .preview_key_backup_inner(&gen_res.phrase, None, &file.contents)
             .unwrap();
-        assert!(preview_same.existing.as_ref().unwrap().same_keys);
-        state
-            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, false)
+        let same = preview_same.existing.as_ref().unwrap();
+        assert!(same.same_keys);
+        assert!(same.differences.is_empty());
+        assert!(!same.needs_confirmation);
+        restore(&state, &gen_res.phrase, &file.contents, false).unwrap();
+
+        // Same keys, but the exit gateway changed: that redirects traffic,
+        // so it needs confirmation, and the preview shows the difference.
+        let mut regated = current(&state);
+        regated.exit_gateway_endpoint = Some("evil.example:443".into());
+        state.save_profile_inner(regated).unwrap();
+        let preview_gw = state
+            .preview_key_backup_inner(&gen_res.phrase, None, &file.contents)
             .unwrap();
+        let gw = preview_gw.existing.as_ref().unwrap();
+        assert!(gw.same_keys);
+        assert!(gw.needs_confirmation);
+        assert_eq!(gw.differences.len(), 1);
+        assert_eq!(gw.differences[0].field, "exit_gateway_endpoint");
+        assert_eq!(gw.differences[0].current, "evil.example:443");
+        assert_eq!(gw.differences[0].backup, "none");
+        assert!(restore(&state, &gen_res.phrase, &file.contents, false)
+            .unwrap_err()
+            .contains("different keys or settings"));
+
+        // The existing profile changes after the preview: the confirmed
+        // restore is rejected, because it was not what the user saw.
+        let mut edited = current(&state);
+        edited.relays = vec!["relay.example:443".into()];
+        state.save_profile_inner(edited).unwrap();
+        assert!(state
+            .restore_node_from_mnemonic_inner(
+                &gen_res.phrase,
+                None,
+                &file.contents,
+                &preview_gw.backup_hash,
+                Some(gw.profile_hash.as_str()),
+                true
+            )
+            .unwrap_err()
+            .contains("changed since the preview"));
+        assert_eq!(
+            current(&state).relays,
+            vec!["relay.example:443".to_string()]
+        );
+        // A preview that saw no profile cannot replace one that now exists.
+        assert!(state
+            .restore_node_from_mnemonic_inner(
+                &gen_res.phrase,
+                None,
+                &file.contents,
+                &preview_gw.backup_hash,
+                None,
+                true
+            )
+            .is_err());
 
         // The same id now holds different keys: the preview says so, and a
         // restore is refused until the user confirms replacing it.
-        let mut rekeyed = state
-            .list_profiles_inner()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == keyed_id)
-            .unwrap();
+        let mut rekeyed = current(&state);
         rekeyed.member_sign_private_hex = Some("99".repeat(32));
         rekeyed.name = "Current Node".into();
         state.save_profile_inner(rekeyed.clone()).unwrap();
@@ -2018,18 +2149,8 @@ mod tests {
         let existing = preview_diff.existing.unwrap();
         assert!(!existing.same_keys);
         assert_eq!(existing.profile_name, "Current Node");
-        let refused = state
-            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, false)
-            .unwrap_err();
+        let refused = restore(&state, &gen_res.phrase, &file.contents, false).unwrap_err();
         assert!(refused.contains("different keys"), "{refused}");
-        let current = |state: &AppState| {
-            state
-                .list_profiles_inner()
-                .unwrap()
-                .into_iter()
-                .find(|p| p.id == keyed_id)
-                .unwrap()
-        };
         assert_eq!(
             current(&state).member_sign_private_hex,
             rekeyed.member_sign_private_hex
@@ -2040,9 +2161,7 @@ mod tests {
         let path = state.profiles.lock().unwrap().path().to_path_buf();
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(state
-            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, true)
-            .is_err());
+        assert!(restore(&state, &gen_res.phrase, &file.contents, true).is_err());
         assert_eq!(
             current(&state).member_sign_private_hex,
             rekeyed.member_sign_private_hex
@@ -2050,15 +2169,15 @@ mod tests {
         assert_eq!(current(&state).name, "Current Node");
         std::fs::remove_dir(&path).unwrap();
 
-        // Confirmed: the backup's keys replace the current ones.
-        let replaced = state
-            .restore_node_from_mnemonic_inner(&gen_res.phrase, None, &file.contents, true)
-            .unwrap();
+        // Confirmed: the backup's keys and settings replace the current ones.
+        let replaced = restore(&state, &gen_res.phrase, &file.contents, true).unwrap();
         assert_eq!(replaced.fingerprint, file.fingerprint);
         assert_eq!(
             current(&state).member_sign_private_hex,
             keyed.member_sign_private_hex
         );
+        assert!(current(&state).relays.is_empty());
+        assert!(current(&state).exit_gateway_endpoint.is_none());
         assert!(std::fs::read_to_string(&path).unwrap().contains(&keyed_id));
 
         // A profile without its own keys (yipd holds them) cannot be backed up.

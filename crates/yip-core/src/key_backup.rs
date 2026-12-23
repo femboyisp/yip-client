@@ -28,6 +28,9 @@ pub const BACKUP_VERSION: u32 = 1;
 /// Largest backup file accepted, in bytes. A real one is a few KiB.
 pub const MAX_BACKUP_BYTES: usize = 256 * 1024;
 
+const FILE_HASH_CONTEXT: &str = "yip-client 2026-12-23 key-backup file hash v1";
+const PROFILE_HASH_CONTEXT: &str = "yip-client 2026-12-23 profile snapshot hash v1";
+
 const SEAL_KEY_CONTEXT: &str = "yip-client 2026-12-22 key-backup seal key v1";
 const FINGERPRINT_CONTEXT: &str = "yip-client 2026-12-22 key-backup fingerprint v1";
 
@@ -294,6 +297,118 @@ fn wipe_secrets(profile: &mut Profile) {
     }
 }
 
+/// Hash of a backup file's exact text, binding a restore to what was
+/// previewed.
+pub fn backup_text_hash(text: &str) -> String {
+    hex_encode(blake3::derive_key(FILE_HASH_CONTEXT, text.as_bytes()).as_slice())
+}
+
+/// Hash of a stored profile's full contents, binding a confirmed replace to
+/// the profile the user saw.
+pub fn profile_hash(profile: &Profile) -> String {
+    let encoded = Zeroizing::new(serde_json::to_vec(profile).unwrap_or_default());
+    hex_encode(blake3::derive_key(PROFILE_HASH_CONTEXT, &encoded).as_slice())
+}
+
+fn opt(v: &Option<String>) -> String {
+    v.as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none")
+        .to_string()
+}
+
+/// Every profile setting that affects where traffic goes or whom the node
+/// trusts, in display form. Private keys are not listed: they are compared
+/// through [`key_fingerprint`].
+pub fn trust_settings(profile: &Profile) -> Vec<crate::mnemonic::ProfileSetting> {
+    let split = match &profile.split_tunnel {
+        Some(s) => format!(
+            "{} {:?} cidrs=[{}] domains=[{}] apps=[{}]",
+            if s.enabled { "on" } else { "off" },
+            s.mode,
+            s.cidrs.join(", "),
+            s.domains.join(", "),
+            s.apps.join(", ")
+        ),
+        None => "none".into(),
+    };
+    let (dns, route_all_dns) = match &profile.magic_dns {
+        Some(d) => (
+            d.upstreams
+                .iter()
+                .map(|u| format!("{}:{} ({:?})", u.server, u.port, u.protocol))
+                .collect::<Vec<_>>()
+                .join(", "),
+            d.route_all_dns.to_string(),
+        ),
+        None => ("none".into(), "none".into()),
+    };
+    let fields: Vec<(&str, String)> = vec![
+        ("name", profile.name.clone()),
+        ("network_id", profile.network_id.clone()),
+        ("endpoint", opt(&profile.endpoint)),
+        ("assigned_ip", opt(&profile.assigned_ip)),
+        ("route_mode", profile.route_mode.as_str().to_string()),
+        ("exit_gateway_endpoint", opt(&profile.exit_gateway_endpoint)),
+        (
+            "exit_gateway_public_key",
+            opt(&profile.exit_gateway_public_key),
+        ),
+        (
+            "exit_gateway_pq_public_key",
+            opt(&profile.exit_gateway_pq_public_key),
+        ),
+        ("control_url", opt(&profile.control_url)),
+        ("ca_server", opt(&profile.ca_server)),
+        ("ca_root_pubkey", opt(&profile.ca_root_pubkey)),
+        (
+            "relays",
+            if profile.relays.is_empty() {
+                "none".into()
+            } else {
+                profile.relays.join(", ")
+            },
+        ),
+        (
+            "dns_upstreams",
+            if dns.is_empty() { "none".into() } else { dns },
+        ),
+        ("route_all_dns", route_all_dns),
+        ("split_rules", split),
+        (
+            "daita",
+            match &profile.daita_config {
+                Some(c) if profile.daita_enabled => format!("{:?}", c.mode),
+                _ => "off".into(),
+            },
+        ),
+    ];
+    fields
+        .into_iter()
+        .map(|(field, value)| crate::mnemonic::ProfileSetting {
+            field: field.to_string(),
+            value,
+        })
+        .collect()
+}
+
+/// Settings whose values differ between `current` and `backup`.
+pub fn profile_differences(
+    current: &Profile,
+    backup: &Profile,
+) -> Vec<crate::mnemonic::ProfileDifference> {
+    trust_settings(current)
+        .into_iter()
+        .zip(trust_settings(backup))
+        .filter(|(a, b)| a.value != b.value)
+        .map(|(a, b)| crate::mnemonic::ProfileDifference {
+            field: a.field,
+            current: a.value,
+            backup: b.value,
+        })
+        .collect()
+}
+
 /// The backup status to show for `profile`. A stored status counts only if
 /// its fingerprint matches the profile's current keys, so statuses written by
 /// the old, key-less backup (`"verified-bip39"`) read as not backed up.
@@ -446,6 +561,73 @@ mod tests {
         renamed.name = "renamed".into();
         renamed.endpoint = Some("other.example:443".into());
         assert_eq!(key_fingerprint(&renamed).unwrap(), fp);
+    }
+
+    #[test]
+    fn trust_settings_and_differences() {
+        let base = keyed_profile();
+        let fields: Vec<String> = trust_settings(&base).into_iter().map(|s| s.field).collect();
+        for f in [
+            "route_mode",
+            "exit_gateway_endpoint",
+            "exit_gateway_public_key",
+            "exit_gateway_pq_public_key",
+            "control_url",
+            "ca_server",
+            "ca_root_pubkey",
+            "relays",
+            "dns_upstreams",
+            "route_all_dns",
+            "split_rules",
+            "daita",
+        ] {
+            assert!(fields.iter().any(|x| x == f), "{f}");
+        }
+        assert!(profile_differences(&base, &base.clone()).is_empty());
+
+        let mut changed = base.clone();
+        changed.exit_gateway_public_key = Some("ab".repeat(32));
+        changed.relays = vec!["r1:443".into(), "r2:443".into()];
+        changed.route_mode = crate::profile::RouteMode::ExitNode;
+        changed.split_tunnel = Some(crate::profile::SplitTunnelConfig {
+            enabled: true,
+            cidrs: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        });
+        changed.magic_dns = Some(crate::dns::MagicDnsConfig::default());
+        changed.daita_enabled = true;
+        changed.daita_config = Some(crate::profile::DaitaConfig::default());
+        let diffs = profile_differences(&base, &changed);
+        let names: Vec<&str> = diffs.iter().map(|d| d.field.as_str()).collect();
+        for f in [
+            "exit_gateway_public_key",
+            "relays",
+            "route_mode",
+            "split_rules",
+            "daita",
+        ] {
+            assert!(names.contains(&f), "{f}: {names:?}");
+        }
+        let relays = diffs.iter().find(|d| d.field == "relays").unwrap();
+        assert_eq!(relays.current, "none");
+        assert_eq!(relays.backup, "r1:443, r2:443");
+        assert!(
+            !trust_settings(&changed)
+                .iter()
+                .any(|s| s.value.contains(&"11".repeat(32))),
+            "private keys are never listed"
+        );
+    }
+
+    #[test]
+    fn hashes_bind_exact_contents() {
+        assert_eq!(backup_text_hash("a"), backup_text_hash("a"));
+        assert_ne!(backup_text_hash("a"), backup_text_hash("a\n"));
+        let p = keyed_profile();
+        let mut q = p.clone();
+        assert_eq!(profile_hash(&p), profile_hash(&q));
+        q.relays.push("x:1".into());
+        assert_ne!(profile_hash(&p), profile_hash(&q));
     }
 
     #[test]

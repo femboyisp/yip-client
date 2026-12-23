@@ -71,6 +71,21 @@ pub struct NodeRestoreResult {
     pub fingerprint: String,
 }
 
+/// One setting that affects traffic or trust, as shown to the user.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileSetting {
+    pub field: String,
+    pub value: String,
+}
+
+/// A setting whose value differs between the existing profile and a backup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileDifference {
+    pub field: String,
+    pub current: String,
+    pub backup: String,
+}
+
 /// What a backup holds, shown before anything is restored. `existing` is set
 /// when a profile with the same id is already present.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,10 +93,12 @@ pub struct KeyBackupPreview {
     pub profile_id: String,
     pub profile_name: String,
     pub network_id: String,
-    pub endpoint: Option<String>,
-    pub ca_root_pubkey: Option<String>,
     pub fingerprint: String,
     pub created_at: String,
+    /// Everything in the backup that affects traffic or trust.
+    pub settings: Vec<ProfileSetting>,
+    /// Hash of the exact backup file text: the restore must present it.
+    pub backup_hash: String,
     pub existing: Option<ExistingProfileInfo>,
 }
 
@@ -93,6 +110,14 @@ pub struct ExistingProfileInfo {
     pub fingerprint: String,
     /// True when the existing profile already holds exactly these keys.
     pub same_keys: bool,
+    /// Settings that differ from the backup's.
+    pub differences: Vec<ProfileDifference>,
+    /// Hash of the existing profile as previewed: the restore must present
+    /// it, so a profile changed since the preview is not silently replaced.
+    pub profile_hash: String,
+    /// True when restoring needs the user's explicit confirmation: the keys
+    /// or any setting differ.
+    pub needs_confirmation: bool,
 }
 
 /// A sealed key backup file, ready to save.

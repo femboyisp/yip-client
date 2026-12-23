@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     generateNodeMnemonic,
     validateNodeMnemonic,
@@ -41,7 +41,11 @@
   let backupStep = $state<BackupStep>('reveal');
   let wordsBlurred = $state(false);
   let copyFeedback = $state<string | null>(null);
-  let copiedPhrase = false;
+  // The exact text this card put on the clipboard, until it is cleared.
+  let copiedText: string | null = null;
+  let clipboardTimer: number | undefined;
+  let clipboardNotice = $state<string | null>(null);
+  const CLIPBOARD_CLEAR_MS = 30_000;
 
   let mnemonicData = $state<MnemonicGenerationResult | null>(null);
   let backupStatus = $state<MnemonicBackupStatus | null>(null);
@@ -65,6 +69,9 @@
   let recoveryFileName = $state('');
   let validationResult = $state<MnemonicValidationResult | null>(null);
   let preview = $state<KeyBackupPreview | null>(null);
+  // The exact inputs the preview was made from: the restore uses these, not
+  // whatever the fields hold by the time the button is pressed.
+  let previewSnapshot: { text: string; phrase: string; passphrase: string } | null = null;
   let confirmReplace = $state(false);
   let restoreResult = $state<NodeRestoreResult | null>(null);
   let restoreError = $state<string | null>(null);
@@ -75,13 +82,20 @@
   const keyless = $derived(statusLoaded && !!backupStatus && backupStatus.fingerprint === '');
 
   // Clear the clipboard if it still holds the phrase this card put there.
+  // `copiedText` is forgotten only once that is done; a failure is shown.
   async function clearCopiedPhrase() {
-    if (!copiedPhrase) return;
-    copiedPhrase = false;
+    if (copiedText === null) return;
+    window.clearTimeout(clipboardTimer);
     try {
-      await navigator.clipboard?.writeText('');
-    } catch {
-      // Nothing more can be done from here.
+      if (!navigator.clipboard) throw new Error('clipboard unavailable');
+      const current = await navigator.clipboard.readText();
+      if (current === copiedText) {
+        await navigator.clipboard.writeText('');
+      }
+      copiedText = null;
+      clipboardNotice = null;
+    } catch (e) {
+      clipboardNotice = `COULD NOT CLEAR THE CLIPBOARD (${e instanceof Error ? e.message : String(e)}): IT MAY STILL HOLD YOUR RECOVERY PHRASE. CLEAR IT YOURSELF.`;
     }
   }
 
@@ -95,14 +109,19 @@
     void clearCopiedPhrase();
   }
 
+  function clearPreview() {
+    preview = null;
+    previewSnapshot = null;
+    confirmReplace = false;
+  }
+
   function clearRecoverySecrets() {
     recoveryPhraseInput = '';
     recoveryPassphraseInput = '';
     recoveryFileText = '';
     recoveryFileName = '';
     validationResult = null;
-    preview = null;
-    confirmReplace = false;
+    clearPreview();
   }
 
   // One flow per selected profile: forget the previous profile's phrase and
@@ -149,6 +168,8 @@
 
   async function startQuiz() {
     if (!mnemonicData) return;
+    // Leaving the reveal step: the phrase must not stay on the clipboard.
+    await clearCopiedPhrase();
     backupError = null;
     userAnswers = {};
     try {
@@ -238,11 +259,14 @@
 
   async function copyPhraseToClipboard() {
     if (!mnemonicData) return;
+    const phrase = mnemonicData.phrase;
     try {
       if (!navigator.clipboard) throw new Error('clipboard unavailable');
-      await navigator.clipboard.writeText(mnemonicData.phrase);
-      copiedPhrase = true;
-      copyFeedback = 'COPIED: CLEARED WHEN YOU LEAVE THIS STEP';
+      await navigator.clipboard.writeText(phrase);
+      copiedText = phrase;
+      window.clearTimeout(clipboardTimer);
+      clipboardTimer = window.setTimeout(() => void clearCopiedPhrase(), CLIPBOARD_CLEAR_MS);
+      copyFeedback = 'COPIED: CLEARED IN 30 S, AT THE QUIZ, OR WHEN THE WINDOW IS HIDDEN';
     } catch (e) {
       copyFeedback = `COPY FAILED: ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -252,15 +276,13 @@
   async function handleRecoveryInputChange() {
     restoreError = null;
     restoreResult = null;
-    preview = null;
-    confirmReplace = false;
+    clearPreview();
     validationResult = recoveryPhraseInput.trim() ? await validateNodeMnemonic(recoveryPhraseInput) : null;
   }
 
   async function pickRecoveryFile(e: Event) {
     restoreError = null;
-    preview = null;
-    confirmReplace = false;
+    clearPreview();
     try {
       const picked = await readFile(e);
       if (picked) {
@@ -276,10 +298,16 @@
     if (!validationResult?.valid || !recoveryFileText) return;
     restoring = true;
     restoreError = null;
-    preview = null;
-    confirmReplace = false;
+    clearPreview();
+    const snapshot = {
+      text: recoveryFileText,
+      phrase: recoveryPhraseInput,
+      passphrase: recoveryPassphraseInput,
+    };
     try {
-      preview = await previewKeyBackup(recoveryPhraseInput, recoveryFileText, recoveryPassphraseInput || undefined);
+      const result = await previewKeyBackup(snapshot.phrase, snapshot.text, snapshot.passphrase || undefined);
+      preview = result;
+      previewSnapshot = snapshot;
     } catch (e) {
       restoreError = String(e);
     } finally {
@@ -287,19 +315,23 @@
     }
   }
 
-  const replacesOtherKeys = $derived(!!preview?.existing && !preview.existing.same_keys);
+  const needsConfirmation = $derived(!!preview?.existing?.needs_confirmation);
 
   async function executeRestore() {
-    if (!preview || (replacesOtherKeys && !confirmReplace)) return;
+    const shown = preview;
+    const snapshot = previewSnapshot;
+    if (!shown || !snapshot || (needsConfirmation && !confirmReplace)) return;
     restoring = true;
     restoreError = null;
     restoreResult = null;
     try {
       restoreResult = await restoreNodeFromMnemonic(
-        recoveryPhraseInput,
-        recoveryFileText,
-        recoveryPassphraseInput || undefined,
-        replacesOtherKeys && confirmReplace
+        snapshot.phrase,
+        snapshot.text,
+        snapshot.passphrase || undefined,
+        shown.backup_hash,
+        shown.existing?.profile_hash ?? null,
+        needsConfirmation && confirmReplace
       );
       clearRecoverySecrets();
       await onrestored?.(restoreResult);
@@ -330,7 +362,23 @@
     }
   });
 
+  // Hiding or closing the window clears a copied phrase (best effort: a
+  // failure is reported on the card).
+  function onHidden() {
+    if (document.visibilityState === 'hidden') void clearCopiedPhrase();
+  }
+  function onPageHide() {
+    void clearCopiedPhrase();
+  }
+  onMount(() => {
+    document.addEventListener('visibilitychange', onHidden);
+    window.addEventListener('pagehide', onPageHide);
+  });
+
   onDestroy(() => {
+    document.removeEventListener('visibilitychange', onHidden);
+    window.removeEventListener('pagehide', onPageHide);
+    window.clearTimeout(clipboardTimer);
     void clearCopiedPhrase();
   });
 </script>
@@ -367,6 +415,12 @@
       </button>
     </div>
   </div>
+
+  {#if clipboardNotice}
+    <div class="p-2.5 mt-3 bg-red-950/30 border border-red-800 text-red-400 text-[11px] font-bold" data-testid="clipboard-notice">
+      {clipboardNotice}
+    </div>
+  {/if}
 
   {#if activeTab === 'backup'}
     {#if !activeProfile}
@@ -593,6 +647,7 @@
           spellcheck="false"
           bind:value={recoveryPhraseInput}
           oninput={handleRecoveryInputChange}
+          disabled={restoring}
           class="w-full bg-black border border-neutral-800 p-2.5 text-xs text-neutral-200 focus:outline-none focus:border-neonOrange font-mono"
         ></textarea>
       </div>
@@ -613,7 +668,7 @@
           <span class="text-[10px] text-neutral-400 block">BACKUP FILE</span>
           <label class="block w-full bg-black border border-neutral-800 p-2 text-xs text-neutral-300 cursor-pointer truncate">
             {recoveryFileName || 'CHOOSE .YIPKEYS FILE'}
-            <input type="file" accept=".yipkeys,application/json" class="hidden" data-testid="restore-backup-file" onchange={pickRecoveryFile} />
+            <input type="file" accept=".yipkeys,application/json" class="hidden" data-testid="restore-backup-file" onchange={pickRecoveryFile} disabled={restoring} />
           </label>
         </div>
         <div class="space-y-1">
@@ -623,10 +678,8 @@
             type="password"
             autocomplete="off"
             bind:value={recoveryPassphraseInput}
-            oninput={() => {
-              preview = null;
-              confirmReplace = false;
-            }}
+            oninput={clearPreview}
+            disabled={restoring}
             class="w-full bg-black border border-neutral-800 p-2 text-xs text-neutral-200 focus:outline-none focus:border-neonOrange"
           />
         </div>
@@ -637,28 +690,57 @@
       {/if}
 
       {#if preview}
-        <div class="p-3.5 bg-black border border-neutral-700 space-y-1.5 text-[11px]" data-testid="restore-preview">
+        <div class="p-3.5 bg-black border border-neutral-700 space-y-2 text-[11px]" data-testid="restore-preview">
           <div class="text-neutral-200 font-bold">THIS BACKUP HOLDS</div>
-          <div class="text-[10px] text-neutral-400 grid grid-cols-1 sm:grid-cols-2 gap-1">
-            <div>NAME: <strong class="text-neutral-200">{preview.profile_name}</strong></div>
-            <div>NETWORK: <strong class="text-neutral-200">{preview.network_id}</strong></div>
-            <div>ENDPOINT: <strong class="text-neutral-200">{preview.endpoint ?? 'NONE'}</strong></div>
-            <div class="truncate">CA KEY: <strong class="text-neutral-200">{preview.ca_root_pubkey ?? 'NONE'}</strong></div>
-            <div class="truncate">KEY FINGERPRINT: <strong class="text-neutral-200">{preview.fingerprint}</strong></div>
-            <div>SEALED AT: <strong class="text-neutral-200">{preview.created_at}</strong></div>
+          <div class="text-[10px] text-neutral-400">
+            KEY FINGERPRINT: <strong class="text-neutral-200">{preview.fingerprint}</strong> • SEALED AT:
+            <strong class="text-neutral-200">{preview.created_at}</strong>
           </div>
-          {#if preview.existing && preview.existing.same_keys}
+          <table class="w-full text-[10px]">
+            <tbody>
+              {#each preview.settings as setting (setting.field)}
+                <tr class="border-t border-neutral-900">
+                  <td class="py-0.5 pr-3 text-neutral-500 whitespace-nowrap uppercase">{setting.field.replaceAll('_', ' ')}</td>
+                  <td class="py-0.5 text-neutral-200 break-all">{setting.value}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+          {#if preview.existing && !preview.existing.needs_confirmation}
             <div class="text-neutral-400 pt-1">
-              "{preview.existing.profile_name}" already holds these keys: restoring rewrites it with the backup's copy.
+              "{preview.existing.profile_name}" already holds these keys and settings: restoring rewrites it with the
+              backup's copy.
             </div>
           {:else if preview.existing}
-            <div class="pt-1 text-red-400 font-bold">
-              "{preview.existing.profile_name}" HAS THE SAME ID BUT DIFFERENT KEYS
-              ({preview.existing.fingerprint || 'NO KEYS'}). RESTORING REPLACES THEM.
+            <div class="pt-1 text-red-400 font-bold" data-testid="restore-replace-warning">
+              RESTORING REPLACES "{preview.existing.profile_name}" (SAME ID):
+              {#if !preview.existing.same_keys}
+                ITS KEYS DIFFER ({preview.existing.fingerprint || 'NO KEYS'} NOW).
+              {/if}
             </div>
+            {#if preview.existing.differences.length > 0}
+              <table class="w-full text-[10px]" data-testid="restore-differences">
+                <thead>
+                  <tr class="text-neutral-500 uppercase">
+                    <th class="text-left font-medium">SETTING</th>
+                    <th class="text-left font-medium">NOW</th>
+                    <th class="text-left font-medium">AFTER RESTORE</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each preview.existing.differences as d (d.field)}
+                    <tr class="border-t border-neutral-900">
+                      <td class="py-0.5 pr-3 text-neutral-400 uppercase whitespace-nowrap">{d.field.replaceAll('_', ' ')}</td>
+                      <td class="py-0.5 pr-3 text-neutral-300 break-all">{d.current}</td>
+                      <td class="py-0.5 text-red-300 break-all">{d.backup}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            {/if}
             <label class="flex items-center gap-2 text-red-300">
-              <input type="checkbox" bind:checked={confirmReplace} data-testid="confirm-replace" />
-              REPLACE "{preview.existing.profile_name}" AND ITS CURRENT KEYS
+              <input type="checkbox" bind:checked={confirmReplace} data-testid="confirm-replace" disabled={restoring} />
+              REPLACE "{preview.existing.profile_name}" WITH THE BACKUP'S KEYS AND SETTINGS
             </label>
           {/if}
         </div>
@@ -689,7 +771,7 @@
           <button
             type="button"
             class="px-5 py-2.5 bg-neutral-900 hover:bg-neutral-800 text-neonOrange border border-neonOrange/50 font-bold text-xs tracking-wider disabled:opacity-40"
-            disabled={restoring || (replacesOtherKeys && !confirmReplace)}
+            disabled={restoring || (needsConfirmation && !confirmReplace)}
             onclick={executeRestore}
           >
             {restoring ? 'RESTORING...' : 'RESTORE PROFILE FROM BACKUP'}
