@@ -311,8 +311,8 @@ async fn within<T>(
 ) -> Result<T, YipError> {
     tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
         Err(YipError::Ipc(format!(
-            "yipd did not answer {what} within {} s",
-            limit.as_secs()
+            "yipd did not answer {what} within {} ms",
+            limit.as_millis()
         )))
     })
 }

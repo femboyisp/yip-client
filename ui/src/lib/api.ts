@@ -903,6 +903,8 @@ export async function getYipdNetworkWarning(): Promise<string | null> {
 /** How yipd's split rules differ from the active profile's (display-safe). */
 export interface SplitDrift {
   profile_id: string;
+  /** Set when yipd could not say what rules it holds; yipd_* are empty then. */
+  unreadable: string | null;
   yipd_enabled: boolean;
   yipd_mode: string;
   yipd_cidrs: string[];
@@ -934,6 +936,7 @@ export async function getSplitDrift(): Promise<SplitDrift | null> {
   const active = mockProfiles.find((p) => p.id === mockActiveProfileId);
   return {
     profile_id: mockActiveProfileId,
+    unreadable: null,
     yipd_enabled: true,
     yipd_mode: 'exclude',
     yipd_cidrs: ['0.0.0.0/0'],

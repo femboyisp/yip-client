@@ -23,7 +23,10 @@
   left alone; when yipd's split tunnel is off (a restarted yipd) the
   profile's rules are pushed; when yipd holds different rules (set with the
   CLI, say) they are not overwritten: the split card shows both and offers
-  to replace yipd's rules with the profile's (#115).
+  to replace yipd's rules with the profile's. When yipd cannot say which
+  rules it holds (an error, a timeout or an unknown command), nothing is
+  pushed either: the card says "Could not read yipd's split rules; this
+  profile's rules may not be applied" with the same button (#115).
 - Desktop: every request to yipd has a time limit, and a telemetry stream
   that goes quiet counts as ended, so a hung yipd cannot block later
   split-rule pushes (#115).

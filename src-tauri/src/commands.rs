@@ -171,6 +171,9 @@ fn profile_from_ticket(ticket: &str) -> Result<Profile, String> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SplitDrift {
     pub profile_id: String,
+    /// Set when yipd could not say what rules it holds (an error, a
+    /// timeout or an unknown command); the yipd fields are empty then.
+    pub unreadable: Option<String>,
     pub yipd_enabled: bool,
     pub yipd_mode: String,
     pub yipd_cidrs: Vec<String>,
@@ -186,7 +189,8 @@ pub enum GapAction {
     Nothing,
     /// yipd's split tunnel is off (a restarted yipd): push the profile's.
     Push,
-    /// yipd holds other rules: show the difference, let the user choose.
+    /// yipd holds other rules, or could not say which: show it, let the
+    /// user choose.
     AskUser,
 }
 
@@ -580,8 +584,10 @@ impl AppState {
         let own = own?;
         let action = match self.client.get_split_tunnel().await {
             Ok(yipd) => gap_action(Some(&own), &yipd),
-            // yipd cannot say what it holds: push, as a connect would.
-            Err(_) => GapAction::Push,
+            // An error, a timeout or an unknown command: what yipd holds is
+            // not known, so nothing is pushed over it. The split card says
+            // so (see split_drift_inner) and offers to apply the rules.
+            Err(_) => GapAction::AskUser,
         };
         match action {
             GapAction::Push => Some(self.sync_split_to_active().await),
@@ -599,16 +605,35 @@ impl AppState {
         }) else {
             return Ok(None);
         };
-        let yipd = self
-            .client
-            .get_split_tunnel()
-            .await
-            .map_err(|e| e.to_string())?;
+        let yipd = match self.client.get_split_tunnel().await {
+            Ok(yipd) => yipd,
+            Err(e) => {
+                // yipd down: other warnings say so. yipd up but cannot say
+                // what rules it holds: this profile's may not be applied.
+                if self.client.status().await.is_err() || !own.enabled {
+                    return Ok(None);
+                }
+                return Ok(Some(SplitDrift {
+                    profile_id,
+                    unreadable: Some(format!(
+                        "Could not read yipd's split rules; this profile's rules may not be applied ({})",
+                        display_safe(&e.to_string())
+                    )),
+                    yipd_enabled: false,
+                    yipd_mode: String::new(),
+                    yipd_cidrs: Vec::new(),
+                    profile_enabled: own.enabled,
+                    profile_mode: split_mode_name(own.mode).to_string(),
+                    profile_cidrs: own.cidrs.iter().map(|c| display_safe(c)).collect(),
+                }));
+            }
+        };
         if split_matches(&yipd, &own) {
             return Ok(None);
         }
         Ok(Some(SplitDrift {
             profile_id,
+            unreadable: None,
             yipd_enabled: yipd.enabled,
             yipd_mode: display_safe(&yipd.mode),
             yipd_cidrs: yipd
@@ -2356,6 +2381,96 @@ mod tests {
         // The user chooses the profile's rules.
         state.sync_split_to_active().await.unwrap();
         assert_eq!(state.split_drift_inner().await.unwrap(), None);
+    }
+
+    /// A yipd that answers hello and status, accepts set_split_tunnel
+    /// (counted), and either refuses get_split_tunnel as an unknown
+    /// command or never answers it.
+    #[cfg(unix)]
+    async fn yipd_without_readable_split(
+        path: &std::path::Path,
+        hang: bool,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let counter = Arc::clone(&pushes);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                        let reply = match v["cmd"].as_str().unwrap_or("") {
+                            "hello" => serde_json::json!({"ok": true, "protocol_version": 1}),
+                            "status" => serde_json::json!({"ok": true, "connected": true}),
+                            "get_split_tunnel" if hang => {
+                                std::future::pending::<serde_json::Value>().await
+                            }
+                            "set_split_tunnel" => {
+                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                serde_json::json!({"ok": true})
+                            }
+                            _ => serde_json::json!({
+                                "ok": false, "code": "unknown_command", "error": "unknown command"
+                            }),
+                        };
+                        let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+        pushes
+    }
+
+    #[cfg(unix)]
+    async fn unreadable_split_case(hang: bool) {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let pushes = yipd_without_readable_split(&socket_path, hang).await;
+        let state = AppState::new(
+            IpcClient::new(socket_path).with_timeout(std::time::Duration::from_millis(300)),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        a.split_tunnel = Some(split(true, &["10.0.0.0/8"]));
+        {
+            let mut store = state.profiles.lock().unwrap();
+            store.add(a.clone()).unwrap();
+            store.set_active(Some(a.id.clone())).unwrap();
+        }
+        // The automatic resync does not push over rules it cannot read.
+        assert!(state.resync_split_after_gap().await.is_none());
+        assert_eq!(pushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // The split card says so.
+        let drift = state.split_drift_inner().await.unwrap().expect("shown");
+        let msg = drift.unreadable.expect("unreadable");
+        assert!(
+            msg.starts_with(
+                "Could not read yipd's split rules; this profile's rules may not be applied"
+            ),
+            "{msg}"
+        );
+        assert_eq!(drift.profile_cidrs, vec!["10.0.0.0/8".to_string()]);
+        // The button (an explicit apply) still pushes.
+        state.sync_split_to_active().await.unwrap();
+        assert_eq!(pushes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unreadable_split_rules_error_are_not_overwritten() {
+        unreadable_split_case(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unreadable_split_rules_timeout_are_not_overwritten() {
+        unreadable_split_case(true).await;
     }
 
     #[test]
