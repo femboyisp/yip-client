@@ -93,7 +93,9 @@
 
   async function refreshSplitWarning() {
     try {
-      splitWarning = await getSplitPushWarning();
+      const w = await getSplitPushWarning();
+      // Never shown next to another profile's rules.
+      splitWarning = w && w.profile_id === activeProfileId ? w.message : null;
     } catch (e) {
       console.warn('Failed to read the split-rule status:', e);
     }
@@ -232,45 +234,57 @@
         } else if (loadedProfiles.length > 0) {
           activeProfileId = loadedProfiles[0].id;
         }
-        // Follow switches made from the tray.
-        const unlistenProfile = await subscribeProfileChanged((id) => {
-          activeProfileId = id;
-          void refreshData();
-          void refreshSplitWarning();
-        });
-        if (destroyed) {
-          unlistenProfile();
-        } else {
-          unlistenProfileChanged = unlistenProfile;
+        // Follow switches made from the tray: the active profile is read
+        // back from the app, not taken from the event. Each subscription
+        // has its own try, so one failing does not stop the other.
+        try {
+          const unlistenProfile = await subscribeProfileChanged(() => {
+            void (async () => {
+              const id = await getActiveProfileId().catch(() => null);
+              if (id) activeProfileId = id;
+              await refreshData();
+            })();
+          });
+          if (destroyed) {
+            unlistenProfile();
+          } else {
+            unlistenProfileChanged = unlistenProfile;
+          }
+        } catch (e) {
+          console.warn('Cannot follow profile switches from the tray:', e);
         }
         await refreshData();
         lastStatusRefreshMs = Date.now();
-        const unlisten = await subscribeTelemetry((frame) => {
-          const now = Date.now();
-          lastStreamMs = now;
-          const totalMbps = Math.round((frame.down_mbps + frame.up_mbps) * 10) / 10;
-          telemetry = {
-            ...telemetry,
-            down_mbps: frame.down_mbps,
-            up_mbps: frame.up_mbps,
-            avg_rtt_ms: frame.avg_rtt_ms,
-            fec_recovery_rate: frame.fec_recovery_rate,
-            sparkline_samples: [...telemetry.sparkline_samples.slice(-29), totalMbps],
-          };
-          fecSamples = [...fecSamples.slice(-29), clampFec(frame.fec_recovery_rate)];
-          if (Array.isArray(frame.peers)) {
-            peers = frame.peers;
+        try {
+          const unlisten = await subscribeTelemetry((frame) => {
+            const now = Date.now();
+            lastStreamMs = now;
+            const totalMbps = Math.round((frame.down_mbps + frame.up_mbps) * 10) / 10;
+            telemetry = {
+              ...telemetry,
+              down_mbps: frame.down_mbps,
+              up_mbps: frame.up_mbps,
+              avg_rtt_ms: frame.avg_rtt_ms,
+              fec_recovery_rate: frame.fec_recovery_rate,
+              sparkline_samples: [...telemetry.sparkline_samples.slice(-29), totalMbps],
+            };
+            fecSamples = [...fecSamples.slice(-29), clampFec(frame.fec_recovery_rate)];
+            if (Array.isArray(frame.peers)) {
+              peers = frame.peers;
+            }
+            // If daemon just came online or status/cert is >15s old, refresh status & certInfo.
+            if (!status.connected || now - lastStatusRefreshMs >= 15000) {
+              lastStatusRefreshMs = now;
+              void refreshData();
+            }
+          });
+          if (destroyed) {
+            unlisten();
+          } else {
+            unlistenTelemetry = unlisten;
           }
-          // If daemon just came online or status/cert is >15s old, refresh status & certInfo.
-          if (!status.connected || now - lastStatusRefreshMs >= 15000) {
-            lastStatusRefreshMs = now;
-            void refreshData();
-          }
-        });
-        if (destroyed) {
-          unlisten();
-        } else {
-          unlistenTelemetry = unlisten;
+        } catch (e) {
+          console.warn('Cannot subscribe to live telemetry:', e);
         }
       } catch (e) {
         console.warn('Init error', e);

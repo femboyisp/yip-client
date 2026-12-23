@@ -23,6 +23,11 @@ use zeroize::Zeroizing;
 /// `format` field of every backup file.
 pub const BACKUP_FORMAT: &str = "yip-key-backup";
 /// Current backup file version.
+///
+/// A new top-level `Profile` field older apps can drop is listed as unknown
+/// by them, so it needs no bump. A new field *inside* a section or a new enum
+/// value makes older apps fail to open (or silently drop it without saying
+/// so): that needs a version bump.
 pub const BACKUP_VERSION: u32 = 1;
 
 /// Largest backup file accepted, in bytes. A real one is a few KiB.
@@ -1181,14 +1186,15 @@ mod tests {
     }
 
     /// A v1 file made by a separate implementation (Python: blake3, PyNaCl,
-    /// BIP-39), with a field this version does not know. If this fails, the
+    /// BIP-39), with every fingerprint field set and a field this version
+    /// does not know. If this fails, the
     /// format or `key_fingerprint` changed and every v1 backup broke.
     #[test]
     fn fixed_v1_file_still_opens() {
         let text = include_str!("../tests/fixtures/key-backup-v1.yipkeys");
         let phrase = "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware";
         let backup = SealedKeyBackup::from_text(text).unwrap();
-        assert_eq!(backup.fingerprint, "f0fea10c6118b8810978cb7398d3f83a");
+        assert_eq!(backup.fingerprint, "071dd2e5c1553b893af0d6b0abb34ee4");
         let (profile, unknown) = open_key_backup_detailed(&backup, phrase, "fixture").unwrap();
         assert_eq!(profile.id, "fixture-profile-v1");
         assert_eq!(
@@ -1197,10 +1203,23 @@ mod tests {
         );
         assert_eq!(
             key_fingerprint(&profile).unwrap(),
-            "f0fea10c6118b8810978cb7398d3f83a"
+            "071dd2e5c1553b893af0d6b0abb34ee4"
         );
         assert_eq!(unknown, vec!["future_setting".to_string()]);
-        assert_eq!(extra_secrets(&profile), vec!["obfuscation key".to_string()]);
+        // All ten hashed fields are set, each to a different value, so a
+        // reordering of the list (say control_ticket and control_mesh_id)
+        // changes the fingerprint and fails here.
+        assert_eq!(profile.control_ticket.as_deref(), Some("ticket-0001"));
+        assert_eq!(profile.control_mesh_id.as_deref(), Some("mesh-0002"));
+        assert_eq!(profile.control_node_id.as_deref(), Some("node-0003"));
+        assert_eq!(
+            extra_secrets(&profile),
+            vec![
+                "obfuscation key".to_string(),
+                "control ticket".to_string(),
+                "control signing key".to_string()
+            ]
+        );
         assert!(open_key_backup(&backup, phrase, "wrong").is_err());
     }
 

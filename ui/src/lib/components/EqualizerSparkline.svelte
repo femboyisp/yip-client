@@ -163,7 +163,7 @@
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">FEC RECOVERED:</span>
         <span class="font-semibold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-          {connected ? `${safeFecRate.toFixed(1)}%` : 'NO DATA'}
+          {connected && telemetry.fec_counters ? `${safeFecRate.toFixed(1)}%` : 'NO DATA'}
         </span>
       </div>
     </div>

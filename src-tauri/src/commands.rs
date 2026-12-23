@@ -199,13 +199,22 @@ impl AppState {
 
     /// Why yipd is not applying the active profile's split rules, if so.
     pub fn split_warning(&self) -> Option<String> {
+        self.split_warning_for_ui().map(|w| w.message)
+    }
+
+    /// The warning with the profile it is about, for the window to compare
+    /// with the profile it shows.
+    pub fn split_warning_for_ui(&self) -> Option<SplitPushWarning> {
         let active = self.active_profile_id();
         self.split_warning
             .lock()
             .ok()
             .and_then(|w| w.clone())
             .filter(|(about, _)| *about == active)
-            .map(|(_, msg)| msg)
+            .map(|(profile_id, message)| SplitPushWarning {
+                profile_id,
+                message,
+            })
     }
 
     /// Records (or clears) the split-push outcome for profile `about`.
@@ -329,6 +338,9 @@ impl AppState {
             if let Err(e) = self.client.status().await {
                 // The tray marks the profile active before connecting: if
                 // yipd can't be reached, its split rules were not pushed.
+                // Taken under the push lock, so it can't overwrite the
+                // outcome of a push that runs meanwhile.
+                let _turn = self.split_push_lock.lock().await;
                 if self.is_active_profile(profile_id) {
                     self.set_split_warning(
                         Some(profile_id.to_string()),
@@ -341,7 +353,8 @@ impl AppState {
             }
             let switched = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-                store.set_active(Some(profile_id.to_string())).is_ok()
+                // Saved, so the window and the tray start on it next time.
+                store.set_active(Some(profile_id.to_string())).is_ok() && store.save().is_ok()
             };
             // yipd's split rules are global: replace the previous network's
             // rules with this profile's (or none), so they don't outlive the
@@ -922,11 +935,8 @@ impl AppState {
                 .map_err(|e| e.to_string())?;
         // Invalid settings never keep anyone from their keys: the bad
         // sections are reset, and the preview says which.
-        let reset_settings: Vec<String> = profile
-            .reset_invalid_settings()
-            .iter()
-            .map(|m| display_safe(m))
-            .collect();
+        // Already display-safe.
+        let reset_settings: Vec<String> = profile.reset_invalid_settings();
         let store = self.profiles.lock().map_err(|e| e.to_string())?;
         let existing = store
             .get(&profile.id)
@@ -975,11 +985,8 @@ impl AppState {
         let mut profile = open_key_backup(&backup, phrase, passphrase.unwrap_or(""))
             .map_err(|e| e.to_string())?;
         // Same reset as the preview, so what is saved is what was shown.
-        let reset_settings: Vec<String> = profile
-            .reset_invalid_settings()
-            .iter()
-            .map(|m| display_safe(m))
-            .collect();
+        // Already display-safe.
+        let reset_settings: Vec<String> = profile.reset_invalid_settings();
         let fingerprint = key_fingerprint(&profile).map_err(|e| e.to_string())?;
         profile.mnemonic_backup = Some(MnemonicBackupStatus {
             profile_id: profile.id.clone(),
@@ -1208,8 +1215,15 @@ pub async fn delete_profile(
 
 /// Why yipd is not applying the active profile's split rules, if it is not.
 #[tauri::command]
-pub fn get_split_push_warning(state: State<'_, AppState>) -> Option<String> {
-    state.split_warning()
+pub fn get_split_push_warning(state: State<'_, AppState>) -> Option<SplitPushWarning> {
+    state.split_warning_for_ui()
+}
+
+/// Why yipd is not applying a profile's split rules, and which profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SplitPushWarning {
+    pub profile_id: Option<String>,
+    pub message: String,
 }
 
 /// The active profile's id, so the window starts on (and follows) the

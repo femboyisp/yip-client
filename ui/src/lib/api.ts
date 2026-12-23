@@ -791,12 +791,18 @@ function previewSplitPushFails(): boolean {
 }
 let mockSplitWarning: string | null = null;
 
+/** Why yipd is not applying a profile's split rules, and which profile. */
+export interface SplitPushWarning {
+  profile_id: string | null;
+  message: string;
+}
+
 /** Why yipd is not applying the active profile's split rules, if it is not. */
-export async function getSplitPushWarning(): Promise<string | null> {
+export async function getSplitPushWarning(): Promise<SplitPushWarning | null> {
   if (isTauriEnvironment()) {
-    return await invoke<string | null>('get_split_push_warning');
+    return await invoke<SplitPushWarning | null>('get_split_push_warning');
   }
-  return mockSplitWarning;
+  return mockSplitWarning === null ? null : { profile_id: mockActiveProfileId, message: mockSplitWarning };
 }
 
 function assertPreviewYipdOnline() {

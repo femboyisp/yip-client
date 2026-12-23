@@ -103,6 +103,7 @@
       if (copiedText === target) {
         copiedText = null;
         clipboardNotice = null;
+        if (copyFeedback?.startsWith('COPIED')) copyFeedback = null;
       }
     } catch (e) {
       if (copiedText !== target) return;
@@ -297,7 +298,11 @@
     } catch (e) {
       copyFeedback = `COPY FAILED: ${e instanceof Error ? e.message : String(e)}`;
     }
-    setTimeout(() => (copyFeedback = null), 3000);
+    // A failure message goes after 3 s; the COPIED label stays while the
+    // phrase is tracked, so the user can see it is still on the clipboard.
+    setTimeout(() => {
+      if (copiedText === null || !copyFeedback?.startsWith('COPIED')) copyFeedback = null;
+    }, 3000);
   }
 
   async function handleRecoveryInputChange() {

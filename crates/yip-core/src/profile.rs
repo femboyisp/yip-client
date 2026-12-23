@@ -369,7 +369,11 @@ impl FecConfig {
                 "Data shards (K) must be at least 1".to_string(),
             ));
         }
-        if self.data_shards + self.parity_shards > 256 {
+        if self
+            .data_shards
+            .checked_add(self.parity_shards)
+            .is_none_or(|total| total > 256)
+        {
             return Err(YipError::Profile(
                 "Total block shards (K+M) must be <= 256 for GF(2^8) Reed-Solomon".to_string(),
             ));
@@ -668,20 +672,30 @@ impl Profile {
 
     /// Resets every settings section that fails [`Self::validate_settings`]
     /// to its default, so a backup's keys can always be restored (#113).
-    /// Returns one message per reset section, unescaped: callers escape them
-    /// before display.
+    /// Returns one display-safe message per reset section: the error is
+    /// escaped (and cut) before the reset note is added, so the note is
+    /// always shown.
     pub fn reset_invalid_settings(&mut self) -> Vec<String> {
         let mut reset = Vec::new();
         if let Some(Err(e)) = self.split_tunnel.as_ref().map(SplitTunnelConfig::validate) {
-            reset.push(format!("split tunnel: {e} (reset: split tunnel off)"));
+            reset.push(format!(
+                "split tunnel: {} (reset: split tunnel off)",
+                crate::key_backup::display_safe(&e.to_string())
+            ));
             self.split_tunnel = None;
         }
         if let Some(Err(e)) = self.daita_config.as_ref().map(DaitaConfig::validate) {
-            reset.push(format!("DAITA: {e} (reset: balanced)"));
+            reset.push(format!(
+                "DAITA: {} (reset: balanced)",
+                crate::key_backup::display_safe(&e.to_string())
+            ));
             self.daita_config = Some(DaitaConfig::for_mode(DaitaMode::Balanced));
         }
         if let Some(Err(e)) = self.fec_config.as_ref().map(FecConfig::validate) {
-            reset.push(format!("FEC: {e} (reset: adaptive)"));
+            reset.push(format!(
+                "FEC: {} (reset: adaptive)",
+                crate::key_backup::display_safe(&e.to_string())
+            ));
             self.fec_config = Some(FecConfig::for_mode(FecMode::Adaptive));
         }
         if let Some(Err(e)) = self
@@ -689,7 +703,10 @@ impl Profile {
             .as_ref()
             .map(crate::dns::MagicDnsConfig::validate)
         {
-            reset.push(format!("DNS: {e} (reset: defaults)"));
+            reset.push(format!(
+                "DNS: {} (reset: defaults)",
+                crate::key_backup::display_safe(&e.to_string())
+            ));
             self.magic_dns = Some(crate::dns::MagicDnsConfig::default());
         }
         reset
