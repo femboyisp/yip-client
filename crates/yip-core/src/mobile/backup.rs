@@ -250,12 +250,8 @@ fn open_for_device(backup: &str, phrase: &str, passphrase: &str) -> Result<Devic
     let (mut restored, unknown) =
         open_key_backup_detailed(&sealed, phrase, passphrase).map_err(|e| e.to_string())?;
     // As on the desktop: invalid settings never keep anyone from their
-    // keys. The bad sections are reset and listed.
-    let reset_settings = restored
-        .reset_invalid_settings()
-        .iter()
-        .map(|m| display_safe(m))
-        .collect();
+    // keys. The bad sections are reset and listed (already escaped).
+    let reset_settings = restored.reset_invalid_settings();
     let kept = NativeProfile::from_profile(&restored).to_profile()?;
     // The fingerprint covers every key and identity field; the certificate
     // object is not covered, so it is checked on its own.
@@ -701,6 +697,30 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(now["backed_up"], true);
+    }
+
+    #[test]
+    fn reset_sections_are_escaped_once() {
+        let (text, phrase) = desktop_backup(|p| {
+            p.split_tunnel = Some(crate::profile::SplitTunnelConfig {
+                enabled: true,
+                mode: crate::profile::SplitMode::Exclude,
+                cidrs: vec!["10.0.0.0/33\u{202e}".into()],
+                domains: vec![],
+                apps: vec![],
+            });
+        });
+        let pv = call(serde_json::json!({
+            "op": "preview", "backup": text, "phrase": phrase, "passphrase": "", "profiles": []
+        }))
+        .unwrap();
+        let reset = pv["reset_settings"][0].as_str().unwrap();
+        assert!(reset.contains("split tunnel"), "{reset}");
+        assert!(
+            reset.contains("\\u{202e}") && !reset.contains('\u{202e}'),
+            "{reset}"
+        );
+        assert!(!reset.contains("\\\\"), "escaped twice: {reset}");
     }
 
     #[test]
