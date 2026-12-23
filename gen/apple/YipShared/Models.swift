@@ -160,6 +160,45 @@ public enum YipmeshDirectory {
     }
 }
 
+/// Which profile the running tunnel was started with, for the peer-directory
+/// heartbeat (#111). The heartbeat signs with and registers under this
+/// profile only, never the currently selected one, so switching profiles
+/// while connected cannot mix one network's node ID with another's keys.
+/// Every start and stop bumps `generation`, so a reply to a request sent for
+/// an earlier tunnel is dropped.
+public struct TunnelDirectorySession {
+    public private(set) var profile: Profile?
+    public private(set) var generation: UInt64 = 0
+
+    public init() {}
+
+    /// Record the tunnel that just started. Pass nil when it runs a config
+    /// that did not come from a profile: then no heartbeat is sent.
+    public mutating func begin(_ profile: Profile?) {
+        self.profile = profile
+        generation &+= 1
+    }
+
+    /// Record that the tunnel stopped.
+    public mutating func end() {
+        guard profile != nil else { return }
+        profile = nil
+        generation &+= 1
+    }
+
+    /// The profile the heartbeat may use now, with its generation token.
+    public var registrant: (profile: Profile, generation: UInt64)? {
+        guard let profile, profile.canRegisterWithYipmeshDirectory else { return nil }
+        return (profile, generation)
+    }
+
+    /// True if a request made with `token` for `profileId` still matches the
+    /// running tunnel.
+    public func isCurrent(generation token: UInt64, profileId: String) -> Bool {
+        token == generation && profile?.id == profileId
+    }
+}
+
 extension Profile {
     /// True only for networks issued by yipmesh.tech. yipmesh.tech gives each
     /// network its own CA, so there is no fixed root key to match: a network

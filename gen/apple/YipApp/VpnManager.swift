@@ -32,6 +32,10 @@ public final class VpnManager: ObservableObject {
 
     @Published public var activeProfile: Profile? = nil
 
+    /// The profile the running tunnel started with; the peer-directory
+    /// heartbeat uses only this, never `activeProfile` (#111).
+    private var directorySession = TunnelDirectorySession()
+
     // Mesh peers matching Android architecture
     @Published public var peers: [PeerInfo] = []
 
@@ -167,9 +171,13 @@ public final class VpnManager: ObservableObject {
         }
 
         let effectiveConfigJson: String
+        // A caller-supplied config is not tied to a profile: no heartbeat then.
+        let tunnelProfile: Profile?
         if let config = configJson, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             effectiveConfigJson = config
+            tunnelProfile = nil
         } else {
+            tunnelProfile = profile
             let cleanIp = profile.overlayIp.components(separatedBy: "/").first ?? profile.overlayIp
             var configDict: [String: Any] = [
                 "id": profile.id,
@@ -231,7 +239,7 @@ public final class VpnManager: ObservableObject {
                 Task { @MainActor in
                     guard let self = self else { return }
                     if success, let mgr = self.providerManager {
-                        self.performStart(manager: mgr, configJson: effectiveConfigJson, completion: completion)
+                        self.performStart(manager: mgr, configJson: effectiveConfigJson, tunnelProfile: tunnelProfile, completion: completion)
                     } else {
                         let errorMsg = "System VPN tunnel (NetworkExtension) is unavailable; direct proxy fallback is disabled for security."
                         self.lastError = errorMsg
@@ -248,10 +256,10 @@ public final class VpnManager: ObservableObject {
             return
         }
 
-        performStart(manager: manager, configJson: effectiveConfigJson, completion: completion)
+        performStart(manager: manager, configJson: effectiveConfigJson, tunnelProfile: tunnelProfile, completion: completion)
     }
 
-    private func performStart(manager: NETunnelProviderManager, configJson: String?, completion: ((Error?) -> Void)?) {
+    private func performStart(manager: NETunnelProviderManager, configJson: String?, tunnelProfile: Profile?, completion: ((Error?) -> Void)?) {
         manager.loadFromPreferences { [weak self] error in
             Task { @MainActor in
                 guard let self = self else { return }
@@ -286,6 +294,7 @@ public final class VpnManager: ObservableObject {
                             try manager.connection.startVPNTunnel(options: options)
                             self.lastError = nil
                             self.isUsingFallbackEngine = false
+                            self.directorySession.begin(tunnelProfile)
                             self.startStatsTimer()
                             completion?(nil)
                         } catch {
@@ -306,9 +315,11 @@ public final class VpnManager: ObservableObject {
         self.updateStatus(.connecting)
 
         let configToUse: String
+        var tunnelProfile: Profile? = nil
         if let config = configJson, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             configToUse = config
         } else if let profile = activeProfile {
+            tunnelProfile = profile
             let cleanIp = profile.overlayIp.components(separatedBy: "/").first ?? profile.overlayIp
             let fallbackDict: [String: Any] = [
                 "id": profile.id,
@@ -375,6 +386,7 @@ public final class VpnManager: ObservableObject {
 
         self.fallbackTunnelHandle = validHandle
         self.isUsingFallbackEngine = true
+        self.directorySession.begin(tunnelProfile)
         // Never start the unauthenticated direct-bypass SOCKS5/HTTP proxy (#77).
         self.isProxyRunning = false
         self.statusDescription = "Connected (Fallback Engine — No System Route)"
@@ -398,6 +410,7 @@ public final class VpnManager: ObservableObject {
 
     public func stopTunnel() {
         stopStatsTimer()
+        directorySession.end()
 
         if isUsingFallbackEngine {
             #if canImport(CYipCore)
@@ -526,14 +539,14 @@ public final class VpnManager: ObservableObject {
 
         // Only yipmesh.tech-issued networks talk to yipmesh.tech's peer
         // directory, and only with the signed body (#111). Self-hosted
-        // networks send nothing there.
+        // networks send nothing there. The profile is the one the running
+        // tunnel started with, so the node ID and the keys always match.
         if let localNodeId = dict["local_node_id"] as? String,
            !localNodeId.isEmpty,
-           let profile = self.activeProfile,
-           profile.canRegisterWithYipmeshDirectory,
+           let registrant = directorySession.registrant,
            now - lastPeerDirectorySync >= 8.0 {
             self.lastPeerDirectorySync = now
-            syncPeerDirectory(profile: profile, localNodeId: localNodeId)
+            syncPeerDirectory(profile: registrant.profile, generation: registrant.generation, localNodeId: localNodeId)
         }
 
         self.telemetry.downHistory.append(self.downMbps)
@@ -579,7 +592,7 @@ public final class VpnManager: ObservableObject {
         #endif
     }
 
-    private func syncPeerDirectory(profile: Profile, localNodeId: String) {
+    private func syncPeerDirectory(profile: Profile, generation: UInt64, localNodeId: String) {
         guard profile.canRegisterWithYipmeshDirectory,
               let url = URL(string: YipmeshDirectory.registerUrl),
               let bodyData = signedPeerRegisterBody(profile: profile, localNodeId: localNodeId)
@@ -603,6 +616,8 @@ public final class VpnManager: ObservableObject {
             guard !peerIds.isEmpty else { return }
 
             Task { @MainActor in
+                // Drop replies for a tunnel that has since stopped or changed.
+                guard self.directorySession.isCurrent(generation: generation, profileId: profile.id) else { return }
                 if self.isUsingFallbackEngine {
                     #if canImport(CYipCore)
                     if let handle = self.fallbackTunnelHandle,
@@ -836,12 +851,14 @@ public final class VpnManager: ObservableObject {
         self.status = newStatus
         switch newStatus {
         case .invalid:
+            directorySession.end()
             self.statusDescription = "Invalid Configuration"
             self.downMbps = 0.0
             self.upMbps = 0.0
             self.rttMs = 0.0
             stopStatsTimer()
         case .disconnected:
+            directorySession.end()
             self.statusDescription = "Disconnected"
             self.downMbps = 0.0
             self.upMbps = 0.0

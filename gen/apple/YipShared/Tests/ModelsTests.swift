@@ -162,4 +162,39 @@ final class ModelsTests: XCTestCase {
         XCTAssertFalse(selfHostedCtrl.isYipmeshIssued)
         XCTAssertFalse(selfHostedCtrl.canRegisterWithYipmeshDirectory)
     }
+
+    func testDirectorySessionFollowsTheRunningTunnelNotTheSelection() {
+        let cloudA = Profile(
+            id: "a", name: "A", networkId: "net-a", overlayIp: "fd00::a/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "cert-a", memberSignPrivate: String(repeating: "aa", count: 32)
+        )
+        let cloudB = Profile(
+            id: "b", name: "B", networkId: "net-b", overlayIp: "fd00::b/64",
+            endpoint: "rendezvous.yipmesh.tech:443",
+            cert: "cert-b", memberSignPrivate: String(repeating: "bb", count: 32)
+        )
+        var session = TunnelDirectorySession()
+        XCTAssertNil(session.registrant, "no tunnel, no heartbeat")
+
+        session.begin(cloudA)
+        guard let sent = session.registrant else { return XCTFail("A may register") }
+        XCTAssertEqual(sent.profile.networkId, "net-a")
+        XCTAssertEqual(sent.profile.cert, "cert-a")
+
+        // Selecting B in the UI does not touch the session: still A's keys.
+        XCTAssertEqual(session.registrant?.profile.id, "a")
+        XCTAssertTrue(session.isCurrent(generation: sent.generation, profileId: "a"))
+
+        // Reconnecting with B invalidates A's in-flight reply.
+        session.end()
+        XCTAssertNil(session.registrant)
+        session.begin(cloudB)
+        XCTAssertFalse(session.isCurrent(generation: sent.generation, profileId: "a"))
+        XCTAssertEqual(session.registrant?.profile.networkId, "net-b")
+
+        // A tunnel started from a raw config has no profile: nothing is sent.
+        session.begin(nil)
+        XCTAssertNil(session.registrant)
+    }
 }
