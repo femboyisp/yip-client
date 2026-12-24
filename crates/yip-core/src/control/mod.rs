@@ -161,9 +161,14 @@ pub enum ControlError {
 }
 
 fn permission_denied_message(path: &str) -> String {
-    if cfg!(windows) {
+    permission_denied_message_for(cfg!(windows), path)
+}
+
+/// The text for a refused socket (`windows`: yipd's named pipe).
+fn permission_denied_message_for(windows: bool, path: &str) -> String {
+    if windows {
         format!(
-            "Permission denied opening yipd's control pipe {path}. yipd's pipe admits SYSTEM, Administrators and the signed-in user; run the app as that user, or ask an administrator to check yipd's service."
+            "Permission denied opening yipd's control pipe {path}. yipd's pipe admits SYSTEM, Administrators, yipd's service account and the members of yipd's control group (the local group `{DEFAULT_CONTROL_GROUP}`, or the one yipd's YIP_CONTROL_SOCKET_GROUP names). Ask an administrator to add your account to that group, then sign out and back in."
         )
     } else {
         format!(

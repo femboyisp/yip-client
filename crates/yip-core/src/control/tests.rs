@@ -1163,3 +1163,17 @@ async fn a_live_server_of_the_wrong_uid_is_refused() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
 }
+
+/// yipd's pipe admits SYSTEM, Administrators, its service account and its
+/// control group (yip #548's DACL), not "the signed-in user".
+#[test]
+fn the_windows_permission_message_names_the_control_group() {
+    let m = permission_denied_message_for(true, r"\\.\pipe\yipd");
+    assert!(m.contains(r"\\.\pipe\yipd"), "{m}");
+    assert!(m.contains(&format!("`{DEFAULT_CONTROL_GROUP}`")), "{m}");
+    assert!(m.contains("YIP_CONTROL_SOCKET_GROUP"), "{m}");
+    assert!(!m.contains("signed-in user"), "{m}");
+    assert!(!m.contains("usermod"), "{m}");
+    let unix = permission_denied_message_for(false, "/run/yipd/yip.sock");
+    assert!(unix.contains("usermod"), "{unix}");
+}
