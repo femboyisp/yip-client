@@ -2761,7 +2761,7 @@ mod tests {
             mode: SplitMode::Exclude,
             cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
             domains: vec!["*.corp.example".into()],
-            apps: vec!["/usr/bin/curl".into()],
+            apps: vec!["curl".into()],
         }
     }
 
