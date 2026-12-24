@@ -190,12 +190,60 @@ pub fn rule_show(fam: Family) -> Vec<String> {
     v(&[fam.flag(), "rule", "show"])
 }
 
-/// Whether `ip rule show` output contains the rule at `priority`.
-pub fn has_rule(show_output: &str, priority: u32) -> bool {
+/// The two rules as `ip rule show` prints them (after `PRIORITY:`).
+pub fn expected_rules(cfg: &KillSwitchConfig) -> [(u32, Vec<String>); 2] {
+    let [p_suppress, p_mark] = priorities(cfg);
+    [
+        (
+            p_suppress,
+            v(&[
+                "from",
+                "all",
+                "lookup",
+                "main",
+                "suppress_prefixlength",
+                "0",
+            ]),
+        ),
+        (
+            p_mark,
+            // iproute2 prints `not` first: `not from all fwmark 0x7969 ...`.
+            v(&[
+                "not",
+                "from",
+                "all",
+                "fwmark",
+                &format!("{:#x}", cfg.fwmark),
+                "lookup",
+                &cfg.route_table.to_string(),
+            ]),
+        ),
+    ]
+}
+
+/// Whether `ip rule show` output has exactly the rule `words` at
+/// `priority`: the whole rule (selector and table), not just something at
+/// that priority. A trailing `proto NAME`, which newer iproute2 prints, is
+/// ignored.
+pub fn has_rule(show_output: &str, priority: u32, words: &[String]) -> bool {
     let prefix = format!("{priority}:");
-    show_output
-        .lines()
-        .any(|l| l.trim_start().starts_with(&prefix))
+    show_output.lines().any(|l| {
+        let Some(rest) = l.trim_start().strip_prefix(&prefix) else {
+            return false;
+        };
+        let mut got: Vec<&str> = rest.split_whitespace().collect();
+        if got.len() >= 2 && got[got.len() - 2] == "proto" {
+            got.truncate(got.len() - 2);
+        }
+        got == words
+    })
+}
+
+/// Whether both kill-switch rules are installed, as [`has_rule`] checks.
+pub fn has_rules(show_output: &str, cfg: &KillSwitchConfig) -> bool {
+    expected_rules(cfg)
+        .iter()
+        .all(|(p, words)| has_rule(show_output, *p, words))
 }
 
 #[cfg(test)]
@@ -278,9 +326,20 @@ mod tests {
     #[test]
     fn has_rule_parses_ip_rule_show() {
         let out = "0:\tfrom all lookup local\n31080:\tfrom all lookup main suppress_prefixlength 0\n31081:\tnot from all fwmark 0x7969 lookup 31081\n32766:\tfrom all lookup main\n";
-        assert!(has_rule(out, 31080));
-        assert!(has_rule(out, 31081));
-        assert!(!has_rule(out, 3108));
-        assert!(!has_rule(out, 200));
+        let cfg = KillSwitchConfig::new("yip0");
+        let [(p1, w1), (p2, w2)] = expected_rules(&cfg);
+        assert!(has_rule(out, p1, &w1));
+        assert!(has_rule(out, p2, &w2));
+        assert!(has_rules(out, &cfg));
+        assert!(!has_rule(out, 3108, &w1));
+        // Something else at our priority is not our rule.
+        let other =
+            "31080:\tfrom all lookup main\n31081:\tnot from all fwmark 0x7969 lookup 31081\n";
+        assert!(!has_rules(other, &cfg));
+        let other_mark = "31080:\tfrom all lookup main suppress_prefixlength 0\n31081:\tnot from all fwmark 0x1 lookup 31081\n";
+        assert!(!has_rules(other_mark, &cfg));
+        // Newer iproute2 adds the protocol.
+        let proto = "31080:\tfrom all lookup main suppress_prefixlength 0 proto boot\n31081:\tnot from all fwmark 0x7969 lookup 31081 proto boot\n";
+        assert!(has_rules(proto, &cfg));
     }
 }

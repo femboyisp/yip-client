@@ -265,12 +265,14 @@ pub fn check_restricted(
             "dns restore is for the watch service and yipd upgrades",
         )),
         Command::Arm(cfg) => {
+            // Only while yipd's tunnel is up: arming without it would take
+            // the machine offline, which needs an administrator.
             check_link(
                 "tunnel",
                 &cfg.tunnel_ifname,
                 yipd,
                 link(&cfg.tunnel_ifname),
-                false,
+                true,
             )?;
             if cfg.fwmark != DEFAULT_FWMARK
                 || cfg.route_table != DEFAULT_ROUTE_TABLE
@@ -465,6 +467,9 @@ mod tests {
     #[test]
     fn restricted_allows_the_gui_operations() {
         assert!(allowed("killswitch arm --tunnel yip0 --exit-node"));
+        assert!(allowed(
+            "killswitch arm --tunnel yip0 --allow-lan --allow-forward"
+        ));
         assert!(allowed("killswitch disarm"));
         assert!(allowed("killswitch status"));
         // yipd's own stub (dns_listen) is the only allowed server.
@@ -500,9 +505,18 @@ mod tests {
         )
         .is_err());
         assert!(check_restricted(&cmd("killswitch arm --tunnel yip0"), &yipd(), not_tun).is_err());
-        // DNS needs the tunnel to exist; arming does not.
+        // Without yipd's tunnel, neither arming (it would take the machine
+        // offline) nor DNS: both need an administrator then. Disarming
+        // never does.
         let absent = |_: &str| LinkFacts::default();
-        assert!(check_restricted(&cmd("killswitch arm --tunnel yip0"), &yipd(), absent).is_ok());
+        let e = check_restricted(&cmd("killswitch arm --tunnel yip0"), &yipd(), absent)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("does not exist") && e.contains("administrator"),
+            "{e}"
+        );
+        assert!(check_restricted(&cmd("killswitch disarm"), &yipd(), absent).is_ok());
         assert!(check_restricted(
             &cmd("dns apply --link yip0 --server [::1]:5353 --domain a.yip"),
             &yipd(),

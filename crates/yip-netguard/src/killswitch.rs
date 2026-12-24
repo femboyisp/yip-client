@@ -85,8 +85,11 @@ pub struct ArmedState {
 pub struct KillSwitchStatus {
     /// The `inet yip_killswitch` table exists.
     pub nft_table: bool,
-    /// Both IPv4 `ip rule`s exist.
+    /// Both `ip rule`s exist, whole, for every family in use.
     pub ip_rules: bool,
+    /// Both IPv6 `ip rule`s exist (`None` without IPv6).
+    #[serde(default)]
+    pub ip6_rules: Option<bool>,
     /// The exit route through the tunnel exists (exit-node mode only).
     #[serde(default)]
     pub exit_route: Option<bool>,
@@ -258,13 +261,17 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
             &args(&["list", "table", TABLE_FAMILY, TABLE_NAME]),
             None,
         )?;
-        let rules = self
-            .runner
-            .run("ip", &routing::rule_show(Family::V4), None)?;
-        let [p1, p2] = routing::priorities(cfg);
-        let ip_rules = rules.success()
-            && routing::has_rule(&rules.stdout, p1)
-            && routing::has_rule(&rules.stdout, p2);
+        let rules_ok = |fam: Family| -> Result<bool> {
+            let out = self.runner.run("ip", &routing::rule_show(fam), None)?;
+            Ok(out.success() && routing::has_rules(&out.stdout, cfg))
+        };
+        let ip4_rules = rules_ok(Family::V4)?;
+        let ip6_rules = if self.ipv6 {
+            Some(rules_ok(Family::V6)?)
+        } else {
+            None
+        };
+        let ip_rules = ip4_rules && ip6_rules.unwrap_or(true);
         let exit_route = if cfg.exit_node {
             let r = self
                 .runner
@@ -296,6 +303,7 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         Ok(KillSwitchStatus {
             nft_table: table.success(),
             ip_rules,
+            ip6_rules,
             exit_route,
             blocked_packets,
         })
@@ -585,6 +593,7 @@ mod tests {
             status: KillSwitchStatus {
                 nft_table: true,
                 ip_rules: true,
+                ip6_rules: None,
                 exit_route: Some(true),
                 blocked_packets: Some(0),
             },
