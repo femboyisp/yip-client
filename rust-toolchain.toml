@@ -1,0 +1,13 @@
+# One toolchain for local hooks and CI, so a new clippy lint cannot fail CI on
+# code that passed locally. Bump deliberately, together with the `toolchain:`
+# of every dtolnay/rust-toolchain step in .github/workflows.
+#
+# No `targets` here: rustup would install every one of them (the Apple and
+# Android standard libraries) on every machine that builds this repo. Each CI
+# job installs its own targets for this version instead: aarch64-apple-ios,
+# aarch64-apple-ios-sim, aarch64-apple-darwin, x86_64-apple-darwin (Apple
+# jobs) and x86_64-linux-android (Android emulator job).
+[toolchain]
+channel = "1.100"
+profile = "minimal"
+components = ["clippy", "rustfmt", "llvm-tools"]

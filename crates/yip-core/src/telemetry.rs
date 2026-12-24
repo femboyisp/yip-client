@@ -606,7 +606,9 @@ pub fn build_mesh_topology(
         });
     }
 
-    let avg_rtt_ms = (measured > 0).then(|| total_rtt / measured as f64);
+    // A float division by zero cannot panic; `measured > 0` keeps it from
+    // reporting NaN.
+    let avg_rtt_ms = (measured > 0).then_some(total_rtt / measured as f64);
 
     MeshTopologyGraph {
         nodes,
