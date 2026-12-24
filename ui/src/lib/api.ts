@@ -11,7 +11,20 @@ export interface DaemonStatus {
 }
 
 export interface PeerInfo {
+  /** The label shown: the operator's alias, else yipd's resolved name, else the controller's name, else a key-based name. */
   name: string;
+  /** The alias the operator set (yipd `alias`). */
+  alias?: string;
+  /** yipd's resolved DNS name (yipd `name`, yip #508). */
+  resolved_name?: string | null;
+  /** Where yipd's resolved name came from (`local_alias`, `ca_pinned`, `gossip_hint`, ...). */
+  name_source?: string;
+  /** The name the network's controller gave the peer (yip #596). */
+  controller_name?: string;
+  /** The shown name is a claim nobody vouched for (gossip hint, controller suggestion). */
+  name_unverified?: boolean;
+  /** yipd's resolved name when it is more than the alias in DNS-label form. */
+  resolved_name_shown?: string;
   ip: string;
   rtt_ms: number;
   rx_bytes: number;
@@ -628,6 +641,11 @@ let mockPeers: PeerInfo[] = [
   },
   {
     name: 'node-tokyo-edge',
+    // A name the peer claimed itself; the controller calls it otherwise.
+    resolved_name: 'node-tokyo-edge',
+    name_source: 'gossip_hint',
+    controller_name: 'tokyo-1',
+    name_unverified: true,
     ip: 'fd00:yip:4f9a::fe',
     rtt_ms: 84.1,
     rx_bytes: 924000,
@@ -648,6 +666,11 @@ let mockPeers: PeerInfo[] = [
   },
   {
     name: 'hetzner-backup-gw',
+    // The operator's alias; yipd gave the DNS name a suffix.
+    alias: 'hetzner-backup-gw',
+    resolved_name: 'hetzner-backup-gw-2',
+    name_source: 'local_alias',
+    resolved_name_shown: 'hetzner-backup-gw-2',
     ip: 'fd00:yip:4f9a::89',
     rtt_ms: 28.7,
     rx_bytes: 3105000,
@@ -1858,7 +1881,7 @@ export async function resolveDnsQuery(
           resolved_ips: [rec.value],
           resolver_type: 'MagicDNS Static Record',
           latency_ms: 0.2,
-          dnssec_authenticated: true,
+          dnssec_authenticated: false,
           authority: `local-authority:${mockDnsConfig.magic_domain}`,
         };
       }
@@ -1870,7 +1893,7 @@ export async function resolveDnsQuery(
         resolved_ips: ['fd00:yip:4f9a::2'],
         resolver_type: 'MagicDNS Peer Direct',
         latency_ms: 6.2,
-        dnssec_authenticated: true,
+        dnssec_authenticated: false,
         authority: 'mesh-node:core-relay-us-east',
       };
     }
@@ -1895,7 +1918,7 @@ export async function resolveDnsQuery(
     resolved_ips: [choice.ip],
     resolver_type: choice.label,
     latency_ms: choice.rtt,
-    dnssec_authenticated: true,
+    dnssec_authenticated: false,
     authority: `encrypted-upstream:${providerName.toLowerCase()}-doh`,
   };
 }

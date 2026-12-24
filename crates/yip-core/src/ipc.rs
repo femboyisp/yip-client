@@ -52,11 +52,28 @@ where
 }
 
 /// Mesh peer routing and transfer information.
+///
+/// yipd reports a peer's names as separate fields, any of them absent:
+/// - `alias`: the operator's own alias for the peer (v0.2.1 sends it when
+///   set);
+/// - `name`: yipd's resolved DNS name for the peer (yip #508), unique on
+///   the node. For an aliased peer it is normally the alias as a DNS label;
+/// - `name_source`: where that resolved name came from (`local_alias`,
+///   `ca_pinned`, `controller_cert`, `gossip_hint`, `controller_name`,
+///   `fallback`);
+/// - `controller_name`: the name the network's controller gave the peer
+///   (yip #596).
+///
+/// They are read separately (see [`RawPeerInfo`]). `name` here is the
+/// label to show, worked out by [`PeerInfo::relabel`]. Unknown fields are
+/// ignored. yipd's `name_collision` flag is not read: any member can
+/// trigger it, so it says nothing about trust.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(from = "RawPeerInfo")]
 pub struct PeerInfo {
-    #[serde(alias = "alias", default = "default_peer_name")]
+    /// The label shown for the peer: the alias, else yipd's resolved name,
+    /// else the controller's name, else a name from the public key.
     pub name: String,
-    #[serde(alias = "node_addr", default)]
     pub ip: String,
     #[serde(default, deserialize_with = "deserialize_null_f64")]
     pub rtt_ms: f64,
@@ -74,6 +91,162 @@ pub struct PeerInfo {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
+    /// The alias the operator set for this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// yipd's resolved DNS name for this peer (yipd's `name`, yip #508).
+    /// Always written, even as `null`: that marks this app's own format,
+    /// whose `name` is the label, not yipd's resolved name.
+    #[serde(default)]
+    pub resolved_name: Option<String>,
+    /// Where yipd's resolved name came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_source: Option<String>,
+    /// The name the network's controller gave this peer (yip #596).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_name: Option<String>,
+    /// The shown name is a claim nobody vouched for: a gossip hint, a
+    /// controller's suggestion, or a resolved name of unknown origin.
+    /// Worked out by [`PeerInfo::relabel`].
+    #[serde(default)]
+    pub name_unverified: bool,
+    /// yipd's resolved name when it says more than the shown name, that is
+    /// when it is not just the alias in DNS-label form. Worked out by
+    /// [`PeerInfo::relabel`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_name_shown: Option<String>,
+}
+
+/// A peer as yipd (or this app's own serialisation) writes it: every name
+/// field on its own, so a peer with both `name` and `alias` parses.
+#[derive(Deserialize)]
+struct RawPeerInfo {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
+    /// `Some(..)` when the key is present (this app's own format).
+    #[serde(default, deserialize_with = "present")]
+    resolved_name: Option<Option<String>>,
+    #[serde(default)]
+    name_source: Option<String>,
+    #[serde(default)]
+    controller_name: Option<String>,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    node_addr: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_f64")]
+    rtt_ms: f64,
+    #[serde(default)]
+    rx_bytes: u64,
+    #[serde(default)]
+    tx_bytes: u64,
+    #[serde(default = "default_true")]
+    direct: bool,
+    #[serde(default = "default_kem_algo")]
+    kem_algo: String,
+    #[serde(default = "default_false")]
+    pqc_hybrid: bool,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// A field that may be `null`: `Some(None)` when present as `null`, and
+/// `None` (the default) when absent.
+fn present<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Name sources yipd only takes from something signed or from the
+/// operator: a name from any other source (or none given) is a claim.
+const VOUCHED_NAME_SOURCES: [&str; 3] = ["local_alias", "ca_pinned", "controller_cert"];
+
+impl From<RawPeerInfo> for PeerInfo {
+    fn from(raw: RawPeerInfo) -> Self {
+        // yipd's `name` is its resolved name. This app's own format writes
+        // `resolved_name` (maybe null), and its `name` is only the label.
+        let (resolved_name, own_label) = match raw.resolved_name {
+            Some(own) => (non_empty(own), non_empty(raw.name)),
+            None => (non_empty(raw.name), None),
+        };
+        let mut peer = Self {
+            name: own_label.unwrap_or_else(default_peer_name),
+            ip: non_empty(raw.ip)
+                .or_else(|| non_empty(raw.node_addr))
+                .unwrap_or_default(),
+            rtt_ms: raw.rtt_ms,
+            rx_bytes: raw.rx_bytes,
+            tx_bytes: raw.tx_bytes,
+            direct: raw.direct,
+            kem_algo: raw.kem_algo,
+            pqc_hybrid: raw.pqc_hybrid,
+            endpoint: raw.endpoint,
+            state: raw.state,
+            alias: non_empty(raw.alias),
+            resolved_name,
+            name_source: non_empty(raw.name_source),
+            controller_name: non_empty(raw.controller_name),
+            name_unverified: false,
+            resolved_name_shown: None,
+        };
+        peer.relabel();
+        peer
+    }
+}
+
+impl PeerInfo {
+    /// Whether yipd reported any name for this peer.
+    pub fn has_reported_name(&self) -> bool {
+        self.alias.is_some() || self.resolved_name.is_some() || self.controller_name.is_some()
+    }
+
+    /// Take the names (not the figures) from `other`, the same peer read
+    /// from `list_peers`, and work out the label again.
+    pub fn take_names_from(&mut self, other: &PeerInfo) {
+        self.alias = other.alias.clone();
+        self.resolved_name = other.resolved_name.clone();
+        self.name_source = other.name_source.clone();
+        self.controller_name = other.controller_name.clone();
+        if !self.has_reported_name() {
+            self.name = other.name.clone();
+        }
+        self.relabel();
+    }
+
+    /// Work out `name`, `name_unverified` and `resolved_name_shown` from
+    /// the name fields. With no name reported, `name` is left as it is (a
+    /// name from the public key).
+    pub fn relabel(&mut self) {
+        let resolved_vouched = self
+            .name_source
+            .as_deref()
+            .is_some_and(|s| VOUCHED_NAME_SOURCES.contains(&s));
+        let (name, unverified) = if let Some(alias) = &self.alias {
+            (alias.clone(), false)
+        } else if let Some(resolved) = &self.resolved_name {
+            (resolved.clone(), !resolved_vouched)
+        } else if let Some(ctrl) = &self.controller_name {
+            (ctrl.clone(), true)
+        } else {
+            (self.name.clone(), false)
+        };
+        self.resolved_name_shown = self
+            .resolved_name
+            .clone()
+            .filter(|r| !r.eq_ignore_ascii_case(&name));
+        self.name = name;
+        self.name_unverified = unverified;
+    }
 }
 
 impl Default for PeerInfo {
@@ -89,8 +262,22 @@ impl Default for PeerInfo {
             pqc_hybrid: false,
             endpoint: None,
             state: None,
+            alias: None,
+            resolved_name: None,
+            name_source: None,
+            controller_name: None,
+            name_unverified: false,
+            resolved_name_shown: None,
         }
     }
+}
+
+/// The name shown for a peer that reported no name: `peer-` and the first
+/// four bytes of its public key in hex. The same in the peer list and the
+/// telemetry stream, so the name does not change between them.
+pub fn key_peer_name(public_key: &[u8]) -> String {
+    let hex = crate::certificate::hex_encode(&public_key[..public_key.len().min(4)]);
+    format!("peer-{hex}")
 }
 
 fn default_peer_name() -> String {
@@ -852,18 +1039,18 @@ impl IpcClient {
             let mut peer: PeerInfo = serde_json::from_value(item.clone()).map_err(|e| {
                 YipError::Ipc(format!("Failed to parse peers from yipd response: {e}"))
             })?;
-            if peer.name == "peer" || peer.name.is_empty() {
+            if !peer.has_reported_name() {
                 if let Some(pk_arr) = item.get("public_key").and_then(|v| v.as_array()) {
                     let bytes: Vec<u8> = pk_arr
                         .iter()
                         .filter_map(|b| b.as_u64().map(|x| x as u8))
                         .collect();
                     if bytes.len() == 32 {
-                        peer.name =
-                            format!("peer-{}", &crate::certificate::hex_encode(&bytes)[..8]);
+                        peer.name = key_peer_name(&bytes);
                     }
                 } else if let Some(pk_str) = item.get("public_key").and_then(|v| v.as_str()) {
-                    peer.name = format!("peer-{}", &pk_str[..pk_str.len().min(8)]);
+                    let short: String = pk_str.chars().take(8).collect();
+                    peer.name = format!("peer-{short}");
                 }
             }
             if peer.endpoint.is_none() {

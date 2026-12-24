@@ -1176,5 +1176,21 @@ test.describe('YIP Client E2E Lifecycle', () => {
     const body = (await page.textContent('body'))!;
     expect(body).not.toContain('yipd currently BLOCKS');
     expect(body).not.toContain('BLOCKS LISTED CIDRS');
+  test('38. Peer names: an unverified name says so in text, the controller\'s different name and a suffixed DNS name are shown', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByText('ACTIVE MESH PEERS')).toBeVisible();
+
+    const tokyo = page.locator('tr').filter({ hasText: 'node-tokyo-edge' });
+    await expect(tokyo.getByTestId('peer-name-unverified')).toHaveText('(unverified name)');
+    await expect(tokyo.getByTestId('peer-controller-name')).toHaveText('controller: tokyo-1');
+
+    const hetzner = page.locator('tr').filter({ hasText: 'hetzner-backup-gw' });
+    await expect(hetzner.getByTestId('peer-resolved-name')).toHaveText('DNS: hetzner-backup-gw-2');
+    await expect(hetzner.getByTestId('peer-name-unverified')).toHaveCount(0);
+
+    const arch = page.locator('tr').filter({ hasText: 'arch-workstation' });
+    await expect(arch.getByTestId('peer-name-unverified')).toHaveCount(0);
+    await expect(arch.getByTestId('peer-resolved-name')).toHaveCount(0);
+    await expect(arch.getByTestId('peer-controller-name')).toHaveCount(0);
   });
 });

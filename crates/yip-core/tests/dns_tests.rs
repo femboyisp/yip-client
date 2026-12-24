@@ -96,7 +96,7 @@ fn test_magic_dns_resolve_static_records() {
     assert_eq!(res.query, "gateway.yip");
     assert_eq!(res.resolved_ips, vec!["fd00:yip:4f9a::1"]);
     assert_eq!(res.resolver_type, "MagicDNS Static Record");
-    assert!(res.dnssec_authenticated);
+    assert!(!res.dnssec_authenticated, "nothing validates DNSSEC");
     assert_eq!(res.authority, "local-authority:yip");
 
     let res_derp = config.resolve_query("derp.yip.", &peers);
