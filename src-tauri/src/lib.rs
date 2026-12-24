@@ -226,7 +226,6 @@ pub fn run() {
                     let mut gap = commands::YipdGapTracker::default();
                     let mut last_names_read: Option<std::time::Instant> = None;
                     loop {
-                        let mut got_frame = false;
                         match ipc.subscribe(1000, true).await {
                             Ok(mut sub) => {
                                 // Every IPC call has a time limit, and a
@@ -237,7 +236,6 @@ pub fn run() {
                                     if gap.yipd_seen() {
                                         resync_split_after_gap(&stream_app).await;
                                     }
-                                    got_frame = true;
                                     backoff_ms = 500;
                                     let state = stream_app.state::<AppState>();
                                     let names = state.peer_names();

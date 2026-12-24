@@ -451,9 +451,9 @@
 
             <!-- Node Type Pill for Peers -->
             {#if !isSelf}
+              {@const online = nodeConnected(p.node)}
+              {@const pillColor = !online ? '#737373' : p.node.is_relay ? '#ffaa00' : '#00ff88'}
               <g transform="translate(0, -22)">
-                {@const online = nodeConnected(p.node)}
-                {@const pillColor = !online ? '#737373' : p.node.is_relay ? '#ffaa00' : '#00ff88'}
                 <rect
                   x={online ? -20 : -30}
                   y="-7"

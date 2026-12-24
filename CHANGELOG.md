@@ -75,7 +75,7 @@
   reset, yipd gone) reads NO DATA on desktop and a dash on mobile instead of
   0.0 Mbps, and the graph leaves a gap instead of a zero point.
 - Desktop: the topology's local node reads NO DATA for RX / TX instead of
-  made-up byte counts (nothing counts them).
+  0 B (nothing counts them).
 - All apps: a peer that was never reached is NOT CONNECTED, not a relay hop,
   and only peers with an established session (desktop: yipd's `state`;
   mobile: a completed handshake) count as online. The mobile peer list is

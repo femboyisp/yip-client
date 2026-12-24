@@ -467,6 +467,9 @@ class YipVpnService : VpnService() {
         // stream (configured via control_url / node_id / relays in MobileConfig) rather than
         // unpinned HTTP polling (#84).
 
+        // A tick still running after the tunnel stopped must not refill the
+        // peer list that teardown cleared.
+        if (tunnelHandle != handle) return
         com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
             downMbps = rxMbps,
             upMbps = txMbps,

@@ -920,8 +920,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('throughput-up')).toHaveText('NO DATA');
     await expect(page.getByText('DOWN:', { exact: true }).locator('..')).not.toContainText('0.0');
     await expect(page.getByText('PEAK NO DATA')).toBeVisible();
-    // No bars are drawn for samples nobody measured.
-    await expect(page.locator('[data-testid="throughput-sample"][data-measured="false"] div')).toHaveCount(0);
+    // No measured samples are drawn (no zero points) once yipd is gone.
+    await expect(page.locator('[data-testid="throughput-sample"][data-measured="true"]')).toHaveCount(0);
   });
 
   test('30. Clipboard: a clear that cannot read the clipboard stays pending, warns, and retries on focus', async ({ page }) => {
@@ -1286,7 +1286,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Measured below 1 ms: "<1 ms", not NO DATA; never measured: NO DATA.
     const row = (id: string) => page.locator('tr', { has: page.getByTestId('peer-name').filter({ hasText: id }) });
     await expect(row('relayed-cc03cc03').getByTestId('peer-rtt')).toHaveText('<1 ms');
-    await expect(row('relayed-aa01aa01')).toContainText('NO DATA');
+    // RTT, RX and TX: never measured, and no bytes counted per peer.
+    await expect(row('relayed-aa01aa01').getByText('NO DATA', { exact: true })).toHaveCount(3);
 
     // Topology: two nodes, the unmeasured one neutral, not OPTIMAL.
     const unmeasured = page.locator('g[aria-label="relayed-aa01aa01 node"]');
@@ -1354,6 +1355,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.locator('g[aria-label="never-reached-peer node"]').click();
     await expect(page.getByText('NODE INSPECTOR: never-reached-peer')).toBeVisible();
     await expect(page.getByTestId('topology-not-connected')).toHaveText('NOT CONNECTED');
-    await expect(page.getByText('DERP RELAY')).toHaveCount(0);
+    const inspector = page.getByText('NODE INSPECTOR: never-reached-peer').locator('..');
+    await expect(inspector).not.toContainText('DERP RELAY');
+    await expect(inspector).not.toContainText('DIRECT P2P');
   });
 });
