@@ -67,7 +67,7 @@ class VpnRepositoryTest {
         assertEquals(ConnectionStatus.DISCONNECTED, repo.vpnState.value.status)
         assertEquals(0.0, repo.vpnState.value.downMbps, 0.001)
         assertEquals(0.0, repo.vpnState.value.upMbps, 0.001)
-        assertEquals(0.0, repo.vpnState.value.rttMs, 0.001)
+        org.junit.Assert.assertNull(repo.vpnState.value.rttMs)
     }
 
     @Test

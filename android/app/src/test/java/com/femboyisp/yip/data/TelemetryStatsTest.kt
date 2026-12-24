@@ -41,14 +41,14 @@ class TelemetryStatsTest {
         assertEquals(10L, tele.packetStats.replayDrops)
 
         val state = repo.vpnState.value
-        assertEquals(24.5, state.rttMs, 0.01)
+        assertEquals(24.5, state.rttMs!!, 0.01)
         assertTrue(repo.peers.value.any { it.id == peer.id && it.rttMs == 24.5 })
 
         // Counters reset with the stats they come from
         repo.updateTelemetryFromStats(
             downMbps = 0.0,
             upMbps = 0.0,
-            rttMs = 0.0,
+            rttMs = null,
             rxPackets = 0L,
             replayDrops = 0L,
             peersList = emptyList()
@@ -60,16 +60,23 @@ class TelemetryStatsTest {
     @Test
     fun computeAveragePeerRttMsFiltersInactiveAndRounds() {
         val repo = VpnRepository.current
-        assertEquals(0.0, repo.computeAveragePeerRttMs(emptyList()), 0.001)
+        org.junit.Assert.assertNull(repo.computeAveragePeerRttMs(emptyList()))
 
         val inactive = PeerInfo(
             id = "11",
             endpoint = "1.2.3.4:4444",
-            rttMs = 0.0,
+            rttMs = null,
             handshakeSecsAgo = 0L,
             pqKyberState = "ML-KEM-768"
         )
-        assertEquals(0.0, repo.computeAveragePeerRttMs(listOf(inactive)), 0.001)
+        org.junit.Assert.assertNull(repo.computeAveragePeerRttMs(listOf(inactive)))
+        // Measured below 1 ms: a reading of 0, not "not measured".
+        val lan = inactive.copy(id = "44", rttMs = 0.0)
+        assertEquals(0.0, repo.computeAveragePeerRttMs(listOf(inactive, lan))!!, 0.001)
+        assertEquals("<1 ms", formatRtt(0.0))
+        assertEquals("<1 ms", formatRtt(0.4))
+        assertEquals("12.3 ms", formatRtt(12.34))
+        org.junit.Assert.assertNull(formatRtt(null))
 
         val p1 = PeerInfo(
             id = "22",
@@ -85,7 +92,7 @@ class TelemetryStatsTest {
             handshakeSecsAgo = 4L,
             pqKyberState = "ML-KEM-768"
         )
-        assertEquals(16.2, repo.computeAveragePeerRttMs(listOf(inactive, p1, p2)), 0.001)
+        assertEquals(16.2, repo.computeAveragePeerRttMs(listOf(inactive, p1, p2))!!, 0.001)
     }
 
     @Test
@@ -106,7 +113,7 @@ class TelemetryStatsTest {
         val peer = PeerInfo(
             id = "aabbccdd11223344",
             endpoint = "0.0.0.0:0",
-            rttMs = 0.0,
+            rttMs = null,
             handshakeSecsAgo = 0L,
             pqKyberState = "unknown",
             alias = "tokyo-1",
@@ -115,6 +122,7 @@ class TelemetryStatsTest {
         org.junit.Assert.assertFalse(peer.rttMeasured)
         assertTrue(peer.nameUnverified)
         assertTrue(peer.copy(rttMs = 12.0).rttMeasured)
+        assertTrue("below 1 ms is measured", peer.copy(rttMs = 0.0).rttMeasured)
         org.junit.Assert.assertFalse(peer.copy(alias = null, nameUnverified = false).nameUnverified)
     }
 }

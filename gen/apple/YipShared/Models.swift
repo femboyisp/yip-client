@@ -264,10 +264,18 @@ extension Profile {
     }
 }
 
+/// A measured RTT for display: "<1 ms" below one millisecond (the engine
+/// counts whole milliseconds, so 0 is a real reading); nil when not measured.
+public func formatRtt(_ ms: Double?) -> String? {
+    guard let ms, ms.isFinite else { return nil }
+    return ms < 1 ? "<1 ms" : String(format: "%.1f ms", ms)
+}
+
 public struct PeerInfo: Identifiable, Hashable {
     public let id: String
     public var endpoint: String
-    public var rttMs: Double
+    /// nil until measured; 0 is a real reading below 1 ms.
+    public var rttMs: Double?
     public var handshakeSecsAgo: Int
     public var pqKyberState: String
     public var alias: String?
@@ -276,13 +284,13 @@ public struct PeerInfo: Identifiable, Hashable {
     /// A handshake completed; until then `handshakeSecsAgo` means nothing.
     public var handshakeSeen: Bool
 
-    /// Whether an RTT was measured (the engine reports 0 until then).
-    public var rttMeasured: Bool { rttMs > 0 }
+    /// Whether an RTT was measured.
+    public var rttMeasured: Bool { rttMs != nil }
 
     public init(
         id: String,
         endpoint: String,
-        rttMs: Double,
+        rttMs: Double?,
         handshakeSecsAgo: Int,
         pqKyberState: String,
         alias: String? = nil,

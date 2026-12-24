@@ -474,7 +474,8 @@ class YipVpnService : VpnService() {
                     com.femboyisp.yip.data.PeerInfo(
                         id = p.optString("id"),
                         endpoint = p.optString("endpoint"),
-                        rttMs = p.optDouble("rtt_ms", 0.0),
+                        // null (not measured) stays null; 0 is below 1 ms.
+                        rttMs = if (p.isNull("rtt_ms")) null else p.optDouble("rtt_ms"),
                         handshakeSecsAgo = p.optLong("handshake_secs_ago", 0L),
                         pqKyberState = p.optString("pq_kyber_state", "unknown"),
                         alias = p.optString("alias"),

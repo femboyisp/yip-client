@@ -38,10 +38,10 @@ public struct StatsView: View {
         }
     }
 
-    /// Only measured readings: 0 means none yet. nil is shown as
-    /// "not measured", never as 0.0 ms.
+    /// The history holds measured readings only (0 is one below 1 ms).
+    /// nil is shown as "not measured", never as 0.0 ms.
     private var measuredLatency: [Double] {
-        vpn.telemetry.latencyHistory.filter { $0 > 0 }
+        vpn.telemetry.latencyHistory.filter { $0.isFinite }
     }
 
     private var minLatency: Double? { measuredLatency.min() }
@@ -54,12 +54,11 @@ public struct StatsView: View {
         return m.reduce(0.0, +) / Double(m.count)
     }
 
-    /// No jitter: the readings are the engine's smoothed RTT averaged over
-    /// peers and polled, not packet samples, so their spread is not jitter.
-    private var jitter: Double? { nil }
-
-    private func msText(_ v: Double?, prefix: String = "") -> String {
-        v.map { prefix + String(format: "%.1f ms", $0) } ?? "not measured"
+    /// No jitter tile: the readings are the engine's smoothed RTT averaged
+    /// over peers and polled, not packet samples, so their spread is not
+    /// jitter.
+    private func msText(_ v: Double?) -> String {
+        formatRtt(v) ?? "not measured"
     }
 
     private var peakThroughput: Double {
@@ -304,9 +303,9 @@ public struct StatsView: View {
                     }
                 }
                 Spacer()
-                Text(vpn.rttMs > 0 ? String(format: "%.1f ms", vpn.rttMs) : "not measured")
+                Text(formatRtt(vpn.rttMs) ?? "not measured")
                     .font(.system(size: 15, weight: .bold, design: .monospaced))
-                    .foregroundColor(vpn.rttMs <= 0 ? .textSecondary : (vpn.rttMs < 35.0 ? .connectedGreen : .warningYellow))
+                    .foregroundColor(vpn.rttMs.map { $0 < 35.0 ? Color.connectedGreen : Color.warningYellow } ?? .textSecondary)
             }
 
             // Latency Chart
@@ -355,7 +354,6 @@ public struct StatsView: View {
                 latencyStatItem(label: "MIN", value: msText(minLatency))
                 latencyStatItem(label: "AVG", value: msText(avgLatency))
                 latencyStatItem(label: "MAX", value: msText(maxLatency))
-                latencyStatItem(label: "JITTER", value: msText(jitter, prefix: "+/-"))
             }
         }
         .padding(16)

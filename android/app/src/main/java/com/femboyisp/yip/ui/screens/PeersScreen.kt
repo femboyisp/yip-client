@@ -86,7 +86,7 @@ fun PeersScreen(
     }
     // Measured peers only; null when none is measured (not 0.0 ms).
     val avgRtt: Double? = remember(peers) {
-        peers.filter { it.rttMeasured }.map { it.rttMs }.takeIf { it.isNotEmpty() }?.average()
+        peers.mapNotNull { it.rttMs }.takeIf { it.isNotEmpty() }?.average()
     }
 
     Column(
@@ -201,7 +201,7 @@ fun PeersScreen(
         ) {
             SummaryTag(
                 label = "AVG LATENCY",
-                value = avgRtt?.let { String.format(Locale.US, "%.1f ms", it) } ?: "not measured",
+                value = com.femboyisp.yip.data.formatRtt(avgRtt) ?: "not measured",
                 color = when {
                     avgRtt == null -> TextSecondary
                     avgRtt < 50.0 -> ConnectedGreen

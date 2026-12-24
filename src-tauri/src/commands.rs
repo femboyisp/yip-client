@@ -1054,7 +1054,7 @@ impl AppState {
             // Polled only while yipd's telemetry stream is quiet: there is no
             // measurement then, so report zeros, never a made-up rate (#110).
             let telem = self.telemetry.lock().map_err(|e| e.to_string())?;
-            Ok(telem.snapshot(0.0, 0.0, 0.0))
+            Ok(telem.snapshot(0.0, 0.0, None))
         }
     }
 
@@ -1303,7 +1303,7 @@ impl AppState {
         let peers = self.list_peers_inner().await.unwrap_or_default();
         let routes = {
             let telem = self.telemetry.lock().map_err(|e| e.to_string())?;
-            telem.snapshot(0.0, 0.0, 0.0).routes
+            telem.snapshot(0.0, 0.0, None).routes
         };
 
         Ok(build_mesh_topology(
@@ -3850,7 +3850,7 @@ mod tests {
         assert!(telem.sparkline_samples.is_empty());
         assert_eq!(telem.down_mbps, 0.0);
         assert_eq!(telem.up_mbps, 0.0);
-        assert_eq!(telem.avg_rtt_ms, 0.0);
+        assert_eq!(telem.avg_rtt_ms, None);
         assert_eq!(telem.fec_recovery_rate, 0.0);
         assert_eq!(telem.histogram.buckets.len(), 6);
 
@@ -3914,14 +3914,19 @@ mod tests {
             true,
             Some("fd00:yip:4f9a::2a"),
             Some("femboy-mesh"),
-            6.2,
+            Some(6.2),
             true,
         );
         assert!(tooltip_online.contains("fd00:yip:4f9a::2a"));
         assert!(tooltip_online.contains("6.2 ms"));
+        // Measured below 1 ms: "<1 ms"; not measured: no figure at all.
+        let lan = crate::tray::format_tray_tooltip(true, Some("fd00::1"), None, Some(0.0), true);
+        assert!(lan.contains("<1 ms RTT"), "{lan}");
+        let unmeasured = crate::tray::format_tray_tooltip(true, Some("fd00::1"), None, None, true);
+        assert!(unmeasured.ends_with("Connected"), "{unmeasured}");
 
         let tooltip_offline =
-            crate::tray::format_tray_tooltip(false, None, Some("femboy-mesh"), 0.0, true);
+            crate::tray::format_tray_tooltip(false, None, Some("femboy-mesh"), None, true);
         assert!(tooltip_offline.contains("Disconnected"));
 
         // 10. Split-Tunneling Configuration & Route Evaluation
@@ -4102,7 +4107,7 @@ mod tests {
         state.connect_profile_inner(&prof2_id).await.unwrap();
         let topology_conn = state.get_mesh_topology_inner().await.unwrap();
         assert_eq!(topology_conn.nodes[0].ip, "fd00:yip:4f9a::2a");
-        assert!(topology_conn.avg_rtt_ms > 0.0);
+        assert!(topology_conn.avg_rtt_ms.is_some_and(|v| v > 0.0));
 
         // 13. Reed-Solomon FEC redundancy controls & loss recovery simulation
         use yip_core::profile::FecMode;
@@ -4668,7 +4673,7 @@ mod tests {
         let telem = state.get_telemetry_inner().unwrap();
         assert_ne!(telem.down_mbps, 24.8);
         assert_ne!(telem.up_mbps, 12.4);
-        assert_eq!(telem.avg_rtt_ms, 0.0);
+        assert_eq!(telem.avg_rtt_ms, None);
         assert_eq!(telem.fec_recovery_rate, 0.0);
         assert_eq!(telem.active_kem, "unknown");
 
@@ -4866,7 +4871,7 @@ mod tests {
 
         let telem = state.get_telemetry_inner().unwrap();
         assert_ne!(telem.down_mbps, 24.8);
-        assert_eq!(telem.avg_rtt_ms, 0.0);
+        assert_eq!(telem.avg_rtt_ms, None);
 
         // 5. Disconnect lifecycle
         state.disconnect_inner().await.unwrap();

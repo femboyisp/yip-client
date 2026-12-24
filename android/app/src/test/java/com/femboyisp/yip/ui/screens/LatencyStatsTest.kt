@@ -7,22 +7,20 @@ import org.junit.Test
 class LatencyStatsTest {
 
     @Test
-    fun noMeasuredReadingsMeansNoFigures() {
-        // Readings of 0 are "not measured yet": no 0.0 ms, no made-up jitter.
-        val stats = latencyStats(listOf(0f, 0f, 0f))
+    fun noReadingsMeansNoFigures() {
+        // Nothing measured: no 0.0 ms figures.
+        val stats = latencyStats(emptyList())
         assertNull(stats.min)
         assertNull(stats.avg)
         assertNull(stats.max)
-        assertNull(stats.jitter)
     }
 
     @Test
-    fun onlyMeasuredReadingsCount() {
-        val stats = latencyStats(listOf(0f, 10f, 0f, 20f))
-        assertEquals(10f, stats.min!!, 0.001f)
-        assertEquals(15f, stats.avg!!, 0.001f)
+    fun aReadingBelowOneMillisecondCounts() {
+        // The history holds measured readings only; 0 is one below 1 ms.
+        val stats = latencyStats(listOf(0f, 10f, 20f))
+        assertEquals(0f, stats.min!!, 0.001f)
+        assertEquals(10f, stats.avg!!, 0.001f)
         assertEquals(20f, stats.max!!, 0.001f)
-        // Smoothed, polled readings are not samples: no jitter from them.
-        assertNull(stats.jitter)
     }
 }

@@ -44,7 +44,8 @@ public final class VpnManager: ObservableObject {
 
     @Published public var downMbps: Double = 0.0
     @Published public var upMbps: Double = 0.0
-    @Published public var rttMs: Double = 0.0
+    /// Average over measured peers; nil until one is measured.
+    @Published public var rttMs: Double? = nil
     @Published public var overlayIp: String = "Not Enrolled"
 
     private var providerManager: NETunnelProviderManager?
@@ -522,7 +523,8 @@ public final class VpnManager: ObservableObject {
             self.peers = peersArray.compactMap { p in
                 guard let id = p["id"] as? String,
                       let endpoint = p["endpoint"] as? String else { return nil }
-                let rtt = (p["rtt_ms"] as? NSNumber)?.doubleValue ?? 0.0
+                // nil (JSON null: not measured) stays nil; 0 is below 1 ms.
+                let rtt = (p["rtt_ms"] as? NSNumber)?.doubleValue
                 let handshake = (p["handshake_secs_ago"] as? NSNumber)?.intValue ?? 0
                 let kyber = p["pq_kyber_state"] as? String ?? "unknown"
                 let alias = p["alias"] as? String ?? "peer-\(id.prefix(6))"
@@ -536,12 +538,12 @@ public final class VpnManager: ObservableObject {
         } else {
             self.peers = []
         }
-        let activeRtts = self.peers.map(\.rttMs).filter { $0 > 0.0 }
+        let activeRtts = self.peers.compactMap(\.rttMs)
         if !activeRtts.isEmpty {
             let avgRtt = activeRtts.reduce(0.0, +) / Double(activeRtts.count)
             self.rttMs = (avgRtt * 10.0).rounded() / 10.0
         } else {
-            self.rttMs = 0.0
+            self.rttMs = nil
         }
 
         // Only yipmesh.tech-issued networks talk to yipmesh.tech's peer
@@ -564,7 +566,10 @@ public final class VpnManager: ObservableObject {
         if self.telemetry.upHistory.count > 30 {
             self.telemetry.upHistory.removeFirst()
         }
-        self.telemetry.latencyHistory.append(self.rttMs)
+        // Only measured readings go into the history.
+        if let rtt = self.rttMs {
+            self.telemetry.latencyHistory.append(rtt)
+        }
         if self.telemetry.latencyHistory.count > 30 {
             self.telemetry.latencyHistory.removeFirst()
         }
@@ -900,20 +905,20 @@ public final class VpnManager: ObservableObject {
             self.statusDescription = "Invalid Configuration"
             self.downMbps = 0.0
             self.upMbps = 0.0
-            self.rttMs = 0.0
+            self.rttMs = nil
             stopStatsTimer()
         case .disconnected:
             directorySession.end()
             self.statusDescription = "Disconnected"
             self.downMbps = 0.0
             self.upMbps = 0.0
-            self.rttMs = 0.0
+            self.rttMs = nil
             stopStatsTimer()
         case .connecting:
             self.statusDescription = "Connecting..."
             self.downMbps = 0.0
             self.upMbps = 0.0
-            self.rttMs = 0.0
+            self.rttMs = nil
         case .connected:
             if !directorySession.isTracking {
                 // Connected without this process starting it (app relaunch

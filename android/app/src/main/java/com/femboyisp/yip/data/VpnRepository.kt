@@ -192,7 +192,7 @@ class VpnRepository(
             networkId = networkId,
             downMbps = 0.0,
             upMbps = 0.0,
-            rttMs = 0.0
+            rttMs = null
         )
     }
 
@@ -202,23 +202,24 @@ class VpnRepository(
             status = ConnectionStatus.DISCONNECTED,
             downMbps = 0.0,
             upMbps = 0.0,
-            rttMs = 0.0
+            rttMs = null
         )
     }
 
-    fun computeAveragePeerRttMs(peersList: List<PeerInfo>): Double {
-        val activeRtts = peersList.mapNotNull { p -> p.rttMs.takeIf { it > 0.0 } }
-        return if (activeRtts.isNotEmpty()) {
-            kotlin.math.round(activeRtts.average() * 10.0) / 10.0
+    /** Average over measured peers (0 below 1 ms counts); null when none is. */
+    fun computeAveragePeerRttMs(peersList: List<PeerInfo>): Double? {
+        val measured = peersList.mapNotNull { it.rttMs }
+        return if (measured.isNotEmpty()) {
+            kotlin.math.round(measured.average() * 10.0) / 10.0
         } else {
-            0.0
+            null
         }
     }
 
     fun updateTelemetryFromStats(
         downMbps: Double,
         upMbps: Double,
-        rttMs: Double,
+        rttMs: Double?,
         rxPackets: Long,
         replayDrops: Long,
         peersList: List<PeerInfo>
@@ -231,7 +232,8 @@ class VpnRepository(
         val current = _telemetry.value
         val newDown = (current.downHistory + downMbps.toFloat()).takeLast(30)
         val newUp = (current.upHistory + upMbps.toFloat()).takeLast(30)
-        val newLat = (current.latencyHistory + rttMs.toFloat()).takeLast(30)
+        // Only measured readings go into the history.
+        val newLat = if (rttMs != null) (current.latencyHistory + rttMs.toFloat()).takeLast(30) else current.latencyHistory
 
         _telemetry.value = current.copy(
             downHistory = newDown,
@@ -251,7 +253,7 @@ class VpnRepository(
             status = ConnectionStatus.DISCONNECTED,
             downMbps = 0.0,
             upMbps = 0.0,
-            rttMs = 0.0
+            rttMs = null
         )
 
         appContext?.let { ctx ->
@@ -555,7 +557,7 @@ class VpnRepository(
         _settings.value = _settings.value.copy(daitaMode = mode)
     }
 
-    fun updateTelemetry(downMbps: Double, upMbps: Double, rttMs: Double) {
+    fun updateTelemetry(downMbps: Double, upMbps: Double, rttMs: Double?) {
         val current = _vpnState.value
         if (current.connected) {
             _vpnState.value = current.copy(
@@ -567,7 +569,11 @@ class VpnRepository(
             val currentTele = _telemetry.value
             val newDown = (currentTele.downHistory + downMbps.toFloat()).takeLast(30)
             val newUp = (currentTele.upHistory + upMbps.toFloat()).takeLast(30)
-            val newLatency = (currentTele.latencyHistory + rttMs.toFloat()).takeLast(30)
+            val newLatency = if (rttMs != null) {
+                (currentTele.latencyHistory + rttMs.toFloat()).takeLast(30)
+            } else {
+                currentTele.latencyHistory
+            }
 
             _telemetry.value = currentTele.copy(
                 downHistory = newDown,

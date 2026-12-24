@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.femboyisp.yip.data.formatRtt
 import com.femboyisp.yip.data.VpnRepository
 import com.femboyisp.yip.ui.components.DualSparklineChart
 import com.femboyisp.yip.ui.components.SparklineChart
@@ -346,14 +347,15 @@ private fun RatePill(
 }
 
 /**
- * Min, average and max of the measured readings; null when there are none.
- * No jitter: the readings are the engine's smoothed RTT averaged over peers
- * and polled, not packet samples, so their spread is not jitter.
+ * Min, average and max of the readings; null when there are none. The
+ * history holds measured readings only (0 is one below 1 ms). No jitter:
+ * the readings are the engine's smoothed RTT averaged over peers and
+ * polled, not packet samples, so their spread is not jitter.
  */
-internal data class LatencyStats(val min: Float?, val avg: Float?, val max: Float?, val jitter: Float? = null)
+internal data class LatencyStats(val min: Float?, val avg: Float?, val max: Float?)
 
 internal fun latencyStats(history: List<Float>): LatencyStats {
-    val measured = history.filter { it > 0f }
+    val measured = history.filter { !it.isNaN() }
     return LatencyStats(
         min = measured.minOrNull(),
         avg = measured.takeIf { it.isNotEmpty() }?.average()?.toFloat(),
@@ -363,14 +365,12 @@ internal fun latencyStats(history: List<Float>): LatencyStats {
 
 @Composable
 private fun LatencyJitterCard(
-    currentRtt: Double,
+    currentRtt: Double?,
     latencyHistory: List<Float>
 ) {
-    // Only measured readings (0 means none yet); null is shown as
-    // "not measured", never as 0.0 ms or a made-up jitter.
+    // null is shown as "not measured", never as 0.0 ms; below 1 ms "<1 ms".
     val stats = latencyStats(latencyHistory)
-    fun ms(v: Float?, prefix: String = "") =
-        v?.let { String.format(Locale.US, "%s%.1f ms", prefix, it) } ?: "not measured"
+    fun ms(v: Float?) = formatRtt(v?.toDouble()) ?: "not measured"
 
     Card(
         modifier = Modifier
@@ -423,12 +423,12 @@ private fun LatencyJitterCard(
                 }
 
                 Text(
-                    text = if (currentRtt > 0.0) String.format(Locale.US, "%.1f ms", currentRtt) else "not measured",
+                    text = formatRtt(currentRtt) ?: "not measured",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = when {
-                        currentRtt <= 0.0 -> TextSecondary
+                        currentRtt == null -> TextSecondary
                         currentRtt < 35.0 -> ConnectedGreen
                         else -> WarningYellow
                     }
@@ -446,7 +446,7 @@ private fun LatencyJitterCard(
                     .border(1.dp, CardBorder, RoundedCornerShape(8.dp))
             ) {
                 SparklineChart(
-                    dataPoints = latencyHistory.filter { it > 0f },
+                    dataPoints = latencyHistory,
                     lineColor = WarningYellow,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -472,11 +472,6 @@ private fun LatencyJitterCard(
                 LatencyStatItem(
                     label = "MAX",
                     value = ms(stats.max),
-                    modifier = Modifier.weight(1f)
-                )
-                LatencyStatItem(
-                    label = "JITTER",
-                    value = ms(stats.jitter, "+/-"),
                     modifier = Modifier.weight(1f)
                 )
             }

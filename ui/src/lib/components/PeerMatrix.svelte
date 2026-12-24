@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { PeerInfo } from '$lib/api';
+  import { formatRtt, type PeerInfo } from '$lib/api';
 
   interface Props {
     peers: PeerInfo[];
@@ -105,10 +105,10 @@
 
               <!-- Latency -->
               <td class="py-2.5 px-3 text-right whitespace-nowrap">
-                <!-- 0 means yipd has no RTT sample yet: not a perfect link. -->
-                {#if peer.rtt_ms > 0}
-                  <span class="{peer.rtt_ms < 30 ? 'text-optimalGreen' : peer.rtt_ms < 80 ? 'text-neutral-300' : 'text-amber-400'} font-semibold">
-                    {peer.rtt_ms.toFixed(1)} ms
+                <!-- null means yipd has no RTT yet; 0 is a reading below 1 ms. -->
+                {#if peer.rtt_ms !== null && peer.rtt_ms !== undefined}
+                  <span class="{peer.rtt_ms < 30 ? 'text-optimalGreen' : peer.rtt_ms < 80 ? 'text-neutral-300' : 'text-amber-400'} font-semibold" data-testid="peer-rtt">
+                    {formatRtt(peer.rtt_ms)}
                   </span>
                 {:else}
                   <span class="text-neutral-500 font-semibold">NO DATA</span>

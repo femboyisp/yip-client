@@ -321,7 +321,15 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('RECOVERY EFFICIENCY:').locator('..').getByText('100.0%')).toBeVisible();
   });
 
-  test('11. Active Overlay Routing Table: collapsible route view, next hops, DERP/P2P badges, and MTU margins', async ({ page }) => {
+  test('11. Active Overlay Routing Table: hidden while nothing reports routes; with routes, a collapsible view with next hops, badges and MTU margins', async ({ page }) => {
+    // Like the app, the preview reports no routes: no table at all.
+    await page.goto('/');
+    await expect(page.getByText('MESH DIAGNOSTICS & JITTER ENGINE')).toBeVisible();
+    await expect(page.getByTestId('route-table')).toHaveCount(0);
+
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_ROUTES__?: boolean }).__YIP_PREVIEW_ROUTES__ = true;
+    });
     await page.goto('/');
 
     // Check Route Table Section
@@ -643,7 +651,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('RTT LATENCY', { exact: true })).toBeVisible();
     await expect(page.getByText('RTT CATEGORY', { exact: true })).toBeVisible();
     await expect(page.getByText('PQC KEM ALGO', { exact: true })).toBeVisible();
-    await expect(page.getByText('ROUTE METRIC', { exact: true })).toBeVisible();
+    // Nothing reports routes, so there is no metric to show at all.
+    await expect(page.getByText('ROUTE METRIC', { exact: true })).toHaveCount(0);
     await expect(page.getByText('HOP METRIC', { exact: true })).toHaveCount(0);
 
     // Click a peer node to inspect remote peer details
@@ -653,13 +662,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await expect(page.getByText('NODE INSPECTOR: core-relay-us-east')).toBeVisible();
       await expect(page.getByText('DERP RELAY').first()).toBeVisible();
       await expect(page.getByTestId('topology-name-unverified')).toHaveCount(0);
-      // The metric of the route yipd reported for it.
-      await expect(page.getByTestId('topology-route-metric')).toHaveText('10');
     }
-
-    // No route reported: no made-up metric.
-    await page.locator('g[aria-label="arch-workstation node"]').click();
-    await expect(page.getByTestId('topology-route-metric')).toHaveText('NO ROUTE REPORTED');
 
     // A name the peer chose itself carries the peer list's marker.
     await page.locator('g[aria-label="node-tokyo-edge node"]').click();
@@ -1264,7 +1267,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await unclipped(page.getByTestId('topology-name-unverified'));
   });
 
-  test('40. Two relayed peers with the same address stay two rows and two nodes; an unmeasured one is neutral and left out of AVG RTT', async ({ page }) => {
+  test('40. Relayed peers with the same address stay separate rows and nodes; an unmeasured one is neutral and left out of AVG RTT, one below 1 ms reads <1 ms', async ({ page }) => {
     await page.addInitScript(() => {
       (window as unknown as { __YIP_PREVIEW_RELAYED_PEERS__?: boolean }).__YIP_PREVIEW_RELAYED_PEERS__ = true;
     });
@@ -1273,6 +1276,11 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Peer list: one row each, though both read "relayed".
     await expect(page.getByTestId('peer-name').filter({ hasText: 'relayed-aa01aa01' })).toHaveCount(1);
     await expect(page.getByTestId('peer-name').filter({ hasText: 'relayed-bb02bb02' })).toHaveCount(1);
+    await expect(page.getByTestId('peer-name').filter({ hasText: 'relayed-cc03cc03' })).toHaveCount(1);
+    // Measured below 1 ms: "<1 ms", not NO DATA; never measured: NO DATA.
+    const row = (id: string) => page.locator('tr', { has: page.getByTestId('peer-name').filter({ hasText: id }) });
+    await expect(row('relayed-cc03cc03').getByTestId('peer-rtt')).toHaveText('<1 ms');
+    await expect(row('relayed-aa01aa01')).toContainText('NO DATA');
 
     // Topology: two nodes, the unmeasured one neutral, not OPTIMAL.
     const unmeasured = page.locator('g[aria-label="relayed-aa01aa01 node"]');
@@ -1281,13 +1289,17 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(measured).toHaveCount(1);
     await expect(unmeasured).toHaveAttribute('data-latency', 'Unmeasured');
     await expect(measured).toHaveAttribute('data-latency', 'Normal');
+    await expect(page.locator('g[aria-label="relayed-cc03cc03 node"]')).toHaveAttribute('data-latency', 'Optimal');
     await expect(page.getByText('NOT MEASURED', { exact: true })).toBeVisible();
 
-    // AVG RTT over the measured peers only: (12.4 + 84.1 + 4.2 + 28.7 + 40) / 5.
-    await expect(page.getByTestId('topology-avg-rtt')).toHaveText('33.9 ms');
+    // AVG RTT over the measured peers only, the one below 1 ms counted as 0:
+    // (12.4 + 84.1 + 4.2 + 28.7 + 40 + 0) / 6.
+    await expect(page.getByTestId('topology-avg-rtt')).toHaveText('28.2 ms');
 
     await unmeasured.click();
     await expect(page.getByText('NODE INSPECTOR: relayed-aa01aa01')).toBeVisible();
-    await expect(page.getByTestId('topology-route-metric')).toHaveText('NO ROUTE REPORTED');
+    await page.locator('g[aria-label="relayed-cc03cc03 node"]').click();
+    await expect(page.getByText('NODE INSPECTOR: relayed-cc03cc03')).toBeVisible();
+    await expect(page.getByText('<1 ms', { exact: true }).last()).toBeVisible();
   });
 });

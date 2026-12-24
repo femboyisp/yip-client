@@ -573,7 +573,7 @@ impl MagicDnsConfig {
                         query: query.to_string(),
                         resolved_ips: vec![peer.ip.clone()],
                         resolver_type: "MagicDNS Peer Direct".to_string(),
-                        latency_ms: (peer.rtt_ms > 0.0).then_some(peer.rtt_ms),
+                        latency_ms: peer.rtt_ms,
                         dnssec_authenticated: false,
                         // The name that matched, so name and marker
                         // belong together.
@@ -667,13 +667,13 @@ mod tests {
             PeerInfo {
                 name: "Zoa Laptop".to_string(),
                 ip: "fd00::42".to_string(),
-                rtt_ms: 4.5,
+                rtt_ms: Some(4.5),
                 ..PeerInfo::default()
             },
             PeerInfo {
                 name: "   ".to_string(),
                 ip: "fd00::99".to_string(),
-                rtt_ms: 1.0,
+                rtt_ms: Some(1.0),
                 ..PeerInfo::default()
             },
         ];

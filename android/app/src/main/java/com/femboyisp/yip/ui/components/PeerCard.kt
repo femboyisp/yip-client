@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.femboyisp.yip.data.PeerInfo
+import com.femboyisp.yip.data.formatRtt
 import com.femboyisp.yip.ui.theme.CardBorder
 import com.femboyisp.yip.ui.theme.ConnectedGreen
 import com.femboyisp.yip.ui.theme.NeonOrange
@@ -50,18 +51,14 @@ fun PeerCard(
     modifier: Modifier = Modifier
 ) {
     val rttColor = when {
-        !peer.rttMeasured -> TextSecondary
+        peer.rttMs == null -> TextSecondary
         peer.rttMs < 30.0 -> ConnectedGreen
         peer.rttMs < 80.0 -> WarningYellow
         else -> NeonOrange
     }
 
-    // No RTT yet: "not measured", not a green 0.0 ms.
-    val formattedRtt = if (peer.rttMeasured) {
-        String.format(Locale.US, "%.1f ms", peer.rttMs)
-    } else {
-        "not measured"
-    }
+    // No RTT yet: "not measured", not a green 0.0 ms; below 1 ms: "<1 ms".
+    val formattedRtt = formatRtt(peer.rttMs) ?: "not measured"
     val displayAlias = peer.alias ?: "peer-${peer.id.take(8)}"
     val displayFingerprint = if (peer.id.length > 16) {
         "${peer.id.take(8)}...${peer.id.takeLast(8)}"

@@ -46,10 +46,18 @@ final class ModelsTests: XCTestCase {
 
     func testUnmeasuredPeerAndControllerNameAreMarked() {
         let peer = PeerInfo(
-            id: "aabbccdd11223344", endpoint: "0.0.0.0:0", rttMs: 0, handshakeSecsAgo: 0,
+            id: "aabbccdd11223344", endpoint: "0.0.0.0:0", rttMs: nil, handshakeSecsAgo: 0,
             pqKyberState: "unknown", alias: "tokyo-1", nameUnverified: true, handshakeSeen: false
         )
         XCTAssertFalse(peer.rttMeasured)
+        XCTAssertNil(formatRtt(peer.rttMs))
+        // Measured below 1 ms: a reading, shown as "<1 ms".
+        var lan = peer
+        lan.rttMs = 0
+        XCTAssertTrue(lan.rttMeasured)
+        XCTAssertEqual(formatRtt(lan.rttMs), "<1 ms")
+        XCTAssertEqual(formatRtt(0.4), "<1 ms")
+        XCTAssertEqual(formatRtt(12.34), "12.3 ms")
         XCTAssertTrue(peer.nameUnverified)
         XCTAssertFalse(peer.handshakeSeen)
         // Defaults keep the old meaning for callers that pass none.

@@ -28,9 +28,9 @@ public struct PeersView: View {
 
     /// Measured peers only; nil when none is measured (not 0.0 ms).
     private var avgLatency: Double? {
-        let measured = vpn.peers.filter(\.rttMeasured)
+        let measured = vpn.peers.compactMap(\.rttMs)
         guard !measured.isEmpty else { return nil }
-        return measured.reduce(0.0) { $0 + $1.rttMs } / Double(measured.count)
+        return measured.reduce(0.0, +) / Double(measured.count)
     }
 
     public var body: some View {
@@ -130,7 +130,7 @@ public struct PeersView: View {
         HStack(spacing: 10) {
             summaryTag(
                 label: "AVG LATENCY",
-                value: avgLatency.map { String(format: "%.1f ms", $0) } ?? "not measured",
+                value: formatRtt(avgLatency) ?? "not measured",
                 color: avgLatency.map { $0 < 50.0 ? Color.connectedGreen : Color.neonOrange } ?? .textSecondary
             )
 
@@ -188,11 +188,12 @@ public struct PeersView: View {
 
     private func peerCard(_ peer: PeerInfo) -> some View {
         let latencyColor: Color = {
-            if !peer.rttMeasured {
+            guard let rtt = peer.rttMs else {
                 return Color.textSecondary
-            } else if peer.rttMs < 30.0 {
+            }
+            if rtt < 30.0 {
                 return Color.connectedGreen
-            } else if peer.rttMs < 80.0 {
+            } else if rtt < 80.0 {
                 return Color.warningYellow
             } else {
                 return Color.neonOrange
@@ -233,7 +234,7 @@ public struct PeersView: View {
                     Circle()
                         .fill(latencyColor)
                         .frame(width: 6, height: 6)
-                    Text(peer.rttMeasured ? String(format: "%.1f ms", peer.rttMs) : "not measured")
+                    Text(formatRtt(peer.rttMs) ?? "not measured")
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(latencyColor)
                 }

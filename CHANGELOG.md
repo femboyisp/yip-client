@@ -36,10 +36,13 @@
 - Desktop: the latency panel's p50/p90/p99 and jitter read NO DATA instead
   of 0.0 ms. Nothing records individual RTT samples (yipd reports the round
   trip of each peer's last handshake), so there are no percentiles to show.
-- Desktop: the topology view no longer makes up a hop metric of 10, 20 or
-  30. It shows a route's metric only when one was reported for the peer;
-  nothing reports routes yet, so it reads NO ROUTE REPORTED. A peer with no measured RTT is drawn grey (NOT MEASURED), not OPTIMAL,
-  and is left out of AVG RTT.
+- Desktop: the topology view no longer shows a made-up hop metric of 10,
+  20 or 30, and the routing table is hidden: nothing reports routes yet. A
+  peer with no measured RTT is drawn grey (NOT MEASURED), not OPTIMAL, and
+  is left out of AVG RTT.
+- All apps: an RTT is "not measured" only when none was reported. yipd and
+  the mobile engine count whole milliseconds, so a LAN peer reported as 0
+  reads "<1 ms" (and counts in averages) instead of NO DATA.
 - Desktop: two relayed mobile peers (both shown as "relayed") are two rows
   and two topology nodes again: rows and nodes are keyed by the peer's key,
   not its address.

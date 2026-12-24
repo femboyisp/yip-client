@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import {
     getMeshTopology,
+    formatRtt,
+    latencyCategoryOf,
     type MeshTopologyGraph,
     type TopologyNode,
     type TopologyLink,
@@ -48,12 +50,6 @@
 
   const selectedNode = $derived(
     topology?.nodes.find((n) => n.id === selectedNodeId) ?? topology?.nodes[0] ?? null
-  );
-
-  const selectedLink = $derived(
-    topology?.links.find(
-      (l) => l.target === selectedNodeId || l.source === selectedNodeId
-    ) ?? null
   );
 
   const filteredLinks = $derived(
@@ -122,11 +118,9 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  // No RTT measured (0) is its own category: neutral, never OPTIMAL.
-  function latencyCategory(rtt: number): LatencyCategory {
-    if (!(rtt > 0)) return 'Unmeasured';
-    return rtt < 15 ? 'Optimal' : rtt <= 50 ? 'Normal' : 'Elevated';
-  }
+  // No RTT measured (null) is its own category: neutral, never OPTIMAL.
+  // 0 is a real reading below 1 ms.
+  const latencyCategory = latencyCategoryOf;
 
   function getLatencyColor(cat: LatencyCategory): string {
     switch (cat) {
@@ -191,7 +185,7 @@
       </div>
       <div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-black border border-neonOrange/30 text-neonOrange">
         <span class="text-[10px]">AVG RTT:</span>
-        <span class="font-bold" data-testid="topology-avg-rtt">{connected && topology && topology.avg_rtt_ms > 0 ? `${topology.avg_rtt_ms.toFixed(1)} ms` : 'NO DATA'}</span>
+        <span class="font-bold" data-testid="topology-avg-rtt">{(connected && topology ? formatRtt(topology.avg_rtt_ms) : null) ?? 'NO DATA'}</span>
       </div>
     </div>
   </div>
@@ -364,7 +358,7 @@
                 font-size="9"
                 font-weight="bold"
               >
-                {link.rtt_ms > 0 ? `${link.rtt_ms.toFixed(0)}ms` : '?'}
+                {link.rtt_ms === null ? '?' : link.rtt_ms < 1 ? '<1ms' : `${link.rtt_ms.toFixed(0)}ms`}
               </text>
             </g>
           {/if}
@@ -488,7 +482,7 @@
           class="flex items-center gap-2 min-w-0"
           title={selectedNode.name_unverified ? `${selectedNode.label} (unverified name)` : selectedNode.label}
         >
-          <span class="w-2 h-2 rounded-full shrink-0 {selectedNode.is_self ? 'bg-neonOrange glow-orange' : !(selectedNode.rtt_ms > 0) ? 'bg-neutral-500' : selectedNode.rtt_ms < 15 ? 'bg-optimalGreen glow-green' : 'bg-amber-400'}"></span>
+          <span class="w-2 h-2 rounded-full shrink-0 {selectedNode.is_self ? 'bg-neonOrange glow-orange' : selectedNode.rtt_ms === null ? 'bg-neutral-500' : selectedNode.rtt_ms < 15 ? 'bg-optimalGreen glow-green' : 'bg-amber-400'}"></span>
           <!-- A long name truncates; the marker beside it never shrinks. -->
           <span class="text-xs font-mono font-bold text-neutral-200 truncate min-w-0">
             NODE INSPECTOR: {selectedNode.label}
@@ -517,7 +511,7 @@
       </div>
 
       <!-- Dense Monospace Metric Grid -->
-      <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 mt-3 text-xs font-mono">
+      <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3 mt-3 text-xs font-mono">
         <!-- Overlay IP -->
         <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
           <div class="text-[10px] text-neutral-500 uppercase">OVERLAY IP</div>
@@ -529,16 +523,16 @@
         <!-- Latency -->
         <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
           <div class="text-[10px] text-neutral-500 uppercase">RTT LATENCY</div>
-          <div class="font-semibold mt-1 {selectedNode.is_self ? 'text-neutral-400' : selectedNode.rtt_ms <= 0 ? 'text-neutral-500' : selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
-            {selectedNode.is_self ? 'LOCAL' : selectedNode.rtt_ms > 0 ? `${selectedNode.rtt_ms.toFixed(1)} ms` : 'NO DATA'}
+          <div class="font-semibold mt-1 {selectedNode.is_self ? 'text-neutral-400' : selectedNode.rtt_ms === null ? 'text-neutral-500' : selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
+            {selectedNode.is_self ? 'LOCAL' : formatRtt(selectedNode.rtt_ms) ?? 'NO DATA'}
           </div>
         </div>
 
         <!-- Category -->
         <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
           <div class="text-[10px] text-neutral-500 uppercase">RTT CATEGORY</div>
-          <div class="font-semibold mt-1 {selectedNode.is_self ? 'text-neutral-400' : selectedNode.rtt_ms <= 0 ? 'text-neutral-500' : selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
-            {selectedNode.is_self ? 'LOCAL' : selectedNode.rtt_ms <= 0 ? 'NO DATA' : selectedNode.rtt_ms < 15 ? 'OPTIMAL' : selectedNode.rtt_ms <= 50 ? 'NORMAL' : 'ELEVATED'}
+          <div class="font-semibold mt-1 {selectedNode.is_self ? 'text-neutral-400' : selectedNode.rtt_ms === null ? 'text-neutral-500' : selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
+            {selectedNode.is_self ? 'LOCAL' : selectedNode.rtt_ms === null ? 'NO DATA' : selectedNode.rtt_ms < 15 ? 'OPTIMAL' : selectedNode.rtt_ms <= 50 ? 'NORMAL' : 'ELEVATED'}
           </div>
         </div>
 
@@ -558,12 +552,6 @@
           </div>
         </div>
 
-        <!-- Route metric: only the one yipd reported for this peer. -->
-        <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
-          <div class="text-[10px] text-neutral-500 uppercase">ROUTE METRIC</div>
-          <div class="font-semibold mt-1 {selectedLink?.metric != null ? 'text-neutral-300' : 'text-neutral-500'}" data-testid="topology-route-metric">
-            {selectedNode.is_self ? 'LOCAL' : selectedLink?.metric != null ? selectedLink.metric : 'NO ROUTE REPORTED'}
-          </div>
         </div>
       </div>
     </div>

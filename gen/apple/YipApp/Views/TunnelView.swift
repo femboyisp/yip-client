@@ -278,10 +278,10 @@ public struct TunnelView: View {
             throughputChip(
                 label: "RTT",
                 // No measured RTT yet: a dash, not a green 0.0.
-                value: vpn.rttMs > 0 ? String(format: "%.1f", vpn.rttMs) : "-",
+                value: vpn.rttMs.map { $0 < 1 ? "<1" : String(format: "%.1f", $0) } ?? "-",
                 unit: "ms",
                 icon: "speedometer",
-                color: vpn.rttMs <= 0 ? .textSecondary : (vpn.rttMs < 30.0 ? .connectedGreen : .neonOrange)
+                color: vpn.rttMs.map { $0 < 30.0 ? Color.connectedGreen : Color.neonOrange } ?? .textSecondary
             )
         }
     }

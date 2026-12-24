@@ -25,7 +25,8 @@ struct TelemetryStreamEvent {
     up_mbps: f64,
     /// `None` (shown as NO DATA) until yipd has recovered or lost something.
     fec_recovery_rate: Option<f64>,
-    avg_rtt_ms: f64,
+    /// `None` until a peer's RTT is measured.
+    avg_rtt_ms: Option<f64>,
     peers: Option<Vec<yip_core::ipc::PeerInfo>>,
 }
 
@@ -70,11 +71,9 @@ fn normalize_telemetry_frame(
                 .collect()
         })
         .unwrap_or_default();
-    let avg_rtt_ms = if rtt_samples.is_empty() {
-        0.0
-    } else {
+    let avg_rtt_ms = (!rtt_samples.is_empty()).then(|| {
         ((rtt_samples.iter().sum::<f64>() / rtt_samples.len() as f64) * 10.0).round() / 10.0
-    };
+    });
 
     let peers = frame_peers(frame, names).map(|(peers, _)| peers);
 
@@ -112,7 +111,7 @@ fn frame_peers(
                 name: yip_core::ipc::key_peer_name(&p.public_key),
                 id: yip_core::certificate::hex_encode(&p.public_key),
                 ip: p.node_addr.to_string(),
-                rtt_ms: p.rtt_ms.unwrap_or(0) as f64,
+                rtt_ms: p.rtt_ms.map(f64::from),
                 rx_bytes: p.rx_bytes,
                 tx_bytes: p.tx_bytes,
                 direct,
@@ -450,6 +449,29 @@ mod tests {
 
     fn listed(v: serde_json::Value) -> yip_core::ipc::PeerInfo {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn frame_rtt_null_is_not_measured_and_zero_is_below_one_ms() {
+        let mut unmeasured = stats(1, Some("a"), 1);
+        unmeasured["rtt_ms"] = serde_json::Value::Null;
+        let mut lan = stats(2, Some("b"), 1);
+        lan["rtt_ms"] = serde_json::json!(0);
+        let mut v = frame_json(0, 0, None);
+        v["peers"] = serde_json::Value::Array(vec![unmeasured.clone()]);
+        let (frame, _) = telemetry_frame_from_json(v).unwrap();
+        let ev = normalize_telemetry_frame(&frame, None, &mut None, &Default::default());
+        assert_eq!(ev.avg_rtt_ms, None, "nothing measured: no average");
+        assert_eq!(ev.peers.unwrap()[0].rtt_ms, None);
+
+        let mut v = frame_json(0, 0, None);
+        v["peers"] = serde_json::Value::Array(vec![unmeasured, lan]);
+        let (frame, _) = telemetry_frame_from_json(v).unwrap();
+        let ev = normalize_telemetry_frame(&frame, None, &mut None, &Default::default());
+        assert_eq!(ev.avg_rtt_ms, Some(0.0), "below 1 ms counts");
+        let peers = ev.peers.unwrap();
+        assert_eq!(peers[0].rtt_ms, None);
+        assert_eq!(peers[1].rtt_ms, Some(0.0));
     }
 
     #[test]

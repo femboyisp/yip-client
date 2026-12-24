@@ -76,7 +76,7 @@
       down_mbps: 0,
       up_mbps: 0,
       fec_recovery_rate: 0,
-      avg_rtt_ms: 0,
+      avg_rtt_ms: null,
       sparkline_samples: [],
     };
   }

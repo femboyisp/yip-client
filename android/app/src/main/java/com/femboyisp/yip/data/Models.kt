@@ -10,7 +10,8 @@ data class VpnState(
     val connected: Boolean = false,
     val overlayIp: String? = null,
     val networkId: String? = null,
-    val rttMs: Double = 0.0,
+    /** Average over measured peers; null until one is measured. */
+    val rttMs: Double? = null,
     val downMbps: Double = 0.0,
     val upMbps: Double = 0.0,
     val status: ConnectionStatus = if (connected) ConnectionStatus.CONNECTED else ConnectionStatus.DISCONNECTED
@@ -19,7 +20,8 @@ data class VpnState(
 data class PeerInfo(
     val id: String,
     val endpoint: String,
-    val rttMs: Double,
+    /** null until measured; 0 is a real reading below 1 ms. */
+    val rttMs: Double?,
     val handshakeSecsAgo: Long,
     val pqKyberState: String,
     val alias: String? = null,
@@ -28,8 +30,18 @@ data class PeerInfo(
     /** A handshake completed; until then [handshakeSecsAgo] means nothing. */
     val handshakeSeen: Boolean = true
 ) {
-    /** Whether an RTT was measured (the engine reports 0 until then). */
-    val rttMeasured: Boolean get() = rttMs > 0.0
+    /** Whether an RTT was measured. */
+    val rttMeasured: Boolean get() = rttMs != null
+}
+
+/**
+ * A measured RTT for display: "<1 ms" below one millisecond (the engine
+ * counts whole milliseconds, so 0 is a real reading); null when not measured.
+ */
+fun formatRtt(ms: Double?): String? = when {
+    ms == null || ms.isNaN() -> null
+    ms < 1.0 -> "<1 ms"
+    else -> String.format(java.util.Locale.US, "%.1f ms", ms)
 }
 
 enum class RouteMode(

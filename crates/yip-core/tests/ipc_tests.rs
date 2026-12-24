@@ -33,14 +33,14 @@ async fn test_ipc_client_connection_lifecycle() {
     assert_eq!(peers.len(), 2);
     assert_eq!(peers[0].name, "core-relay-us-east");
     assert_eq!(peers[0].ip, "fd00:yip:4f9a::1");
-    assert_eq!(peers[0].rtt_ms, 6.2);
+    assert_eq!(peers[0].rtt_ms, Some(6.2));
     assert_eq!(peers[0].rx_bytes, 18400000);
     assert_eq!(peers[0].tx_bytes, 4200000);
     assert!(peers[0].direct);
 
     assert_eq!(peers[1].name, "home-nas");
     assert_eq!(peers[1].ip, "fd00:yip:4f9a::12");
-    assert_eq!(peers[1].rtt_ms, 3.1);
+    assert_eq!(peers[1].rtt_ms, Some(3.1));
     assert_eq!(peers[1].rx_bytes, 5800000);
     assert_eq!(peers[1].tx_bytes, 1200000);
     assert!(peers[1].direct);
@@ -228,7 +228,7 @@ fn test_ipc_types_serde_and_debug() {
     let peer = PeerInfo {
         name: "test-peer".to_string(),
         ip: "10.0.0.1".to_string(),
-        rtt_ms: 12.5,
+        rtt_ms: Some(12.5),
         rx_bytes: 1000,
         tx_bytes: 2000,
         direct: true,
@@ -315,7 +315,7 @@ fn test_telemetry_snapshot_and_serde() {
     let mut engine = TelemetryEngine::new(10);
     assert_eq!(engine.active_kem(), "unknown");
     assert_eq!(engine.pqc_handshakes(), 0, "nothing counted yet");
-    assert_eq!(engine.snapshot(0.0, 0.0, 0.0).hybrid_security_bits, 0);
+    assert_eq!(engine.snapshot(0.0, 0.0, None).hybrid_security_bits, 0);
 
     engine.set_active_kem("ML-KEM-512", 256);
     assert_eq!(engine.active_kem(), "ML-KEM-512");
@@ -326,20 +326,20 @@ fn test_telemetry_snapshot_and_serde() {
     engine.record_sample(40.0, 100.0);
     engine.record_sample(80.0, 100.0);
 
-    let snap = engine.snapshot(42.5, 12.3, 5.8);
+    let snap = engine.snapshot(42.5, 12.3, Some(5.8));
     assert_eq!(snap.down_mbps, 42.5);
     assert_eq!(snap.up_mbps, 12.3);
     assert_eq!(
         snap.fec_recovery_rate, 0.0,
         "no FEC measurement reads as no data"
     );
-    assert_eq!(snap.avg_rtt_ms, 5.8);
+    assert_eq!(snap.avg_rtt_ms, Some(5.8));
     assert_eq!(snap.sparkline_samples, vec![40, 80]);
     assert_eq!(snap.active_kem, "ML-KEM-512");
     assert_eq!(snap.pqc_handshakes, 2);
     assert_eq!(snap.hybrid_security_bits, 256);
 
-    let custom_fec_snap = engine.snapshot_with_fec(10.0, 5.0, 98.7, 4.2);
+    let custom_fec_snap = engine.snapshot_with_fec(10.0, 5.0, 98.7, Some(4.2));
     assert_eq!(custom_fec_snap.fec_recovery_rate, 98.7);
 
     // Default
@@ -430,7 +430,7 @@ fn test_jitter_histogram_and_diagnostics() {
     }];
     engine.set_routes(routes.clone());
 
-    let snap = engine.snapshot(50.0, 10.0, 20.0);
+    let snap = engine.snapshot(50.0, 10.0, Some(20.0));
     assert_eq!(snap.fec_counters, Some(fec));
     assert_eq!(snap.routes, routes);
     assert_eq!(snap.histogram.buckets.len(), 6);
@@ -466,7 +466,7 @@ fn test_jitter_histogram_and_diagnostics() {
     bypass_engine.set_bypass_stats(custom_stats.clone());
     assert_eq!(*bypass_engine.bypass_stats(), custom_stats);
 
-    let snap2 = bypass_engine.snapshot(100.0, 50.0, 5.0);
+    let snap2 = bypass_engine.snapshot(100.0, 50.0, Some(5.0));
     assert_eq!(snap2.bypass_stats, custom_stats);
 
     // 6. DAITA cover and padding overhead telemetry
@@ -504,23 +504,41 @@ fn test_jitter_histogram_and_diagnostics() {
     daita_engine.set_daita_stats(custom_daita.clone());
     assert_eq!(*daita_engine.daita_stats(), custom_daita);
 
-    let snap3 = daita_engine.snapshot(50.0, 10.0, 8.0);
+    let snap3 = daita_engine.snapshot(50.0, 10.0, Some(8.0));
     assert_eq!(snap3.daita_stats, custom_daita);
 
     // 7. Mesh Topology Graph projection & RTT category calculations
     use yip_core::telemetry::{build_mesh_topology, LatencyCategory};
-    assert_eq!(LatencyCategory::from_rtt(4.2), LatencyCategory::Optimal);
-    assert_eq!(LatencyCategory::from_rtt(14.9), LatencyCategory::Optimal);
-    assert_eq!(LatencyCategory::from_rtt(15.0), LatencyCategory::Normal);
-    assert_eq!(LatencyCategory::from_rtt(50.0), LatencyCategory::Normal);
-    assert_eq!(LatencyCategory::from_rtt(50.1), LatencyCategory::Elevated);
-    assert_eq!(LatencyCategory::from_rtt(120.0), LatencyCategory::Elevated);
+    assert_eq!(
+        LatencyCategory::from_rtt(Some(4.2)),
+        LatencyCategory::Optimal
+    );
+    assert_eq!(
+        LatencyCategory::from_rtt(Some(14.9)),
+        LatencyCategory::Optimal
+    );
+    assert_eq!(
+        LatencyCategory::from_rtt(Some(15.0)),
+        LatencyCategory::Normal
+    );
+    assert_eq!(
+        LatencyCategory::from_rtt(Some(50.0)),
+        LatencyCategory::Normal
+    );
+    assert_eq!(
+        LatencyCategory::from_rtt(Some(50.1)),
+        LatencyCategory::Elevated
+    );
+    assert_eq!(
+        LatencyCategory::from_rtt(Some(120.0)),
+        LatencyCategory::Elevated
+    );
 
     let sample_peers = vec![
         PeerInfo {
             name: "peer-direct-fast".to_string(),
             ip: "fd00:yip:4f9a::2".to_string(),
-            rtt_ms: 6.5,
+            rtt_ms: Some(6.5),
             rx_bytes: 1024,
             tx_bytes: 2048,
             direct: true,
@@ -531,7 +549,7 @@ fn test_jitter_histogram_and_diagnostics() {
         PeerInfo {
             name: "peer-relay-slow".to_string(),
             ip: "fd00:yip:4f9a::99".to_string(),
-            rtt_ms: 82.4,
+            rtt_ms: Some(82.4),
             rx_bytes: 4096,
             tx_bytes: 8192,
             direct: false,
@@ -575,7 +593,7 @@ fn test_jitter_histogram_and_diagnostics() {
     assert_eq!(topology.total_peers, 2);
     assert_eq!(topology.direct_peers, 1);
     assert_eq!(topology.relay_peers, 1);
-    assert!((topology.avg_rtt_ms - 44.45).abs() < 0.01);
+    assert!((topology.avg_rtt_ms.unwrap() - 44.45).abs() < 0.01);
 
     // The topology carries the peer list's name markers.
     assert!(!topology.nodes[1].name_unverified);
@@ -593,9 +611,10 @@ fn test_jitter_histogram_and_diagnostics() {
     assert!(!marked.nodes[0].name_unverified, "the local node");
 
     // Two relayed peers with the same address ("relayed", as on mobile)
-    // stay two nodes, keyed by their ids. Unmeasured RTT (0) is its own
-    // category and stays out of the average; no route, no metric.
-    let relayed = |id: &str, rtt: f64| PeerInfo {
+    // stay two nodes, keyed by their ids. An unmeasured RTT (None) is its
+    // own category and stays out of the average; a reading of 0 (below
+    // 1 ms) is a real one and counts. No route, no metric.
+    let relayed = |id: &str, rtt: Option<f64>| PeerInfo {
         id: id.to_string(),
         name: format!("peer-{id}"),
         ip: "relayed".to_string(),
@@ -606,22 +625,35 @@ fn test_jitter_histogram_and_diagnostics() {
     let graph = build_mesh_topology(
         None,
         None,
-        &[relayed("aa01", 0.0), relayed("bb02", 40.0)],
+        &[
+            relayed("aa01", None),
+            relayed("bb02", Some(40.0)),
+            relayed("cc03", Some(0.0)),
+        ],
         &[],
     );
     assert_eq!(graph.nodes[1].id, "node-aa01");
     assert_eq!(graph.nodes[2].id, "node-bb02");
     assert_eq!(graph.links[0].latency_category, LatencyCategory::Unmeasured);
     assert_eq!(graph.links[1].latency_category, LatencyCategory::Normal);
+    assert_eq!(graph.links[2].latency_category, LatencyCategory::Optimal);
+    assert_eq!(graph.nodes[3].rtt_ms, Some(0.0), "below 1 ms is measured");
     assert!(
-        (graph.avg_rtt_ms - 40.0).abs() < 0.01,
-        "the unmeasured peer is left out"
+        (graph.avg_rtt_ms.unwrap() - 20.0).abs() < 0.01,
+        "the unmeasured peer is left out, the sub-millisecond one counts"
     );
     assert_eq!(graph.links[0].metric, None, "no route reported, no metric");
-    assert_eq!(LatencyCategory::from_rtt(0.0), LatencyCategory::Unmeasured);
+    assert_eq!(LatencyCategory::from_rtt(None), LatencyCategory::Unmeasured);
+    assert_eq!(
+        LatencyCategory::from_rtt(Some(0.0)),
+        LatencyCategory::Optimal
+    );
+    assert_eq!(yip_core::ipc::format_rtt(0.0), "<1 ms");
+    assert_eq!(yip_core::ipc::format_rtt(0.4), "<1 ms");
+    assert_eq!(yip_core::ipc::format_rtt(12.34), "12.3 ms");
     let routed = PeerInfo {
         ip: "fd00:yip:4f9a::1".to_string(),
-        rtt_ms: 5.0,
+        rtt_ms: Some(5.0),
         ..Default::default()
     };
     let with_route = build_mesh_topology(None, None, &[routed], &routes);
@@ -630,20 +662,27 @@ fn test_jitter_histogram_and_diagnostics() {
         Some(10),
         "the reported route's metric"
     );
-    let no_ids = build_mesh_topology(None, None, &[relayed("", 5.0), relayed("", 6.0)], &[]);
+    let no_ids = build_mesh_topology(
+        None,
+        None,
+        &[relayed("", Some(5.0)), relayed("", Some(6.0))],
+        &[],
+    );
     assert_ne!(
         no_ids.nodes[1].id, no_ids.nodes[2].id,
         "no id, same address: still two nodes"
     );
-    let unmeasured_only = build_mesh_topology(None, None, &[relayed("aa01", 0.0)], &[]);
-    assert_eq!(unmeasured_only.avg_rtt_ms, 0.0);
+    let unmeasured_only = build_mesh_topology(None, None, &[relayed("aa01", None)], &[]);
+    assert_eq!(unmeasured_only.avg_rtt_ms, None);
+    let lan_only = build_mesh_topology(None, None, &[relayed("cc03", Some(0.0))], &[]);
+    assert_eq!(lan_only.avg_rtt_ms, Some(0.0), "below 1 ms, not no data");
 
     // Empty peers edge case
     let empty_topology = build_mesh_topology(None, None, &[], &[]);
     assert_eq!(empty_topology.nodes.len(), 1);
     assert_eq!(empty_topology.links.len(), 0);
     assert_eq!(empty_topology.total_peers, 0);
-    assert_eq!(empty_topology.avg_rtt_ms, 0.0);
+    assert_eq!(empty_topology.avg_rtt_ms, None);
 
     // 8. Reed-Solomon Forward Error Correction (FEC) Erasure Simulation
     use yip_core::telemetry::{simulate_fec_recovery, PacketSlotStatus};
@@ -762,7 +801,11 @@ fn test_ipc_types_serde_defaults() {
     }"#;
     let peer: yip_core::ipc::PeerInfo =
         serde_json::from_str(minimal_peer_json).expect("deserialize peer with null rtt_ms");
-    assert_eq!(peer.rtt_ms, 0.0);
+    assert_eq!(peer.rtt_ms, None, "null is not measured");
+    // yipd reports whole milliseconds: 0 is a real reading below 1 ms.
+    let lan: yip_core::ipc::PeerInfo =
+        serde_json::from_str(&minimal_peer_json.replace("null", "0")).unwrap();
+    assert_eq!(lan.rtt_ms, Some(0.0));
     assert_eq!(peer.kem_algo, "unknown");
     assert!(!peer.pqc_hybrid);
 
@@ -1055,7 +1098,7 @@ async fn test_ipc_client_extended_coverage() {
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].ip, "fd00:yip:4f9a::5");
     assert!(!peers[0].direct);
-    assert_eq!(peers[0].rtt_ms, 0.0);
+    assert_eq!(peers[0].rtt_ms, None);
 
     // Test Default structs
     let default_daemon = DaemonStatus::default();

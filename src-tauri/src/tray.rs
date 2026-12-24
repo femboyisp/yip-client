@@ -13,14 +13,17 @@ pub fn format_tray_tooltip(
     connected: bool,
     overlay_ip: Option<&str>,
     profile_name: Option<&str>,
-    avg_rtt_ms: f64,
+    avg_rtt_ms: Option<f64>,
     show_latency: bool,
 ) -> String {
     if connected {
         let ip_str = overlay_ip.unwrap_or("::");
         let name_str = profile_name.unwrap_or("Mesh");
-        if show_latency && avg_rtt_ms > 0.0 {
-            format!("yip: {name_str} ({ip_str}) • {avg_rtt_ms:.1} ms RTT")
+        if let Some(rtt) = avg_rtt_ms.filter(|_| show_latency) {
+            format!(
+                "yip: {name_str} ({ip_str}) • {} RTT",
+                yip_core::ipc::format_rtt(rtt)
+            )
         } else {
             format!("yip: {name_str} ({ip_str}) • Connected")
         }
@@ -164,10 +167,10 @@ pub fn update_tray<R: Runtime>(app: &AppHandle<R>) {
         let prefs = state.tray_preferences();
 
         let avg_rtt = if let Ok(telem) = state.telemetry.lock() {
-            let snap = telem.snapshot(0.0, 0.0, 0.0);
+            let snap = telem.snapshot(0.0, 0.0, None);
             snap.avg_rtt_ms
         } else {
-            0.0
+            None
         };
         (active, profiles, prefs, avg_rtt)
     };
@@ -227,9 +230,9 @@ pub async fn update_tray_async<R: Runtime>(app: AppHandle<R>) {
     };
 
     let avg_rtt = if let Ok(telem) = state.telemetry.lock() {
-        telem.snapshot(0.0, 0.0, 0.0).avg_rtt_ms
+        telem.snapshot(0.0, 0.0, None).avg_rtt_ms
     } else {
-        0.0
+        None
     };
 
     let split_warning = state.split_warning();
@@ -361,7 +364,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<TrayIcon<R>, tauri::
         false,
         None,
         active.as_ref().map(|p| p.name.as_str()),
-        0.0,
+        None,
         prefs.show_latency,
     );
 

@@ -488,12 +488,12 @@ impl MobileVpnBridge {
                 .ok()
                 .and_then(|mut last| last.replace(now));
             let (down_mbps, up_mbps) = mbps_between(prev, now);
-            Ok(telem.snapshot(down_mbps, up_mbps, 0.0))
+            Ok(telem.snapshot(down_mbps, up_mbps, None))
         } else {
             if let Ok(mut last) = self.last_bytes.lock() {
                 *last = None;
             }
-            Ok(telem.snapshot(0.0, 0.0, 0.0))
+            Ok(telem.snapshot(0.0, 0.0, None))
         }
     }
 
@@ -548,7 +548,7 @@ impl MobileVpnBridge {
                         },
                         // What the engine measured and negotiated; 0 and
                         // "unknown" when it has not (no made-up figures).
-                        rtt_ms: summary.map_or(0.0, |s| s.rtt_ms),
+                        rtt_ms: summary.and_then(|s| s.rtt_ms),
                         rx_bytes: if single_peer { stats.rx_bytes } else { 0 },
                         tx_bytes: if single_peer { stats.tx_bytes } else { 0 },
                         // The engine marks a peer it reaches through a relay

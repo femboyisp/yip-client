@@ -372,8 +372,10 @@
     {/if}
   </div>
 
-  <!-- Panel 4: Active Routing Table (Collapsible) -->
-  <div class="border border-cardBorder rounded bg-black font-mono overflow-hidden">
+  <!-- Panel 4: Active Routing Table (Collapsible). Only when routes were
+       reported: nothing in the app reports any yet, so it is not shown. -->
+  {#if connected && routes.length > 0}
+  <div class="border border-cardBorder rounded bg-black font-mono overflow-hidden" data-testid="route-table">
     <!-- Collapsible Toggle Header -->
     <button
       type="button"
@@ -465,5 +467,6 @@
       </div>
     {/if}
   </div>
+  {/if}
 
 </div>

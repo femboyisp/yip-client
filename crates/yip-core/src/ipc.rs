@@ -43,14 +43,6 @@ fn default_status_kem() -> Option<String> {
     None
 }
 
-fn deserialize_null_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<f64>::deserialize(deserializer)?;
-    Ok(opt.unwrap_or(0.0))
-}
-
 /// Mesh peer routing and transfer information.
 ///
 /// yipd reports a peer's names as separate fields, any of them absent:
@@ -80,8 +72,10 @@ pub struct PeerInfo {
     #[serde(default)]
     pub id: String,
     pub ip: String,
-    #[serde(default, deserialize_with = "deserialize_null_f64")]
-    pub rtt_ms: f64,
+    /// `None` until yipd has measured it. yipd reports whole
+    /// milliseconds, so `Some(0.0)` is a real reading below 1 ms.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
     #[serde(default)]
     pub rx_bytes: u64,
     #[serde(default)]
@@ -147,8 +141,8 @@ struct RawPeerInfo {
     ip: Option<String>,
     #[serde(default)]
     node_addr: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_f64")]
-    rtt_ms: f64,
+    #[serde(default)]
+    rtt_ms: Option<f64>,
     #[serde(default)]
     rx_bytes: u64,
     #[serde(default)]
@@ -163,6 +157,16 @@ struct RawPeerInfo {
     endpoint: Option<String>,
     #[serde(default)]
     state: Option<String>,
+}
+
+/// A measured RTT for display: "<1 ms" below one millisecond (yipd and the
+/// mobile engine count whole milliseconds, so 0 is a real reading).
+pub fn format_rtt(rtt_ms: f64) -> String {
+    if rtt_ms < 1.0 {
+        "<1 ms".to_string()
+    } else {
+        format!("{rtt_ms:.1} ms")
+    }
 }
 
 /// A field that may be `null`: `Some(None)` when present as `null`, and
@@ -302,7 +306,7 @@ impl Default for PeerInfo {
             name: default_peer_name(),
             id: String::new(),
             ip: String::new(),
-            rtt_ms: 0.0,
+            rtt_ms: None,
             rx_bytes: 0,
             tx_bytes: 0,
             direct: true,

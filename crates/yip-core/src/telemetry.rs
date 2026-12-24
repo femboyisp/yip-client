@@ -170,7 +170,9 @@ pub struct TelemetrySnapshot {
     pub down_mbps: f64,
     pub up_mbps: f64,
     pub fec_recovery_rate: f64,
-    pub avg_rtt_ms: f64,
+    /// `None` (NO DATA) until a peer's RTT is measured; below 1 ms is 0.
+    #[serde(default)]
+    pub avg_rtt_ms: Option<f64>,
     pub sparkline_samples: Vec<u8>, // Scaled 0..100
     /// `None` until something reports counters: shown as no data, never
     /// as zeros (#110).
@@ -339,7 +341,12 @@ impl TelemetryEngine {
 
     /// Produce an immutable snapshot of current telemetry state. With no FEC
     /// measurement the recovery rate is 0 (no data), never an assumed 100%.
-    pub fn snapshot(&self, down_mbps: f64, up_mbps: f64, avg_rtt_ms: f64) -> TelemetrySnapshot {
+    pub fn snapshot(
+        &self,
+        down_mbps: f64,
+        up_mbps: f64,
+        avg_rtt_ms: Option<f64>,
+    ) -> TelemetrySnapshot {
         self.snapshot_with_fec(down_mbps, up_mbps, 0.0, avg_rtt_ms)
     }
 
@@ -349,7 +356,7 @@ impl TelemetryEngine {
         down_mbps: f64,
         up_mbps: f64,
         fec_recovery_rate: f64,
-        avg_rtt_ms: f64,
+        avg_rtt_ms: Option<f64>,
     ) -> TelemetrySnapshot {
         TelemetrySnapshot {
             down_mbps,
@@ -454,7 +461,8 @@ pub struct TopologyNode {
     pub ip: String,
     pub is_self: bool,
     pub is_relay: bool,
-    pub rtt_ms: f64,
+    /// `None` until measured.
+    pub rtt_ms: Option<f64>,
     pub kem_algo: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -472,7 +480,7 @@ pub struct TopologyLink {
     pub source: String,
     pub target: String,
     pub direct: bool,
-    pub rtt_ms: f64,
+    pub rtt_ms: Option<f64>,
     /// The route metric yipd reported for this peer; `None` when there is
     /// no such route (nothing is made up).
     pub metric: Option<u32>,
@@ -485,15 +493,18 @@ pub enum LatencyCategory {
     Optimal, // < 15ms
     Normal,   // 15 - 50ms
     Elevated, // > 50ms
-    /// No RTT measured yet (yipd reports none, read as 0).
+    /// No RTT measured yet.
     Unmeasured,
 }
 
 impl LatencyCategory {
-    pub fn from_rtt(rtt_ms: f64) -> Self {
-        if rtt_ms <= 0.0 || !rtt_ms.is_finite() {
-            Self::Unmeasured
-        } else if rtt_ms < 15.0 {
+    /// The category of a reading; `None` (not measured) is `Unmeasured`.
+    /// A reading of 0 is a real one below 1 ms.
+    pub fn from_rtt(rtt_ms: Option<f64>) -> Self {
+        let Some(rtt_ms) = rtt_ms.filter(|v| v.is_finite()) else {
+            return Self::Unmeasured;
+        };
+        if rtt_ms < 15.0 {
             Self::Optimal
         } else if rtt_ms <= 50.0 {
             Self::Normal
@@ -511,7 +522,8 @@ pub struct MeshTopologyGraph {
     pub total_peers: usize,
     pub direct_peers: usize,
     pub relay_peers: usize,
-    pub avg_rtt_ms: f64,
+    /// Over the measured peers; `None` when none is measured.
+    pub avg_rtt_ms: Option<f64>,
 }
 
 /// Project peer connections and active routes into an interactive topology graph.
@@ -528,7 +540,7 @@ pub fn build_mesh_topology(
         ip: self_ip.unwrap_or("::/128").to_string(),
         is_self: true,
         is_relay: false,
-        rtt_ms: 0.0,
+        rtt_ms: None,
         kem_algo: "unknown".to_string(),
         rx_bytes: 0,
         tx_bytes: 0,
@@ -560,8 +572,8 @@ pub fn build_mesh_topology(
             relay_peers += 1;
         }
         // An unmeasured peer (0) does not pull the average down.
-        if peer.rtt_ms > 0.0 {
-            total_rtt += peer.rtt_ms;
+        if let Some(rtt) = peer.rtt_ms {
+            total_rtt += rtt;
             measured += 1;
         }
 
@@ -594,11 +606,7 @@ pub fn build_mesh_topology(
         });
     }
 
-    let avg_rtt_ms = if measured > 0 {
-        total_rtt / measured as f64
-    } else {
-        0.0
-    };
+    let avg_rtt_ms = (measured > 0).then(|| total_rtt / measured as f64);
 
     MeshTopologyGraph {
         nodes,

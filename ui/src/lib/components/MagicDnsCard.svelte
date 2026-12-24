@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    formatRtt,
     getDnsConfig,
     updateDnsConfig,
     resolveDnsQuery,
@@ -413,7 +414,7 @@
             </span>
             {#if queryResult.latency_ms !== null}
               <span class="text-neutral-400 font-mono text-[10px]" data-testid="dns-peer-rtt">
-                PEER RTT {queryResult.latency_ms} ms
+                PEER RTT {formatRtt(queryResult.latency_ms)}
               </span>
             {/if}
           </div>

@@ -79,7 +79,9 @@ struct PeerRuntimeState {
     pending_handshake: Option<PendingHandshake>,
     last_accepted_init_ts: Option<[u8; TAI64N_LEN]>,
     last_handshake_secs: Option<u64>,
-    rtt_ms: f64,
+    /// Smoothed RTT; `None` until measured. `Some(0.0)` is a real reading
+    /// below the estimator's 1 ms resolution.
+    rtt_ms: Option<f64>,
     pq_state: String,
     /// Human-readable / DNS-sanitized device name learned from `CtrlPeer.name` (#64).
     peer_name: Option<String>,
@@ -105,7 +107,9 @@ fn now_epoch_secs() -> u64 {
 pub struct MobilePeerSummary {
     pub id: String,
     pub endpoint: String,
-    pub rtt_ms: f64,
+    /// `None` (JSON null) until measured; below 1 ms reads as 0.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
     pub handshake_secs_ago: u64,
     pub pq_kyber_state: String,
     pub alias: String,
@@ -723,7 +727,7 @@ fn process_inbound_peer_datagram(
                 if res.is_ok() {
                     opened_active = true;
                     if let Some(srtt_ms) = ws.rtt.srtt_ms() {
-                        rt.rtt_ms = srtt_ms as f64;
+                        rt.rtt_ms = Some(srtt_ms as f64);
                     }
                     res.ok()
                 } else if let Some(ref mut prev) = rt.prev_wire_session {
@@ -2409,7 +2413,7 @@ impl MobileTunnelHandle {
         let mut rt_guard = self.peer_runtime.write().expect("peer runtime lock");
         let entry = rt_guard.entry(peer_id).or_default();
         if let Some(srtt_ms) = session.rtt.srtt_ms() {
-            entry.rtt_ms = srtt_ms as f64;
+            entry.rtt_ms = Some(srtt_ms as f64);
         }
         entry.wire_session = Some(session);
         entry.last_handshake_secs = Some(now_epoch_secs());
@@ -2438,7 +2442,7 @@ impl MobileTunnelHandle {
                             .and_then(|r| r.last_handshake_secs)
                             .map(|ts| now_secs.saturating_sub(ts))
                             .unwrap_or(0);
-                        let rtt_ms = rt.map(|r| r.rtt_ms).unwrap_or(0.0);
+                        let rtt_ms = rt.and_then(|r| r.rtt_ms);
                         let pq_kyber_state = rt
                             .map(|r| r.pq_state.clone())
                             .filter(|s| !s.is_empty())

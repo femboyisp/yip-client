@@ -578,6 +578,52 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
     assert!(peers_after_snap
         .iter()
         .all(|p| p.name_unverified && !p.handshake_seen));
+    // Never measured: None, written as JSON null (not 0).
+    assert!(peers_after_snap.iter().all(|p| p.rtt_ms.is_none()));
+    let json = serde_json::to_value(&peers_after_snap[0]).unwrap();
+    assert!(json["rtt_ms"].is_null());
+
+    // Measured below the estimator's 1 ms resolution: Some(0.0), not "not
+    // measured". A feedback report in the same millisecond as the send.
+    {
+        use yip_core::mobile::session::{PqNoiseResponderKeys, YipWireSession};
+        use yip_crypto::{generate_keypair, generate_pq_keypair_for_algo, PqKemAlgorithm};
+        let init_kp = generate_keypair();
+        let resp_kp = generate_keypair();
+        let (pq_ek, pq_dk) = generate_pq_keypair_for_algo(PqKemAlgorithm::MlKem768);
+        let (mut ws, _responder) = YipWireSession::establish_pqnoise_pair(
+            PqKemAlgorithm::MlKem768,
+            &init_kp.private,
+            PqNoiseResponderKeys {
+                static_priv: &resp_kp.private,
+                static_pub: &resp_kp.public,
+                pq_ek: pq_ek.as_bytes(),
+                pq_dk: &pq_dk.to_bytes(),
+            },
+            &[0x44u8; 32],
+            0x1234,
+        )
+        .expect("wire session");
+        ws.rtt.on_send(1, 1_000);
+        ws.rtt.on_feedback(1, 1_000);
+        assert_eq!(ws.rtt.srtt_ms(), Some(0));
+        let lan = &peers_after_snap[0];
+        let mut pid = [0u8; 8];
+        for (i, b) in pid.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&lan.id[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        handle.attach_wire_session(pid, ws);
+        let after = handle.stats().peers;
+        let lan_after = after.iter().find(|p| p.id == lan.id).unwrap();
+        assert_eq!(lan_after.rtt_ms, Some(0.0), "below 1 ms is a reading");
+        assert!(lan_after.handshake_seen);
+        let json = serde_json::to_value(lan_after).unwrap();
+        assert_eq!(json["rtt_ms"], serde_json::json!(0.0));
+        assert!(after
+            .iter()
+            .filter(|p| p.id != lan.id)
+            .all(|p| p.rtt_ms.is_none()));
+    }
 
     // Next full_snapshot keeps only peer1 -> peer2 must be pruned!
     handle.apply_netmap_delta(NetmapDelta {

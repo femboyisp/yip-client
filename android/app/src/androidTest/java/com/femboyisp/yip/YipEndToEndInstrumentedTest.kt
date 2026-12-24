@@ -139,7 +139,7 @@ class YipEndToEndInstrumentedTest {
         val vpnState = repository.vpnState.value
         assertEquals(142.5, vpnState.downMbps, 0.001)
         assertEquals(89.2, vpnState.upMbps, 0.001)
-        assertEquals(12.4, vpnState.rttMs, 0.001)
+        assertEquals(12.4, vpnState.rttMs!!, 0.001)
 
         val telemetry = repository.telemetry.value
         assertEquals(42L, telemetry.packetStats.rxPackets)

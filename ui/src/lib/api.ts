@@ -28,7 +28,8 @@ export interface PeerInfo {
   /** yipd's resolved name when it is more than the alias in DNS-label form. */
   resolved_name_shown?: string;
   ip: string;
-  rtt_ms: number;
+  /** null until measured; 0 is a real reading below 1 ms. */
+  rtt_ms: number | null;
   rx_bytes: number;
   tx_bytes: number;
   direct: boolean;
@@ -144,7 +145,8 @@ export interface TopologyNode {
   ip: string;
   is_self: boolean;
   is_relay: boolean;
-  rtt_ms: number;
+  /** null until measured; 0 is a real reading below 1 ms. */
+  rtt_ms: number | null;
   kem_algo: string;
   rx_bytes: number;
   tx_bytes: number;
@@ -158,9 +160,8 @@ export interface TopologyLink {
   source: string;
   target: string;
   direct: boolean;
-  rtt_ms: number;
-  /** The route metric yipd reported; null when there is no such route. */
-  metric: number | null;
+  /** null until measured; 0 is a real reading below 1 ms. */
+  rtt_ms: number | null;
   latency_category: LatencyCategory;
 }
 
@@ -170,7 +171,8 @@ export interface MeshTopologyGraph {
   total_peers: number;
   direct_peers: number;
   relay_peers: number;
-  avg_rtt_ms: number;
+  /** null until a peer is measured; 0 is below 1 ms. */
+  avg_rtt_ms: number | null;
 }
 
 export type NatType =
@@ -507,7 +509,8 @@ export interface TelemetrySnapshot {
   down_mbps: number;
   up_mbps: number;
   fec_recovery_rate: number;
-  avg_rtt_ms: number;
+  /** null until a peer is measured; 0 is below 1 ms. */
+  avg_rtt_ms: number | null;
   sparkline_samples: number[];
   fec_counters?: FecCounters;
   routes?: RouteEntry[];
@@ -716,11 +719,12 @@ function previewPeers(): PeerInfo[] {
     (window as unknown as { __YIP_PREVIEW_RELAYED_PEERS__?: boolean }).__YIP_PREVIEW_RELAYED_PEERS__ === true;
   const extra: PeerInfo[] = [];
   if (relayed) {
-    // Two relayed mobile peers: same "relayed" address, told apart by id.
-    // One has no RTT yet.
+    // Three relayed mobile peers: same "relayed" address, told apart by
+    // id. One has no RTT yet, one was measured below 1 ms.
     for (const [id, rtt] of [
-      ['aa01aa01', 0],
+      ['aa01aa01', null],
       ['bb02bb02', 40],
+      ['cc03cc03', 0],
     ] as const) {
       extra.push({
         name: `relayed-${id}`,
@@ -1182,6 +1186,13 @@ export async function listPeers(): Promise<PeerInfo[]> {
   return mockConnected ? [...previewPeers()] : [];
 }
 
+function previewRoutes(): RouteEntry[] {
+  const on =
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_ROUTES__?: boolean }).__YIP_PREVIEW_ROUTES__ === true;
+  return on ? [...mockRoutes] : [];
+}
+
 const mockRoutes: RouteEntry[] = [
   {
     prefix: 'fd00:yip:4f9a::/64',
@@ -1223,7 +1234,7 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
       down_mbps: 0.0,
       up_mbps: 0.0,
       fec_recovery_rate: 100.0,
-      avg_rtt_ms: 0.0,
+      avg_rtt_ms: null,
       sparkline_samples: Array(30).fill(0),
       fec_counters: {
         transmitted_symbols: 0,
@@ -1271,7 +1282,9 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
       recovered_packets: 3412,
       unrecoverable_burst_drops: 0,
     },
-    routes: [...mockRoutes],
+    // Like the app: nothing reports routes yet. The E2E suite sets
+    // __YIP_PREVIEW_ROUTES__ to check the table that would show them.
+    routes: previewRoutes(),
     // Like the app: nothing records RTT samples yet (yipd reports one
     // handshake round trip per peer), so there are no percentiles to show.
     histogram: {
@@ -1660,7 +1673,7 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
     ip: mockConnected ? 'fd00:yip:4f9a::2a' : '::/128',
     is_self: true,
     is_relay: false,
-    rtt_ms: 0,
+    rtt_ms: null,
     kem_algo: 'ML-KEM-768',
     rx_bytes: 48920000,
     tx_bytes: 12040000,
@@ -1673,7 +1686,7 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
       total_peers: 0,
       direct_peers: 0,
       relay_peers: 0,
-      avg_rtt_ms: 0,
+      avg_rtt_ms: null,
     };
   }
 
@@ -1693,7 +1706,7 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
       relayPeers++;
     }
     // An unmeasured peer (0) does not pull the average down.
-    if (peer.rtt_ms > 0) {
+    if (peer.rtt_ms !== null) {
       totalRtt += peer.rtt_ms;
       measured++;
     }
@@ -1712,27 +1725,18 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
       name_unverified: peer.name_unverified ?? false,
     });
 
-    const route = mockRoutes.find((r) => r.peer_name === peer.name || r.next_hop === peer.ip);
-    const metric = route ? route.metric : null;
-    const cat: LatencyCategory = !(peer.rtt_ms > 0)
-      ? 'Unmeasured'
-      : peer.rtt_ms < 15
-        ? 'Optimal'
-        : peer.rtt_ms <= 50
-          ? 'Normal'
-          : 'Elevated';
+    const cat: LatencyCategory = latencyCategoryOf(peer.rtt_ms);
 
     links.push({
       source: 'node-self',
       target: peerId,
       direct: peer.direct,
       rtt_ms: peer.rtt_ms,
-      metric,
       latency_category: cat,
     });
   }
 
-  const avgRtt = measured > 0 ? +(totalRtt / measured).toFixed(1) : 0;
+  const avgRtt = measured > 0 ? +(totalRtt / measured).toFixed(1) : null;
 
   return {
     nodes,
@@ -1914,6 +1918,22 @@ export async function updateDnsConfig(
   return { ...prof };
 }
 
+/**
+ * A measured RTT for display: "<1 ms" below one millisecond (yipd and the
+ * mobile engine count whole milliseconds, so 0 is a real reading); null
+ * when not measured.
+ */
+export function formatRtt(ms: number | null | undefined, digits = 1): string | null {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return null;
+  return ms < 1 ? '<1 ms' : `${ms.toFixed(digits)} ms`;
+}
+
+/** The latency category of a reading; null (not measured) is its own. */
+export function latencyCategoryOf(ms: number | null | undefined): LatencyCategory {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return 'Unmeasured';
+  return ms < 15 ? 'Optimal' : ms <= 50 ? 'Normal' : 'Elevated';
+}
+
 export function sanitizeDnsLabel(raw: string): string {
   const cleaned = raw
     .toLowerCase()
@@ -2008,7 +2028,7 @@ export async function resolveDnsQuery(
         query,
         resolved_ips: [hit.peer.ip],
         resolver_type: 'MagicDNS Peer Direct',
-        latency_ms: hit.peer.rtt_ms > 0 ? hit.peer.rtt_ms : null,
+        latency_ms: hit.peer.rtt_ms,
         dnssec_authenticated: false,
         authority: `mesh-node:${hit.name}`,
         name_source: hit.source,
@@ -2589,7 +2609,8 @@ export interface TelemetryStreamFrame {
   up_mbps: number;
   /** null until yipd has recovered or lost something (shown as NO DATA). */
   fec_recovery_rate: number | null;
-  avg_rtt_ms: number;
+  /** null until a peer is measured; 0 is below 1 ms. */
+  avg_rtt_ms: number | null;
   peers?: PeerInfo[] | null;
 }
 
