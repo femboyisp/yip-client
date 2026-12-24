@@ -903,7 +903,10 @@ mod tests {
         .validated()
         .unwrap();
         let s = arm_script(&c, true);
-        assert!(!s.contains("elements"));
+        // No underlay elements: the only set with any is the mesh's own
+        // fd00::/8, always kept in the tunnel.
+        let elements: Vec<&str> = s.lines().filter(|l| l.contains("elements")).collect();
+        assert_eq!(elements, vec!["\t\telements = { fd00::/8 }"], "{s}");
         assert!(!s.contains("sport 68"));
         assert!(s.contains("meta mark set 0xabc"));
         assert!(s.contains("oifname \"tun9\" accept"));
