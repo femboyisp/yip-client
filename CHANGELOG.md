@@ -8,13 +8,15 @@
   profile's split-tunnel rules to yipd, replacing split rules set with the
   yipd CLI (#110).
 - Desktop: opening the app, or the app reconnecting to yipd's telemetry
-  stream (for example after yipd restarts), replaces split rules set with
-  the yipd CLI when the active profile has its own split settings. The
-  active profile's rules are pushed then, because yipd keeps split rules in
-  memory only. When the active profile has no split settings, or no profile
-  is active, nothing is pushed and rules set with the CLI stay, unless a
-  split warning is shown (for example after a Connect while yipd was
-  stopped): then the push clears it (#110).
+  stream (for example after yipd restarts), checks yipd's split rules
+  against the active profile's, because yipd keeps split rules in memory
+  only. It pushes the profile's rules only when yipd's split tunnel is off
+  (a restarted yipd); split rules set with the yipd CLI are kept and the
+  split card offers to replace them (see the entry on comparing first
+  below). When the active profile has no split settings, or no profile is
+  active, nothing is pushed, unless a split warning is shown (for example
+  after a Connect while yipd was stopped): then the check runs and clears
+  it once yipd's rules match (#110, #115).
 - Desktop: when the profile shown in the window is not the active one
   (picked while yipd was stopped, just restored, or none saved), the split
   card says its rules are not applied; select it again to switch (#110).
@@ -41,3 +43,16 @@
   split-rule pushes (#115).
 - Desktop: a failed tray action (switch, save) is shown in the window, not
   only on stderr (#115).
+- Desktop: importing an enrolment ticket keeps every credential it carries
+  (keys, certificate, CA key, roots, PSK, endpoint, overlay address). It is
+  parsed in Rust, shown as a preview first, and always added as a new
+  profile with a random id: it never replaces a profile and never switches
+  to it. Settings beyond a normal ticket, or a profile with the same name
+  or network, need explicit confirmation; a parameter given twice is
+  refused (#115).
+- Desktop: when yipd runs a different network than the active profile's
+  (yipd joins the network its own yipd.conf names), a banner says so. It
+  is worked out from yipd's status on every refresh, so it shows from app
+  start and goes once yipd runs the right network. An empty or missing
+  network id (yipd without CA membership) is treated as unknown, not as a
+  different network (#115).

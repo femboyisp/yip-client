@@ -306,12 +306,15 @@ impl YipdGapTracker {
 /// yipd joins the network its own yipd.conf names: it has no command that
 /// takes a profile's keys, certificate or endpoint (#115), so selecting a
 /// profile for another network does not move yipd. Returns the warning to
-/// show when yipd reports a different network than the profile's.
+/// show when yipd reports a different network than the profile's. An
+/// absent or empty id on either side is unknown, not different: yipd
+/// without CA membership reports an empty network id.
 pub fn yipd_network_mismatch(
     yipd_network: Option<&str>,
     profile_network: Option<&str>,
 ) -> Option<String> {
-    let (yipd, profile) = (yipd_network?, profile_network?);
+    let yipd = yipd_network.map(str::trim).filter(|id| !id.is_empty())?;
+    let profile = profile_network.map(str::trim).filter(|id| !id.is_empty())?;
     if yipd.trim().eq_ignore_ascii_case(profile.trim()) {
         return None;
     }
@@ -844,7 +847,27 @@ impl AppState {
         if self.mobile_bridge.is_mobile() {
             self.mobile_bridge.get_mobile_status()
         } else {
-            self.client.status().await.map_err(|e| e.to_string())
+            let status = self.client.status().await.map_err(|e| e.to_string());
+            self.update_network_warning(status.as_ref().ok());
+            status
+        }
+    }
+
+    /// Work the network warning out again from yipd's current status and
+    /// the active profile, so it is there from app start and goes once
+    /// yipd runs the right network. Without a status (yipd unreachable)
+    /// yipd's network is unknown and nothing is claimed.
+    fn update_network_warning(&self, status: Option<&DaemonStatus>) {
+        let profile_network = self
+            .profiles
+            .lock()
+            .ok()
+            .and_then(|store| store.get_active().map(|p| p.network_id.clone()));
+        let warning = status.and_then(|status| {
+            yipd_network_mismatch(status.network_id.as_deref(), profile_network.as_deref())
+        });
+        if let Ok(mut w) = self.network_warning.lock() {
+            *w = warning;
         }
     }
 
@@ -899,24 +922,17 @@ impl AppState {
                     }
                 }
             };
-            let (switched, save_error, network_id) = {
+            let (switched, save_error) = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-                let (switched, save_error) = match store.set_active(Some(profile_id.to_string())) {
+                match store.set_active(Some(profile_id.to_string())) {
                     // Saved, so the window and the tray start on it next time.
                     Ok(()) => (true, store.save().err().map(|e| e.to_string())),
                     Err(_) => (false, None),
-                };
-                (
-                    switched,
-                    save_error,
-                    store.get(profile_id).map(|p| p.network_id.clone()),
-                )
+                }
             };
             // Kept for the UI, not returned as an error: it is the normal
             // state until yipd can take a profile's keys (#115).
-            if let Ok(mut w) = self.network_warning.lock() {
-                *w = yipd_network_mismatch(status.network_id.as_deref(), network_id.as_deref());
-            }
+            self.update_network_warning(Some(&status));
             // yipd's split rules are global: replace the previous network's
             // rules with this profile's (or none), so they don't outlive the
             // switch. Pushed even if saving failed: the switch happened.
@@ -2589,6 +2605,8 @@ mod tests {
         set_hang_after_apply: bool,
         set_hang_without_apply: bool,
         pushes: usize,
+        /// The network id `status` reports; `None` leaves the field out.
+        network_id: Option<String>,
     }
 
     #[cfg(unix)]
@@ -2612,9 +2630,12 @@ mod tests {
                                 "hello" => {
                                     Some(serde_json::json!({"ok": true, "protocol_version": 1}))
                                 }
-                                "status" => {
-                                    Some(serde_json::json!({"ok": true, "connected": true}))
-                                }
+                                "status" => Some(match &f.network_id {
+                                    Some(id) => serde_json::json!({
+                                        "ok": true, "connected": true, "network_id": id
+                                    }),
+                                    None => serde_json::json!({"ok": true, "connected": true}),
+                                }),
                                 "get_split_tunnel" if f.get_unknown => Some(serde_json::json!({
                                     "ok": false, "code": "unknown_command", "error": "unknown command"
                                 })),
@@ -3604,11 +3625,74 @@ mod tests {
     #[test]
     fn test_yipd_network_mismatch_is_reported() {
         assert_eq!(yipd_network_mismatch(Some("ABCD"), Some("abcd")), None);
+        // yipd without CA membership reports an empty id: unknown.
+        assert_eq!(yipd_network_mismatch(Some(""), Some("abcd")), None);
+        assert_eq!(yipd_network_mismatch(Some("  "), Some("abcd")), None);
+        assert_eq!(yipd_network_mismatch(Some("abcd"), Some("")), None);
         assert_eq!(yipd_network_mismatch(None, Some("abcd")), None);
         assert_eq!(yipd_network_mismatch(Some("abcd"), None), None);
         let w = yipd_network_mismatch(Some("e4f892a0"), Some("net-\u{202e}b")).unwrap();
         assert!(w.contains("yipd stays on network e4f892a0"), "{w}");
         assert!(w.contains("\\u{202e}"), "{w}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn network_warning_follows_yipds_status_from_app_start_until_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("yipd.sock");
+        let (state, _a) = app_with_profile_a(dir.path(), sock.clone());
+        let fake = fake_yipd(
+            &sock,
+            FakeSplit {
+                network_id: Some("net-b".into()),
+                ..cli_rules()
+            },
+        );
+
+        // App start: no connect yet, the first status refresh shows it.
+        assert_eq!(state.network_warning(), None);
+        state.get_status_inner().await.unwrap();
+        let w = state
+            .network_warning()
+            .expect("yipd runs net-b, A is net-a");
+        assert!(w.contains("yipd stays on network net-b"), "{w}");
+
+        // yipd fixed (and restarted) on A's network: the next refresh clears it.
+        fake.lock().unwrap().network_id = Some("net-a".into());
+        state.get_status_inner().await.unwrap();
+        assert_eq!(state.network_warning(), None);
+
+        // yipd without CA membership reports an empty id: no banner.
+        fake.lock().unwrap().network_id = Some(String::new());
+        state.get_status_inner().await.unwrap();
+        assert_eq!(state.network_warning(), None);
+
+        // An older yipd that sends no id: unknown, no banner either.
+        fake.lock().unwrap().network_id = None;
+        state.get_status_inner().await.unwrap();
+        assert_eq!(state.network_warning(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn network_warning_is_dropped_when_yipd_cannot_be_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("yipd.sock");
+        let (state, _a) = app_with_profile_a(dir.path(), sock.clone());
+        let fake = fake_yipd(
+            &sock,
+            FakeSplit {
+                network_id: Some("net-b".into()),
+                ..cli_rules()
+            },
+        );
+        state.get_status_inner().await.unwrap();
+        assert!(state.network_warning().is_some());
+        drop(fake);
+        std::fs::remove_file(&sock).unwrap();
+        assert!(state.get_status_inner().await.is_err());
+        assert_eq!(state.network_warning(), None, "yipd's network is unknown");
     }
 
     #[test]
