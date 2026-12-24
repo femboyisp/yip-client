@@ -336,22 +336,35 @@ discovery still go out.
   it. The `yip-netguard` service restores it at boot and re-arms it within
   seconds if it disappears.
 - **Allow local network** (off by default): this computer may reach private
-  and link-local addresses outside the tunnel (`10.0.0.0/8`,
+  and link-local unicast addresses outside the tunnel (`10.0.0.0/8`,
   `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`,
-  `fe80::/10`, and local multicast), for printers, file shares and the
-  replies to connections from the LAN, such as SSH into this computer. DNS
-  and DNS over TLS to those addresses (ports 53 and 853) stay blocked, so
-  your router's resolver does not see your lookups. Only addresses the
-  routing table reaches without the default route actually leave on the
-  LAN: a private address behind your default gateway stays blocked. While
-  this is off, replies to incoming connections from the LAN are blocked
-  too.
+  `fe80::/10`), for printers, file shares and the replies to connections
+  from the LAN, such as SSH into this computer. Still blocked: DNS and DNS
+  over TLS (ports 53 and 853), so your router's resolver does not see your
+  lookups; mDNS, LLMNR and NetBIOS name lookups (5353, 5355, 137, 138),
+  which would announce this computer's name; and multicast. DHCP and IPv6
+  neighbour discovery work either way. While this is off, replies to
+  incoming connections from the LAN are blocked too.
+- **Mesh addresses never leave outside the tunnel**, whatever the
+  settings: yip's own `fd00::/8` space and every prefix routed into the
+  tunnel when the kill switch was armed (the watch service re-arms when
+  those routes change). A LAN that numbers itself in `fd00::/8` (many home
+  routers' ULA prefixes do) is therefore not reachable through this
+  exception; use its IPv4 or link-local addresses.
+- **What counts as the LAN** is decided by address, not by interface: the
+  exception does not check that a private address is on a directly
+  connected network. In practice only addresses the routing table reaches
+  without the default route leave this way; a private address behind your
+  default gateway still meets the kill switch's `unreachable` route.
 - **Allow forwarded traffic to the local network** (off by default):
   containers and virtual machines on this computer may reach the same
   addresses, again without DNS. Everything else they send still only goes
   through the tunnel, or nowhere.
 
-**Status and errors.** The card shows what the kernel has installed. If the
+**Status and errors.** The card shows what the kernel has installed. If
+arming new settings fails, the kill switch keeps its previous rules, the
+card says the new settings are pending, and the watch service keeps trying
+them. If the
 helper's saved state (`/var/lib/yip-netguard/killswitch.json`) cannot be
 read, the card says so as an error. The kill switch is then kept armed with
 yipd's default tunnel settings, because that file only exists while it is

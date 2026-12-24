@@ -7,6 +7,10 @@ use crate::{NetguardError, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How long a command waits for another one that holds a lock.
+pub const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// Default state directory.
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/yip-netguard";
@@ -68,21 +72,39 @@ impl StateStore {
         &self.dir
     }
 
-    /// Takes the kill-switch lock, waiting for another command that holds
-    /// it. Take it once per command (a second take in the same process
-    /// waits forever).
+    /// Takes the kill-switch lock, waiting up to [`LOCK_WAIT`] for another
+    /// command that holds it. Take it once per command (a second take in
+    /// the same process would wait for itself).
     pub fn lock_killswitch(&self) -> Result<StateLock> {
-        self.lock(KILLSWITCH_LOCK)
+        self.lock_killswitch_within(LOCK_WAIT)
     }
 
-    /// Takes the DNS lock. Separate from the kill-switch lock, so a hung
-    /// D-Bus or nmcli call cannot hold up a disarm.
+    /// [`Self::lock_killswitch`] with its own deadline (the watcher waits
+    /// less, so it is never stuck behind a hung command).
+    pub fn lock_killswitch_within(&self, wait: Duration) -> Result<StateLock> {
+        self.lock(KILLSWITCH_LOCK, wait)
+    }
+
+    /// Takes the DNS lock, waiting up to [`LOCK_WAIT`]. Separate from the
+    /// kill-switch lock, so a hung D-Bus or nmcli call cannot hold up the
+    /// kill switch.
     pub fn lock_dns(&self) -> Result<StateLock> {
-        self.lock(DNS_LOCK)
+        self.lock(DNS_LOCK, LOCK_WAIT)
     }
 
-    /// Takes the lock file `name` in the state directory (created `0600`).
-    fn lock(&self, name: &str) -> Result<StateLock> {
+    /// The DNS lock if it is free right now, `None` if another command
+    /// holds it (the watcher then skips its DNS pass).
+    pub fn try_lock_dns(&self) -> Result<Option<StateLock>> {
+        match self.lock(DNS_LOCK, Duration::ZERO) {
+            Ok(l) => Ok(Some(l)),
+            Err(NetguardError::Busy(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes the lock file `name` in the state directory (created `0600`),
+    /// waiting up to `wait` for whoever holds it.
+    fn lock(&self, name: &str, wait: Duration) -> Result<StateLock> {
         self.ensure_dir()?;
         self.check_owner()?;
         crate::fsutil::check_dir_private(&self.dir)?;
@@ -95,8 +117,22 @@ impl StateStore {
                 .custom_flags(crate::fsutil::nofollow_flag());
         }
         let file = opts.open(self.dir.join(name))?;
-        file.lock()?;
-        Ok(StateLock { _file: file })
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(StateLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(NetguardError::Busy(format!(
+                        "another yip-netguard command has held {name} for over {}s",
+                        wait.as_secs()
+                    )))
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
     }
 
     /// The armed kill switch, if any.
@@ -252,6 +288,8 @@ mod tests {
         let armed = ArmedState {
             config: crate::nft::KillSwitchConfig::new("yip0"),
             cgroup_id: Some(42),
+            mesh: Vec::new(),
+            pending: false,
         };
         store.save_killswitch(&armed).unwrap();
         assert_eq!(store.killswitch().unwrap(), Some(armed));

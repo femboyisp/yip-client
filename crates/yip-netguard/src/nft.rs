@@ -40,19 +40,24 @@
 //! * `forward` (`type filter`, policy drop): only forwards traffic to or from
 //!   the tunnel, so containers and VMs behind this host cannot leak either.
 //!
+//! Mesh destinations (yip's `fd00::/8` and the prefixes routed into the
+//! tunnel when the rules load) are dropped right after the tunnel's accept
+//! in both chains, so they never leave through another interface.
+//!
 //! Two settings open it up, both off by default:
-//! * `allow_lan`: this host may reach private and link-local addresses
-//!   ([`LAN_V4`], [`LAN_V6`]) outside the tunnel: printers, file shares,
-//!   and the replies to connections from the LAN (SSH into this host, for
-//!   example; there is no input chain, so those arrive, but their replies
-//!   are output). Only addresses the routing table reaches without the
-//!   default route actually leave on the LAN: a private address behind the
-//!   default gateway still hits the kill switch's `unreachable` route. DNS
-//!   and DNS over TLS (ports 53 and 853) to the LAN stay blocked, so the
-//!   router's resolver cannot see this host's lookups.
+//! * `allow_lan`: this host may reach private and link-local unicast
+//!   addresses ([`LAN_V4`], [`LAN_V6`]) outside the tunnel: printers, file
+//!   shares, and the replies to connections from the LAN (SSH into this
+//!   host, for example; there is no input chain, so those arrive, but their
+//!   replies are output). The match is by address, not by interface: only
+//!   addresses the routing table reaches without the default route
+//!   actually leave on the LAN, since a private address behind the default
+//!   gateway still hits the kill switch's `unreachable` route. DNS, DNS
+//!   over TLS and name discovery ([`LAN_BLOCKED_PORTS`]) stay blocked, and
+//!   multicast is not opened.
 //! * `allow_forward`: traffic this host forwards (containers, VMs) may go
-//!   to the same private and link-local addresses, again without DNS. Their
-//!   other traffic still only goes through the tunnel.
+//!   to the same addresses, with the same exceptions. Their other traffic
+//!   still only goes through the tunnel.
 
 use crate::{validate, NetguardError, Result};
 use serde::{Deserialize, Serialize};
@@ -74,15 +79,20 @@ pub const DEFAULT_RULE_PRIORITY: u32 = 31080;
 pub const DEFAULT_YIPD_CGROUP: &str = "system.slice/yipd.service";
 /// Where cgroup2 is mounted.
 pub const CGROUP2_ROOT: &str = "/sys/fs/cgroup";
-/// IPv4 destinations `allow_lan` / `allow_forward` open: private,
-/// link-local, multicast and the limited broadcast address.
-pub const LAN_V4: &str =
-    "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255";
-/// IPv6 destinations they open: unique local, link-local, and link-local
-/// multicast.
-pub const LAN_V6: &str = "fc00::/7, fe80::/10, ff02::/16";
-/// Ports that stay blocked to the LAN: DNS and DNS over TLS.
-pub const LAN_BLOCKED_PORTS: &str = "53, 853";
+/// IPv4 destinations `allow_lan` / `allow_forward` open: private and
+/// link-local unicast. No multicast or broadcast: DHCP has its own rule.
+pub const LAN_V4: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16";
+/// IPv6 destinations they open: unique local and link-local unicast
+/// (neighbour discovery has its own rule). The mesh's `fd00::/8` is dropped
+/// before this, so in practice only `fc00::/8` and link-local.
+pub const LAN_V6: &str = "fc00::/7, fe80::/10";
+/// Ports that stay blocked to the LAN: DNS (53), DNS over TLS (853), and
+/// name discovery that would tell the LAN this host's name and lookups:
+/// mDNS (5353), LLMNR (5355), NetBIOS name and datagram (137, 138).
+pub const LAN_BLOCKED_PORTS: &str = "53, 137, 138, 853, 5353, 5355";
+/// The mesh's own address space (yipd's self-certifying addresses): never
+/// sent anywhere but the tunnel.
+pub const MESH_V6: &str = "fd00::/8";
 
 fn default_true() -> bool {
     true
@@ -251,6 +261,13 @@ fn elements<'a>(eps: impl Iterator<Item = &'a SocketAddr>) -> Option<String> {
 /// says whether `cfg.yipd_cgroup` exists right now; nft refuses to load a
 /// cgroup match for a path that does not.
 pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
+    arm_script_with(cfg, cgroup_live, &[])
+}
+
+/// [`arm_script`], also keeping `mesh` (the prefixes routed into the
+/// tunnel, from [`crate::routing::parse_tunnel_prefixes`]) in the tunnel
+/// besides [`MESH_V6`].
+pub fn arm_script_with(cfg: &KillSwitchConfig, cgroup_live: bool, mesh: &[MeshPrefix]) -> String {
     let tun = &cfg.tunnel_ifname;
     let mark = cfg.fwmark;
     let v4 = elements(cfg.underlay.iter().filter(|e| e.is_ipv4()));
@@ -292,6 +309,32 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
         let _ = writeln!(s, "\t}}");
     }
 
+    // Mesh destinations: only ever through the tunnel.
+    let mesh4: Vec<String> = mesh
+        .iter()
+        .filter(|p| p.addr.is_ipv4())
+        .map(MeshPrefix::to_string)
+        .collect();
+    let mut mesh6: Vec<String> = vec![MESH_V6.into()];
+    mesh6.extend(
+        mesh.iter()
+            .filter(|p| p.addr.is_ipv6())
+            .map(MeshPrefix::to_string),
+    );
+    for (name, ty, elems) in [
+        ("mesh4", "ipv4_addr", &mesh4),
+        ("mesh6", "ipv6_addr", &mesh6),
+    ] {
+        let _ = writeln!(s, "\tset {name} {{");
+        let _ = writeln!(s, "\t\ttype {ty}");
+        let _ = writeln!(s, "\t\tflags interval");
+        let _ = writeln!(s, "\t\tauto-merge");
+        if !elems.is_empty() {
+            let _ = writeln!(s, "\t\telements = {{ {} }}", elems.join(", "));
+        }
+        let _ = writeln!(s, "\t}}");
+    }
+
     // Named counters, defined before the rules that reference them.
     let _ = writeln!(s, "\tcounter blocked_output {{ }}");
     let _ = writeln!(s, "\tcounter blocked_forward {{ }}");
@@ -321,6 +364,7 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
     );
     let _ = writeln!(s, "\t\toifname \"lo\" accept");
     let _ = writeln!(s, "\t\toifname \"{tun}\" accept");
+    mesh_drops(&mut s, "blocked_output");
     if let Some(m) = &cgroup {
         let _ = writeln!(s, "\t\t{m} accept");
     }
@@ -367,6 +411,7 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
     );
     let _ = writeln!(s, "\t\toifname \"{tun}\" accept");
     let _ = writeln!(s, "\t\tiifname \"{tun}\" accept");
+    mesh_drops(&mut s, "blocked_forward");
     if cfg.allow_forward {
         lan_rules(&mut s, "blocked_forward");
     }
@@ -376,7 +421,55 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
     s
 }
 
-/// Accepts the LAN destinations, except DNS to them (counted in `counter`).
+/// Drops mesh destinations that are not going into the tunnel (this comes
+/// right after the tunnel's accept).
+fn mesh_drops(s: &mut String, counter: &str) {
+    let _ = writeln!(s, "\t\tip daddr @mesh4 counter name {counter} drop");
+    let _ = writeln!(s, "\t\tip6 daddr @mesh6 counter name {counter} drop");
+}
+
+/// A prefix routed into the tunnel (`10.42.0.0/16`, `fd7a::/48`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MeshPrefix {
+    /// The network address.
+    pub addr: IpAddr,
+    /// The prefix length.
+    pub len: u8,
+}
+
+impl std::fmt::Display for MeshPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+
+impl std::str::FromStr for MeshPrefix {
+    type Err = NetguardError;
+    /// `ADDR/LEN` or a bare address (a host route); only real prefixes:
+    /// no default route, nothing unspecified, multicast or link-local.
+    fn from_str(raw: &str) -> Result<Self> {
+        let bad = || NetguardError::invalid("mesh prefix", raw);
+        let (a, l) = raw.split_once('/').unwrap_or((raw, ""));
+        let addr: IpAddr = a.parse().map_err(|_| bad())?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let len: u8 = if l.is_empty() {
+            max
+        } else {
+            l.parse().map_err(|_| bad())?
+        };
+        let link_local = match addr {
+            IpAddr::V4(v) => v.is_link_local(),
+            IpAddr::V6(v) => (v.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        if len == 0 || len > max || addr.is_unspecified() || addr.is_multicast() || link_local {
+            return Err(bad());
+        }
+        Ok(Self { addr, len })
+    }
+}
+
+/// Accepts the LAN destinations, except DNS and name discovery to them
+/// (counted in `counter`).
 fn lan_rules(s: &mut String, counter: &str) {
     let _ = writeln!(
         s,
@@ -416,6 +509,60 @@ mod tests {
     }
 
     #[test]
+    fn mesh_destinations_never_leave_but_through_the_tunnel() {
+        let mesh: Vec<MeshPrefix> = vec![
+            "10.42.0.0/16".parse().unwrap(),
+            "fd7a::/48".parse().unwrap(),
+        ];
+        let cfg = KillSwitchConfig {
+            allow_lan: true,
+            allow_forward: true,
+            ..cfg()
+        };
+        let s = arm_script_with(&cfg.validated().unwrap(), true, &mesh);
+        assert!(s.contains("elements = { 10.42.0.0/16 }"), "{s}");
+        assert!(s.contains("elements = { fd00::/8, fd7a::/48 }"), "{s}");
+        for (chain, end) in [
+            ("chain output", "chain forward"),
+            ("chain forward", "\n}\n"),
+        ] {
+            let c = &s[s.find(chain).unwrap()..];
+            let c = &c[..c.find(end).unwrap_or(c.len())];
+            let tun = c.find("accept").unwrap();
+            let drop4 = c.find("ip daddr @mesh4").unwrap();
+            let lan = c.find("ip daddr { 10.0.0.0/8").unwrap();
+            assert!(tun < drop4 && drop4 < lan, "{chain}: {c}");
+        }
+        // Name discovery and DNS stay blocked to the LAN; no multicast.
+        assert!(s.contains("th dport { 53, 137, 138, 853, 5353, 5355 }"));
+        assert!(!s.contains("224.0.0.0/4") && !s.contains("ff02::/16 }"));
+        // DHCP and neighbour discovery keep their own rules.
+        assert!(s.contains("udp sport 68 udp dport 67 accept"));
+        assert!(s.contains("nd-neighbor-solicit"));
+    }
+
+    #[test]
+    fn mesh_prefixes_parse_strictly() {
+        assert_eq!(
+            "10.42.0.0/16".parse::<MeshPrefix>().unwrap().to_string(),
+            "10.42.0.0/16"
+        );
+        assert_eq!("fd7a::1".parse::<MeshPrefix>().unwrap().len, 128);
+        for bad in [
+            "default",
+            "0.0.0.0/0",
+            "fe80::/64",
+            "ff02::1",
+            "10.0.0.0/33",
+            "10.0.0.0/0",
+            "1.2.3.4/x",
+            "a; drop",
+        ] {
+            assert!(bad.parse::<MeshPrefix>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn lan_and_forward_are_blocked_unless_allowed() {
         let off = arm_script(&cfg().validated().unwrap(), true);
         assert!(!off.contains("192.168.0.0/16"), "{off}");
@@ -436,7 +583,9 @@ mod tests {
         );
         assert!(output.contains(&format!("ip6 daddr {{ {LAN_V6} }} accept")));
         // DNS to the LAN is dropped first.
-        let dns = output.find("th dport { 53, 853 } ip daddr").unwrap();
+        let dns = output
+            .find("th dport { 53, 137, 138, 853, 5353, 5355 } ip daddr")
+            .unwrap();
         assert!(
             dns < output
                 .find(&format!("ip daddr {{ {LAN_V4} }} accept"))

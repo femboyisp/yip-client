@@ -44,24 +44,35 @@ pub fn strip(content: &str) -> String {
     strip_with(content, &[])
 }
 
-/// [`strip`], knowing the mesh servers the block was written with. A block
-/// whose end marker was lost ends at the first line the block itself could
-/// not have written: a `nameserver` line for one of `ours`, then one
-/// `search` line. The user's own `nameserver` lines, which follow the block,
-/// are never taken for part of it.
+/// [`strip`], knowing the mesh servers the block was written with.
+/// Everything between the two markers goes. Only a block whose end marker
+/// was lost needs a guess: it ends at the first line the block itself
+/// could not have written (a `nameserver` line for one of `ours`, then one
+/// `search` line), so the user's own `nameserver` lines, which follow the
+/// block, are never taken for part of it.
 pub fn strip_with(content: &str, ours: &[IpAddr]) -> String {
+    let lines: Vec<&str> = content.lines().collect();
     let mut out = String::with_capacity(content.len());
     let mut in_block = false;
+    let mut closed = false;
     let mut seen_search = false;
-    for line in content.lines() {
+    for (i, line) in lines.iter().copied().enumerate() {
         if line == BEGIN_MARK {
             in_block = true;
             seen_search = false;
+            // Does this block have its end marker (before any next block)?
+            closed = lines[i + 1..]
+                .iter()
+                .take_while(|l| **l != BEGIN_MARK)
+                .any(|l| *l == END_MARK);
             continue;
         }
         if in_block {
             if line == END_MARK {
                 in_block = false;
+                continue;
+            }
+            if closed {
                 continue;
             }
             let mut words = line.split_whitespace();
@@ -233,6 +244,15 @@ mod tests {
         // Something appended a line while the block was there.
         let edited = format!("{applied}nameserver 9.9.9.9\n");
         assert_eq!(strip(&edited), format!("{ORIG}nameserver 9.9.9.9\n"));
+    }
+
+    #[test]
+    fn an_intact_block_goes_whole_even_without_knowing_the_servers() {
+        for route_all in [false, true] {
+            let applied = apply(ORIG, &cfg(route_all)).unwrap();
+            assert_eq!(strip_with(&applied, &[]), ORIG, "route_all {route_all}");
+            assert_eq!(strip(&applied), ORIG);
+        }
     }
 
     #[test]

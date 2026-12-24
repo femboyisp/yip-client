@@ -6,6 +6,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
+/// How long one `nft`, `ip` or `nmcli` run may take before it is killed.
+pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// What a finished command produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
@@ -94,11 +97,47 @@ impl CommandRunner for SystemRunner {
                 pipe.write_all(input.as_bytes())?;
             }
         }
-        let out = child.wait_with_output()?;
+        // Read both pipes while waiting, so a chatty child cannot fill one
+        // and stall; give up on a child that hangs.
+        let reader = |p: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut p) = p {
+                    let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+                }
+                buf
+            })
+        };
+        let out_t = reader(child.stdout.take().map(|p| Box::new(p) as _));
+        let err_t = reader(child.stderr.take().map(|p| Box::new(p) as _));
+        let deadline = std::time::Instant::now() + COMMAND_TIMEOUT;
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break Some(st);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let stdout = out_t.join().unwrap_or_default();
+        let stderr = err_t.join().unwrap_or_default();
+        let Some(status) = status else {
+            return Err(NetguardError::Command {
+                program: describe(program, args),
+                status: -1,
+                stderr: format!(
+                    "killed after {}s without finishing",
+                    COMMAND_TIMEOUT.as_secs()
+                ),
+            });
+        };
         Ok(Output {
-            status: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            status: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
 }

@@ -27,6 +27,9 @@ use crate::state::{Saved, StateLock, StateStore};
 use crate::{NetguardError, Result};
 use serde::{Deserialize, Serialize};
 
+/// How long the watcher and `status` wait for the kill-switch lock.
+pub const WATCH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What `disarm` did, beyond removing the kill switch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisarmReport {
@@ -44,6 +47,9 @@ pub struct StatusReport {
     pub status: KillSwitchStatus,
     /// The saved state, when it could be read.
     pub saved: Option<ArmedState>,
+    /// The saved settings are not applied yet (arming them failed; the
+    /// watch service retries): the kernel may still have the previous ones.
+    pub pending: bool,
     /// Why the saved state cannot be trusted, if it cannot.
     pub error: Option<String>,
 }
@@ -108,9 +114,13 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
             }
         };
         let cfg = (self.augment)(cfg).validated()?;
+        // Pending until the kernel has it: status says so, and the watcher
+        // retries while it is.
         self.store.save_killswitch(&ArmedState {
             config: cfg.clone(),
             cgroup_id: None,
+            mesh: Vec::new(),
+            pending: true,
         })?;
         match self.ks.arm(&cfg) {
             Ok(mut report) => {
@@ -122,8 +132,8 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
                 Ok(report)
             }
             Err(e) if was_armed => Err(NetguardError::State(format!(
-                "re-arming failed: {e}; the kill switch stays armed as it was, and the watch \
-                 service retries"
+                "re-arming failed: {e}; the kill switch stays armed with its previous rules, \
+                 the new settings are saved as pending, and the watch service retries them"
             ))),
             Err(e) => {
                 // A fresh arm: take down whatever part got installed.
@@ -202,7 +212,7 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     /// What the kernel has installed, the saved state, and whether that
     /// state is readable.
     pub fn status(&self) -> Result<StatusReport> {
-        let lock = self.store.lock_killswitch();
+        let lock = self.store.lock_killswitch_within(WATCH_LOCK_WAIT);
         let (saved, mut error) = match self.store.killswitch_saved() {
             Ok(Saved::Valid(st)) => (Some(st), None),
             Ok(Saved::None) => (None, None),
@@ -222,6 +232,7 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
         let status = self.ks.status(&cfg)?;
         Ok(StatusReport {
             armed: status.armed(),
+            pending: saved.as_ref().is_some_and(|st| st.pending),
             status,
             saved,
             error,
@@ -270,7 +281,9 @@ impl Watcher {
     /// the saved state. Returns what to log.
     pub fn pass<R: CommandRunner + ?Sized>(&mut self, ops: &Ops<'_, R>) -> Vec<String> {
         let mut log = Vec::new();
-        let lock = match ops.store.lock_killswitch() {
+        // A command that hangs while holding the lock must not stop the
+        // watcher for long: skip this pass, try again on the next.
+        let lock = match ops.store.lock_killswitch_within(WATCH_LOCK_WAIT) {
             Ok(l) => l,
             Err(e) => {
                 log.push(format!("ALERT: cannot take the kill-switch lock: {e}"));
@@ -293,6 +306,8 @@ impl Watcher {
                 let st = self.fallback.clone().unwrap_or_else(|| ArmedState {
                     config: ops.fallback.clone(),
                     cgroup_id: None,
+                    mesh: Vec::new(),
+                    pending: false,
                 });
                 (st, false)
             }
@@ -345,7 +360,7 @@ mod tests {
     struct Fake {
         calls: Mutex<Vec<Invocation>>,
         table: Mutex<bool>,
-        fail_ip: bool,
+        fail_ip: std::sync::atomic::AtomicBool,
         hook: Option<Hook>,
     }
 
@@ -401,7 +416,9 @@ mod tests {
                      31081:\tnot from all fwmark 0x7969 lookup 31081\n\
                      32766:\tfrom all lookup main\n",
                 )
-            } else if line.contains(" rule add ") && self.fail_ip {
+            } else if line.contains(" rule add ")
+                && self.fail_ip.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 Output::fail(2, "RTNETLINK answers: Operation not permitted")
             } else if line.contains(" rule del ") {
                 Output::fail(2, "No such file or directory")
@@ -436,6 +453,8 @@ mod tests {
             .save_killswitch(&ArmedState {
                 config: fallback(),
                 cgroup_id: None,
+                mesh: Vec::new(),
+                pending: false,
             })
             .unwrap();
         let started = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
@@ -476,7 +495,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::new(dir.path().join("state"));
         let fake = Fake {
-            fail_ip: true,
+            fail_ip: true.into(),
             ..Fake::default()
         };
         let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
@@ -494,10 +513,12 @@ mod tests {
         let old = ArmedState {
             config: fallback(),
             cgroup_id: None,
+            mesh: Vec::new(),
+            pending: false,
         };
         store.save_killswitch(&old).unwrap();
         let fake = Fake {
-            fail_ip: true,
+            fail_ip: true.into(),
             ..Fake::default()
         };
         let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
@@ -515,7 +536,20 @@ mod tests {
             new.validated().unwrap()
         );
         assert!(ops.restore().is_err());
-        assert!(store.killswitch_saved().unwrap().valid().is_some());
+        assert!(store.killswitch_saved().unwrap().valid().unwrap().pending);
+        // Status says the saved settings are not in force yet.
+        *fake.table.lock().unwrap() = true;
+        let st = ops.status().unwrap();
+        assert!(st.armed && st.pending, "{st:?}");
+
+        // The watcher retries; once arming works, nothing is pending.
+        fake.fail_ip
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let log = Watcher::default().pass(&ops);
+        assert!(log.iter().any(|l| l.contains("not applied yet")), "{log:?}");
+        let st = ops.status().unwrap();
+        assert!(!st.pending, "{st:?}");
+        assert!(st.saved.unwrap().config.exit_node);
     }
 
     #[test]

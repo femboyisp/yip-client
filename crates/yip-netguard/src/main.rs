@@ -75,11 +75,22 @@ mod linux {
         serde_json::to_string(v).map_err(|e| NetguardError::State(e.to_string()))
     }
 
+    /// How long one D-Bus exchange (systemd-resolved) may take.
+    const DBUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Runs `f` (a D-Bus exchange) to completion, giving up after
+    /// [`DBUS_TIMEOUT`] so a hung bus never blocks a command for good.
     fn block_on<F: std::future::Future>(f: F) -> Result<F::Output> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(rt.block_on(f))
+        rt.block_on(async { tokio::time::timeout(DBUS_TIMEOUT, f).await })
+            .map_err(|_| {
+                NetguardError::Busy(format!(
+                    "D-Bus did not answer within {}s",
+                    DBUS_TIMEOUT.as_secs()
+                ))
+            })
     }
 
     fn detect_backend() -> Result<Backend> {
@@ -244,12 +255,14 @@ mod linux {
         }
     }
 
-    /// [`tidy_dns_locked`] under the DNS lock (boot).
+    /// [`tidy_dns_locked`] if the DNS lock is free (boot). Never waits: a
+    /// DNS command that hangs must not hold up the kill switch.
     fn tidy_dns(store: &StateStore) {
-        match store.lock_dns() {
-            Ok(_lock) => {
+        match store.try_lock_dns() {
+            Ok(Some(_lock)) => {
                 tidy_dns_locked(store);
             }
+            Ok(None) => eprintln!("yip-netguard: DNS is busy; the watch service tidies it"),
             Err(e) => eprintln!("yip-netguard: ALERT: cannot take the DNS lock: {e}"),
         }
     }
@@ -259,8 +272,11 @@ mod linux {
     /// tunnel, and resolv.conf is cleaned while it is gone, so all three are
     /// re-applied when the tunnel appears with a new ifindex.
     fn watch_dns(store: &StateStore, applied: Option<i32>) -> Option<i32> {
-        let _lock = match store.lock_dns() {
-            Ok(l) => l,
+        // Never wait for a DNS command (a hung D-Bus or nmcli call): skip
+        // this pass, so the kill switch keeps its rhythm.
+        let _lock = match store.try_lock_dns() {
+            Ok(Some(l)) => l,
+            Ok(None) => return applied,
             Err(e) => {
                 eprintln!("yip-netguard: ALERT: cannot take the DNS lock: {e}");
                 return applied;
@@ -314,8 +330,10 @@ mod linux {
             // re-apply the saved kill switch with yipd's current endpoints,
             // and take mesh DNS out of resolv.conf while there is no tunnel.
             Command::Restore => {
+                // The kill switch first: DNS upkeep never delays it.
+                let restored = ops.restore();
                 tidy_dns(&store);
-                match ops.restore()? {
+                match restored? {
                     Some(report) => {
                         warn_all(&report.warnings);
                         json(&report)

@@ -185,6 +185,25 @@ pub fn has_exit_route(show_output: &str, tunnel: &str) -> bool {
     })
 }
 
+/// Lists the routes through the tunnel for one family.
+pub fn tunnel_routes(fam: Family, tunnel: &str) -> Vec<String> {
+    v(&[fam.flag(), "route", "show", "dev", tunnel])
+}
+
+/// The prefixes in `ip route show dev TUN` output (the first word of each
+/// line), skipping the default route, link-local and multicast, and
+/// anything that does not parse.
+pub fn parse_tunnel_prefixes(show_output: &str) -> Vec<crate::nft::MeshPrefix> {
+    let mut out: Vec<crate::nft::MeshPrefix> = show_output
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Lists rules for one family, to check which of ours are installed.
 pub fn rule_show(fam: Family) -> Vec<String> {
     v(&[fam.flag(), "rule", "show"])
@@ -321,6 +340,16 @@ mod tests {
             "yip0"
         ));
         assert!(!has_exit_route("10.0.0.0/8 dev yip0\n", "yip0"));
+    }
+
+    #[test]
+    fn tunnel_prefixes_from_ip_route_show() {
+        let out = "default dev yip0 scope link\n10.42.0.0/16 proto kernel scope link src 10.42.0.7\nfe80::/64 proto kernel metric 256\nfd7a::/48 proto kernel metric 256\nmulticast ff00::/8 table local\n10.42.0.0/16 metric 5\n";
+        let got: Vec<String> = parse_tunnel_prefixes(out)
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(got, vec!["10.42.0.0/16", "fd7a::/48"]);
     }
 
     #[test]

@@ -33,6 +33,9 @@ pub enum NetguardError {
     /// The persisted state could not be read or written.
     #[error("state: {0}")]
     State(String),
+    /// A lock is held by another command for longer than this one waits.
+    #[error("busy: {0}")]
+    Busy(String),
 }
 
 impl NetguardError {

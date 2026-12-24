@@ -78,6 +78,14 @@ pub struct ArmedState {
     /// The id of yipd's cgroup when the rules were loaded, if it existed.
     #[serde(default)]
     pub cgroup_id: Option<u64>,
+    /// The prefixes routed into the tunnel when the rules were loaded; they
+    /// are kept from leaving through any other interface.
+    #[serde(default)]
+    pub mesh: Vec<crate::nft::MeshPrefix>,
+    /// Saved before arming and not applied yet (arming failed): the kernel
+    /// may still have the previous settings. The watcher retries.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// What the kernel currently has installed.
@@ -126,11 +134,16 @@ pub struct Observed {
     pub tunnel_up: bool,
     /// yipd's cgroup id now.
     pub cgroup_id: Option<u64>,
+    /// The prefixes routed into the tunnel now (empty while it is down).
+    pub mesh: Vec<crate::nft::MeshPrefix>,
 }
 
 /// Why the armed kill switch must be re-applied, or `None` when the kernel
 /// still matches it.
 pub fn rearm_reason(armed: &ArmedState, now: &Observed) -> Option<String> {
+    if armed.pending {
+        return Some("the saved settings are not applied yet".into());
+    }
     if !now.status.nft_table {
         return Some("the nftables table is gone (firewall reload?)".into());
     }
@@ -145,6 +158,13 @@ pub fn rearm_reason(armed: &ArmedState, now: &Observed) -> Option<String> {
     }
     if armed.config.yipd_cgroup.is_some() && now.cgroup_id != armed.cgroup_id {
         return Some("yipd's cgroup changed (yipd started or restarted)".into());
+    }
+    // While the tunnel is down its routes are gone; the last ones stay.
+    if now.tunnel_up && !now.mesh.is_empty() && now.mesh != armed.mesh {
+        return Some(format!(
+            "the routes into {} changed",
+            armed.config.tunnel_ifname
+        ));
     }
     None
 }
@@ -185,10 +205,11 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         let cfg = cfg.validated()?;
         let cgroup_id = self.roots.cgroup_id(cfg.yipd_cgroup.as_deref());
         let cgroup_matched = cgroup_id.is_some() && !cfg.yipd_ports.is_empty();
+        let mesh = self.mesh_prefixes(&cfg)?;
         self.runner.run_checked(
             "nft",
             &args(&["-f", "-"]),
-            Some(&nft::arm_script(&cfg, cgroup_id.is_some())),
+            Some(&nft::arm_script_with(&cfg, cgroup_id.is_some(), &mesh)),
         )?;
         let mut warnings = Vec::new();
         if !cgroup_matched && cfg.underlay.is_empty() {
@@ -223,10 +244,31 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
             state: Some(ArmedState {
                 config: cfg,
                 cgroup_id,
+                mesh,
+                pending: false,
             }),
             cgroup_matched,
             warnings,
         })
+    }
+
+    /// The prefixes routed into the tunnel now (none while it is down).
+    pub fn mesh_prefixes(&self, cfg: &KillSwitchConfig) -> Result<Vec<crate::nft::MeshPrefix>> {
+        let mut out = Vec::new();
+        if !self.roots.link_exists(&cfg.tunnel_ifname) {
+            return Ok(out);
+        }
+        for fam in self.families() {
+            let r =
+                self.runner
+                    .run("ip", &routing::tunnel_routes(fam, &cfg.tunnel_ifname), None)?;
+            if r.success() {
+                out.extend(routing::parse_tunnel_prefixes(&r.stdout));
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 
     fn delete_rules(&self, cfg: &KillSwitchConfig, fam: Family) -> Result<()> {
@@ -315,6 +357,7 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
             status: self.status(&armed.config)?,
             tunnel_up: self.roots.link_exists(&armed.config.tunnel_ifname),
             cgroup_id: self.roots.cgroup_id(armed.config.yipd_cgroup.as_deref()),
+            mesh: self.mesh_prefixes(&armed.config)?,
         })
     }
 }
@@ -599,6 +642,7 @@ mod tests {
             },
             tunnel_up: true,
             cgroup_id: Some(7),
+            mesh: Vec::new(),
         }
     }
 
@@ -611,6 +655,8 @@ mod tests {
                 ..cfg()
             },
             cgroup_id: Some(7),
+            mesh: Vec::new(),
+            pending: false,
         };
         assert_eq!(rearm_reason(&armed, &healthy()), None);
 
@@ -641,6 +687,8 @@ mod tests {
         let plain = ArmedState {
             config: cfg(),
             cgroup_id: None,
+            mesh: Vec::new(),
+            pending: false,
         };
         let mut o = healthy();
         o.cgroup_id = Some(99);
@@ -658,6 +706,8 @@ mod tests {
                 ..cfg()
             },
             cgroup_id: None,
+            mesh: Vec::new(),
+            pending: false,
         };
         let o = KillSwitch::with_roots(&r, false, roots.clone())
             .observe(&armed)

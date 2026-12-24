@@ -1260,6 +1260,8 @@ export interface KillSwitchStatus {
     blocked_packets?: number | null;
   };
   saved: { config: KillSwitchSettings } | null;
+  /** The saved settings are not applied yet (arming failed; the watch service retries). */
+  pending?: boolean;
   /** Why the saved state cannot be trusted (an unreadable state file), if so. */
   error?: string | null;
 }

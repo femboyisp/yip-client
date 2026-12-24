@@ -105,6 +105,13 @@
     </p>
   {/if}
 
+  {#if status?.pending}
+    <p data-testid="killswitch-pending" class="text-[11px] font-mono text-yellow-400">
+      The last settings are not applied yet: the kill switch still has its previous rules, and the watch
+      service keeps trying.
+    </p>
+  {/if}
+
   {#if status?.armed && status.status.ip_rules === false}
     <p class="text-[11px] font-mono text-yellow-400">
       The firewall table is in place but its routing rules are missing; the watch service puts them back.
@@ -117,7 +124,8 @@
       <span>
         <span class="font-bold">Allow local network</span>: this computer may reach private and link-local
         addresses outside the tunnel (printers, file shares, and replies to SSH from the LAN). DNS to the LAN
-        stays blocked. Off by default: the LAN is blocked too.
+        stays blocked, and so do mDNS, LLMNR and NetBIOS name lookups, which would announce this computer's
+        name. Mesh addresses never leave outside the tunnel. Off by default: the LAN is blocked too.
       </span>
     </label>
     <label class="flex items-start gap-2 text-[11px] font-mono text-neutral-300">
