@@ -205,6 +205,7 @@ fn test_profile_and_route_mode_serde() {
         magic_dns: None,
         mnemonic_backup: None,
         crypto_workers: 4,
+        directory_node_id: None,
         created_at: "2026-10-27T20:00:00Z".into(),
     };
 

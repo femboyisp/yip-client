@@ -2,6 +2,7 @@
 
 //! Mobile tunnel abstraction, packet channel, and runtime components.
 
+pub mod backup;
 pub mod channel;
 pub mod ctrl;
 pub mod engine;
@@ -24,7 +25,7 @@ pub use engine::{
     PACKET_TYPE_HANDSHAKE_INIT, PACKET_TYPE_HANDSHAKE_RESP,
 };
 pub use ffi_c::{
-    yip_mobile_build_peer_register_body, yip_mobile_generate_mnemonic, yip_mobile_is_proxy_running,
+    yip_mobile_build_peer_register_body, yip_mobile_is_proxy_running, yip_mobile_key_backup,
     yip_mobile_start_proxy, yip_mobile_stop_proxy, yip_mobile_tunnel_create,
     yip_mobile_tunnel_destroy, yip_mobile_tunnel_feed_packet, yip_mobile_tunnel_free_string,
     yip_mobile_tunnel_get_stats, yip_mobile_tunnel_poll_inbound, yip_mobile_tunnel_start,

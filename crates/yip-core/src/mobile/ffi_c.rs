@@ -468,30 +468,6 @@ pub unsafe extern "C" fn yip_mobile_is_proxy_running(handle: *mut YipMobileHandl
     .unwrap_or(0)
 }
 
-/// Generates a cryptographically secure 24-word BIP-39 mnemonic phrase and deterministic
-/// node identity credentials as a JSON string.
-/// The caller MUST free the returned pointer using `yip_mobile_tunnel_free_string`.
-///
-/// # Safety
-/// The returned pointer is dynamically allocated C string and must be freed by `yip_mobile_tunnel_free_string`.
-#[no_mangle]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn yip_mobile_generate_mnemonic() -> *const std::os::raw::c_char {
-    std::panic::catch_unwind(
-        || match crate::mnemonic::generate_node_mnemonic_full(None) {
-            Ok(res) => match serde_json::to_string(&res) {
-                Ok(json) => match std::ffi::CString::new(json) {
-                    Ok(c_str) => c_str.into_raw(),
-                    Err(_) => std::ptr::null(),
-                },
-                Err(_) => std::ptr::null(),
-            },
-            Err(_) => std::ptr::null(),
-        },
-    )
-    .unwrap_or(std::ptr::null())
-}
-
 /// Reads a non-null, valid UTF-8 C string into an owned `String`.
 ///
 /// # Safety
@@ -550,4 +526,27 @@ pub unsafe extern "C" fn yip_mobile_build_peer_register_body(
         }
     })
     .unwrap_or(std::ptr::null())
+}
+
+/// Runs one key-backup request (#114): a JSON object with an `op` field, as
+/// documented in [`crate::mobile::backup`]. Always returns a JSON reply
+/// (`{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`), or NULL only
+/// if `request_json` is NULL or not UTF-8. The phrase is never stored. The
+/// caller MUST free the result with `yip_mobile_tunnel_free_string`.
+///
+/// # Safety
+/// If non-null, `request_json` must point to a valid NUL-terminated C string.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_key_backup(
+    request_json: *const std::os::raw::c_char,
+) -> *const std::os::raw::c_char {
+    let Some(request) = c_str_arg(request_json) else {
+        return std::ptr::null();
+    };
+    let request = zeroize::Zeroizing::new(request);
+    let reply = crate::mobile::backup::key_backup_call(&request);
+    std::ffi::CString::new(reply)
+        .map(|c| c.into_raw() as *const std::os::raw::c_char)
+        .unwrap_or(std::ptr::null())
 }
