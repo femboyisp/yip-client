@@ -480,7 +480,8 @@ fn upsert_rendezvous_peer(
     let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
     let entry = rt_guard.entry(peer_id).or_default();
     entry.full_node_id = Some(node);
-    entry.last_handshake_secs.get_or_insert_with(now_epoch_secs);
+    // No handshake time here: registering a peer is not a handshake, and
+    // the peer list would read "rekey 0s ago" for a peer never reached.
     if entry.pq_state.is_empty() {
         entry.pq_state = PQ_STATE_NONE.to_string();
     }
