@@ -613,7 +613,10 @@ fn test_jitter_histogram_and_diagnostics() {
     assert_eq!(graph.nodes[2].id, "node-bb02");
     assert_eq!(graph.links[0].latency_category, LatencyCategory::Unmeasured);
     assert_eq!(graph.links[1].latency_category, LatencyCategory::Normal);
-    assert!((graph.avg_rtt_ms - 40.0).abs() < 0.01, "the unmeasured peer is left out");
+    assert!(
+        (graph.avg_rtt_ms - 40.0).abs() < 0.01,
+        "the unmeasured peer is left out"
+    );
     assert_eq!(graph.links[0].metric, None, "no route reported, no metric");
     assert_eq!(LatencyCategory::from_rtt(0.0), LatencyCategory::Unmeasured);
     let routed = PeerInfo {
@@ -622,9 +625,16 @@ fn test_jitter_histogram_and_diagnostics() {
         ..Default::default()
     };
     let with_route = build_mesh_topology(None, None, &[routed], &routes);
-    assert_eq!(with_route.links[0].metric, Some(10), "the reported route's metric");
+    assert_eq!(
+        with_route.links[0].metric,
+        Some(10),
+        "the reported route's metric"
+    );
     let no_ids = build_mesh_topology(None, None, &[relayed("", 5.0), relayed("", 6.0)], &[]);
-    assert_ne!(no_ids.nodes[1].id, no_ids.nodes[2].id, "no id, same address: still two nodes");
+    assert_ne!(
+        no_ids.nodes[1].id, no_ids.nodes[2].id,
+        "no id, same address: still two nodes"
+    );
     let unmeasured_only = build_mesh_topology(None, None, &[relayed("aa01", 0.0)], &[]);
     assert_eq!(unmeasured_only.avg_rtt_ms, 0.0);
 

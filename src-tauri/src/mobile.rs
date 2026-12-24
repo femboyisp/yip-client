@@ -536,7 +536,9 @@ impl MobileVpnBridge {
                     PeerInfo {
                         name,
                         name_unverified: controller_name.is_some(),
-                        name_source: controller_name.as_ref().map(|_| "controller_name".to_string()),
+                        name_source: controller_name
+                            .as_ref()
+                            .map(|_| "controller_name".to_string()),
                         controller_name,
                         id: id_hex.clone(),
                         ip: if is_direct_endpoint(&p.endpoint) {

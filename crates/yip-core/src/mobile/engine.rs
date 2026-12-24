@@ -2432,8 +2432,7 @@ impl MobileTunnelHandle {
                         }
                         let alias_len = 6.min(id_hex.len());
                         let rt = rt_guard.as_ref().and_then(|m| m.get(&p.peer_id));
-                        let handshake_seen =
-                            rt.and_then(|r| r.last_handshake_secs).is_some();
+                        let handshake_seen = rt.and_then(|r| r.last_handshake_secs).is_some();
                         let handshake_secs_ago = rt
                             .and_then(|r| r.last_handshake_secs)
                             .map(|ts| now_secs.saturating_sub(ts))
