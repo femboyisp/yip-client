@@ -208,8 +208,9 @@ pub enum ResyncOutcome {
     /// yipd's rules could not be read: left alone, warning set. `retry` is
     /// false for an unknown command, which asking again will not change.
     Unknown { retry: bool },
-    /// A retry stopped: the profile changed, a gap or an explicit push
-    /// came, or yipd stopped answering.
+    /// A retry stopped, or the check was skipped: the profile changed, a
+    /// gap or an explicit push came, yipd stopped answering, or the user
+    /// disconnected.
     Stopped,
 }
 
@@ -800,6 +801,12 @@ impl AppState {
     }
 
     async fn resync_locked(&self) -> ResyncOutcome {
+        // Disconnect sets the flag before it waits for `split_push_lock`,
+        // which every caller holds here: a check that started before the
+        // disconnect cannot push or warn after it.
+        if self.is_disconnected() {
+            return ResyncOutcome::Stopped;
+        }
         let Some((id, own)) = self.profiles.lock().ok().and_then(|s| {
             s.get_active()
                 .map(|p| (p.id.clone(), p.split_tunnel.clone()))
@@ -816,6 +823,7 @@ impl AppState {
                     self.set_split_warning(Some(id), None);
                     ResyncOutcome::InSync
                 }
+                GapAction::Push if self.is_disconnected() => ResyncOutcome::Stopped,
                 GapAction::Push => ResyncOutcome::Pushed(self.sync_split_locked(Some(&id)).await),
                 GapAction::AskUser => {
                     self.set_split_warning(
@@ -856,7 +864,9 @@ impl AppState {
         let epoch = self.split_epoch.load(Ordering::SeqCst);
         let profile = self.active_profile_id();
         let unchanged = || {
-            self.split_epoch.load(Ordering::SeqCst) == epoch && self.active_profile_id() == profile
+            self.split_epoch.load(Ordering::SeqCst) == epoch
+                && self.active_profile_id() == profile
+                && !self.is_disconnected()
         };
         let mut delay = first;
         loop {
@@ -1105,9 +1115,16 @@ impl AppState {
             // profile stays; only the connection's state and its warnings
             // (split pushes, drift) go. Rules yipd still applies stay
             // visible (see `split_drift_inner`).
-            self.detach_daemon();
+            // Flag and epoch first: a gap check or retry already running
+            // stops at its next check (`resync_locked`,
+            // `retry_unknown_split`). The warning is cleared under
+            // `split_push_lock`, after any push that holds it now.
             self.disconnected
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.split_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.detach_daemon();
+            let _turn = self.split_push_lock.lock().await;
             self.set_split_warning(None, None);
             Ok(())
         }
@@ -2712,6 +2729,51 @@ mod tests {
         // Connecting again brings the checks back.
         state.connect_profile_inner(&a.id).await.unwrap();
         assert!(!state.is_disconnected());
+    }
+
+    /// A gap check and a retry that are waiting for the split lock when
+    /// the user disconnects push nothing and bring no warning back, in
+    /// whichever order the three get the lock. A new Connect afterwards
+    /// pushes the profile's rules as usual.
+    #[tokio::test]
+    async fn a_check_running_during_disconnect_pushes_nothing() {
+        let (_dir, _mock, state, a) = connected_with_split_rules().await;
+        let state = Arc::new(state);
+        // yipd restarted and holds no rules: a gap check would push them.
+        state
+            .client
+            .set_split_tunnel(&SplitTunnelConfig::default())
+            .await
+            .unwrap();
+        let guard = state.split_push_lock.lock().await;
+        let st = Arc::clone(&state);
+        let gap_check = tokio::spawn(async move { st.resync_split_after_gap().await });
+        let st = Arc::clone(&state);
+        let retry = tokio::spawn(async move {
+            st.retry_unknown_split(
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(10),
+            )
+            .await
+        });
+        let st = Arc::clone(&state);
+        let disconnect = tokio::spawn(async move { st.disconnect_inner().await });
+        // Disconnect sets its flag before it waits for the lock.
+        while !state.is_disconnected() {
+            tokio::task::yield_now().await;
+        }
+        drop(guard);
+        assert_eq!(gap_check.await.unwrap(), ResyncOutcome::Stopped);
+        assert_eq!(retry.await.unwrap(), ResyncOutcome::Stopped);
+        disconnect.await.unwrap().unwrap();
+        let yipd = state.client.get_split_tunnel().await.unwrap();
+        assert!(!yipd.enabled, "nothing pushed after the disconnect");
+        assert_eq!(state.split_warning(), None);
+
+        state.connect_profile_inner(&a.id).await.unwrap();
+        let yipd = state.client.get_split_tunnel().await.unwrap();
+        assert!(yipd.enabled && yipd.cidrs == vec!["10.0.0.0/8".to_string()]);
+        assert_eq!(state.split_warning(), None);
     }
 
     /// Split rules yipd still applies after Disconnect (yipd keeps
