@@ -44,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.femboyisp.yip.data.NO_DATA_DASH
+import com.femboyisp.yip.data.formatMbps
 import com.femboyisp.yip.data.formatRtt
 import com.femboyisp.yip.data.VpnRepository
 import com.femboyisp.yip.ui.components.DualSparklineChart
@@ -128,7 +130,7 @@ fun StatsScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 2. Latency Jitter Graph Card
+        // 2. Latency Graph Card (no jitter measurement exists)
         LatencyJitterCard(
             currentRtt = vpnState.rttMs,
             latencyHistory = telemetry.latencyHistory
@@ -151,10 +153,10 @@ fun StatsScreen(
 
 @Composable
 private fun ThroughputChartCard(
-    downMbps: Double,
-    upMbps: Double,
-    downHistory: List<Float>,
-    upHistory: List<Float>
+    downMbps: Double?,
+    upMbps: Double?,
+    downHistory: List<Float?>,
+    upHistory: List<Float?>
 ) {
     Card(
         modifier = Modifier
@@ -221,15 +223,16 @@ private fun ThroughputChartCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                // Not measured yet (the first reading): a dash, not 0.0 Mbps.
                 RatePill(
                     label = "DOWN",
-                    value = String.format(Locale.US, "%.1f Mbps", downMbps),
+                    value = formatMbps(downMbps)?.let { "$it Mbps" } ?: NO_DATA_DASH,
                     color = ConnectedGreen,
                     icon = Icons.Filled.ArrowDownward
                 )
                 RatePill(
                     label = "UP",
-                    value = String.format(Locale.US, "%.1f Mbps", upMbps),
+                    value = formatMbps(upMbps)?.let { "$it Mbps" } ?: NO_DATA_DASH,
                     color = NeonOrange,
                     icon = Icons.Filled.ArrowUpward
                 )
@@ -294,9 +297,10 @@ private fun ThroughputChartCard(
                     )
                 }
 
-                val peak = maxOf(downHistory.maxOrNull() ?: 0f, upHistory.maxOrNull() ?: 0f)
+                // Over measured samples only; none measured: a dash.
+                val peak = (downHistory.filterNotNull() + upHistory.filterNotNull()).maxOrNull()
                 Text(
-                    text = String.format(Locale.US, "Peak: %.0f Mbps", peak),
+                    text = peak?.let { String.format(Locale.US, "Peak: %.0f Mbps", it) } ?: "Peak: $NO_DATA_DASH",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp,
                     color = TextSecondary
@@ -408,7 +412,7 @@ private fun LatencyJitterCard(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = "ROUND-TRIP LATENCY & JITTER",
+                            text = "ROUND-TRIP LATENCY",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,

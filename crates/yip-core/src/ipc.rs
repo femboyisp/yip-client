@@ -76,10 +76,16 @@ pub struct PeerInfo {
     /// milliseconds, so `Some(0.0)` is a real reading below 1 ms.
     #[serde(default)]
     pub rtt_ms: Option<f64>,
+    /// `None` (NO DATA) when nothing counted this peer's bytes, e.g. a
+    /// mobile peer when the tunnel's counters cover several peers.
     #[serde(default)]
-    pub rx_bytes: u64,
+    pub rx_bytes: Option<u64>,
+    /// As `rx_bytes`.
     #[serde(default)]
-    pub tx_bytes: u64,
+    pub tx_bytes: Option<u64>,
+    /// The path to a connected peer: direct, or through a relay. Says
+    /// nothing about a peer that is not connected (see
+    /// [`PeerInfo::is_connected`]).
     #[serde(default = "default_true")]
     pub direct: bool,
     #[serde(default = "default_kem_algo")]
@@ -88,6 +94,10 @@ pub struct PeerInfo {
     pub pqc_hybrid: bool,
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// yipd's session state: `idle`, `handshaking` or `established`. The
+    /// mobile engine's peers read `established` once a handshake completed.
+    /// `None` when nothing reported it (the peer then counts as not
+    /// connected).
     #[serde(default)]
     pub state: Option<String>,
     /// The alias the operator set for this peer.
@@ -144,9 +154,9 @@ struct RawPeerInfo {
     #[serde(default)]
     rtt_ms: Option<f64>,
     #[serde(default)]
-    rx_bytes: u64,
+    rx_bytes: Option<u64>,
     #[serde(default)]
-    tx_bytes: u64,
+    tx_bytes: Option<u64>,
     #[serde(default = "default_true")]
     direct: bool,
     #[serde(default = "default_kem_algo")]
@@ -268,9 +278,16 @@ impl PeerInfo {
         self.relabel();
     }
 
-    /// Work out `name`, `name_unverified` and `resolved_name_shown` from
-    /// the name fields. With no name reported, `name` is left as it is (a
-    /// name from the public key).
+    /// Whether the peer has an established session: yipd's `state` is
+    /// `established` (any case). A peer that is idle or still handshaking,
+    /// or whose state nobody reported, is not connected: it is neither
+    /// online nor direct nor relayed, whatever its endpoint says.
+    pub fn is_connected(&self) -> bool {
+        self.state
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("established"))
+    }
+
     /// Whether yipd's resolved name comes from a source that vouches for it
     /// (the operator's alias, a CA-pinned name or the controller's
     /// certificate), not a name the peer chose itself.
@@ -280,6 +297,13 @@ impl PeerInfo {
             .is_some_and(|s| VOUCHED_NAME_SOURCES.contains(&s))
     }
 
+    /// Work out the label from the name fields. `name` becomes, in order:
+    /// the operator's alias (verified); yipd's resolved name (unverified
+    /// unless its source vouches for it, see
+    /// [`PeerInfo::resolved_name_vouched`]); the controller's name
+    /// (unverified); else `name` is left as it is (a name from the public
+    /// key) and is not marked. `resolved_name_shown` is yipd's resolved name
+    /// when it differs from the new label (ignoring case), else `None`.
     pub fn relabel(&mut self) {
         let resolved_vouched = self.resolved_name_vouched();
         let (name, unverified) = if let Some(alias) = &self.alias {
@@ -307,8 +331,8 @@ impl Default for PeerInfo {
             id: String::new(),
             ip: String::new(),
             rtt_ms: None,
-            rx_bytes: 0,
-            tx_bytes: 0,
+            rx_bytes: None,
+            tx_bytes: None,
             direct: true,
             kem_algo: default_kem_algo(),
             pqc_hybrid: false,
@@ -1110,6 +1134,9 @@ impl IpcClient {
                     peer.endpoint = Some(ep.to_string());
                 }
             }
+            // `direct` describes the path to a connected peer only: a peer
+            // without an endpoint and not relayed has not been reached, and
+            // `state` (not `direct`) says so (see `PeerInfo::is_connected`).
             if let Some(direct_val) = item.get("direct").and_then(|v| v.as_bool()) {
                 peer.direct = direct_val;
             } else {

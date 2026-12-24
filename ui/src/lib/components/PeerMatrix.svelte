@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatRtt, type PeerInfo } from '$lib/api';
+  import { formatRtt, peerConnected, type PeerInfo } from '$lib/api';
 
   interface Props {
     peers: PeerInfo[];
@@ -8,7 +8,12 @@
 
   let { peers, connected }: Props = $props();
 
-  function formatBytes(bytes: number): string {
+  // Online: peers with an established session, not every peer yipd knows.
+  const onlineCount = $derived(peers.filter((p) => peerConnected(p)).length);
+
+  // Nothing counted (null): NO DATA, not 0 B.
+  function formatBytes(bytes: number | null | undefined): string {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return 'NO DATA';
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -23,7 +28,7 @@
         ACTIVE MESH PEERS
       </h2>
       <span class="text-[11px] font-mono px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-400">
-        {connected ? peers.length : 0} ONLINE
+        {connected ? onlineCount : 0} ONLINE
       </span>
     </div>
 
@@ -62,7 +67,7 @@
                 title={peer.name_unverified ? `${peer.name} (unverified name) ${peer.ip}` : peer.ip}
               >
                 <div class="flex items-center gap-2 min-w-0">
-                  <span class="w-1.5 h-1.5 rounded-full shrink-0 {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
+                  <span class="w-1.5 h-1.5 rounded-full shrink-0 {!peerConnected(peer) ? 'bg-neutral-600' : peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
                   <!-- A long name truncates; the marker beside it never shrinks. -->
                   <span class="truncate min-w-0 max-w-[28ch]" data-testid="peer-name">{peer.name}</span>
                   {#if peer.name_unverified}
@@ -78,8 +83,13 @@
               </td>
 
               <!-- Transport Mode Badge -->
-              <td class="py-2.5 px-3 whitespace-nowrap">
-                {#if peer.direct}
+              <td class="py-2.5 px-3 whitespace-nowrap" data-testid="peer-transport">
+                <!-- No established session: neither direct nor a relay hop. -->
+                {#if !peerConnected(peer)}
+                  <span class="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded border border-neutral-600 bg-black text-neutral-400">
+                    NOT CONNECTED
+                  </span>
+                {:else if peer.direct}
                   <span class="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded border border-optimalGreen/30 bg-optimalGreen/10 text-optimalGreen">
                     P2P DIRECT
                   </span>

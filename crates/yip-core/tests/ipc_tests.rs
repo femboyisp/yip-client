@@ -34,15 +34,15 @@ async fn test_ipc_client_connection_lifecycle() {
     assert_eq!(peers[0].name, "core-relay-us-east");
     assert_eq!(peers[0].ip, "fd00:yip:4f9a::1");
     assert_eq!(peers[0].rtt_ms, Some(6.2));
-    assert_eq!(peers[0].rx_bytes, 18400000);
-    assert_eq!(peers[0].tx_bytes, 4200000);
+    assert_eq!(peers[0].rx_bytes, Some(18400000));
+    assert_eq!(peers[0].tx_bytes, Some(4200000));
     assert!(peers[0].direct);
 
     assert_eq!(peers[1].name, "home-nas");
     assert_eq!(peers[1].ip, "fd00:yip:4f9a::12");
     assert_eq!(peers[1].rtt_ms, Some(3.1));
-    assert_eq!(peers[1].rx_bytes, 5800000);
-    assert_eq!(peers[1].tx_bytes, 1200000);
+    assert_eq!(peers[1].rx_bytes, Some(5800000));
+    assert_eq!(peers[1].tx_bytes, Some(1200000));
     assert!(peers[1].direct);
 
     // 4. Split tunnel query + update round-trip across connections
@@ -229,8 +229,8 @@ fn test_ipc_types_serde_and_debug() {
         name: "test-peer".to_string(),
         ip: "10.0.0.1".to_string(),
         rtt_ms: Some(12.5),
-        rx_bytes: 1000,
-        tx_bytes: 2000,
+        rx_bytes: Some(1000),
+        tx_bytes: Some(2000),
         direct: true,
         kem_algo: "ML-KEM-768".to_string(),
         pqc_hybrid: true,
@@ -315,7 +315,7 @@ fn test_telemetry_snapshot_and_serde() {
     let mut engine = TelemetryEngine::new(10);
     assert_eq!(engine.active_kem(), "unknown");
     assert_eq!(engine.pqc_handshakes(), 0, "nothing counted yet");
-    assert_eq!(engine.snapshot(0.0, 0.0, None).hybrid_security_bits, 0);
+    assert_eq!(engine.snapshot(None, None, None).hybrid_security_bits, 0);
 
     engine.set_active_kem("ML-KEM-512", 256);
     assert_eq!(engine.active_kem(), "ML-KEM-512");
@@ -326,9 +326,9 @@ fn test_telemetry_snapshot_and_serde() {
     engine.record_sample(40.0, 100.0);
     engine.record_sample(80.0, 100.0);
 
-    let snap = engine.snapshot(42.5, 12.3, Some(5.8));
-    assert_eq!(snap.down_mbps, 42.5);
-    assert_eq!(snap.up_mbps, 12.3);
+    let snap = engine.snapshot(Some(42.5), Some(12.3), Some(5.8));
+    assert_eq!(snap.down_mbps, Some(42.5));
+    assert_eq!(snap.up_mbps, Some(12.3));
     assert_eq!(
         snap.fec_recovery_rate, 0.0,
         "no FEC measurement reads as no data"
@@ -339,12 +339,20 @@ fn test_telemetry_snapshot_and_serde() {
     assert_eq!(snap.pqc_handshakes, 2);
     assert_eq!(snap.hybrid_security_bits, 256);
 
-    let custom_fec_snap = engine.snapshot_with_fec(10.0, 5.0, 98.7, Some(4.2));
+    let custom_fec_snap = engine.snapshot_with_fec(Some(10.0), Some(5.0), 98.7, Some(4.2));
     assert_eq!(custom_fec_snap.fec_recovery_rate, 98.7);
 
     // Default
     let default_snap = TelemetrySnapshot::default();
-    assert_eq!(default_snap.down_mbps, 0.0);
+    // No rate measured: None (JSON null, NO DATA), not 0.0.
+    assert_eq!(default_snap.down_mbps, None);
+    assert_eq!(default_snap.up_mbps, None);
+    let unmeasured = engine.snapshot(None, None, None);
+    let unmeasured_json = serde_json::to_value(&unmeasured).unwrap();
+    assert!(unmeasured_json["down_mbps"].is_null());
+    assert!(unmeasured_json["up_mbps"].is_null());
+    let parsed: TelemetrySnapshot = serde_json::from_value(unmeasured_json).unwrap();
+    assert_eq!(parsed.down_mbps, None, "null parses back as no data");
     assert_eq!(default_snap.fec_recovery_rate, 0.0);
     assert!(default_snap.sparkline_samples.is_empty());
 
@@ -430,7 +438,7 @@ fn test_jitter_histogram_and_diagnostics() {
     }];
     engine.set_routes(routes.clone());
 
-    let snap = engine.snapshot(50.0, 10.0, Some(20.0));
+    let snap = engine.snapshot(Some(50.0), Some(10.0), Some(20.0));
     assert_eq!(snap.fec_counters, Some(fec));
     assert_eq!(snap.routes, routes);
     assert_eq!(snap.histogram.buckets.len(), 6);
@@ -466,7 +474,7 @@ fn test_jitter_histogram_and_diagnostics() {
     bypass_engine.set_bypass_stats(custom_stats.clone());
     assert_eq!(*bypass_engine.bypass_stats(), custom_stats);
 
-    let snap2 = bypass_engine.snapshot(100.0, 50.0, Some(5.0));
+    let snap2 = bypass_engine.snapshot(Some(100.0), Some(50.0), Some(5.0));
     assert_eq!(snap2.bypass_stats, custom_stats);
 
     // 6. DAITA cover and padding overhead telemetry
@@ -504,7 +512,7 @@ fn test_jitter_histogram_and_diagnostics() {
     daita_engine.set_daita_stats(custom_daita.clone());
     assert_eq!(*daita_engine.daita_stats(), custom_daita);
 
-    let snap3 = daita_engine.snapshot(50.0, 10.0, Some(8.0));
+    let snap3 = daita_engine.snapshot(Some(50.0), Some(10.0), Some(8.0));
     assert_eq!(snap3.daita_stats, custom_daita);
 
     // 7. Mesh Topology Graph projection & RTT category calculations
@@ -539,9 +547,10 @@ fn test_jitter_histogram_and_diagnostics() {
             name: "peer-direct-fast".to_string(),
             ip: "fd00:yip:4f9a::2".to_string(),
             rtt_ms: Some(6.5),
-            rx_bytes: 1024,
-            tx_bytes: 2048,
+            rx_bytes: Some(1024),
+            tx_bytes: Some(2048),
             direct: true,
+            state: Some("established".to_string()),
             kem_algo: "ML-KEM-768".to_string(),
             pqc_hybrid: true,
             ..Default::default()
@@ -550,9 +559,10 @@ fn test_jitter_histogram_and_diagnostics() {
             name: "peer-relay-slow".to_string(),
             ip: "fd00:yip:4f9a::99".to_string(),
             rtt_ms: Some(82.4),
-            rx_bytes: 4096,
-            tx_bytes: 8192,
+            rx_bytes: Some(4096),
+            tx_bytes: Some(8192),
             direct: false,
+            state: Some("Established".to_string()),
             kem_algo: "ML-KEM-512".to_string(),
             pqc_hybrid: true,
             ..Default::default()
@@ -593,7 +603,57 @@ fn test_jitter_histogram_and_diagnostics() {
     assert_eq!(topology.total_peers, 2);
     assert_eq!(topology.direct_peers, 1);
     assert_eq!(topology.relay_peers, 1);
+    assert_eq!(topology.unconnected_peers, 0);
     assert!((topology.avg_rtt_ms.unwrap() - 44.45).abs() < 0.01);
+
+    // The local node's bytes are counted by nothing: None (NO DATA), not
+    // 0 B. A peer's counted bytes are carried as they are.
+    assert_eq!(topology.nodes[0].rx_bytes, None);
+    assert_eq!(topology.nodes[0].tx_bytes, None);
+    let self_json = serde_json::to_value(&topology.nodes[0]).unwrap();
+    assert!(self_json["rx_bytes"].is_null());
+    assert!(self_json["tx_bytes"].is_null());
+    assert_eq!(topology.nodes[1].rx_bytes, Some(1024));
+    assert!(topology.nodes[0].connected);
+    assert!(topology.nodes[1].connected && topology.links[1].connected);
+
+    // A peer never reached (idle, with or without an endpoint) and one
+    // whose state nobody reported are not connected: neither direct nor a
+    // relay hop.
+    let idle_no_endpoint = PeerInfo {
+        id: "dd04".to_string(),
+        ip: "fd00:yip:4f9a::4".to_string(),
+        direct: false,
+        state: Some("Idle".to_string()),
+        ..Default::default()
+    };
+    let idle_with_endpoint = PeerInfo {
+        id: "ee05".to_string(),
+        ip: "fd00:yip:4f9a::5".to_string(),
+        endpoint: Some("198.51.100.5:443".to_string()),
+        direct: true,
+        state: Some("idle".to_string()),
+        ..Default::default()
+    };
+    let no_state = PeerInfo {
+        id: "ff06".to_string(),
+        ip: "fd00:yip:4f9a::6".to_string(),
+        ..Default::default()
+    };
+    let unreached = build_mesh_topology(
+        None,
+        None,
+        &[idle_no_endpoint, idle_with_endpoint, no_state],
+        &[],
+    );
+    assert_eq!(unreached.total_peers, 3);
+    assert_eq!(unreached.direct_peers, 0);
+    assert_eq!(unreached.relay_peers, 0);
+    assert_eq!(unreached.unconnected_peers, 3);
+    for (node, link) in unreached.nodes[1..].iter().zip(&unreached.links) {
+        assert!(!node.connected && !node.is_relay, "{}", node.id);
+        assert!(!link.connected && !link.direct, "{}", node.id);
+    }
 
     // The topology carries the peer list's name markers.
     assert!(!topology.nodes[1].name_unverified);
@@ -620,6 +680,7 @@ fn test_jitter_histogram_and_diagnostics() {
         ip: "relayed".to_string(),
         rtt_ms: rtt,
         direct: false,
+        state: Some("established".to_string()),
         ..Default::default()
     };
     let graph = build_mesh_topology(
@@ -951,6 +1012,15 @@ async fn test_list_peers_reads_alias_name_and_controller_name_separately() {
     assert_eq!(peers[1].name, "nas");
     assert_eq!(peers[1].resolved_name, None);
     assert!(!peers[1].direct);
+    // yipd's state is carried: the Established peer is connected, the
+    // Idle one (no endpoint) is not, so it is neither online nor a relay hop.
+    assert_eq!(peers[0].state.as_deref(), Some("Established"));
+    assert!(peers[0].is_connected());
+    assert_eq!(peers[1].state.as_deref(), Some("Idle"));
+    assert!(!peers[1].is_connected());
+    // No counters reported: no byte figures, not 0 B.
+    assert_eq!(peers[0].rx_bytes, None);
+    assert_eq!(peers[2].rx_bytes, Some(2));
 
     // v0.2.1 without an alias: the key is used.
     assert_eq!(peers[2].name, "peer-03030303");

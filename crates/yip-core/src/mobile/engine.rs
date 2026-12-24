@@ -107,7 +107,8 @@ fn now_epoch_secs() -> u64 {
 pub struct MobilePeerSummary {
     pub id: String,
     pub endpoint: String,
-    /// `None` (JSON null) until measured; below 1 ms reads as 0.
+    /// `None` (JSON null) until measured; a reading below 1 ms is 0 (shown
+    /// as "<1 ms"), not "not measured".
     #[serde(default)]
     pub rtt_ms: Option<f64>,
     pub handshake_secs_ago: u64,

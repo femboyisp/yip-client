@@ -7,6 +7,9 @@ private struct ThroughputPoint: Identifiable {
     let index: Int
     let value: Double
     let stream: String
+    /// The run of measured samples this point belongs to: each run is its
+    /// own line, so an unmeasured sample is a gap, not a line through 0.
+    let run: Int
 }
 
 private struct LatencyPoint: Identifiable {
@@ -20,16 +23,18 @@ public struct StatsView: View {
 
     public init() {}
 
-    private var downDataPoints: [ThroughputPoint] {
-        vpn.telemetry.downHistory.enumerated().map { index, val in
-            ThroughputPoint(index: index, value: val, stream: "RX")
+    private func throughputPoints(_ history: [Double?], stream: String) -> [ThroughputPoint] {
+        measuredRuns(history).enumerated().flatMap { run, samples in
+            samples.map { ThroughputPoint(index: $0.index, value: $0.value, stream: stream, run: run) }
         }
     }
 
+    private var downDataPoints: [ThroughputPoint] {
+        throughputPoints(vpn.telemetry.downHistory, stream: "RX")
+    }
+
     private var upDataPoints: [ThroughputPoint] {
-        vpn.telemetry.upHistory.enumerated().map { index, val in
-            ThroughputPoint(index: index, value: val, stream: "TX")
-        }
+        throughputPoints(vpn.telemetry.upHistory, stream: "TX")
     }
 
     private var latencyDataPoints: [LatencyPoint] {
@@ -61,10 +66,9 @@ public struct StatsView: View {
         formatRtt(v) ?? "not measured"
     }
 
-    private var peakThroughput: Double {
-        let maxDown = vpn.telemetry.downHistory.max() ?? 0.0
-        let maxUp = vpn.telemetry.upHistory.max() ?? 0.0
-        return max(maxDown, maxUp)
+    /// Over measured samples only; nil when none is measured.
+    private var peakThroughput: Double? {
+        (vpn.telemetry.downHistory.compactMap { $0 } + vpn.telemetry.upHistory.compactMap { $0 }).max()
     }
 
     public var body: some View {
@@ -168,14 +172,15 @@ public struct StatsView: View {
             HStack(spacing: 12) {
                 ratePill(
                     label: "DOWN",
-                    value: String(format: "%.1f Mbps", vpn.downMbps),
+                    // Not measured yet (the first reading): a dash, not 0.0 Mbps.
+                    value: formatMbps(vpn.downMbps).map { "\($0) Mbps" } ?? noDataDash,
                     color: .connectedGreen,
                     icon: "arrow.down"
                 )
 
                 ratePill(
                     label: "UP",
-                    value: String(format: "%.1f Mbps", vpn.upMbps),
+                    value: formatMbps(vpn.upMbps).map { "\($0) Mbps" } ?? noDataDash,
                     color: .neonOrange,
                     icon: "arrow.up"
                 )
@@ -187,7 +192,7 @@ public struct StatsView: View {
                     LineMark(
                         x: .value("Sample", point.index),
                         y: .value("Mbps", point.value),
-                        series: .value("Stream", "Down")
+                        series: .value("Stream", "Down-\(point.run)")
                     )
                     .foregroundStyle(Color.connectedGreen)
                     .lineStyle(StrokeStyle(lineWidth: 2))
@@ -197,7 +202,7 @@ public struct StatsView: View {
                     LineMark(
                         x: .value("Sample", point.index),
                         y: .value("Mbps", point.value),
-                        series: .value("Stream", "Up")
+                        series: .value("Stream", "Up-\(point.run)")
                     )
                     .foregroundStyle(Color.neonOrange)
                     .lineStyle(StrokeStyle(lineWidth: 2))
@@ -241,7 +246,7 @@ public struct StatsView: View {
 
                 Spacer()
 
-                Text(String(format: "Peak: %.0f Mbps", peakThroughput))
+                Text(peakThroughput.map { String(format: "Peak: %.0f Mbps", $0) } ?? "Peak: \(noDataDash)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.textSecondary)
             }
@@ -294,7 +299,7 @@ public struct StatsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("ROUND-TRIP LATENCY & JITTER")
+                        Text("ROUND-TRIP LATENCY")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
                         Text("Transport RTT")

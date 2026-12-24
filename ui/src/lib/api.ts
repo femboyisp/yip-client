@@ -30,11 +30,25 @@ export interface PeerInfo {
   ip: string;
   /** null until measured; 0 is a real reading below 1 ms. */
   rtt_ms: number | null;
-  rx_bytes: number;
-  tx_bytes: number;
+  /** null when nothing counted this peer's bytes (shown as NO DATA). */
+  rx_bytes: number | null;
+  tx_bytes: number | null;
+  /** The path to a connected peer (direct or relayed); says nothing about a peer that is not connected. */
   direct: boolean;
+  /** yipd's session state (`idle`, `handshaking`, `established`); see `peerConnected`. */
+  state?: string | null;
+  endpoint?: string | null;
   kem_algo?: string;
   pqc_hybrid?: boolean;
+}
+
+/**
+ * Whether the peer has an established session (yipd's `state`, any case).
+ * Idle, handshaking or unreported: not connected, so neither online nor
+ * direct nor a relay hop. Same rule as `PeerInfo::is_connected` in Rust.
+ */
+export function peerConnected(peer: Pick<PeerInfo, 'state'>): boolean {
+  return (peer.state ?? '').trim().toLowerCase() === 'established';
 }
 
 export interface HybridHandshakeResult {
@@ -136,7 +150,7 @@ export interface DaitaShapingResult {
   overhead_pct: number;
 }
 
-/** `Unmeasured`: no RTT yet (reported as 0). */
+/** `Unmeasured`: no RTT yet (null); 0 is a real reading below 1 ms. */
 export type LatencyCategory = 'Optimal' | 'Normal' | 'Elevated' | 'Unmeasured';
 
 export interface TopologyNode {
@@ -148,8 +162,11 @@ export interface TopologyNode {
   /** null until measured; 0 is a real reading below 1 ms. */
   rtt_ms: number | null;
   kem_algo: string;
-  rx_bytes: number;
-  tx_bytes: number;
+  /** null when nothing counted the node's bytes (the local node, a mobile peer sharing the tunnel's counters). */
+  rx_bytes: number | null;
+  tx_bytes: number | null;
+  /** The peer has an established session; always true for the local node. */
+  connected?: boolean;
   /** Where yipd's name for the peer comes from. */
   name_source?: string | null;
   /** The label is a name the peer chose itself or the controller only suggested. */
@@ -159,7 +176,10 @@ export interface TopologyNode {
 export interface TopologyLink {
   source: string;
   target: string;
+  /** Direct path to a connected peer; false when relayed or not connected. */
   direct: boolean;
+  /** The peer has an established session. */
+  connected?: boolean;
   /** null until measured; 0 is a real reading below 1 ms. */
   rtt_ms: number | null;
   latency_category: LatencyCategory;
@@ -169,8 +189,12 @@ export interface MeshTopologyGraph {
   nodes: TopologyNode[];
   links: TopologyLink[];
   total_peers: number;
+  /** Connected peers over a direct path. */
   direct_peers: number;
+  /** Connected peers over a relay. */
   relay_peers: number;
+  /** Peers without an established session. */
+  unconnected_peers?: number;
   /** null until a peer is measured; 0 is below 1 ms. */
   avg_rtt_ms: number | null;
 }
@@ -506,12 +530,14 @@ export interface JitterHistogram {
 }
 
 export interface TelemetrySnapshot {
-  down_mbps: number;
-  up_mbps: number;
+  /** null until a rate is measured between two counter readings (NO DATA), never 0. */
+  down_mbps: number | null;
+  up_mbps: number | null;
   fec_recovery_rate: number;
   /** null until a peer is measured; 0 is below 1 ms. */
   avg_rtt_ms: number | null;
-  sparkline_samples: number[];
+  /** Throughput history; null is an unmeasured sample, drawn as a gap. */
+  sparkline_samples: (number | null)[];
   fec_counters?: FecCounters;
   routes?: RouteEntry[];
   histogram?: JitterHistogram;
@@ -654,6 +680,7 @@ let mockProfiles: Profile[] = [
 let mockPeers: PeerInfo[] = [
   {
     name: 'core-relay-us-east',
+    state: 'established',
     ip: 'fd00:yip:4f9a::1',
     rtt_ms: 12.4,
     rx_bytes: 14205800,
@@ -664,6 +691,7 @@ let mockPeers: PeerInfo[] = [
   },
   {
     name: 'node-tokyo-edge',
+    state: 'established',
     // A name the peer claimed itself; the controller calls it otherwise.
     resolved_name: 'node-tokyo-edge',
     name_source: 'gossip_hint',
@@ -679,6 +707,7 @@ let mockPeers: PeerInfo[] = [
   },
   {
     name: 'arch-workstation',
+    state: 'established',
     ip: 'fd00:yip:4f9a::3c',
     rtt_ms: 4.2,
     rx_bytes: 48920000,
@@ -689,6 +718,7 @@ let mockPeers: PeerInfo[] = [
   },
   {
     name: 'hetzner-backup-gw',
+    state: 'established',
     // The operator's alias; yipd gave the DNS name a suffix.
     alias: 'hetzner-backup-gw',
     resolved_name: 'hetzner-backup-gw-2',
@@ -731,13 +761,35 @@ function previewPeers(): PeerInfo[] {
         id,
         ip: 'relayed',
         rtt_ms: rtt,
-        rx_bytes: 0,
-        tx_bytes: 0,
+        // The tunnel's counters cover several peers: none counted per peer.
+        rx_bytes: null,
+        tx_bytes: null,
         direct: false,
+        state: 'established',
         kem_algo: 'unknown',
         pqc_hybrid: false,
       });
     }
+  }
+  const unreached =
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_UNREACHED_PEER__?: boolean }).__YIP_PREVIEW_UNREACHED_PEER__ === true;
+  if (unreached) {
+    // A peer yipd knows but never reached: idle, no endpoint, nothing
+    // measured or counted. Not online, not a relay hop.
+    extra.push({
+      name: 'never-reached-peer',
+      id: 'dd04dd04',
+      ip: 'fd00:yip:4f9a::d4',
+      rtt_ms: null,
+      rx_bytes: null,
+      tx_bytes: null,
+      direct: false,
+      state: 'idle',
+      endpoint: null,
+      kem_algo: 'unknown',
+      pqc_hybrid: false,
+    });
   }
   if (!long) return [...mockPeers, ...extra];
   return [
@@ -753,6 +805,7 @@ function previewPeers(): PeerInfo[] {
       rx_bytes: 1000,
       tx_bytes: 1000,
       direct: true,
+      state: 'established',
       kem_algo: 'ML-KEM-768',
       pqc_hybrid: true,
     },
@@ -1230,12 +1283,13 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
   assertPreviewYipdOnline();
 
   if (!mockConnected) {
+    // Not connected: nothing measured, so no rates (NO DATA) and no graph.
     return {
-      down_mbps: 0.0,
-      up_mbps: 0.0,
+      down_mbps: null,
+      up_mbps: null,
       fec_recovery_rate: 100.0,
       avg_rtt_ms: null,
-      sparkline_samples: Array(30).fill(0),
+      sparkline_samples: [],
       fec_counters: {
         transmitted_symbols: 0,
         recovered_packets: 0,
@@ -1354,6 +1408,21 @@ export async function checkCertificate(): Promise<CertificateInfo> {
     return await invoke<CertificateInfo>('check_certificate');
   }
   assertPreviewYipdOnline();
+
+  // Browser preview: yipd answered without certificate details (E2E).
+  if (
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_CERT_NO_DETAILS__?: boolean }).__YIP_PREVIEW_CERT_NO_DETAILS__ === true
+  ) {
+    return {
+      available: true,
+      error: null,
+      status: null,
+      renewal_progress: 0,
+      is_due_for_renewal: false,
+      is_expired: false,
+    };
+  }
 
   // Browser preview (no Tauri, no yipd): demo values only.
   const now = Math.floor(Date.now() / 1000);
@@ -1675,8 +1744,10 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
     is_relay: false,
     rtt_ms: null,
     kem_algo: 'ML-KEM-768',
-    rx_bytes: 48920000,
-    tx_bytes: 12040000,
+    // Like the app: nothing counts the local node's bytes (NO DATA, not 0 B).
+    rx_bytes: null,
+    tx_bytes: null,
+    connected: true,
   };
 
   if (!mockConnected) {
@@ -1686,6 +1757,7 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
       total_peers: 0,
       direct_peers: 0,
       relay_peers: 0,
+      unconnected_peers: 0,
       avg_rtt_ms: null,
     };
   }
@@ -1694,18 +1766,24 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
   const links: TopologyLink[] = [];
   let directPeers = 0;
   let relayPeers = 0;
+  let unconnectedPeers = 0;
   let totalRtt = 0;
   let measured = 0;
 
   for (const peer of previewPeers()) {
     // By the peer's id, like the app: addresses can repeat ("relayed").
     const peerId = `node-${(peer.id || peer.ip).replace(/[:.]/g, '-')}`;
-    if (peer.direct) {
+    // Like the app: a peer without a session is neither direct nor relayed.
+    const connected = peerConnected(peer);
+    const direct = connected && peer.direct;
+    if (!connected) {
+      unconnectedPeers++;
+    } else if (direct) {
       directPeers++;
     } else {
       relayPeers++;
     }
-    // An unmeasured peer (0) does not pull the average down.
+    // An unmeasured peer (null) does not pull the average down.
     if (peer.rtt_ms !== null) {
       totalRtt += peer.rtt_ms;
       measured++;
@@ -1716,11 +1794,12 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
       label: peer.name,
       ip: peer.ip,
       is_self: false,
-      is_relay: !peer.direct,
+      is_relay: connected && !peer.direct,
       rtt_ms: peer.rtt_ms,
       kem_algo: peer.kem_algo ?? 'ML-KEM-768',
       rx_bytes: peer.rx_bytes,
       tx_bytes: peer.tx_bytes,
+      connected,
       name_source: peer.name_source ?? null,
       name_unverified: peer.name_unverified ?? false,
     });
@@ -1730,7 +1809,8 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
     links.push({
       source: 'node-self',
       target: peerId,
-      direct: peer.direct,
+      direct,
+      connected,
       rtt_ms: peer.rtt_ms,
       latency_category: cat,
     });
@@ -1744,6 +1824,7 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
     total_peers: previewPeers().length,
     direct_peers: directPeers,
     relay_peers: relayPeers,
+    unconnected_peers: unconnectedPeers,
     avg_rtt_ms: avgRtt,
   };
 }
@@ -2605,8 +2686,9 @@ export async function triggerPeerRekey(peerId: string): Promise<string> {
 
 export interface TelemetryStreamFrame {
   seq: number;
-  down_mbps: number;
-  up_mbps: number;
+  /** null when not measured (the first frame has nothing to compare with): NO DATA. */
+  down_mbps: number | null;
+  up_mbps: number | null;
   /** null until yipd has recovered or lost something (shown as NO DATA). */
   fec_recovery_rate: number | null;
   /** null until a peer is measured; 0 is below 1 ms. */

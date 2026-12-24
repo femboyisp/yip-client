@@ -167,7 +167,7 @@ pub fn update_tray<R: Runtime>(app: &AppHandle<R>) {
         let prefs = state.tray_preferences();
 
         let avg_rtt = if let Ok(telem) = state.telemetry.lock() {
-            let snap = telem.snapshot(0.0, 0.0, None);
+            let snap = telem.snapshot(None, None, None);
             snap.avg_rtt_ms
         } else {
             None
@@ -230,7 +230,7 @@ pub async fn update_tray_async<R: Runtime>(app: AppHandle<R>) {
     };
 
     let avg_rtt = if let Ok(telem) = state.telemetry.lock() {
-        telem.snapshot(0.0, 0.0, None).avg_rtt_ms
+        telem.snapshot(None, None, None).avg_rtt_ms
     } else {
         None
     };

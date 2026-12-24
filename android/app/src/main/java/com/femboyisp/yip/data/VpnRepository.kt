@@ -67,9 +67,10 @@ class VpnRepository(
             connected = false,
             overlayIp = null,
             networkId = null,
-            rttMs = 0.0,
-            downMbps = 0.0,
-            upMbps = 0.0,
+            // Nothing measured yet: null (a dash), not 0.0 or "<1 ms".
+            rttMs = null,
+            downMbps = null,
+            upMbps = null,
             status = ConnectionStatus.DISCONNECTED
         )
     )
@@ -180,6 +181,7 @@ class VpnRepository(
                     connected = false,
                     status = ConnectionStatus.DISCONNECTED
                 )
+                _peers.value = emptyList()
             }
         }
     }
@@ -190,9 +192,16 @@ class VpnRepository(
             status = ConnectionStatus.CONNECTED,
             overlayIp = overlayIp,
             networkId = networkId,
-            downMbps = 0.0,
-            upMbps = 0.0,
+            // Nothing measured on this tunnel yet.
+            downMbps = null,
+            upMbps = null,
             rttMs = null
+        )
+        // The last tunnel's readings are not this one's.
+        _telemetry.value = _telemetry.value.copy(
+            downHistory = emptyList(),
+            upHistory = emptyList(),
+            latencyHistory = emptyList()
         )
     }
 
@@ -200,10 +209,12 @@ class VpnRepository(
         _vpnState.value = _vpnState.value.copy(
             connected = false,
             status = ConnectionStatus.DISCONNECTED,
-            downMbps = 0.0,
-            upMbps = 0.0,
+            downMbps = null,
+            upMbps = null,
             rttMs = null
         )
+        // No tunnel, no peers: the last list is not shown as current.
+        _peers.value = emptyList()
     }
 
     /** Average over measured peers (0 below 1 ms counts); null when none is. */
@@ -217,8 +228,8 @@ class VpnRepository(
     }
 
     fun updateTelemetryFromStats(
-        downMbps: Double,
-        upMbps: Double,
+        downMbps: Double?,
+        upMbps: Double?,
         rttMs: Double?,
         rxPackets: Long,
         replayDrops: Long,
@@ -230,8 +241,9 @@ class VpnRepository(
             rttMs = rttMs
         )
         val current = _telemetry.value
-        val newDown = (current.downHistory + downMbps.toFloat()).takeLast(30)
-        val newUp = (current.upHistory + upMbps.toFloat()).takeLast(30)
+        // An unmeasured rate is a null sample: a gap in the graph, not 0.
+        val newDown = (current.downHistory + downMbps?.toFloat()).takeLast(30)
+        val newUp = (current.upHistory + upMbps?.toFloat()).takeLast(30)
         // Only measured readings go into the history.
         val newLat = if (rttMs != null) (current.latencyHistory + rttMs.toFloat()).takeLast(30) else current.latencyHistory
 
@@ -251,10 +263,11 @@ class VpnRepository(
         _vpnState.value = _vpnState.value.copy(
             connected = false,
             status = ConnectionStatus.DISCONNECTED,
-            downMbps = 0.0,
-            upMbps = 0.0,
+            downMbps = null,
+            upMbps = null,
             rttMs = null
         )
+        _peers.value = emptyList()
 
         appContext?.let { ctx ->
             val intent = Intent(ctx, YipVpnService::class.java).apply {
@@ -557,7 +570,7 @@ class VpnRepository(
         _settings.value = _settings.value.copy(daitaMode = mode)
     }
 
-    fun updateTelemetry(downMbps: Double, upMbps: Double, rttMs: Double?) {
+    fun updateTelemetry(downMbps: Double?, upMbps: Double?, rttMs: Double?) {
         val current = _vpnState.value
         if (current.connected) {
             _vpnState.value = current.copy(
@@ -567,8 +580,9 @@ class VpnRepository(
             )
 
             val currentTele = _telemetry.value
-            val newDown = (currentTele.downHistory + downMbps.toFloat()).takeLast(30)
-            val newUp = (currentTele.upHistory + upMbps.toFloat()).takeLast(30)
+            // An unmeasured rate is a null sample: a gap, not 0.
+            val newDown = (currentTele.downHistory + downMbps?.toFloat()).takeLast(30)
+            val newUp = (currentTele.upHistory + upMbps?.toFloat()).takeLast(30)
             val newLatency = if (rttMs != null) {
                 (currentTele.latencyHistory + rttMs.toFloat()).takeLast(30)
             } else {

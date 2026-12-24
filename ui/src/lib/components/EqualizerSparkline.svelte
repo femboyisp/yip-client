@@ -38,10 +38,19 @@
       : 0
   );
 
-  const actualPeak = $derived(
-    Math.max(0, ...telemetry.sparkline_samples.map((v) => (Number.isFinite(v) ? v : 0)))
+  // Only measured samples: a null (unmeasured) sample is a gap, not 0.
+  const measuredSamples = $derived(
+    telemetry.sparkline_samples.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
   );
-  const maxThroughput = $derived(Math.max(10, actualPeak));
+  const actualPeak = $derived(measuredSamples.length > 0 ? Math.max(0, ...measuredSamples) : null);
+  const maxThroughput = $derived(Math.max(10, actualPeak ?? 0));
+
+  // A rate yipd measured, else NO DATA (never a made-up 0.0).
+  function formatMbps(v: number | null | undefined): string {
+    return typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(1)} Mbps` : 'NO DATA';
+  }
+  const downKnown = $derived(typeof telemetry.down_mbps === 'number' && Number.isFinite(telemetry.down_mbps));
+  const upKnown = $derived(typeof telemetry.up_mbps === 'number' && Number.isFinite(telemetry.up_mbps));
 
   function normalizeDaitaMode(mode: DaitaMode | undefined, enabled?: boolean): 'Off' | 'Conservative' | 'Aggressive' {
     switch (mode) {
@@ -146,15 +155,15 @@
     <div class="flex items-center gap-3 text-[11px] font-mono text-neutral-400 flex-wrap">
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">DOWN:</span>
-        <span class="font-semibold {connected ? 'text-neonOrange' : 'text-neutral-500'}">
-          {telemetry.down_mbps.toFixed(1)} Mbps
+        <span class="font-semibold {connected && downKnown ? 'text-neonOrange' : 'text-neutral-500'}" data-testid="throughput-down">
+          {formatMbps(telemetry.down_mbps)}
         </span>
       </div>
       <span class="text-neutral-700">|</span>
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">UP:</span>
-        <span class="font-semibold {connected ? 'text-neutral-200' : 'text-neutral-500'}">
-          {telemetry.up_mbps.toFixed(1)} Mbps
+        <span class="font-semibold {connected && upKnown ? 'text-neutral-200' : 'text-neutral-500'}" data-testid="throughput-up">
+          {formatMbps(telemetry.up_mbps)}
         </span>
       </div>
       <span class="text-neutral-700">|</span>
@@ -180,17 +189,20 @@
     <div class="relative bg-black border border-cardBorder rounded p-3 overflow-hidden">
       <div class="text-[10px] font-mono text-neutral-500 uppercase mb-2 flex justify-between">
         <span>THROUGHPUT (MBPS)</span>
-        <span class="text-neutral-400">PEAK {actualPeak.toFixed(1)} Mbps</span>
+        <span class="text-neutral-400">PEAK {actualPeak !== null ? `${actualPeak.toFixed(1)} Mbps` : 'NO DATA'}</span>
       </div>
       <div class="relative flex items-end justify-between gap-1 h-20">
         {#each telemetry.sparkline_samples as sample, idx (idx)}
-          <div class="flex-1 flex flex-col items-center h-full justify-end">
-            <div
-              class="w-full rounded-t-[1px] transition-all duration-300 {connected
-                ? 'bg-gradient-to-t from-neonOrange/70 to-neonOrange'
-                : 'bg-neutral-800'}"
-              style="height: {connected ? Math.max(4, Math.min(100, (sample / maxThroughput) * 100)) : 4}%;"
-            ></div>
+          <div class="flex-1 flex flex-col items-center h-full justify-end" data-testid="throughput-sample" data-measured={typeof sample === 'number'}>
+            <!-- An unmeasured sample is a gap: no bar, not a 0 point. -->
+            {#if typeof sample === 'number' && Number.isFinite(sample)}
+              <div
+                class="w-full rounded-t-[1px] transition-all duration-300 {connected
+                  ? 'bg-gradient-to-t from-neonOrange/70 to-neonOrange'
+                  : 'bg-neutral-800'}"
+                style="height: {connected ? Math.max(4, Math.min(100, (sample / maxThroughput) * 100)) : 4}%;"
+              ></div>
+            {/if}
           </div>
         {/each}
       </div>

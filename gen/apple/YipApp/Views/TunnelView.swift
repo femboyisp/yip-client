@@ -261,24 +261,25 @@ public struct TunnelView: View {
         HStack(spacing: 10) {
             throughputChip(
                 label: "DOWN",
-                value: String(format: "%.1f", vpn.downMbps),
+                // Not measured yet (the first reading): a dash, not 0.0.
+                value: formatMbps(vpn.downMbps) ?? noDataDash,
                 unit: "Mbps",
                 icon: "arrow.down",
-                color: .connectedGreen
+                color: vpn.downMbps == nil ? .textSecondary : .connectedGreen
             )
 
             throughputChip(
                 label: "UP",
-                value: String(format: "%.1f", vpn.upMbps),
+                value: formatMbps(vpn.upMbps) ?? noDataDash,
                 unit: "Mbps",
                 icon: "arrow.up",
-                color: .neonOrange
+                color: vpn.upMbps == nil ? .textSecondary : .neonOrange
             )
 
             throughputChip(
                 label: "RTT",
                 // No measured RTT yet: a dash, not a green 0.0.
-                value: vpn.rttMs.map { $0 < 1 ? "<1" : String(format: "%.1f", $0) } ?? "-",
+                value: vpn.rttMs.map { $0 < 1 ? "<1" : String(format: "%.1f", $0) } ?? noDataDash,
                 unit: "ms",
                 icon: "speedometer",
                 color: vpn.rttMs.map { $0 < 30.0 ? Color.connectedGreen : Color.neonOrange } ?? .textSecondary

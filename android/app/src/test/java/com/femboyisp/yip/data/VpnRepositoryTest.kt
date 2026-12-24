@@ -65,9 +65,44 @@ class VpnRepositoryTest {
         repo.disconnect()
         assertFalse(repo.vpnState.value.connected)
         assertEquals(ConnectionStatus.DISCONNECTED, repo.vpnState.value.status)
-        assertEquals(0.0, repo.vpnState.value.downMbps, 0.001)
-        assertEquals(0.0, repo.vpnState.value.upMbps, 0.001)
+        // Nothing measured after a disconnect: null (a dash), not 0.0.
+        org.junit.Assert.assertNull(repo.vpnState.value.downMbps)
+        org.junit.Assert.assertNull(repo.vpnState.value.upMbps)
         org.junit.Assert.assertNull(repo.vpnState.value.rttMs)
+        assertTrue("no peers without a tunnel", repo.peers.value.isEmpty())
+    }
+
+    @Test
+    fun theInitialStateHasNoMeasuredFigures() {
+        val state = VpnRepository().vpnState.value
+        // Not 0.0 Mbps, and not an RTT of 0 that would read "<1 ms".
+        org.junit.Assert.assertNull(state.downMbps)
+        org.junit.Assert.assertNull(state.upMbps)
+        org.junit.Assert.assertNull(state.rttMs)
+    }
+
+    @Test
+    fun aDisconnectClearsThePeerListAndAConnectClearsTheHistories() {
+        val repo = VpnRepository()
+        val peer = PeerInfo(
+            id = "aa",
+            endpoint = "198.51.100.1:4444",
+            rttMs = 12.0,
+            handshakeSecsAgo = 1L,
+            pqKyberState = "ML-KEM-768",
+            handshakeSeen = true
+        )
+        repo.updateTelemetryFromStats(2.0, 1.0, 12.0, 1L, 0L, listOf(peer))
+        assertEquals(1, repo.peers.value.size)
+        repo.onTunnelDisconnected()
+        assertTrue("the last list is not shown as current", repo.peers.value.isEmpty())
+
+        repo.onTunnelConnected("fd00::1", "net-1")
+        val tele = repo.telemetry.value
+        assertTrue(tele.latencyHistory.isEmpty())
+        assertTrue(tele.downHistory.isEmpty())
+        assertTrue(tele.upHistory.isEmpty())
+        org.junit.Assert.assertNull("the new tunnel has measured nothing", repo.vpnState.value.downMbps)
     }
 
     @Test

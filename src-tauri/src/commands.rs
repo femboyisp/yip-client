@@ -1052,9 +1052,10 @@ impl AppState {
             self.mobile_bridge.get_mobile_telemetry()
         } else {
             // Polled only while yipd's telemetry stream is quiet: there is no
-            // measurement then, so report zeros, never a made-up rate (#110).
+            // measurement then, so the rates are `None` (NO DATA), never a
+            // made-up 0.0 (#110).
             let telem = self.telemetry.lock().map_err(|e| e.to_string())?;
-            Ok(telem.snapshot(0.0, 0.0, None))
+            Ok(telem.snapshot(None, None, None))
         }
     }
 
@@ -1303,7 +1304,7 @@ impl AppState {
         let peers = self.list_peers_inner().await.unwrap_or_default();
         let routes = {
             let telem = self.telemetry.lock().map_err(|e| e.to_string())?;
-            telem.snapshot(0.0, 0.0, None).routes
+            telem.snapshot(None, None, None).routes
         };
 
         Ok(build_mesh_topology(
@@ -3845,11 +3846,15 @@ mod tests {
         assert!(list_after.is_empty());
 
         // 6. Telemetry & Diagnostics
-        // With yipd's stream quiet there is no data: zeros, no invented samples.
+        // With yipd's stream quiet there is no data: no rate (null, NO
+        // DATA), not 0.0, and no invented samples.
         let telem = state.get_telemetry_inner().unwrap();
         assert!(telem.sparkline_samples.is_empty());
-        assert_eq!(telem.down_mbps, 0.0);
-        assert_eq!(telem.up_mbps, 0.0);
+        assert_eq!(telem.down_mbps, None);
+        assert_eq!(telem.up_mbps, None);
+        let json = serde_json::to_value(&telem).unwrap();
+        assert!(json["down_mbps"].is_null(), "sent to the UI as null");
+        assert!(json["up_mbps"].is_null());
         assert_eq!(telem.avg_rtt_ms, None);
         assert_eq!(telem.fec_recovery_rate, 0.0);
         assert_eq!(telem.histogram.buckets.len(), 6);
@@ -4613,6 +4618,17 @@ mod tests {
             .await
             .unwrap();
         assert!(rekey_ack.contains("Forward-secrecy rekey initiated"));
+        // yipd's reply names no epoch: the audit entry has none (shown as
+        // a dash), never a made-up e:0.
+        let rotations: Vec<_> = state
+            .get_audit_logs_inner(None, Some("7a8b9c0d1e2f3a4b"))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == AuditEventType::EpochRotation)
+            .collect();
+        assert_eq!(rotations.len(), 1);
+        assert_eq!(rotations[0].epoch, None);
+        assert_eq!(rotations[0].kem_algo, "unknown");
     }
 
     #[tokio::test]
@@ -4670,9 +4686,10 @@ mod tests {
 
         // 6. Verify telemetry snapshot
         // Only measured values: no canned rate, RTT or FEC figure (#110).
+        // The first reading has nothing to compare with: no rate yet.
         let telem = state.get_telemetry_inner().unwrap();
-        assert_ne!(telem.down_mbps, 24.8);
-        assert_ne!(telem.up_mbps, 12.4);
+        assert_eq!(telem.down_mbps, None);
+        assert_eq!(telem.up_mbps, None);
         assert_eq!(telem.avg_rtt_ms, None);
         assert_eq!(telem.fec_recovery_rate, 0.0);
         assert_eq!(telem.active_kem, "unknown");
@@ -4870,7 +4887,8 @@ mod tests {
         assert_eq!(peers[0].ip, "127.0.0.1:51821");
 
         let telem = state.get_telemetry_inner().unwrap();
-        assert_ne!(telem.down_mbps, 24.8);
+        // The first reading has nothing to compare with: no rate yet.
+        assert_eq!(telem.down_mbps, None);
         assert_eq!(telem.avg_rtt_ms, None);
 
         // 5. Disconnect lifecycle

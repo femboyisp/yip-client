@@ -167,10 +167,16 @@ pub struct DaitaStats {
 /// Normalized telemetry snapshot with rolling sparkline history, FEC counters, route table, and jitter histogram.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct TelemetrySnapshot {
-    pub down_mbps: f64,
-    pub up_mbps: f64,
+    /// `None` (JSON null, shown as NO DATA) until a rate is measured
+    /// between two counter readings; never a made-up 0.
+    #[serde(default)]
+    pub down_mbps: Option<f64>,
+    /// As `down_mbps`.
+    #[serde(default)]
+    pub up_mbps: Option<f64>,
     pub fec_recovery_rate: f64,
-    /// `None` (NO DATA) until a peer's RTT is measured; below 1 ms is 0.
+    /// `None` (NO DATA) until a peer's RTT is measured. yipd counts whole
+    /// milliseconds, so `Some(0.0)` is a real reading below 1 ms ("<1 ms").
     #[serde(default)]
     pub avg_rtt_ms: Option<f64>,
     pub sparkline_samples: Vec<u8>, // Scaled 0..100
@@ -341,10 +347,11 @@ impl TelemetryEngine {
 
     /// Produce an immutable snapshot of current telemetry state. With no FEC
     /// measurement the recovery rate is 0 (no data), never an assumed 100%.
+    /// A rate that was not measured is `None`.
     pub fn snapshot(
         &self,
-        down_mbps: f64,
-        up_mbps: f64,
+        down_mbps: Option<f64>,
+        up_mbps: Option<f64>,
         avg_rtt_ms: Option<f64>,
     ) -> TelemetrySnapshot {
         self.snapshot_with_fec(down_mbps, up_mbps, 0.0, avg_rtt_ms)
@@ -353,8 +360,8 @@ impl TelemetryEngine {
     /// Produce an immutable snapshot of current telemetry state with custom FEC recovery rate and diagnostics.
     pub fn snapshot_with_fec(
         &self,
-        down_mbps: f64,
-        up_mbps: f64,
+        down_mbps: Option<f64>,
+        up_mbps: Option<f64>,
         fec_recovery_rate: f64,
         avg_rtt_ms: Option<f64>,
     ) -> TelemetrySnapshot {
@@ -464,8 +471,18 @@ pub struct TopologyNode {
     /// `None` until measured.
     pub rtt_ms: Option<f64>,
     pub kem_algo: String,
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
+    /// `None` (NO DATA) when nothing counted this node's bytes: the local
+    /// node, or a mobile peer that shares the tunnel's counters.
+    #[serde(default)]
+    pub rx_bytes: Option<u64>,
+    /// As `rx_bytes`.
+    #[serde(default)]
+    pub tx_bytes: Option<u64>,
+    /// Whether the peer has an established session (see
+    /// [`crate::ipc::PeerInfo::is_connected`]). A peer that is not connected
+    /// is neither direct nor relayed. Always true for the local node.
+    #[serde(default)]
+    pub connected: bool,
     /// Where yipd's name for the peer comes from, and whether the label is
     /// unverified (as in the peer list).
     #[serde(default)]
@@ -479,7 +496,12 @@ pub struct TopologyNode {
 pub struct TopologyLink {
     pub source: String,
     pub target: String,
+    /// Direct path to a connected peer. False for a relayed peer and for a
+    /// peer that is not connected (see `connected`).
     pub direct: bool,
+    /// Whether the peer has an established session.
+    #[serde(default)]
+    pub connected: bool,
     pub rtt_ms: Option<f64>,
     /// The route metric yipd reported for this peer; `None` when there is
     /// no such route (nothing is made up).
@@ -520,8 +542,14 @@ pub struct MeshTopologyGraph {
     pub nodes: Vec<TopologyNode>,
     pub links: Vec<TopologyLink>,
     pub total_peers: usize,
+    /// Connected peers over a direct path.
     pub direct_peers: usize,
+    /// Connected peers over a relay.
     pub relay_peers: usize,
+    /// Peers without an established session: never reached, or still
+    /// handshaking. Counted neither as direct nor as relay.
+    #[serde(default)]
+    pub unconnected_peers: usize,
     /// Over the measured peers; `None` when none is measured.
     pub avg_rtt_ms: Option<f64>,
 }
@@ -542,8 +570,10 @@ pub fn build_mesh_topology(
         is_relay: false,
         rtt_ms: None,
         kem_algo: "unknown".to_string(),
-        rx_bytes: 0,
-        tx_bytes: 0,
+        // Nothing counts the local node's own bytes: NO DATA, not 0 B.
+        rx_bytes: None,
+        tx_bytes: None,
+        connected: true,
         name_source: None,
         name_unverified: false,
     };
@@ -552,6 +582,7 @@ pub fn build_mesh_topology(
     let mut links = Vec::new();
     let mut direct_peers = 0;
     let mut relay_peers = 0;
+    let mut unconnected_peers = 0;
     let mut total_rtt = 0.0;
     let mut measured = 0usize;
     let total_peers = peers.len();
@@ -565,13 +596,18 @@ pub fn build_mesh_topology(
             peer_id = format!("{peer_id}-{i}");
             used_ids.insert(peer_id.clone());
         }
-        let is_relay = !peer.direct;
-        if peer.direct {
+        // A peer without a session is neither direct nor relayed.
+        let connected = peer.is_connected();
+        let direct = connected && peer.direct;
+        let is_relay = connected && !peer.direct;
+        if !connected {
+            unconnected_peers += 1;
+        } else if direct {
             direct_peers += 1;
         } else {
             relay_peers += 1;
         }
-        // An unmeasured peer (0) does not pull the average down.
+        // An unmeasured peer (None) does not pull the average down.
         if let Some(rtt) = peer.rtt_ms {
             total_rtt += rtt;
             measured += 1;
@@ -587,6 +623,7 @@ pub fn build_mesh_topology(
             kem_algo: peer.kem_algo.clone(),
             rx_bytes: peer.rx_bytes,
             tx_bytes: peer.tx_bytes,
+            connected,
             name_source: peer.name_source.clone(),
             name_unverified: peer.name_unverified,
         });
@@ -599,7 +636,8 @@ pub fn build_mesh_topology(
         links.push(TopologyLink {
             source: self_id.clone(),
             target: peer_id,
-            direct: peer.direct,
+            direct,
+            connected,
             rtt_ms: peer.rtt_ms,
             metric,
             latency_category: LatencyCategory::from_rtt(peer.rtt_ms),
@@ -616,6 +654,7 @@ pub fn build_mesh_topology(
         total_peers,
         direct_peers,
         relay_peers,
+        unconnected_peers,
         avg_rtt_ms,
     }
 }

@@ -17,7 +17,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Verify system nodes & protocols
     await expect(page.getByText('// CONTROL NODE')).toBeVisible();
     await expect(page.getByText('USERSPACE ENGINE')).toBeVisible();
-    await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
+    await expect(page.getByText('YIPD CONNECTED')).toBeVisible();
     await expect(page.getByText(/(?:ML-KEM-768|ML-KEM-512) \(FIPS 203\)/).first()).toBeVisible();
 
     // Verify footer branding
@@ -61,7 +61,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByRole('button', { name: 'CONNECTED' })).toBeVisible();
     await expect(page.getByText('fd00:yip:4f9a::2a').first()).toBeVisible();
     await expect(page.getByText('● MESH ONLINE')).toBeVisible();
-    await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
+    await expect(page.getByText('YIPD CONNECTED')).toBeVisible();
   });
 
   test('3. Profile switching: switches between saved mesh networks and reflects active profile', async ({ page }) => {
@@ -915,7 +915,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
       (window as unknown as { __YIP_PREVIEW_YIPD_OFFLINE__?: boolean }).__YIP_PREVIEW_YIPD_OFFLINE__ = true;
     });
     await expect(rtt).toContainText('NO DATA', { timeout: 5000 });
-    await expect(page.getByText('DOWN:', { exact: true }).locator('..')).toContainText('0.0');
+    // No rate is measured with yipd gone: NO DATA, not a made-up 0.0 Mbps.
+    await expect(page.getByTestId('throughput-down')).toHaveText('NO DATA');
+    await expect(page.getByTestId('throughput-up')).toHaveText('NO DATA');
+    await expect(page.getByText('DOWN:', { exact: true }).locator('..')).not.toContainText('0.0');
+    await expect(page.getByText('PEAK NO DATA')).toBeVisible();
+    // No bars are drawn for samples nobody measured.
+    await expect(page.locator('[data-testid="throughput-sample"][data-measured="false"] div')).toHaveCount(0);
   });
 
   test('30. Clipboard: a clear that cannot read the clipboard stays pending, warns, and retries on focus', async ({ page }) => {
@@ -969,7 +975,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('split-push-warning')).toContainText('turned off in yipd');
     // The card does not claim this profile's rules are in force.
     await expect(page.getByText(/yipd currently BLOCKS/)).toHaveCount(0);
-    await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
+    await expect(page.getByText('YIPD CONNECTED')).toBeVisible();
 
     // yipd accepts the next switch: both warnings go away.
     await page.evaluate(() => {
@@ -1301,5 +1307,53 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.locator('g[aria-label="relayed-cc03cc03 node"]').click();
     await expect(page.getByText('NODE INSPECTOR: relayed-cc03cc03')).toBeVisible();
     await expect(page.getByText('<1 ms', { exact: true }).last()).toBeVisible();
+    // Several peers share the tunnel's counters: no bytes per peer, NO DATA, not 0 B.
+    await expect(page.getByTestId('topology-rx-tx')).toHaveText('NO DATA / NO DATA');
+    await expect(row('relayed-cc03cc03')).not.toContainText('0 B');
+  });
+
+  test('41. Certificate card: yipd sent no certificate details, so lifetime and renewals read NO DATA', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_CERT_NO_DETAILS__?: boolean }).__YIP_PREVIEW_CERT_NO_DETAILS__ = true;
+    });
+    await page.goto('/');
+    await expect(page.getByText('NODE CERTIFICATE (YIPD)')).toBeVisible();
+    const lifetime = page.getByText('CERTIFICATE LIFETIME', { exact: true }).locator('..');
+    await expect(lifetime).toContainText('NO DATA');
+    await expect(lifetime).not.toContainText('EXPIRED');
+    await expect(lifetime).not.toContainText('0s');
+    await expect(page.getByText('RENEWALS', { exact: true }).locator('..')).toContainText('NO DATA');
+    // No renewal marker at a made-up threshold.
+    await expect(page.locator('[title="yipd renewal threshold"]')).toHaveCount(0);
+  });
+
+  test('42. A peer never reached is NOT CONNECTED: not online, not a relay hop; the local node has no byte counts', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_UNREACHED_PEER__?: boolean }).__YIP_PREVIEW_UNREACHED_PEER__ = true;
+    });
+    await page.goto('/');
+
+    // Five peers known, four with an established session.
+    await expect(page.getByText('never-reached-peer').first()).toBeVisible();
+    await expect(page.getByText('4 ONLINE')).toBeVisible();
+    await expect(page.getByText('5 ONLINE')).toHaveCount(0);
+    const row = page.locator('tr', { has: page.getByTestId('peer-name').filter({ hasText: 'never-reached-peer' }) });
+    await expect(row.getByTestId('peer-transport')).toHaveText('NOT CONNECTED');
+    await expect(row).not.toContainText('RELAY HOPS');
+    // Latency, RX and TX: nothing measured or counted.
+    await expect(row.getByText('NO DATA', { exact: true })).toHaveCount(3);
+    await expect(row).not.toContainText('0 B');
+
+    // Topology: counted neither as direct nor as relay (2 + 2 of the four).
+    await expect(page.getByText('RELAYS:', { exact: true }).locator('..')).toContainText('2');
+    await expect(page.getByText('DIRECT:', { exact: true }).locator('..')).toContainText('2');
+
+    // The local node is selected first: nothing counts its bytes.
+    await expect(page.getByTestId('topology-rx-tx')).toHaveText('NO DATA / NO DATA');
+
+    await page.locator('g[aria-label="never-reached-peer node"]').click();
+    await expect(page.getByText('NODE INSPECTOR: never-reached-peer')).toBeVisible();
+    await expect(page.getByTestId('topology-not-connected')).toHaveText('NOT CONNECTED');
+    await expect(page.getByText('DERP RELAY')).toHaveCount(0);
   });
 });

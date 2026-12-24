@@ -400,7 +400,8 @@ class YipVpnService : VpnService() {
         stopTelemetryUpdates()
         lastRxBytes = 0L
         lastTxBytes = 0L
-        lastTimestampMs = System.currentTimeMillis()
+        // No earlier reading: the first one has no rate (not measured).
+        lastTimestampMs = 0L
 
         telemetryExecutor = Executors.newSingleThreadScheduledExecutor().apply {
             scheduleWithFixedDelay({
@@ -436,24 +437,20 @@ class YipVpnService : VpnService() {
         val currentRxBytes = statsObj.optLong("rx_bytes", 0L)
         val currentTxBytes = statsObj.optLong("tx_bytes", 0L)
         val now = System.currentTimeMillis()
-        val timeDeltaSec = ((now - lastTimestampMs) / 1000.0).coerceAtLeast(0.1)
-
-        val rxRate = if (lastTimestampMs > 0 && currentRxBytes >= lastRxBytes) {
-            ((currentRxBytes - lastRxBytes) / timeDeltaSec).toLong()
-        } else {
-            0L
-        }
-        val txRate = if (lastTimestampMs > 0 && currentTxBytes >= lastTxBytes) {
-            ((currentTxBytes - lastTxBytes) / timeDeltaSec).toLong()
-        } else {
-            0L
-        }
+        // Null (not measured) for the first reading, no time passed or a
+        // counter reset: never a made-up 0.0.
+        val rxMbps = com.femboyisp.yip.data.mbpsBetween(lastRxBytes, lastTimestampMs, currentRxBytes, now)
+        val txMbps = com.femboyisp.yip.data.mbpsBetween(lastTxBytes, lastTimestampMs, currentTxBytes, now)
+        val timeDeltaSec = if (lastTimestampMs > 0) (now - lastTimestampMs) / 1000.0 else 0.0
+        val rxRate = if (rxMbps != null && timeDeltaSec > 0) ((currentRxBytes - lastRxBytes) / timeDeltaSec).toLong() else null
+        val txRate = if (txMbps != null && timeDeltaSec > 0) ((currentTxBytes - lastTxBytes) / timeDeltaSec).toLong() else null
 
         lastRxBytes = currentRxBytes
         lastTxBytes = currentTxBytes
         lastTimestampMs = now
 
-        val throughputText = "Rx: ${formatRate(rxRate)} | Tx: ${formatRate(txRate)}"
+        val throughputText = "Rx: ${rxRate?.let { formatRate(it) } ?: com.femboyisp.yip.data.NO_DATA_DASH} | " +
+            "Tx: ${txRate?.let { formatRate(it) } ?: com.femboyisp.yip.data.NO_DATA_DASH}"
         val peerCount = statsObj.optJSONArray("peers")?.length() ?: 0
         val pqcStatusText = "Mesh peers: $peerCount"
 
@@ -461,38 +458,18 @@ class YipVpnService : VpnService() {
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         notificationManager?.notify(NOTIFICATION_ID, updatedNotification)
 
-        val rxMbps = (rxRate * 8.0) / 1_000_000.0
-        val txMbps = (txRate * 8.0) / 1_000_000.0
         val rxPackets = statsObj.optLong("rx_packets", 0L)
         val replayDrops = statsObj.optLong("replay_drops", 0L)
-        val peersArray = statsObj.optJSONArray("peers")
-        val peersList = mutableListOf<com.femboyisp.yip.data.PeerInfo>()
-        if (peersArray != null) {
-            for (i in 0 until peersArray.length()) {
-                val p = peersArray.optJSONObject(i) ?: continue
-                peersList.add(
-                    com.femboyisp.yip.data.PeerInfo(
-                        id = p.optString("id"),
-                        endpoint = p.optString("endpoint"),
-                        // null (not measured) stays null; 0 is below 1 ms.
-                        rttMs = if (p.isNull("rtt_ms")) null else p.optDouble("rtt_ms"),
-                        handshakeSecsAgo = p.optLong("handshake_secs_ago", 0L),
-                        pqKyberState = p.optString("pq_kyber_state", "unknown"),
-                        alias = p.optString("alias"),
-                        nameUnverified = p.optBoolean("name_unverified", false),
-                        handshakeSeen = p.optBoolean("handshake_seen", false)
-                    )
-                )
-            }
-        }
+        // null RTT (not measured) stays null; 0 is below 1 ms.
+        val peersList = com.femboyisp.yip.data.parseEnginePeers(statsObj.optJSONArray("peers"))
         val liveRttMs = com.femboyisp.yip.data.VpnRepository.current.computeAveragePeerRttMs(peersList)
         // Peer and relay discovery is handled natively by yip-core's yip-ctrl NetmapDelta
         // stream (configured via control_url / node_id / relays in MobileConfig) rather than
         // unpinned HTTP polling (#84).
 
         com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
-            downMbps = kotlin.math.round(rxMbps * 10.0) / 10.0,
-            upMbps = kotlin.math.round(txMbps * 10.0) / 10.0,
+            downMbps = rxMbps,
+            upMbps = txMbps,
             rttMs = liveRttMs,
             rxPackets = rxPackets,
             replayDrops = replayDrops,

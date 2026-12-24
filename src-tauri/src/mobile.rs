@@ -5,8 +5,8 @@ use tokio::runtime::Runtime;
 use yip_core::certificate::hex_encode;
 use yip_core::ipc::{DaemonStatus, PeerInfo};
 use yip_core::mobile::{
-    EgressProtector, MobileConfig, MobilePeer, MobileTunnelEngine, MobileTunnelHandle,
-    MockPacketChannel, MockPacketController, DEFAULT_IOS_MTU,
+    EgressProtector, MobileConfig, MobilePeer, MobileStats, MobileTunnelEngine,
+    MobileTunnelHandle, MockPacketChannel, MockPacketController, DEFAULT_IOS_MTU,
 };
 use yip_core::profile::{Profile, RouteMode};
 use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
@@ -143,16 +143,81 @@ struct ByteSample {
     tx: u64,
 }
 
-/// Mbit/s between two counter readings; 0 for the first reading, a counter
-/// reset or no time passed (never a cumulative total shown as a rate).
-fn mbps_between(prev: Option<ByteSample>, now: ByteSample) -> (f64, f64) {
-    let Some(prev) = prev else { return (0.0, 0.0) };
+/// Mbit/s between two counter readings; `None` (no measurement) for the
+/// first reading, a counter reset or no time passed, never a made-up 0.0
+/// nor a cumulative total shown as a rate.
+fn mbps_between(prev: Option<ByteSample>, now: ByteSample) -> (Option<f64>, Option<f64>) {
+    let Some(prev) = prev else { return (None, None) };
     let secs = now.at.saturating_duration_since(prev.at).as_secs_f64();
     if secs <= 0.0 || now.rx < prev.rx || now.tx < prev.tx {
-        return (0.0, 0.0);
+        return (None, None);
     }
     let rate = |delta: u64| (delta as f64 * 8.0) / 1_000_000.0 / secs;
-    (rate(now.rx - prev.rx), rate(now.tx - prev.tx))
+    (Some(rate(now.rx - prev.rx)), Some(rate(now.tx - prev.tx)))
+}
+
+/// The mobile engine's peers as the peer list shows them. The engine
+/// counts bytes for the whole tunnel, not per peer: they are a peer's own
+/// only when it is the one peer, otherwise `None` (NO DATA), not 0 B. A
+/// peer is `established` once a handshake with it completed, else `idle`
+/// (not connected: not online, not a relay hop).
+fn mobile_peer_infos(stats: &MobileStats, peers: Vec<MobilePeer>) -> Vec<PeerInfo> {
+    let summaries: std::collections::HashMap<&str, &yip_core::mobile::engine::MobilePeerSummary> =
+        stats.peers.iter().map(|s| (s.id.as_str(), s)).collect();
+    let single_peer = peers.len() == 1;
+    peers
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let id_hex = hex_encode(&p.peer_id);
+            let display_id = if id_hex.len() >= 4 {
+                &id_hex[..4]
+            } else {
+                &id_hex
+            };
+            let summary = summaries.get(id_hex.as_str()).copied();
+            // The controller's name for the peer is a suggestion nobody
+            // signed: shown with the unverified marker.
+            let controller_name = summary
+                .filter(|s| s.name_unverified && !s.alias.is_empty())
+                .map(|s| s.alias.clone());
+            let name = controller_name
+                .clone()
+                .unwrap_or_else(|| format!("mobile-peer-{}-{}", i + 1, display_id));
+            let connected = summary.is_some_and(|s| s.handshake_seen);
+            // The engine marks a peer it reaches through a relay with port
+            // 0 (no address of its own).
+            let direct = is_direct_endpoint(&p.endpoint);
+            PeerInfo {
+                name,
+                name_unverified: controller_name.is_some(),
+                name_source: controller_name
+                    .as_ref()
+                    .map(|_| "controller_name".to_string()),
+                controller_name,
+                id: id_hex.clone(),
+                ip: if direct {
+                    p.endpoint.to_string()
+                } else if connected {
+                    "relayed".to_string()
+                } else {
+                    // Never reached: not a relayed peer either.
+                    "not connected".to_string()
+                },
+                // What the engine measured and negotiated; `None` and
+                // "unknown" when it has not (no made-up figures).
+                rtt_ms: summary.and_then(|s| s.rtt_ms),
+                rx_bytes: single_peer.then_some(stats.rx_bytes),
+                tx_bytes: single_peer.then_some(stats.tx_bytes),
+                direct,
+                state: Some(if connected { "established" } else { "idle" }.to_string()),
+                kem_algo: summary
+                    .map_or_else(|| "unknown".to_string(), |s| s.pq_kyber_state.clone()),
+                pqc_hybrid: summary.is_some_and(|s| s.pq_kyber_state.contains("ML-KEM")),
+                ..Default::default()
+            }
+        })
+        .collect()
 }
 
 impl Default for MobileVpnBridge {
@@ -475,8 +540,8 @@ impl MobileVpnBridge {
         if is_running {
             let stats = handle_guard.as_ref().map(|h| h.stats()).unwrap_or_default();
             // Only measured values: the rate since the last read (the
-            // counters are totals), and there is no RTT or FEC measurement
-            // here, so those stay zero.
+            // counters are totals; the first read has none), and there is
+            // no RTT or FEC measurement here, so those are not reported.
             let now = ByteSample {
                 at: std::time::Instant::now(),
                 rx: stats.rx_bytes,
@@ -493,7 +558,7 @@ impl MobileVpnBridge {
             if let Ok(mut last) = self.last_bytes.lock() {
                 *last = None;
             }
-            Ok(telem.snapshot(0.0, 0.0, None))
+            Ok(telem.snapshot(None, None, None))
         }
     }
 
@@ -504,65 +569,9 @@ impl MobileVpnBridge {
             Err(_) => return Vec::new(),
         };
 
-        if let Some(ref handle) = *handle_guard {
-            let stats = handle.stats();
-            let summaries: std::collections::HashMap<
-                &str,
-                &yip_core::mobile::engine::MobilePeerSummary,
-            > = stats.peers.iter().map(|s| (s.id.as_str(), s)).collect();
-            // Byte counts are kept for the whole tunnel, not per peer: they
-            // are a peer's own only when it is the one peer.
-            let peers = handle.peers();
-            let single_peer = peers.len() == 1;
-            peers
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let id_hex = hex_encode(&p.peer_id);
-                    let display_id = if id_hex.len() >= 4 {
-                        &id_hex[..4]
-                    } else {
-                        &id_hex
-                    };
-                    let summary = summaries.get(id_hex.as_str()).copied();
-                    // The controller's name for the peer is a suggestion
-                    // nobody signed: shown with the unverified marker.
-                    let controller_name = summary
-                        .filter(|s| s.name_unverified && !s.alias.is_empty())
-                        .map(|s| s.alias.clone());
-                    let name = controller_name
-                        .clone()
-                        .unwrap_or_else(|| format!("mobile-peer-{}-{}", i + 1, display_id));
-                    PeerInfo {
-                        name,
-                        name_unverified: controller_name.is_some(),
-                        name_source: controller_name
-                            .as_ref()
-                            .map(|_| "controller_name".to_string()),
-                        controller_name,
-                        id: id_hex.clone(),
-                        ip: if is_direct_endpoint(&p.endpoint) {
-                            p.endpoint.to_string()
-                        } else {
-                            "relayed".to_string()
-                        },
-                        // What the engine measured and negotiated; 0 and
-                        // "unknown" when it has not (no made-up figures).
-                        rtt_ms: summary.and_then(|s| s.rtt_ms),
-                        rx_bytes: if single_peer { stats.rx_bytes } else { 0 },
-                        tx_bytes: if single_peer { stats.tx_bytes } else { 0 },
-                        // The engine marks a peer it reaches through a relay
-                        // with port 0 (no address of its own).
-                        direct: is_direct_endpoint(&p.endpoint),
-                        kem_algo: summary
-                            .map_or_else(|| "unknown".to_string(), |s| s.pq_kyber_state.clone()),
-                        pqc_hybrid: summary.is_some_and(|s| s.pq_kyber_state.contains("ML-KEM")),
-                        ..Default::default()
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
+        match *handle_guard {
+            Some(ref handle) => mobile_peer_infos(&handle.stats(), handle.peers()),
+            None => Vec::new(),
         }
     }
 
@@ -610,23 +619,93 @@ mod tests {
             rx: 50_000_000,
             tx: 10_000_000,
         };
-        // The first reading has nothing to compare with.
-        assert_eq!(mbps_between(None, first), (0.0, 0.0));
+        // The first reading has nothing to compare with: no rate, not 0.
+        assert_eq!(mbps_between(None, first), (None, None));
         // 2 s later: 1 MB down and 0.5 MB up, so 4 and 2 Mbit/s.
         let second = ByteSample {
             at: t0 + std::time::Duration::from_secs(2),
             rx: 51_000_000,
             tx: 10_500_000,
         };
-        assert_eq!(mbps_between(Some(first), second), (4.0, 2.0));
-        // A counter reset (a new tunnel) or no time passed reads as zero.
+        assert_eq!(mbps_between(Some(first), second), (Some(4.0), Some(2.0)));
+        // A counter reset (a new tunnel) or no time passed is no reading.
         let reset = ByteSample {
             at: second.at + std::time::Duration::from_secs(1),
             rx: 10,
             tx: 10,
         };
-        assert_eq!(mbps_between(Some(second), reset), (0.0, 0.0));
-        assert_eq!(mbps_between(Some(second), second), (0.0, 0.0));
+        assert_eq!(mbps_between(Some(second), reset), (None, None));
+        assert_eq!(mbps_between(Some(second), second), (None, None));
+    }
+
+    fn mobile_peer(id: u8, endpoint: &str) -> MobilePeer {
+        MobilePeer {
+            peer_id: [id; 8],
+            endpoint: endpoint.parse().unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn summary(id: u8, handshake_seen: bool) -> yip_core::mobile::engine::MobilePeerSummary {
+        yip_core::mobile::engine::MobilePeerSummary {
+            id: hex_encode(&[id; 8]),
+            endpoint: String::new(),
+            rtt_ms: None,
+            handshake_secs_ago: 0,
+            pq_kyber_state: "unknown".to_string(),
+            alias: String::new(),
+            name_unverified: false,
+            handshake_seen,
+        }
+    }
+
+    #[test]
+    fn two_mobile_peers_have_no_byte_counts_not_zero() {
+        let stats = MobileStats {
+            rx_bytes: 5000,
+            tx_bytes: 3000,
+            peers: vec![summary(1, true), summary(2, true)],
+            ..Default::default()
+        };
+        let peers = mobile_peer_infos(
+            &stats,
+            vec![
+                mobile_peer(1, "203.0.113.1:4444"),
+                mobile_peer(2, "203.0.113.2:4444"),
+            ],
+        );
+        assert_eq!(peers.len(), 2);
+        for p in &peers {
+            // The tunnel's totals are not either peer's: NO DATA, not 0 B.
+            assert_eq!(p.rx_bytes, None, "{}", p.name);
+            assert_eq!(p.tx_bytes, None, "{}", p.name);
+        }
+        let json = serde_json::to_value(&peers[0]).unwrap();
+        assert!(json["rx_bytes"].is_null());
+
+        // The one peer of a tunnel owns its totals.
+        let one = mobile_peer_infos(&stats, vec![mobile_peer(1, "203.0.113.1:4444")]);
+        assert_eq!(one[0].rx_bytes, Some(5000));
+        assert_eq!(one[0].tx_bytes, Some(3000));
+    }
+
+    #[test]
+    fn a_mobile_peer_without_a_handshake_is_not_connected_nor_relayed() {
+        let stats = MobileStats {
+            peers: vec![summary(1, false), summary(2, true)],
+            ..Default::default()
+        };
+        let peers = mobile_peer_infos(
+            &stats,
+            vec![mobile_peer(1, "[::]:0"), mobile_peer(2, "[::]:0")],
+        );
+        assert!(!peers[0].is_connected());
+        assert_eq!(peers[0].state.as_deref(), Some("idle"));
+        assert_eq!(peers[0].ip, "not connected");
+        // Handshake done through a relay: connected and relayed.
+        assert!(peers[1].is_connected());
+        assert!(!peers[1].direct);
+        assert_eq!(peers[1].ip, "relayed");
     }
 
     #[test]

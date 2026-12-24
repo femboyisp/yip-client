@@ -52,10 +52,15 @@
     topology?.nodes.find((n) => n.id === selectedNodeId) ?? topology?.nodes[0] ?? null
   );
 
+  // A peer without an established session is neither direct nor relayed.
+  function nodeConnected(node: TopologyNode): boolean {
+    return node.is_self || node.connected === true;
+  }
+
   const filteredLinks = $derived(
     (topology?.links ?? []).filter((link) => {
       if (filter === 'DIRECT') return link.direct;
-      if (filter === 'RELAYS') return !link.direct;
+      if (filter === 'RELAYS') return link.connected === true && !link.direct;
       return true;
     })
   );
@@ -98,7 +103,7 @@
 
       // Visibility check based on active filter
       let visible = true;
-      if (filter === 'DIRECT' && node.is_relay) visible = false;
+      if (filter === 'DIRECT' && (node.is_relay || !nodeConnected(node))) visible = false;
       if (filter === 'RELAYS' && !node.is_relay) visible = false;
 
       result.push({
@@ -112,7 +117,9 @@
     return result;
   });
 
-  function formatBytes(bytes: number): string {
+  // Nothing counted (null, e.g. the local node): NO DATA, not 0 B.
+  function formatBytes(bytes: number | null | undefined): string {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return 'NO DATA';
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -302,7 +309,7 @@
         {#each filteredLinks as link (link.target)}
           {@const targetNode = projectedNodes.find((p) => p.node.id === link.target)}
           {#if targetNode && targetNode.visible}
-            {@const color = getLatencyColor(link.latency_category)}
+            {@const color = link.connected === true ? getLatencyColor(link.latency_category) : '#525252'}
             {@const isSelected = selectedNodeId === link.target || selectedNodeId === 'node-self'}
 
             <!-- Connecting Line -->
@@ -314,7 +321,7 @@
               stroke={color}
               stroke-width={isSelected ? 2.5 : 1.5}
               stroke-opacity={isSelected ? 0.9 : 0.5}
-              stroke-dasharray={link.direct ? 'none' : '5 4'}
+              stroke-dasharray={link.connected !== true ? '2 6' : link.direct ? 'none' : '5 4'}
               class="transition-all"
             />
 
@@ -445,26 +452,28 @@
             <!-- Node Type Pill for Peers -->
             {#if !isSelf}
               <g transform="translate(0, -22)">
+                {@const online = nodeConnected(p.node)}
+                {@const pillColor = !online ? '#737373' : p.node.is_relay ? '#ffaa00' : '#00ff88'}
                 <rect
-                  x="-20"
+                  x={online ? -20 : -30}
                   y="-7"
-                  width="40"
+                  width={online ? 40 : 60}
                   height="13"
                   rx="2"
                   fill="#000000"
-                  stroke={p.node.is_relay ? '#ffaa00' : '#00ff88'}
+                  stroke={pillColor}
                   stroke-width="0.7"
                 />
                 <text
                   x="0"
                   y="2.5"
                   text-anchor="middle"
-                  fill={p.node.is_relay ? '#ffaa00' : '#00ff88'}
+                  fill={pillColor}
                   font-family="monospace"
-                  font-size="8"
+                  font-size={online ? 8 : 7}
                   font-weight="bold"
                 >
-                  {p.node.is_relay ? 'RELAY' : 'DIRECT'}
+                  {!online ? 'NOT CONNECTED' : p.node.is_relay ? 'RELAY' : 'DIRECT'}
                 </text>
               </g>
             {/if}
@@ -493,6 +502,10 @@
           {#if selectedNode.is_self}
             <span class="text-[10px] font-mono px-2 py-0.5 rounded border border-neonOrange/40 bg-neonOrange/10 text-neonOrange">
               LOCAL HOST
+            </span>
+          {:else if !nodeConnected(selectedNode)}
+            <span class="text-[10px] font-mono px-2 py-0.5 rounded border border-neutral-600 bg-black text-neutral-400" data-testid="topology-not-connected">
+              NOT CONNECTED
             </span>
           {:else if selectedNode.is_relay}
             <span class="text-[10px] font-mono px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-400">
@@ -547,7 +560,7 @@
         <!-- Transfer (RX/TX) -->
         <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
           <div class="text-[10px] text-neutral-500 uppercase">RX / TX</div>
-          <div class="text-neutral-300 font-semibold mt-1 truncate">
+          <div class="text-neutral-300 font-semibold mt-1 truncate" data-testid="topology-rx-tx">
             {formatBytes(selectedNode.rx_bytes)} / {formatBytes(selectedNode.tx_bytes)}
           </div>
         </div>

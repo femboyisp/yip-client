@@ -21,8 +21,10 @@ use yip_core::telemetry::TelemetryEngine;
 #[derive(Debug, Clone, serde::Serialize)]
 struct TelemetryStreamEvent {
     seq: u64,
-    down_mbps: f64,
-    up_mbps: f64,
+    /// `None` (shown as NO DATA) until a rate is measured: the first frame
+    /// has no earlier reading to compare with.
+    down_mbps: Option<f64>,
+    up_mbps: Option<f64>,
     /// `None` (shown as NO DATA) until yipd has recovered or lost something.
     fec_recovery_rate: Option<f64>,
     /// `None` until a peer's RTT is measured.
@@ -40,20 +42,22 @@ fn normalize_telemetry_frame(
     let now = std::time::Instant::now();
     let rx = frame.snapshot.traffic.rx_bytes;
     let tx = frame.snapshot.traffic.tx_bytes;
-    let (down_mbps, up_mbps) = if let Some((prev_rx, prev_tx, prev_at)) = *prev_bytes {
-        let dt = now.saturating_duration_since(prev_at).as_secs_f64();
-        if dt > 0.05 {
-            let drx = rx.saturating_sub(prev_rx) as f64;
-            let dtx = tx.saturating_sub(prev_tx) as f64;
-            (
-                ((drx * 8.0) / (dt * 1_000_000.0) * 10.0).round() / 10.0,
-                ((dtx * 8.0) / (dt * 1_000_000.0) * 10.0).round() / 10.0,
-            )
-        } else {
-            (0.0, 0.0)
+    // A rate needs an earlier reading, some time between the two, and
+    // counters that did not go back (yipd restarted). Otherwise there is
+    // no measurement: `None`, never a made-up 0.0.
+    let (down_mbps, up_mbps) = match *prev_bytes {
+        Some((prev_rx, prev_tx, prev_at)) => {
+            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+            if dt > 0.05 && rx >= prev_rx && tx >= prev_tx {
+                let mbps = |delta: u64| {
+                    ((delta as f64 * 8.0) / (dt * 1_000_000.0) * 10.0).round() / 10.0
+                };
+                (Some(mbps(rx - prev_rx)), Some(mbps(tx - prev_tx)))
+            } else {
+                (None, None)
+            }
         }
-    } else {
-        (0.0, 0.0)
+        None => (None, None),
     };
     *prev_bytes = Some((rx, tx, now));
 
@@ -112,10 +116,12 @@ fn frame_peers(
                 id: yip_core::certificate::hex_encode(&p.public_key),
                 ip: p.node_addr.to_string(),
                 rtt_ms: p.rtt_ms.map(f64::from),
-                rx_bytes: p.rx_bytes,
-                tx_bytes: p.tx_bytes,
+                rx_bytes: Some(p.rx_bytes),
+                tx_bytes: Some(p.tx_bytes),
                 direct,
                 endpoint: p.endpoint.map(|addr| addr.to_string()),
+                // yipd's session state: only `established` counts as online.
+                state: Some(p.state.clone()),
                 alias: p.alias.clone().filter(|s| !s.trim().is_empty()),
                 ..yip_core::ipc::PeerInfo::default()
             };
@@ -275,9 +281,9 @@ pub fn run() {
                                 }
                             }
                         }
-                        if !got_frame {
-                            prev_bytes = None;
-                        }
+                        // The next stream's first frame is not compared with
+                        // this one's last: it has no rate (NO DATA).
+                        prev_bytes = None;
                         tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(5_000);
                     }
@@ -442,7 +448,10 @@ mod tests {
         let (peers, stale) = frame_peers(&frame, names).unwrap();
         let named = peers
             .into_iter()
-            .map(|p| (p.ip, p.name, p.rx_bytes))
+            .map(|p| {
+                let rx = p.rx_bytes.expect("frame peers carry yipd's counts");
+                (p.ip, p.name, rx)
+            })
             .collect();
         (named, stale)
     }
@@ -527,6 +536,86 @@ mod tests {
         let (peers, stale) = peers_of(vec![stats(2, Some("backup"), 1)], &names);
         assert!(stale);
         assert_eq!(peers[0].1, "backup");
+    }
+
+    fn traffic_frame(rx: u64, tx: u64) -> yip_core::ipc::TelemetryFrame {
+        let mut v = frame_json(0, 0, None);
+        v["snapshot"]["traffic"]["rx_bytes"] = rx.into();
+        v["snapshot"]["traffic"]["tx_bytes"] = tx.into();
+        telemetry_frame_from_json(v).unwrap().0
+    }
+
+    #[test]
+    fn the_first_frame_has_no_throughput_not_zero() {
+        let mut prev = None;
+        let ev = normalize_telemetry_frame(
+            &traffic_frame(5_000_000, 1_000_000),
+            None,
+            &mut prev,
+            &Default::default(),
+        );
+        assert_eq!(ev.down_mbps, None, "nothing to compare with: NO DATA");
+        assert_eq!(ev.up_mbps, None);
+        assert!(prev.is_some(), "the reading is kept for the next frame");
+        let json = serde_json::to_value(&ev).unwrap();
+        assert!(json["down_mbps"].is_null(), "sent to the UI as null");
+        assert!(json["up_mbps"].is_null());
+    }
+
+    #[test]
+    fn a_counter_reset_has_no_throughput_and_a_later_frame_has_a_rate() {
+        let at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        // yipd restarted: its counters are below the last reading.
+        let mut prev = Some((9_000_000, 9_000_000, at));
+        let ev =
+            normalize_telemetry_frame(&traffic_frame(10, 10), None, &mut prev, &Default::default());
+        assert_eq!(ev.down_mbps, None, "a reset is not a 0 Mbps reading");
+        assert_eq!(ev.up_mbps, None);
+
+        // 2 s after a reading, 1 MB more down and none up: a real rate,
+        // and a measured 0.0 up stays a measurement.
+        let mut prev = Some((1_000_000, 500, at));
+        let ev = normalize_telemetry_frame(
+            &traffic_frame(2_000_000, 500),
+            None,
+            &mut prev,
+            &Default::default(),
+        );
+        let down = ev.down_mbps.expect("measured");
+        assert!((3.5..=4.0).contains(&down), "about 4 Mbit/s, got {down}");
+        assert_eq!(ev.up_mbps, Some(0.0));
+    }
+
+    #[test]
+    fn frame_peers_carry_yipd_state_and_an_idle_peer_is_not_connected() {
+        let established = stats(1, Some("a"), 1);
+        let mut idle_no_endpoint = stats(2, Some("b"), 1);
+        idle_no_endpoint["state"] = "Idle".into();
+        idle_no_endpoint["endpoint"] = serde_json::Value::Null;
+        let mut idle_with_endpoint = stats(3, Some("c"), 1);
+        idle_with_endpoint["state"] = "idle".into();
+        let mut relayed = stats(4, Some("d"), 1);
+        relayed["transport"] = "Relay".into();
+        let mut v = frame_json(0, 0, None);
+        v["peers"] = serde_json::Value::Array(vec![
+            established,
+            idle_no_endpoint,
+            idle_with_endpoint,
+            relayed,
+        ]);
+        let (frame, _) = telemetry_frame_from_json(v).unwrap();
+        let (peers, _) = frame_peers(&frame, &Default::default()).unwrap();
+        assert_eq!(peers[0].state.as_deref(), Some("Established"));
+        assert!(peers[0].is_connected());
+        assert!(peers[0].direct);
+        // Never reached, with or without an endpoint: not connected, so
+        // neither online nor shown as a relay hop.
+        assert_eq!(peers[1].state.as_deref(), Some("Idle"));
+        assert!(!peers[1].is_connected());
+        assert!(!peers[2].is_connected());
+        // An established peer over a relay is connected and relayed.
+        assert!(peers[3].is_connected());
+        assert!(!peers[3].direct);
     }
 
     #[test]

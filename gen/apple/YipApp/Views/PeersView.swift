@@ -81,7 +81,8 @@ public struct PeersView: View {
             Circle()
                 .fill(Color.connectedGreen)
                 .frame(width: 6, height: 6)
-            Text("\(vpn.peers.count) ONLINE")
+            // Online: peers a handshake completed with, not every peer registered.
+            Text("\(countOnlinePeers(vpn.peers)) ONLINE")
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundColor(.connectedGreen)
         }

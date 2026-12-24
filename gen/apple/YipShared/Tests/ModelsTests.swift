@@ -261,4 +261,58 @@ final class ModelsTests: XCTestCase {
         XCTAssertFalse(session.isTracking)
         XCTAssertNil(session.registrant)
     }
+
+    /// The engine's stats JSON as VpnManager reads it: a null RTT is not
+    /// measured (nil), 0 is a reading below 1 ms.
+    func testEngineStatsPeersKeepANullRttAsNotMeasured() throws {
+        let json = """
+        {"peers": [
+          {"id": "aa", "endpoint": "198.51.100.1:4444", "rtt_ms": null, "handshake_secs_ago": 0,
+           "pq_kyber_state": "unknown", "alias": "a", "handshake_seen": false},
+          {"id": "bb", "endpoint": "198.51.100.2:4444", "rtt_ms": 0, "handshake_secs_ago": 3,
+           "pq_kyber_state": "ML-KEM-768", "alias": "b", "handshake_seen": true},
+          {"id": "cc", "endpoint": "198.51.100.3:4444", "rtt_ms": 12.5, "handshake_secs_ago": 1,
+           "pq_kyber_state": "ML-KEM-768", "alias": "c"}
+        ]}
+        """
+        let dict = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        )
+        let peers = parseEnginePeers(dict["peers"] as? [[String: Any]])
+        XCTAssertEqual(peers.count, 3)
+        XCTAssertNil(peers[0].rttMs, "JSON null is not measured, not 0")
+        XCTAssertFalse(peers[0].rttMeasured)
+        XCTAssertEqual(peers[1].rttMs, 0, "0 is a real reading below 1 ms")
+        XCTAssertEqual(formatRtt(peers[1].rttMs), "<1 ms")
+        XCTAssertEqual(peers[2].rttMs, 12.5)
+        // No `handshake_seen`: no handshake, so not online.
+        XCTAssertFalse(peers[2].handshakeSeen)
+        XCTAssertEqual(countOnlinePeers(peers), 1)
+        XCTAssertTrue(parseEnginePeers(nil).isEmpty)
+    }
+
+    func testThroughputHasNoValueForTheFirstReadingOrACounterReset() {
+        // The first reading: nothing to compare with.
+        XCTAssertNil(mbpsBetween(prevBytes: 0, prevAt: nil, nowBytes: 5_000_000, nowAt: 10))
+        // No time passed, or the counter went back (a new tunnel).
+        XCTAssertNil(mbpsBetween(prevBytes: 100, prevAt: 10, nowBytes: 200, nowAt: 10))
+        XCTAssertNil(mbpsBetween(prevBytes: 9_000, prevAt: 10, nowBytes: 10, nowAt: 11))
+        // 1 MB in 2 s: 4 Mbit/s; nothing moved is a measured 0.0.
+        XCTAssertEqual(mbpsBetween(prevBytes: 1_000_000, prevAt: 10, nowBytes: 2_000_000, nowAt: 12), 4.0)
+        XCTAssertEqual(mbpsBetween(prevBytes: 500, prevAt: 10, nowBytes: 500, nowAt: 11), 0.0)
+        XCTAssertNil(formatMbps(nil))
+        XCTAssertEqual(formatMbps(3.0), "3.0")
+    }
+
+    func testUnmeasuredThroughputSamplesAreGapsNotZeros() {
+        let runs = measuredRuns([nil, 1.0, nil, 2.0, 4.0, nil])
+        XCTAssertEqual(runs.count, 2)
+        XCTAssertEqual(runs[0].map(\.index), [1])
+        XCTAssertEqual(runs[1].map(\.index), [3, 4])
+        XCTAssertEqual(runs[1].map(\.value), [2.0, 4.0])
+        XCTAssertTrue(measuredRuns([nil, nil]).isEmpty, "nothing measured: nothing drawn")
+        var snapshot = TelemetrySnapshot()
+        snapshot.downHistory.append(nil)
+        XCTAssertNil(snapshot.downHistory[0])
+    }
 }

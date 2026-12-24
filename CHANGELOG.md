@@ -65,11 +65,26 @@
 - iOS: a key backup file is read with a size limit and refused one byte
   past it, off the main thread, instead of being read whole first.
 - Mobile: the peer list shows the RTT and key exchange the tunnel engine
-  measured (0 and "unknown" until it has) instead of a fixed 12 ms and
-  ML-KEM-768, a relayed peer as relayed rather than direct, and tunnel byte
-  totals only when there is one peer. Throughput
-  is a rate between readings, not the total since connecting. A manual
-  rekey's audit entry no longer names an algorithm yipd did not report.
+  measured (not measured and "unknown" until it has; below 1 ms reads
+  "<1 ms") instead of a fixed 12 ms and ML-KEM-768, a relayed peer as
+  relayed rather than direct, and tunnel byte totals only when there is one
+  peer (NO DATA with two or more, not 0 B). Throughput is a rate between
+  readings, not the total since connecting. A manual rekey's audit entry no
+  longer names an algorithm yipd did not report.
+- All apps: throughput with no measurement (the first reading, a counter
+  reset, yipd gone) reads NO DATA on desktop and a dash on mobile instead of
+  0.0 Mbps, and the graph leaves a gap instead of a zero point.
+- Desktop: the topology's local node reads NO DATA for RX / TX instead of
+  made-up byte counts (nothing counts them).
+- All apps: a peer that was never reached is NOT CONNECTED, not a relay hop,
+  and only peers with an established session (desktop: yipd's `state`;
+  mobile: a completed handshake) count as online. The mobile peer list is
+  cleared when the tunnel stops, and a new tunnel starts with an empty
+  latency graph.
+- Android, iOS and macOS: the latency card is titled "ROUND-TRIP LATENCY";
+  there is no jitter measurement. Desktop: the header reads "YIPD CONNECTED"
+  rather than "MESH SYNCHRONIZED" (it says yipd answers, not that the mesh
+  is in sync).
 
 ### Changed
 

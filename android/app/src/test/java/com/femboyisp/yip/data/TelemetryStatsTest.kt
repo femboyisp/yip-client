@@ -33,8 +33,8 @@ class TelemetryStatsTest {
         assertEquals(30, tele.downHistory.size)
         assertEquals(30, tele.upHistory.size)
         assertEquals(30, tele.latencyHistory.size)
-        assertEquals(44.0f, tele.downHistory.last(), 0.01f)
-        assertEquals(39.0f, tele.upHistory.last(), 0.01f)
+        assertEquals(44.0f, tele.downHistory.last()!!, 0.01f)
+        assertEquals(39.0f, tele.upHistory.last()!!, 0.01f)
         assertEquals(24.5f, tele.latencyHistory.last(), 0.01f)
 
         assertEquals(990L, tele.packetStats.rxPackets)
@@ -55,6 +55,79 @@ class TelemetryStatsTest {
         )
         assertEquals(0L, repo.telemetry.value.packetStats.rxPackets)
         assertEquals(0L, repo.telemetry.value.packetStats.replayDrops)
+    }
+
+    @Test
+    fun anUnmeasuredRateIsNullAndAGapInTheHistoryNotZero() {
+        val repo = VpnRepository()
+        repo.updateTelemetryFromStats(
+            downMbps = null,
+            upMbps = null,
+            rttMs = null,
+            rxPackets = 0L,
+            replayDrops = 0L,
+            peersList = emptyList()
+        )
+        org.junit.Assert.assertNull(repo.vpnState.value.downMbps)
+        org.junit.Assert.assertNull(repo.vpnState.value.upMbps)
+        org.junit.Assert.assertNull("a gap, not a 0 point", repo.telemetry.value.downHistory.last())
+        org.junit.Assert.assertNull(repo.telemetry.value.upHistory.last())
+
+        repo.updateTelemetryFromStats(3.0, 1.0, null, 0L, 0L, emptyList())
+        assertEquals(listOf(null, 3.0f), repo.telemetry.value.downHistory)
+        // The chart draws only the measured run.
+        assertEquals(
+            listOf(listOf(1 to 3.0f)),
+            com.femboyisp.yip.ui.components.measuredRuns(repo.telemetry.value.downHistory)
+        )
+        assertEquals(
+            listOf(listOf(0 to 1f), listOf(2 to 2f, 3 to 4f)),
+            com.femboyisp.yip.ui.components.measuredRuns(listOf(1f, null, 2f, 4f))
+        )
+        org.junit.Assert.assertNull(formatMbps(null))
+        assertEquals("3.0", formatMbps(3.0))
+    }
+
+    @Test
+    fun throughputHasNoValueForTheFirstReadingOrACounterReset() {
+        // The first reading: no earlier one to compare with.
+        org.junit.Assert.assertNull(mbpsBetween(0L, 0L, 5_000_000L, 1_000L))
+        // No time passed, or the counter went back (a new tunnel).
+        org.junit.Assert.assertNull(mbpsBetween(100L, 1_000L, 200L, 1_000L))
+        org.junit.Assert.assertNull(mbpsBetween(9_000L, 1_000L, 10L, 2_000L))
+        // 1 MB in 2 s: 4 Mbit/s; nothing moved is a measured 0.0.
+        assertEquals(4.0, mbpsBetween(1_000_000L, 1_000L, 2_000_000L, 3_000L)!!, 0.001)
+        assertEquals(0.0, mbpsBetween(500L, 1_000L, 500L, 2_000L)!!, 0.001)
+    }
+
+    @Test
+    fun engineStatsPeersKeepANullRttAsNotMeasured() {
+        val peers = parseEnginePeers(
+            org.json.JSONArray(
+                """
+                [
+                  {"id":"aa","endpoint":"198.51.100.1:4444","rtt_ms":null,"handshake_secs_ago":0,
+                   "pq_kyber_state":"unknown","alias":"a","handshake_seen":false},
+                  {"id":"bb","endpoint":"198.51.100.2:4444","rtt_ms":0.0,"handshake_secs_ago":3,
+                   "pq_kyber_state":"ML-KEM-768","alias":"b","handshake_seen":true},
+                  {"id":"cc","endpoint":"198.51.100.3:4444","rtt_ms":12.5,"handshake_secs_ago":1,
+                   "pq_kyber_state":"ML-KEM-768","alias":"c"}
+                ]
+                """.trimIndent()
+            )
+        )
+        assertEquals(3, peers.size)
+        // JSON null: not measured, never 0 or NaN.
+        org.junit.Assert.assertNull(peers[0].rttMs)
+        org.junit.Assert.assertFalse(peers[0].rttMeasured)
+        // 0 is a real reading below 1 ms.
+        assertEquals(0.0, peers[1].rttMs!!, 0.0)
+        assertEquals(12.5, peers[2].rttMs!!, 0.001)
+        // No `handshake_seen`: no handshake, so not online.
+        org.junit.Assert.assertFalse(peers[2].handshakeSeen)
+        assertEquals(1, countOnlinePeers(peers))
+        org.junit.Assert.assertNull(VpnRepository.current.computeAveragePeerRttMs(listOf(peers[0])))
+        assertTrue(parseEnginePeers(null).isEmpty())
     }
 
     @Test
