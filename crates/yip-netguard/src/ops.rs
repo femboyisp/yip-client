@@ -663,7 +663,8 @@ mod tests {
         const V46: (Option<&str>, Option<&str>) = (Some(V4), Some(V6));
         const V6NET: &str = "2001:db8:1::/48";
         // (case, steps, expected set, IPv4 LAN open, IPv6 LAN open)
-        let cases: &[(&str, &[Step], &[&str], bool, bool)] = &[
+        type Case<'a> = (&'a str, &'a [Step], &'a [&'a str], bool, bool);
+        let cases: &[Case] = &[
             (
                 "tunnel down",
                 &[Routes(false, None, None), Arm],

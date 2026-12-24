@@ -282,9 +282,7 @@ mod linux {
                 return applied;
             }
         };
-        let Some(st) = tidy_dns_locked(store) else {
-            return None;
-        };
+        let st = tidy_dns_locked(store)?;
         if st.config.is_none() {
             return applied;
         }
