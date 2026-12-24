@@ -331,19 +331,23 @@ pub fn arm_script_with(
         let _ = writeln!(s, "\t}}");
     }
 
-    // Mesh destinations: only ever through the tunnel.
-    let mesh = without_covered(mesh);
+    // Mesh destinations: only ever through the tunnel. yip's own space is
+    // always in; nothing it (or another element) covers is listed twice.
+    let mut all: Vec<MeshPrefix> = mesh.to_vec();
+    all.push(MESH_V6.parse().expect("MESH_V6 is a valid prefix"));
+    all.sort();
+    all.dedup();
+    let mesh = without_covered(&all);
     let mesh4: Vec<String> = mesh
         .iter()
         .filter(|p| p.addr.is_ipv4())
         .map(MeshPrefix::to_string)
         .collect();
-    let mut mesh6: Vec<String> = vec![MESH_V6.into()];
-    mesh6.extend(
-        mesh.iter()
-            .filter(|p| p.addr.is_ipv6())
-            .map(MeshPrefix::to_string),
-    );
+    let mesh6: Vec<String> = mesh
+        .iter()
+        .filter(|p| p.addr.is_ipv6())
+        .map(MeshPrefix::to_string)
+        .collect();
     for (name, ty, elems) in [
         ("mesh4", "ipv4_addr", &mesh4),
         ("mesh6", "ipv6_addr", &mesh6),
@@ -611,7 +615,8 @@ mod tests {
             "{held}"
         );
         assert!(s.contains("elements = { 10.42.0.0/16 }"), "{s}");
-        assert!(s.contains("elements = { fd00::/8, fd7a::/48 }"), "{s}");
+        // fd7a::/48 lies inside yip's fd00::/8: listed once.
+        assert!(s.contains("elements = { fd00::/8 }"), "{s}");
         for (chain, end) in [
             ("chain output", "chain forward"),
             ("chain forward", "\n}\n"),

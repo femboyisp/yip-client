@@ -104,8 +104,12 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     pub fn arm(&self, cfg: KillSwitchConfig) -> Result<ArmReport> {
         let _lock = self.store.lock_killswitch()?;
         let mut notes = Vec::new();
+        let mut saved = None;
         let was_armed = match self.store.killswitch_saved()? {
-            Saved::Valid(_) => true,
+            Saved::Valid(st) => {
+                saved = Some(st);
+                true
+            }
             Saved::None => false,
             Saved::Corrupt(why) => {
                 let to = self.store.quarantine_killswitch()?;
@@ -117,18 +121,24 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
             }
         };
         let cfg = (self.augment)(cfg).validated()?;
-        // An explicit arm starts the mesh set afresh from the tunnel's
-        // routes, with the LAN exceptions held back until they are seen.
+        // An explicit arm keeps the mesh set saved for the same tunnel (it
+        // starts empty only after a disarm or for another tunnel), and
+        // evaluates each family's LAN hold again from the routes now.
+        let previous = saved
+            .filter(|st| st.config.tunnel_ifname == cfg.tunnel_ifname)
+            .map(|st| st.mesh)
+            .unwrap_or_default();
         // Pending until the kernel has it: status says so, and the watcher
         // retries while it is.
         self.store.save_killswitch(&ArmedState {
             config: cfg.clone(),
             cgroup_id: None,
-            mesh: Vec::new(),
-            mesh_known: false,
+            mesh: previous.clone(),
+            mesh4_known: false,
+            mesh6_known: false,
             pending: true,
         })?;
-        match self.ks.arm(&cfg) {
+        match self.ks.arm_keeping(&cfg, &previous, (false, false)) {
             Ok(mut report) => {
                 if let Some(st) = &report.state {
                     self.store.save_killswitch(st)?;
@@ -238,9 +248,8 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
         let status = self.ks.status(&cfg)?;
         let warnings = saved
             .as_ref()
-            .and_then(|st| killswitch::lan_hold_warning(&st.config, st.mesh_known))
-            .into_iter()
-            .collect();
+            .map(|st| killswitch::lan_hold_warnings(&st.config, st.mesh4_known, st.mesh6_known))
+            .unwrap_or_default();
         Ok(StatusReport {
             warnings,
             armed: status.armed(),
@@ -263,7 +272,8 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
                     config: self.fallback.clone(),
                     cgroup_id: None,
                     mesh: Vec::new(),
-                    mesh_known: false,
+                    mesh4_known: false,
+                    mesh6_known: false,
                     pending: false,
                 };
                 let mut report = self.rearm(&lock, &fallback, false)?;
@@ -279,7 +289,9 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     /// `save`. A failure keeps whatever is installed and saved.
     fn rearm(&self, _proof: &StateLock, armed: &ArmedState, save: bool) -> Result<ArmReport> {
         let cfg = (self.augment)(armed.config.clone());
-        let report = self.ks.arm_keeping(&cfg, &armed.mesh, armed.mesh_known)?;
+        let report =
+            self.ks
+                .arm_keeping(&cfg, &armed.mesh, (armed.mesh4_known, armed.mesh6_known))?;
         if save {
             if let Some(st) = &report.state {
                 self.store.save_killswitch(st)?;
@@ -328,7 +340,8 @@ impl Watcher {
                     config: ops.fallback.clone(),
                     cgroup_id: None,
                     mesh: Vec::new(),
-                    mesh_known: false,
+                    mesh4_known: false,
+                    mesh6_known: false,
                     pending: false,
                 });
                 (st, false)
@@ -435,7 +448,7 @@ mod tests {
                 } else {
                     Output::fail(1, "No such file or directory")
                 }
-            } else if line == "ip -4 rule show" {
+            } else if line == "ip -4 rule show" || line == "ip -6 rule show" {
                 Output::ok(
                     "0:\tfrom all lookup local\n\
                      31080:\tfrom all lookup main suppress_prefixlength 0\n\
@@ -490,7 +503,8 @@ mod tests {
                 config: fallback(),
                 cgroup_id: None,
                 mesh: Vec::new(),
-                mesh_known: false,
+                mesh4_known: false,
+                mesh6_known: false,
                 pending: false,
             })
             .unwrap();
@@ -551,7 +565,8 @@ mod tests {
             config: fallback(),
             cgroup_id: None,
             mesh: Vec::new(),
-            mesh_known: false,
+            mesh4_known: false,
+            mesh6_known: false,
             pending: false,
         };
         store.save_killswitch(&old).unwrap();
@@ -622,6 +637,10 @@ mod tests {
         Routes(bool, Option<&'static str>, Option<&'static str>),
         /// An explicit `arm --allow-lan`.
         Arm,
+        /// An explicit `arm --allow-lan` for another tunnel, `yip1`.
+        ArmOther,
+        /// A disarm.
+        Disarm,
         /// A watcher pass after a firewall reload dropped the table.
         Reload,
         /// A watcher pass with the table in place.
@@ -632,7 +651,7 @@ mod tests {
 
     #[test]
     fn the_mesh_set_only_grows_and_the_lan_opens_once_the_routes_are_seen() {
-        use Step::{Arm, Corrupt, Pass, Reload, Routes};
+        use Step::{Arm, ArmOther, Corrupt, Disarm, Pass, Reload, Routes};
         const V4: &str = "10.42.0.0/16 proto kernel scope link src 10.42.0.7\n";
         const V4B: &str = "10.42.0.0/16 proto kernel scope link\n10.43.0.0/16 proto static\n";
         const V6: &str = "2001:db8:1::/48 proto static metric 1024\n";
@@ -640,35 +659,47 @@ mod tests {
                              broadcast 10.42.255.255 table local proto kernel\n";
         const NET: &str = "10.42.0.0/16";
         const NET_B: &str = "10.43.0.0/16";
-        // (case, steps, expected set, LAN open)
-        let cases: &[(&str, &[Step], &[&str], bool)] = &[
-            ("tunnel down", &[Routes(false, None, None), Arm], &[], false),
+        const MESH6: &str = "fd00::/8 proto kernel metric 256\n";
+        const V46: (Option<&str>, Option<&str>) = (Some(V4), Some(V6));
+        const V6NET: &str = "2001:db8:1::/48";
+        // (case, steps, expected set, IPv4 LAN open, IPv6 LAN open)
+        let cases: &[(&str, &[Step], &[&str], bool, bool)] = &[
+            (
+                "tunnel down",
+                &[Routes(false, None, None), Arm],
+                &[],
+                false,
+                false,
+            ),
             (
                 "link goes down after the routes were seen",
                 &[
-                    Routes(true, Some(V4), Some("")),
+                    Routes(true, V46.0, V46.1),
                     Arm,
                     Routes(false, None, None),
                     Reload,
                 ],
-                &[NET],
+                &[NET, V6NET],
+                true,
                 true,
             ),
             (
-                "one family fails",
+                "IPv6 query fails",
                 &[Routes(true, Some(V4), None), Arm],
                 &[NET],
+                true,
                 false,
             ),
             (
-                "one family fails, then both read",
+                "IPv6 query fails, then reads",
                 &[
                     Routes(true, Some(V4), None),
                     Arm,
-                    Routes(true, Some(V4), Some("")),
+                    Routes(true, V46.0, V46.1),
                     Pass,
                 ],
-                &[NET],
+                &[NET, V6NET],
+                true,
                 true,
             ),
             (
@@ -676,79 +707,133 @@ mod tests {
                 &[Routes(true, Some(""), Some("")), Arm],
                 &[],
                 false,
+                false,
             ),
             (
                 "only local and broadcast routes",
                 &[Routes(true, Some(LOCAL), Some("")), Arm],
                 &["10.42.0.7/32", "10.42.255.255/32"],
                 false,
+                false,
             ),
             (
                 "the own address does not replace a saved prefix",
                 &[
-                    Routes(true, Some(V4), Some("")),
+                    Routes(true, V46.0, V46.1),
                     Arm,
                     Routes(true, Some(LOCAL), Some("")),
                     Reload,
                 ],
-                &[NET, "10.42.0.7/32", "10.42.255.255/32"],
+                &[NET, "10.42.0.7/32", "10.42.255.255/32", V6NET],
+                true,
                 true,
             ),
             (
                 // The fallback settings have no LAN exception.
                 "corrupt state",
-                &[Routes(true, Some(V4), Some("")), Arm, Corrupt, Reload],
-                &[NET],
+                &[Routes(true, V46.0, V46.1), Arm, Corrupt, Reload],
+                &[NET, V6NET],
+                false,
                 false,
             ),
             (
                 "prefix added",
                 &[
-                    Routes(true, Some(V4), Some("")),
+                    Routes(true, Some(V4), Some(V6)),
                     Arm,
                     Routes(true, Some(V4B), Some(V6)),
                     Pass,
                 ],
-                &[NET, NET_B, "2001:db8:1::/48"],
+                &[NET, NET_B, V6NET],
+                true,
                 true,
             ),
             (
                 "prefix removed",
                 &[
-                    Routes(true, Some(V4B), Some("")),
+                    Routes(true, Some(V4B), Some(V6)),
                     Arm,
-                    Routes(true, Some(V4), Some("")),
+                    Routes(true, Some(V4), Some(V6)),
                     Reload,
                 ],
-                &[NET, NET_B],
+                &[NET, NET_B, V6NET],
+                true,
                 true,
             ),
             (
-                "an explicit arm starts afresh",
+                "an explicit arm keeps the set and re-evaluates the hold",
                 &[
-                    Routes(true, Some(V4B), Some("")),
+                    Routes(true, Some(V4B), Some(V6)),
                     Arm,
-                    Routes(true, Some(V4), Some("")),
+                    Routes(false, None, None),
                     Arm,
                 ],
-                &[NET],
-                true,
+                &[NET, NET_B, V6NET],
+                false,
+                false,
+            ),
+            (
+                "a disarm empties the set",
+                &[
+                    Routes(true, Some(V4B), Some(V6)),
+                    Arm,
+                    Disarm,
+                    Routes(false, None, None),
+                    Arm,
+                ],
+                &[],
+                false,
+                false,
+            ),
+            (
+                "another tunnel starts afresh",
+                &[Routes(true, Some(V4B), Some(V6)), Arm, ArmOther],
+                &[],
+                false,
+                false,
             ),
             (
                 "armed with the tunnel down, then it comes up",
                 &[
                     Routes(false, None, None),
                     Arm,
-                    Routes(true, Some(V4), Some("")),
+                    Routes(true, V46.0, V46.1),
                     Pass,
                 ],
+                &[NET, V6NET],
+                true,
+                true,
+            ),
+            (
+                "a plain fd00::/8 opens only the IPv6 LAN",
+                &[Routes(true, Some(""), Some(MESH6)), Arm],
+                &["fd00::/8"],
+                false,
+                true,
+            ),
+            (
+                "an IPv4 mesh route later opens the IPv4 LAN",
+                &[
+                    Routes(true, Some(""), Some(MESH6)),
+                    Arm,
+                    Routes(true, Some(V4), Some(MESH6)),
+                    Pass,
+                ],
+                &[NET, "fd00::/8"],
+                true,
+                true,
+            ),
+            (
+                "an IPv4 subnet alone keeps the IPv6 LAN closed",
+                &[Routes(true, Some(V4), Some("")), Arm],
                 &[NET],
                 true,
+                false,
             ),
         ];
         let lan = format!("ip daddr {{ {} }} accept", crate::nft::LAN_V4);
         let lan6 = format!("ip6 daddr {{ {} }} accept", crate::nft::LAN_V6);
-        for (case, steps, want, open) in cases {
+        for (case, steps, want, open4, open6) in cases {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(StateStore::new(dir.path().join("state")));
             let link = dir.path().join("net").join("yip0");
@@ -775,6 +860,16 @@ mod tests {
                         })
                         .unwrap();
                     }
+                    ArmOther => {
+                        ops.arm(KillSwitchConfig {
+                            allow_lan: true,
+                            ..KillSwitchConfig::new("yip1")
+                        })
+                        .unwrap();
+                    }
+                    Disarm => {
+                        ops.disarm().unwrap();
+                    }
                     Reload | Pass => {
                         if matches!(step, Reload) {
                             *fake.table.lock().unwrap() = false;
@@ -797,10 +892,11 @@ mod tests {
             )
             .iter()
             .map(ToString::to_string)
+            .filter(|p| p != crate::nft::MESH_V6)
             .collect();
             assert_eq!(mesh_in(&script), in_sets, "{case}: {script}");
-            assert_eq!(script.contains(&lan), *open, "{case}: {script}");
-            assert_eq!(script.contains(&lan6), *open, "{case}: {script}");
+            assert_eq!(script.contains(&lan), *open4, "{case}: {script}");
+            assert_eq!(script.contains(&lan6), *open6, "{case}: {script}");
             if !corrupt {
                 let st = ops.status().unwrap();
                 let saved: Vec<String> = st
@@ -812,7 +908,11 @@ mod tests {
                     .map(ToString::to_string)
                     .collect();
                 assert_eq!(saved, *want, "{case}");
-                assert_eq!(st.warnings.is_empty(), *open, "{case}: {st:?}");
+                assert_eq!(
+                    st.warnings.len(),
+                    usize::from(!open4) + usize::from(!open6),
+                    "{case}: {st:?}"
+                );
             }
             // Nothing changed since: the watcher has nothing to do (no loop).
             let log = watcher.pass(&ops);

@@ -76,10 +76,13 @@ pub struct MeshRead {
     /// Every prefix routed into the tunnel, typed routes included (all of
     /// them are kept in the tunnel).
     pub prefixes: Vec<crate::nft::MeshPrefix>,
-    /// The mesh routes were really seen: the link is up, every family's
-    /// query succeeded, and at least one plain unicast route (not local,
+    /// The IPv4 mesh routes were really seen: the link is up, the IPv4
+    /// query succeeded, and at least one plain IPv4 route (not local,
     /// broadcast, anycast or another typed route) came back.
-    pub known: bool,
+    pub known4: bool,
+    /// The same for IPv6 (always true when this kill switch does not
+    /// manage IPv6: the host has none).
+    pub known6: bool,
 }
 
 /// `previous ∪ read`, sorted: the blocked mesh set only grows while the
@@ -94,16 +97,29 @@ fn grown(
     out
 }
 
-/// The warning while the LAN exceptions are held back, if they are.
-pub fn lan_hold_warning(cfg: &KillSwitchConfig, known: bool) -> Option<String> {
-    if known || !(cfg.allow_lan || cfg.allow_forward) {
-        return None;
+/// The warnings while a family's LAN exceptions are held back.
+pub fn lan_hold_warnings(cfg: &KillSwitchConfig, known4: bool, known6: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if !(cfg.allow_lan || cfg.allow_forward) {
+        return out;
     }
-    Some(format!(
-        "the mesh routes into {} have not been seen yet, so the local-network exceptions are \
-         held back; the watch service opens them once the tunnel is up with its routes",
-        cfg.tunnel_ifname
-    ))
+    let tun = &cfg.tunnel_ifname;
+    if !known6 {
+        out.push(format!(
+            "no IPv6 mesh route is on {tun} yet, so the IPv6 local-network exception is held \
+             back; the watch service opens it once the tunnel is up with its routes"
+        ));
+    }
+    if !known4 {
+        out.push(format!(
+            "no IPv4 mesh route is on {tun} yet (an IPv4 mesh address, subnet or controller \
+             route), so the IPv4 local-network exception is held back; the watch service \
+             opens it when one appears. yipd does not report whether this mesh uses IPv4 at \
+             all, so on an IPv6-only mesh it stays closed: to reach IPv4 devices on the local \
+             network meanwhile, disarm the kill switch"
+        ));
+    }
+    out
 }
 
 /// What is persisted for an armed kill switch.
@@ -118,10 +134,14 @@ pub struct ArmedState {
     /// are kept from leaving through any other interface.
     #[serde(default)]
     pub mesh: Vec<crate::nft::MeshPrefix>,
-    /// The mesh routes have been seen since the last explicit arm (see
-    /// [`MeshRead::known`]); until then the LAN exceptions are held back.
+    /// The IPv4 mesh routes have been seen since the last explicit arm (see
+    /// [`MeshRead::known4`]); until then the IPv4 LAN exceptions are held
+    /// back.
     #[serde(default)]
-    pub mesh_known: bool,
+    pub mesh4_known: bool,
+    /// The same for IPv6.
+    #[serde(default)]
+    pub mesh6_known: bool,
     /// Saved before arming and not applied yet (arming failed): the kernel
     /// may still have the previous settings. The watcher retries.
     #[serde(default)]
@@ -204,7 +224,7 @@ pub fn rearm_reason(armed: &ArmedState, now: &Observed) -> Option<String> {
     if now.mesh.prefixes.iter().any(|p| !armed.mesh.contains(p)) {
         return Some(format!("new routes into {}", armed.config.tunnel_ifname));
     }
-    if now.mesh.known && !armed.mesh_known {
+    if (now.mesh.known4 && !armed.mesh4_known) || (now.mesh.known6 && !armed.mesh6_known) {
         return Some(format!(
             "the mesh routes into {} are up",
             armed.config.tunnel_ifname
@@ -244,31 +264,33 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         }
     }
 
-    /// Installs or replaces the kill switch from scratch: the mesh set is
-    /// what the tunnel's routes show now, and the LAN exceptions wait until
-    /// they have been seen.
+    /// Installs the kill switch from scratch: the mesh set is what the
+    /// tunnel's routes show now, and each family's LAN exceptions wait
+    /// until its routes have been seen.
     pub fn arm(&self, cfg: &KillSwitchConfig) -> Result<ArmReport> {
-        self.arm_keeping(cfg, &[], false)
+        self.arm_keeping(cfg, &[], (false, false))
     }
 
-    /// [`Self::arm`] for a kill switch that stays armed for the same
-    /// tunnel: the mesh set is `previous ∪ now`, and `known` stays true.
-    /// Nothing that could not be read ever shrinks the set or opens the LAN.
+    /// [`Self::arm`] keeping `previous` (the saved set, same tunnel): the
+    /// mesh set is `previous ∪ now`, and a family in `known` (IPv4, IPv6)
+    /// stays open. Nothing that could not be read ever shrinks the set or
+    /// opens the LAN.
     pub fn arm_keeping(
         &self,
         cfg: &KillSwitchConfig,
         previous: &[crate::nft::MeshPrefix],
-        known: bool,
+        known: (bool, bool),
     ) -> Result<ArmReport> {
         let cfg = cfg.validated()?;
         let cgroup_id = self.roots.cgroup_id(cfg.yipd_cgroup.as_deref());
         let cgroup_matched = cgroup_id.is_some() && !cfg.yipd_ports.is_empty();
         let read = self.mesh_read(&cfg)?;
         let mesh = grown(previous, &read.prefixes);
-        let mesh_known = known || read.known;
+        let mesh4_known = known.0 || read.known4;
+        let mesh6_known = known.1 || read.known6;
         let hold = nft::LanHold {
-            v4: !mesh_known,
-            v6: !mesh_known,
+            v4: !mesh4_known,
+            v6: !mesh6_known,
         };
         self.runner.run_checked(
             "nft",
@@ -281,9 +303,7 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
             )),
         )?;
         let mut warnings = Vec::new();
-        if let Some(w) = lan_hold_warning(&cfg, mesh_known) {
-            warnings.push(w);
-        }
+        warnings.extend(lan_hold_warnings(&cfg, mesh4_known, mesh6_known));
         if !cgroup_matched && cfg.underlay.is_empty() {
             warnings.push(
                 "yipd's cgroup is not there and no underlay endpoints are known: yipd cannot reach its peers until the kill switch is re-armed".into(),
@@ -317,7 +337,8 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
                 config: cfg,
                 cgroup_id,
                 mesh,
-                mesh_known,
+                mesh4_known,
+                mesh6_known,
                 pending: false,
             }),
             cgroup_matched,
@@ -331,28 +352,34 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         if !self.roots.link_exists(&cfg.tunnel_ifname) {
             return Ok(MeshRead::default());
         }
-        let mut read = MeshRead::default();
-        let mut all_read = true;
-        let mut plain = false;
+        let mut read = MeshRead {
+            known6: !self.ipv6,
+            ..MeshRead::default()
+        };
         for fam in self.families() {
             let r =
                 self.runner
                     .run("ip", &routing::tunnel_routes(fam, &cfg.tunnel_ifname), None)?;
             if !r.success() {
-                all_read = false;
                 continue;
             }
+            let v4 = matches!(fam, Family::V4);
+            let mut plain = false;
             for (p, typed) in routing::parse_tunnel_routes(&r.stdout) {
-                if p.addr.is_ipv4() != matches!(fam, Family::V4) {
+                if p.addr.is_ipv4() != v4 {
                     continue;
                 }
                 plain |= !typed;
                 read.prefixes.push(p);
             }
+            if v4 {
+                read.known4 = plain;
+            } else {
+                read.known6 = plain;
+            }
         }
         read.prefixes.sort();
         read.prefixes.dedup();
-        read.known = all_read && plain;
         Ok(read)
     }
 
@@ -741,7 +768,8 @@ mod tests {
             },
             cgroup_id: Some(7),
             mesh: Vec::new(),
-            mesh_known: false,
+            mesh4_known: false,
+            mesh6_known: false,
             pending: false,
         };
         assert_eq!(rearm_reason(&armed, &healthy()), None);
@@ -774,7 +802,8 @@ mod tests {
             config: cfg(),
             cgroup_id: None,
             mesh: Vec::new(),
-            mesh_known: false,
+            mesh4_known: false,
+            mesh6_known: false,
             pending: false,
         };
         let mut o = healthy();
@@ -794,7 +823,8 @@ mod tests {
             },
             cgroup_id: None,
             mesh: Vec::new(),
-            mesh_known: false,
+            mesh4_known: false,
+            mesh6_known: false,
             pending: false,
         };
         let o = KillSwitch::with_roots(&r, false, roots.clone())

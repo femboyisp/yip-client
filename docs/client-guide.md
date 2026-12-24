@@ -349,17 +349,20 @@ discovery still go out.
   incoming connections from the LAN are blocked too.
 - **Mesh addresses never leave outside the tunnel**, whatever the
   settings: yip's own `fd00::/8` space and every prefix routed into the
-  tunnel. The list of blocked prefixes only grows while the kill switch
-  stays armed: a prefix the tunnel starts routing is added within seconds,
-  and one it stops routing stays blocked until you arm again or disarm.
-  A LAN that numbers itself in `fd00::/8` (many home routers' ULA
-  prefixes do) is therefore not reachable through the local-network
-  exception; use its IPv4 or link-local addresses.
-- **The local-network exceptions wait for the tunnel.** After you arm,
-  they open only once the helper has seen yipd's mesh routes on the
-  tunnel. If you arm while the tunnel is down, the LAN stays blocked and
-  the card says so until the tunnel comes up with its routes; then it
-  opens by itself and stays open until you arm again or disarm.
+  tunnel. The list of blocked prefixes only grows: a prefix the tunnel
+  starts routing is added within seconds, and one it stops routing stays
+  blocked until you disarm (arming again keeps the list; arming for another
+  tunnel starts a new one). A LAN that numbers itself in `fd00::/8` (many
+  home routers' ULA prefixes do) is therefore not reachable through the
+  local-network exception; use its IPv4 or link-local addresses.
+- **The local-network exceptions wait for the tunnel, per IP version.**
+  After you arm, the IPv6 exception opens once the helper has seen an IPv6
+  mesh route on the tunnel, and the IPv4 exception once it has seen an IPv4
+  one (an IPv4 mesh address, subnet or controller route). Until then that
+  part of the LAN stays blocked and the card says so; once open, it stays
+  open until you arm again or disarm. yipd does not yet report whether a
+  mesh uses IPv4 at all, so on an IPv6-only mesh the IPv4 exception stays
+  closed: disarm the kill switch to reach IPv4 devices on the local network.
 - **What counts as the LAN** is decided by address, not by interface: the
   exception does not check that a private address is on a directly
   connected network. In practice only addresses the routing table reaches
