@@ -129,6 +129,12 @@ pub struct MobileVpnBridge {
     last_bytes: Mutex<Option<ByteSample>>,
 }
 
+/// Whether the mobile engine reaches a peer at this endpoint directly: a
+/// relayed peer has port 0, an address that is not its own.
+fn is_direct_endpoint(endpoint: &SocketAddr) -> bool {
+    endpoint.port() != 0
+}
+
 /// Tunnel byte counters at one moment.
 #[derive(Debug, Clone, Copy)]
 struct ByteSample {
@@ -520,14 +526,19 @@ impl MobileVpnBridge {
                         .unwrap_or_else(|| format!("mobile-peer-{}-{}", i + 1, display_id));
                     PeerInfo {
                         name,
-                        ip: p.endpoint.to_string(),
+                        ip: if is_direct_endpoint(&p.endpoint) {
+                            p.endpoint.to_string()
+                        } else {
+                            "relayed".to_string()
+                        },
                         // What the engine measured and negotiated; 0 and
                         // "unknown" when it has not (no made-up figures).
                         rtt_ms: summary.map_or(0.0, |s| s.rtt_ms),
                         rx_bytes: if single_peer { stats.rx_bytes } else { 0 },
                         tx_bytes: if single_peer { stats.tx_bytes } else { 0 },
-                        // The mobile engine sends to each peer's own endpoint.
-                        direct: true,
+                        // The engine marks a peer it reaches through a relay
+                        // with port 0 (no address of its own).
+                        direct: is_direct_endpoint(&p.endpoint),
                         kem_algo: summary
                             .map_or_else(|| "unknown".to_string(), |s| s.pq_kyber_state.clone()),
                         pqc_hybrid: summary.is_some_and(|s| s.pq_kyber_state.contains("ML-KEM")),
@@ -556,6 +567,13 @@ impl MobileVpnBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relayed_mobile_peer_is_not_shown_as_direct() {
+        assert!(is_direct_endpoint(&"203.0.113.9:4444".parse().unwrap()));
+        assert!(!is_direct_endpoint(&"[::]:0".parse().unwrap()));
+        assert!(!is_direct_endpoint(&"127.0.0.1:0".parse().unwrap()));
+    }
 
     #[test]
     fn mobile_throughput_is_a_rate_between_readings_not_the_byte_total() {

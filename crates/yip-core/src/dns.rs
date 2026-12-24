@@ -248,7 +248,10 @@ pub struct MagicDnsConfig {
     /// Opt-in per-network mesh mDNS discovery (off by default, mirroring yipd #383 / #64).
     #[serde(default)]
     pub mdns_enabled: bool,
-    #[serde(default = "default_records")]
+    #[serde(
+        default = "default_records",
+        deserialize_with = "records_without_old_samples"
+    )]
     pub records: Vec<DnsRecord>,
 }
 
@@ -283,6 +286,29 @@ fn default_upstreams() -> Vec<UpstreamDns> {
 /// named hosts that do not exist, with addresses that do not parse).
 fn default_records() -> Vec<DnsRecord> {
     Vec::new()
+}
+
+/// The sample records older versions saved into every profile: dropped
+/// when a profile is read, so they stop resolving. A record of the user's
+/// with the same name and another address is kept.
+const OLD_SAMPLE_RECORDS: [(&str, &str); 2] = [
+    ("gateway.yip", "fd00:yip:4f9a::1"),
+    ("derp.yip", "fd00:yip:4f9a::ff"),
+];
+
+fn records_without_old_samples<'de, D>(deserializer: D) -> Result<Vec<DnsRecord>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let records = Vec::<DnsRecord>::deserialize(deserializer)?;
+    Ok(records
+        .into_iter()
+        .filter(|r| {
+            !OLD_SAMPLE_RECORDS
+                .iter()
+                .any(|(name, value)| r.name == *name && r.value == *value)
+        })
+        .collect())
 }
 
 impl Default for MagicDnsConfig {
@@ -397,8 +423,9 @@ impl MagicDnsConfig {
         Ok(())
     }
 
-    /// Resolves a domain name according to MagicDNS overlay splitting rules
-    /// or falls back to encrypted DoH/DoT upstream resolvers.
+    /// Resolves a name from the saved static records and the mesh peers. A
+    /// name outside the mesh is left to the system's DNS: nothing is looked
+    /// up, so the answer has no address.
     pub fn resolve_query(&self, query: &str, peers: &[PeerInfo]) -> DnsResolutionResult {
         let clean = query.trim().trim_end_matches('.').to_lowercase();
 

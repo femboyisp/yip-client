@@ -23,11 +23,13 @@
   name outside the mesh (a fixed address and latency per DoH provider). It
   says the name is not a mesh name and that the system's DNS answers it. It
   shows a latency only for a mesh peer, and then it is that peer's measured
-  RTT. New profiles no longer come with two sample DNS records whose
-  addresses were not valid.
+  RTT. Profiles no longer come with two sample DNS records whose addresses
+  were not valid; saved profiles drop them when read (a record of your own
+  with the same name and another address is kept).
 - Mobile: the peer list shows the RTT and key exchange the tunnel engine
   measured (0 and "unknown" until it has) instead of a fixed 12 ms and
-  ML-KEM-768, and tunnel byte totals only when there is one peer. Throughput
+  ML-KEM-768, a relayed peer as relayed rather than direct, and tunnel byte
+  totals only when there is one peer. Throughput
   is a rate between readings, not the total since connecting. A manual
   rekey's audit entry no longer names an algorithm yipd did not report.
 

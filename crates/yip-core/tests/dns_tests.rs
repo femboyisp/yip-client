@@ -220,3 +220,33 @@ fn test_profile_store_update_magic_dns_config() {
         .update_magic_dns_config("nonexistent-id", new_dns)
         .is_err());
 }
+
+#[test]
+fn old_sample_records_are_dropped_when_a_saved_profile_is_read() {
+    let saved = serde_json::json!({
+        "records": [
+            { "name": "gateway.yip", "record_type": "AAAA", "value": "fd00:yip:4f9a::1", "ttl_secs": 300 },
+            { "name": "derp.yip", "record_type": "AAAA", "value": "fd00:yip:4f9a::ff", "ttl_secs": 300 },
+            { "name": "gateway.yip", "record_type": "AAAA", "value": "fd00:7969:70::1", "ttl_secs": 60 },
+            { "name": "nas.yip", "record_type": "AAAA", "value": "fd00:7969:70::8", "ttl_secs": 60 }
+        ]
+    });
+    let config: MagicDnsConfig = serde_json::from_value(saved).unwrap();
+    let kept: Vec<(&str, &str)> = config
+        .records
+        .iter()
+        .map(|r| (r.name.as_str(), r.value.as_str()))
+        .collect();
+    // The user's own gateway.yip (another address) and nas.yip stay.
+    assert_eq!(
+        kept,
+        vec![
+            ("gateway.yip", "fd00:7969:70::1"),
+            ("nas.yip", "fd00:7969:70::8")
+        ]
+    );
+    assert!(config
+        .resolve_query("derp.yip", &[])
+        .resolved_ips
+        .is_empty());
+}
