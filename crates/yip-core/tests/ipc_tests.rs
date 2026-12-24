@@ -813,6 +813,100 @@ async fn test_ipc_client_yipd_list_peers_schema() {
 }
 
 #[tokio::test]
+async fn test_list_peers_reads_alias_name_and_controller_name_separately() {
+    // yipd after #508/#596 sends a peer's alias, its resolved name and the
+    // controller's name together, plus fields this version does not know.
+    // v0.2.1 sends `alias` when one is set and no other name.
+    let dir = tempdir().unwrap();
+    let sock_path = dir.path().join("yipd_named_peers.sock");
+    serve_once(
+        &sock_path,
+        br#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"Laptop","name":"laptop","name_source":"local_alias","controller_name":"node-17","node_addr":"fd00:yip:4f9a::7","endpoint":"198.51.100.7:443","state":"Established","transport":"udp","rtt_ms":9,"future_field":{"x":1}},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"nas","node_addr":"fd00:yip:4f9a::8","endpoint":null,"state":"Idle","transport":"relay","rtt_ms":null},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"node_addr":"fd00:yip:4f9a::9","endpoint":"203.0.113.9:443","state":"Established","last_activity_ms":5,"tx_bytes":1,"rx_bytes":2,"tx_packets":1,"rx_packets":1,"fec_recovered":0,"transport":"udp","rtt_ms":12,"fec_ratio_pct":0},{"public_key":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"alias":"Mum's laptop","name":"zoa-laptop","name_source":"ca_pinned","name_collision":true,"node_addr":"fd00:yip:4f9a::a","state":"Established","transport":"udp"},{"public_key":[5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5],"name":"db","name_source":"gossip_hint","controller_name":"db-primary","node_addr":"fd00:yip:4f9a::b","state":"Established","transport":"udp"}]}"#,
+    );
+
+    let peers = IpcClient::new(&sock_path).list_peers().await.unwrap();
+    assert_eq!(peers.len(), 5, "one peer must not take the list down");
+
+    // Alias, yipd's resolved name (the alias as a DNS label) and the
+    // controller's name: the alias is shown, the label form is not shown
+    // beside it, the controller's name is kept.
+    assert_eq!(peers[0].name, "Laptop");
+    assert_eq!(peers[0].alias.as_deref(), Some("Laptop"));
+    assert_eq!(peers[0].resolved_name.as_deref(), Some("laptop"));
+    assert_eq!(peers[0].name_source.as_deref(), Some("local_alias"));
+    assert_eq!(peers[0].controller_name.as_deref(), Some("node-17"));
+    assert_eq!(peers[0].resolved_name_shown, None);
+    assert!(!peers[0].name_unverified);
+    assert_eq!(peers[0].ip, "fd00:yip:4f9a::7");
+
+    // Only an alias.
+    assert_eq!(peers[1].name, "nas");
+    assert_eq!(peers[1].resolved_name, None);
+    assert!(!peers[1].direct);
+
+    // v0.2.1 without an alias: the key is used.
+    assert_eq!(peers[2].name, "peer-03030303");
+    assert_eq!(peers[2].alias, None);
+    assert_eq!(peers[2].resolved_name, None);
+    assert_eq!(peers[2].ip, "fd00:yip:4f9a::9");
+
+    // An alias that is not a valid DNS label: yipd's name comes from the
+    // certificate and is shown beside the alias. The collision flag does
+    // not mark anything.
+    assert_eq!(peers[3].name, "Mum's laptop");
+    assert_eq!(peers[3].resolved_name_shown.as_deref(), Some("zoa-laptop"));
+    assert!(!peers[3].name_unverified);
+
+    // A name the peer claimed itself (gossip hint): shown, but unverified,
+    // and the controller's different name is kept for the details.
+    assert_eq!(peers[4].name, "db");
+    assert!(peers[4].name_unverified);
+    assert_eq!(peers[4].controller_name.as_deref(), Some("db-primary"));
+}
+
+#[test]
+fn test_peer_names_fall_back_in_order_and_survive_a_round_trip() {
+    let parse = |v: serde_json::Value| serde_json::from_value::<PeerInfo>(v).unwrap();
+    // Without an alias, yipd's resolved name; without that, the controller's.
+    let resolved = parse(serde_json::json!({
+        "name": "laptop", "name_source": "controller_cert", "controller_name": "node-1"
+    }));
+    assert_eq!(resolved.name, "laptop");
+    assert!(!resolved.name_unverified);
+    let only_controller = parse(serde_json::json!({"controller_name": "node-1"}));
+    assert_eq!(only_controller.name, "node-1");
+    assert!(only_controller.name_unverified, "a controller's suggestion");
+    assert_eq!(only_controller.resolved_name, None);
+    // A resolved name from a controller's suggestion, or with no source,
+    // is unverified too.
+    assert!(
+        parse(serde_json::json!({"name": "db", "name_source": "controller_name"})).name_unverified
+    );
+    assert!(parse(serde_json::json!({"name": "db"})).name_unverified);
+    // Both `ip` and `node_addr`: the first wins, no duplicate-field error.
+    assert_eq!(
+        parse(serde_json::json!({"ip": "fd00::1", "node_addr": "fd00::2"})).ip,
+        "fd00::1"
+    );
+    // The app's own serialisation reads back the same.
+    for peer in [
+        parse(serde_json::json!({
+            "alias": "Mum's laptop", "name": "zoa-laptop", "name_source": "ca_pinned",
+            "controller_name": "node-17"
+        })),
+        only_controller,
+        resolved,
+        PeerInfo {
+            name: "peer-01020304".into(),
+            ..PeerInfo::default()
+        },
+    ] {
+        let back = parse(serde_json::to_value(&peer).unwrap());
+        assert_eq!(back, peer);
+    }
+}
+
+#[tokio::test]
 async fn test_ipc_client_extended_coverage() {
     let dir = tempdir().unwrap();
     let sock_path = dir.path().join("yipd_extended.sock");
