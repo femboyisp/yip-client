@@ -168,7 +168,13 @@ pub struct AppState {
     /// when no profile was active), so it is never shown next to another
     /// profile's rules.
     split_warning: Mutex<Option<(Option<String>, String)>>,
+    /// The peers of the last `list_peers` reply, by node address: the
+    /// names the telemetry stream does not carry.
+    peer_names: Mutex<PeerNames>,
 }
+
+/// Peers by node address, for their names.
+pub type PeerNames = std::collections::HashMap<String, PeerInfo>;
 
 impl AppState {
     pub fn new(
@@ -194,7 +200,16 @@ impl AppState {
             last_nat_report: Mutex::new(None),
             split_push_lock: tokio::sync::Mutex::new(()),
             split_warning: Mutex::new(None),
+            peer_names: Mutex::new(PeerNames::new()),
         }
+    }
+
+    /// The peers of the last `list_peers` reply, by node address.
+    pub fn peer_names(&self) -> PeerNames {
+        self.peer_names
+            .lock()
+            .map(|names| names.clone())
+            .unwrap_or_default()
     }
 
     /// Why yipd is not applying the active profile's split rules, if so.
@@ -452,7 +467,11 @@ impl AppState {
         if self.mobile_bridge.is_mobile() {
             Ok(self.mobile_bridge.list_mobile_peers())
         } else {
-            self.client.list_peers().await.map_err(|e| e.to_string())
+            let peers = self.client.list_peers().await.map_err(|e| e.to_string())?;
+            if let Ok(mut names) = self.peer_names.lock() {
+                *names = peers.iter().map(|p| (p.ip.clone(), p.clone())).collect();
+            }
+            Ok(peers)
         }
     }
 

@@ -317,8 +317,54 @@ pub struct DnsResolutionResult {
     pub resolved_ips: Vec<String>,
     pub resolver_type: String,
     pub latency_ms: f64,
+    /// Whether the answer was DNSSEC-validated. Nothing here validates
+    /// DNSSEC, so it is always false.
     pub dnssec_authenticated: bool,
     pub authority: String,
+}
+
+/// Whether `raw` names `label`: equal ignoring case, or equal in DNS-label
+/// form.
+fn label_matches(label: &str, raw: &str) -> bool {
+    let raw = raw.trim();
+    !raw.is_empty() && (label == raw.to_lowercase() || label == sanitize_dns_label(raw))
+}
+
+/// The one peer `label` names, or `None` when none or several do.
+fn only_match<'a>(
+    label: &str,
+    peers: &'a [PeerInfo],
+    name: impl Fn(&PeerInfo) -> Option<&str>,
+) -> Option<&'a PeerInfo> {
+    let mut found = peers
+        .iter()
+        .filter(|p| name(p).is_some_and(|n| label_matches(label, n)));
+    match (found.next(), found.next()) {
+        (Some(peer), None) => Some(peer),
+        _ => None,
+    }
+}
+
+/// The peer a MagicDNS label names. yipd's resolved name is unique on the
+/// node, so it is tried first across all peers; then the operator's alias,
+/// the controller's name and, for a peer with no reported name, its
+/// key-based name, each only when exactly one peer has it. The order of
+/// the peer list never decides.
+fn find_peer_by_label<'a>(label: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
+    peers
+        .iter()
+        .find(|p| {
+            p.resolved_name
+                .as_deref()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(label))
+        })
+        .or_else(|| only_match(label, peers, |p| p.alias.as_deref()))
+        .or_else(|| only_match(label, peers, |p| p.controller_name.as_deref()))
+        .or_else(|| {
+            only_match(label, peers, |p| {
+                (!p.has_reported_name()).then_some(p.name.as_str())
+            })
+        })
 }
 
 impl MagicDnsConfig {
@@ -371,7 +417,7 @@ impl MagicDnsConfig {
                         resolved_ips: vec![rec.value.clone()],
                         resolver_type: "MagicDNS Static Record".to_string(),
                         latency_ms: 0.2,
-                        dnssec_authenticated: true,
+                        dnssec_authenticated: false,
                         authority: format!("local-authority:{}", self.magic_domain),
                     };
                 }
@@ -405,30 +451,15 @@ impl MagicDnsConfig {
             };
 
             if let Some(target_label) = candidate_label {
-                for peer in peers {
-                    // The label shown, and the device and controller names
-                    // yipd reports alongside an alias.
-                    let names = [
-                        Some(peer.name.as_str()),
-                        peer.device_name.as_deref(),
-                        peer.controller_name.as_deref(),
-                    ];
-                    let matches = names.into_iter().flatten().any(|raw| {
-                        let raw_name = raw.trim();
-                        !raw_name.is_empty()
-                            && (target_label == raw_name.to_lowercase()
-                                || target_label == sanitize_dns_label(raw_name))
-                    });
-                    if matches {
-                        return DnsResolutionResult {
-                            query: query.to_string(),
-                            resolved_ips: vec![peer.ip.clone()],
-                            resolver_type: "MagicDNS Peer Direct".to_string(),
-                            latency_ms: peer.rtt_ms.max(0.4),
-                            dnssec_authenticated: true,
-                            authority: format!("mesh-node:{}", peer.name),
-                        };
-                    }
+                if let Some(peer) = find_peer_by_label(target_label, peers) {
+                    return DnsResolutionResult {
+                        query: query.to_string(),
+                        resolved_ips: vec![peer.ip.clone()],
+                        resolver_type: "MagicDNS Peer Direct".to_string(),
+                        latency_ms: peer.rtt_ms.max(0.4),
+                        dnssec_authenticated: false,
+                        authority: format!("mesh-node:{}", peer.name),
+                    };
                 }
             }
         }
@@ -456,7 +487,7 @@ impl MagicDnsConfig {
             resolved_ips: vec![synthetic_ip],
             resolver_type: resolver.to_string(),
             latency_ms: latency,
-            dnssec_authenticated: true,
+            dnssec_authenticated: false,
             authority: format!("encrypted-upstream:{}", self.doh_provider.endpoint_url()),
         }
     }
@@ -541,16 +572,81 @@ mod tests {
         assert_eq!(res.resolved_ips, vec!["fd00::42"]);
         assert_eq!(res.resolver_type, "MagicDNS Peer Direct");
 
-        // A peer shown by its alias still resolves by its device name.
-        let named = vec![PeerInfo {
-            name: "Mum's laptop".to_string(),
+        // A peer shown by its alias still resolves by yipd's resolved name.
+        let mut named = PeerInfo {
             alias: Some("Mum's laptop".to_string()),
-            device_name: Some("laptop-7".to_string()),
+            resolved_name: Some("laptop-7".to_string()),
+            name_source: Some("ca_pinned".to_string()),
             ip: "fd00::77".to_string(),
             ..PeerInfo::default()
-        }];
-        let res = cfg.resolve_query("laptop-7.home-mesh.yip", &named);
+        };
+        named.relabel();
+        let res = cfg.resolve_query("laptop-7.home-mesh.yip", &[named]);
         assert_eq!(res.resolved_ips, vec!["fd00::77"]);
+        assert!(!res.dnssec_authenticated);
+    }
+
+    fn peer(ip: &str, f: impl FnOnce(&mut PeerInfo)) -> PeerInfo {
+        let mut p = PeerInfo {
+            ip: ip.to_string(),
+            ..PeerInfo::default()
+        };
+        f(&mut p);
+        p.relabel();
+        p
+    }
+
+    #[test]
+    fn magic_dns_name_conflict_follows_yipds_resolved_names_not_list_order() {
+        // The controller calls A `db`; member X names itself `db`. yipd
+        // gives `db` to X and `db-2` to A. A comes first in the list.
+        let cfg = MagicDnsConfig::default();
+        let a = peer("fd00::a", |p| {
+            p.controller_name = Some("db".into());
+            p.resolved_name = Some("db-2".into());
+            p.name_source = Some("controller_name".into());
+        });
+        let x = peer("fd00::b", |p| {
+            p.resolved_name = Some("db".into());
+            p.name_source = Some("gossip_hint".into());
+        });
+        let peers = vec![a, x];
+        assert_eq!(
+            cfg.resolve_query("db", &peers).resolved_ips,
+            vec!["fd00::b"]
+        );
+        assert_eq!(
+            cfg.resolve_query("db.home-mesh.yip", &peers).resolved_ips,
+            vec!["fd00::b"]
+        );
+        assert_eq!(
+            cfg.resolve_query("db-2", &peers).resolved_ips,
+            vec!["fd00::a"]
+        );
+
+        // An alias beats a controller's name.
+        let peers = vec![
+            peer("fd00::c", |p| p.controller_name = Some("nas".into())),
+            peer("fd00::d", |p| p.alias = Some("NAS".into())),
+        ];
+        assert_eq!(
+            cfg.resolve_query("nas", &peers).resolved_ips,
+            vec!["fd00::d"]
+        );
+
+        // A controller's name two peers share names neither.
+        let peers = vec![
+            peer("fd00::e", |p| p.controller_name = Some("web".into())),
+            peer("fd00::f", |p| p.controller_name = Some("web".into())),
+        ];
+        let res = cfg.resolve_query("web", &peers);
+        assert_ne!(res.resolver_type, "MagicDNS Peer Direct");
+        // One peer with it: it resolves.
+        let peers = vec![peer("fd00::e", |p| p.controller_name = Some("web".into()))];
+        assert_eq!(
+            cfg.resolve_query("web", &peers).resolved_ips,
+            vec!["fd00::e"]
+        );
 
         // External FQDNs and over-deep `.yip` names must NOT hijack to mesh peers!
         let ext = cfg.resolve_query("zoa-laptop.example.com", &peers);

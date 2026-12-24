@@ -60,8 +60,14 @@
                 <div class="flex items-center gap-2">
                   <span class="w-1.5 h-1.5 rounded-full {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
                   <span>{peer.name}</span>
-                  {#if peer.device_name && peer.device_name !== peer.name}
-                    <span class="text-neutral-500 text-[10px]" data-testid="peer-device-name">{peer.device_name}</span>
+                  {#if peer.name_unverified}
+                    <span class="text-neonOrange text-[10px]" data-testid="peer-name-unverified">(unverified name)</span>
+                  {/if}
+                  {#if peer.resolved_name_shown}
+                    <span class="text-neutral-500 text-[10px]" data-testid="peer-resolved-name">DNS: {peer.resolved_name_shown}</span>
+                  {/if}
+                  {#if peer.controller_name && peer.controller_name !== peer.name}
+                    <span class="text-neutral-500 text-[10px]" data-testid="peer-controller-name">controller: {peer.controller_name}</span>
                   {/if}
                 </div>
               </td>

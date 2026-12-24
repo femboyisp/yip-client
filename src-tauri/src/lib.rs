@@ -34,6 +34,7 @@ fn normalize_telemetry_frame(
     frame: &yip_core::ipc::TelemetryFrame,
     fec_rate: Option<f64>,
     prev_bytes: &mut Option<(u64, u64, std::time::Instant)>,
+    names: &commands::PeerNames,
 ) -> TelemetryStreamEvent {
     let now = std::time::Instant::now();
     let rx = frame.snapshot.traffic.rx_bytes;
@@ -75,36 +76,7 @@ fn normalize_telemetry_frame(
         ((rtt_samples.iter().sum::<f64>() / rtt_samples.len() as f64) * 10.0).round() / 10.0
     };
 
-    let peers = frame.peers.as_ref().map(|list| {
-        list.iter()
-            .map(|p| {
-                let name = p
-                    .alias
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        let mut hex = String::with_capacity(12);
-                        for b in &p.public_key[..6] {
-                            hex.push_str(&format!("{b:02x}"));
-                        }
-                        hex
-                    });
-                let direct = p.endpoint.is_some()
-                    && !p.transport.eq_ignore_ascii_case("relay")
-                    && !p.transport.eq_ignore_ascii_case("relayed");
-                yip_core::ipc::PeerInfo {
-                    name,
-                    ip: p.node_addr.to_string(),
-                    rtt_ms: p.rtt_ms.unwrap_or(0) as f64,
-                    rx_bytes: p.rx_bytes,
-                    tx_bytes: p.tx_bytes,
-                    direct,
-                    endpoint: p.endpoint.map(|addr| addr.to_string()),
-                    ..yip_core::ipc::PeerInfo::default()
-                }
-            })
-            .collect()
-    });
+    let peers = frame_peers(frame, names).map(|(peers, _)| peers);
 
     TelemetryStreamEvent {
         seq: frame.seq,
@@ -114,6 +86,50 @@ fn normalize_telemetry_frame(
         avg_rtt_ms,
         peers,
     }
+}
+
+/// The frame's peers with their figures, named from `names` (the last
+/// `list_peers` reply, by node address). The frame carries at most the
+/// alias, so without that every peer without an alias would flip between
+/// its name in the peer list and a key-based name. The flag is true when
+/// a peer is missing from `names` or its alias changed: the names are then
+/// out of date and `list_peers` should be read again. A peer that is gone
+/// is simply not in the frame.
+#[cfg(desktop)]
+fn frame_peers(
+    frame: &yip_core::ipc::TelemetryFrame,
+    names: &commands::PeerNames,
+) -> Option<(Vec<yip_core::ipc::PeerInfo>, bool)> {
+    let list = frame.peers.as_ref()?;
+    let mut stale = false;
+    let peers = list
+        .iter()
+        .map(|p| {
+            let direct = p.endpoint.is_some()
+                && !p.transport.eq_ignore_ascii_case("relay")
+                && !p.transport.eq_ignore_ascii_case("relayed");
+            let mut peer = yip_core::ipc::PeerInfo {
+                name: yip_core::ipc::key_peer_name(&p.public_key),
+                ip: p.node_addr.to_string(),
+                rtt_ms: p.rtt_ms.unwrap_or(0) as f64,
+                rx_bytes: p.rx_bytes,
+                tx_bytes: p.tx_bytes,
+                direct,
+                endpoint: p.endpoint.map(|addr| addr.to_string()),
+                alias: p.alias.clone().filter(|s| !s.trim().is_empty()),
+                ..yip_core::ipc::PeerInfo::default()
+            };
+            match names.get(&peer.ip) {
+                Some(known) if known.alias == peer.alias => peer.take_names_from(known),
+                _ => {
+                    stale = true;
+                    peer.relabel();
+                }
+            }
+            peer
+        })
+        .collect();
+    Some((peers, stale))
 }
 
 /// The FEC recovery rate in percent, or `None` when there is nothing to
@@ -164,6 +180,7 @@ pub fn run() {
                     let ipc = IpcClient::new(stream_sock);
                     let mut backoff_ms: u64 = 500;
                     let mut prev_bytes: Option<(u64, u64, std::time::Instant)> = None;
+                    let mut last_names_read: Option<std::time::Instant> = None;
                     loop {
                         let mut got_frame = false;
                         if let Ok(mut sub) = ipc.subscribe(1000, true).await {
@@ -185,8 +202,30 @@ pub fn run() {
                                 }
                                 got_frame = true;
                                 backoff_ms = 500;
-                                let ev =
-                                    normalize_telemetry_frame(&frame, fec_rate, &mut prev_bytes);
+                                let state = stream_app.state::<AppState>();
+                                let names = state.peer_names();
+                                let mut ev = normalize_telemetry_frame(
+                                    &frame,
+                                    fec_rate,
+                                    &mut prev_bytes,
+                                    &names,
+                                );
+                                // A peer appeared or was renamed: read the
+                                // names again (at most every few seconds)
+                                // and name this frame's peers with them.
+                                let stale =
+                                    frame_peers(&frame, &names).is_some_and(|(_, stale)| stale);
+                                if stale
+                                    && last_names_read.is_none_or(|at: std::time::Instant| {
+                                        at.elapsed() >= std::time::Duration::from_secs(3)
+                                    })
+                                {
+                                    last_names_read = Some(std::time::Instant::now());
+                                    if state.list_peers_inner().await.is_ok() {
+                                        ev.peers = frame_peers(&frame, &state.peer_names())
+                                            .map(|(peers, _)| peers);
+                                    }
+                                }
                                 let _ = stream_app.emit("yip-telemetry", &ev);
                             }
                         }
@@ -317,7 +356,101 @@ mod tests {
 
     fn rate(v: serde_json::Value) -> Option<f64> {
         let (frame, ratio) = telemetry_frame_from_json(v).unwrap();
-        normalize_telemetry_frame(&frame, ratio, &mut None).fec_recovery_rate
+        normalize_telemetry_frame(&frame, ratio, &mut None, &Default::default()).fec_recovery_rate
+    }
+
+    fn stats(key: u8, alias: Option<&str>, rx: u64) -> serde_json::Value {
+        let public_key = vec![key; 32];
+        serde_json::json!({
+            "public_key": public_key,
+            "alias": alias,
+            "endpoint": "198.51.100.1:443",
+            "node_addr": format!("fd00::{key}"),
+            "state": "Established",
+            "last_activity_ms": 1,
+            "tx_bytes": 1,
+            "rx_bytes": rx,
+            "tx_packets": 1,
+            "rx_packets": 1,
+            "fec_recovered": 0,
+            "transport": "udp",
+            "rtt_ms": 7,
+            "fec_ratio_pct": 0
+        })
+    }
+
+    fn peers_of(
+        list: Vec<serde_json::Value>,
+        names: &commands::PeerNames,
+    ) -> (Vec<(String, String, u64)>, bool) {
+        let mut v = frame_json(0, 0, None);
+        v["peers"] = serde_json::Value::Array(list);
+        let (frame, _) = telemetry_frame_from_json(v).unwrap();
+        let (peers, stale) = frame_peers(&frame, names).unwrap();
+        let named = peers
+            .into_iter()
+            .map(|p| (p.ip, p.name, p.rx_bytes))
+            .collect();
+        (named, stale)
+    }
+
+    fn listed(v: serde_json::Value) -> yip_core::ipc::PeerInfo {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn stream_frames_keep_the_peer_list_names_and_take_the_figures() {
+        // The last list_peers reply: A has yipd's resolved name and no
+        // alias, B has an alias.
+        let names: commands::PeerNames = [
+            listed(serde_json::json!({
+                "node_addr": "fd00::1", "name": "laptop", "name_source": "ca_pinned"
+            })),
+            listed(serde_json::json!({"node_addr": "fd00::2", "alias": "nas"})),
+        ]
+        .into_iter()
+        .map(|p| (p.ip.clone(), p))
+        .collect();
+
+        // Frame after frame, A keeps its name instead of a key-based one,
+        // and the figures are the frame's.
+        for rx in [10, 20] {
+            let (peers, stale) =
+                peers_of(vec![stats(1, None, rx), stats(2, Some("nas"), rx)], &names);
+            assert!(!stale);
+            assert_eq!(
+                peers,
+                vec![
+                    ("fd00::1".into(), "laptop".into(), rx),
+                    ("fd00::2".into(), "nas".into(), rx),
+                ]
+            );
+        }
+
+        // A peer that is gone is not shown.
+        let (peers, stale) = peers_of(vec![stats(1, None, 30)], &names);
+        assert!(!stale);
+        assert_eq!(peers, vec![("fd00::1".into(), "laptop".into(), 30)]);
+
+        // A new peer is shown at once, with the key-based name the peer list
+        // also uses, and the names are marked out of date.
+        let (peers, stale) = peers_of(vec![stats(1, None, 40), stats(3, None, 40)], &names);
+        assert!(stale);
+        assert_eq!(peers[1], ("fd00::3".into(), "peer-03030303".into(), 40));
+        assert_eq!(
+            yip_core::ipc::key_peer_name(&[3; 32]),
+            "peer-03030303",
+            "same as list_peers"
+        );
+
+        // A new peer with an alias shows it; an alias changed since the
+        // peer list was read is shown and marks the names out of date.
+        let (peers, stale) = peers_of(vec![stats(4, Some("printer"), 1)], &names);
+        assert!(stale);
+        assert_eq!(peers[0].1, "printer");
+        let (peers, stale) = peers_of(vec![stats(2, Some("backup"), 1)], &names);
+        assert!(stale);
+        assert_eq!(peers[0].1, "backup");
     }
 
     #[test]
