@@ -394,29 +394,32 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_qr_QrParser_parseTicket(
     })
 }
 
-/// JNI binding for KeystoreVault.generateMnemonic
+/// JNI binding for KeystoreVault.keyBackupCall (#114): one key-backup
+/// request as JSON, see [`crate::mobile::backup`]. Returns the JSON reply.
 ///
 /// # Safety
 /// Standard JNI invocation contract; `env` must be a valid pointer to `JNIEnv`.
 #[no_mangle]
 #[allow(unsafe_code)]
-pub unsafe extern "C" fn Java_com_femboyisp_yip_security_KeystoreVault_generateMnemonic(
+pub unsafe extern "C" fn Java_com_femboyisp_yip_security_KeystoreVault_keyBackupCall(
     mut env: jni::JNIEnv,
     _class: jni::objects::JClass,
+    request_jstr: jni::objects::JString,
 ) -> jni::sys::jstring {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let phrase = match crate::mnemonic::generate_node_mnemonic_full(None) {
-            Ok(res) => res.phrase,
-            Err(_) => String::new(),
+        let request: zeroize::Zeroizing<String> = match env.get_string(&request_jstr) {
+            Ok(s) => zeroize::Zeroizing::new(s.into()),
+            Err(_) => zeroize::Zeroizing::new(String::new()),
         };
-        match env.new_string(phrase) {
+        let reply = crate::mobile::backup::key_backup_call(&request);
+        match env.new_string(reply) {
             Ok(jstr) => jstr.into_raw(),
             Err(_) => std::ptr::null_mut(),
         }
     }));
 
     result.unwrap_or_else(|_| {
-        throw_jni_exception(&mut env, "Panic occurred in generateMnemonic native method");
+        throw_jni_exception(&mut env, "Panic occurred in keyBackupCall native method");
         std::ptr::null_mut()
     })
 }

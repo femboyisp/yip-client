@@ -13,6 +13,12 @@ use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
 
 static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
+/// The embedded mobile engine here runs on an in-memory `MockPacketChannel`
+/// with no system tunnel, so it is a preview only: it exists in tests and in
+/// builds with the `mobile-preview` feature, never in a release (#110). The
+/// shipped mobile apps are the native iOS and Android ones.
+pub const MOBILE_PREVIEW: bool = cfg!(any(test, feature = "mobile-preview"));
+
 /// Default Apple App Group identifier for cross-process coordination with NetworkExtension.
 pub const DEFAULT_IOS_APP_GROUP: &str = "group.com.femboyisp.yip";
 
@@ -56,7 +62,10 @@ pub fn derive_overlay_ipv6(profile: &Profile) -> String {
     std::net::Ipv6Addr::from(ip_bytes).to_string()
 }
 
-/// Resolves peers configured in the profile or generates fallback mock peer.
+/// The profile's rendezvous as the initial peer. The traffic secret is a
+/// zeroed placeholder: no key material is ever derived from `network_id`
+/// (#74). The engine cannot transmit until a real PQNoise IK session exists.
+/// A profile without a parseable endpoint yields no peers.
 pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, String> {
     let mut peers = Vec::new();
     if let Some(ref ep) = profile.endpoint {
@@ -64,22 +73,8 @@ pub fn resolve_profile_peers(profile: &Profile) -> Result<Vec<MobilePeer>, Strin
             let hash = blake3::hash(profile.network_id.as_bytes());
             let mut peer_id = [0u8; 8];
             peer_id.copy_from_slice(&hash.as_bytes()[..8]);
-            let mut traffic_secret = [0u8; 32];
-            traffic_secret.copy_from_slice(hash.as_bytes());
-            peers.push(MobilePeer::new(peer_id, addr, traffic_secret));
+            peers.push(MobilePeer::new(peer_id, addr, [0u8; 32]));
         }
-    }
-
-    if peers.is_empty() {
-        let fallback_addr: SocketAddr = "127.0.0.1:0"
-            .parse()
-            .map_err(|e| format!("Invalid fallback address: {e}"))?;
-        let hash = blake3::hash(profile.network_id.as_bytes());
-        let mut peer_id = [0u8; 8];
-        peer_id.copy_from_slice(&hash.as_bytes()[..8]);
-        let mut traffic_secret = [0u8; 32];
-        traffic_secret.copy_from_slice(hash.as_bytes());
-        peers.push(MobilePeer::new(peer_id, fallback_addr, traffic_secret));
     }
     Ok(peers)
 }
@@ -130,6 +125,34 @@ pub struct MobileVpnBridge {
     active_profile: Mutex<Option<Profile>>,
     mock_controller: Mutex<Option<MockPacketController>>,
     telemetry: Mutex<TelemetryEngine>,
+    /// The byte counters at the last telemetry read, for a measured rate.
+    last_bytes: Mutex<Option<ByteSample>>,
+}
+
+/// Whether the mobile engine reaches a peer at this endpoint directly: a
+/// relayed peer has port 0, an address that is not its own.
+fn is_direct_endpoint(endpoint: &SocketAddr) -> bool {
+    endpoint.port() != 0
+}
+
+/// Tunnel byte counters at one moment.
+#[derive(Debug, Clone, Copy)]
+struct ByteSample {
+    at: std::time::Instant,
+    rx: u64,
+    tx: u64,
+}
+
+/// Mbit/s between two counter readings; 0 for the first reading, a counter
+/// reset or no time passed (never a cumulative total shown as a rate).
+fn mbps_between(prev: Option<ByteSample>, now: ByteSample) -> (f64, f64) {
+    let Some(prev) = prev else { return (0.0, 0.0) };
+    let secs = now.at.saturating_duration_since(prev.at).as_secs_f64();
+    if secs <= 0.0 || now.rx < prev.rx || now.tx < prev.tx {
+        return (0.0, 0.0);
+    }
+    let rate = |delta: u64| (delta as f64 * 8.0) / 1_000_000.0 / secs;
+    (rate(now.rx - prev.rx), rate(now.tx - prev.tx))
 }
 
 impl Default for MobileVpnBridge {
@@ -155,12 +178,13 @@ impl MobileVpnBridge {
     #[allow(dead_code)]
     pub fn with_platform(is_mobile: bool, platform: PlatformMobileTarget) -> Self {
         Self {
-            is_mobile: AtomicBool::new(is_mobile),
+            is_mobile: AtomicBool::new(is_mobile && MOBILE_PREVIEW),
             platform: Mutex::new(platform),
             tunnel_handle: Mutex::new(None),
             active_profile: Mutex::new(None),
             mock_controller: Mutex::new(None),
             telemetry: Mutex::new(TelemetryEngine::new(30)),
+            last_bytes: Mutex::new(None),
         }
     }
 
@@ -189,7 +213,8 @@ impl MobileVpnBridge {
     /// Sets whether mobile VPN dispatch mode is active.
     #[allow(dead_code)]
     pub fn set_mobile_mode(&self, enabled: bool) {
-        self.is_mobile.store(enabled, Ordering::SeqCst);
+        self.is_mobile
+            .store(enabled && MOBILE_PREVIEW, Ordering::SeqCst);
     }
 
     /// Returns default iOS App Group container identifier.
@@ -266,6 +291,12 @@ impl MobileVpnBridge {
 
     /// Launches a live embedded tunnel engine for the given profile.
     pub fn connect_mobile_profile(&self, profile: &Profile) -> Result<(), String> {
+        if !MOBILE_PREVIEW {
+            return Err(
+                "The embedded mobile engine is a preview with no system tunnel; use the native yip app"
+                    .to_string(),
+            );
+        }
         self.disconnect_mobile()?;
 
         let peers = resolve_profile_peers(profile)?;
@@ -430,28 +461,32 @@ impl MobileVpnBridge {
             .map_err(|_| "Failed to lock tunnel handle".to_string())?;
         let is_running = handle_guard.as_ref().is_some_and(|h| h.is_running());
 
-        let mut telem = self
+        let telem = self
             .telemetry
             .lock()
             .map_err(|_| "Failed to lock telemetry engine".to_string())?;
 
         if is_running {
             let stats = handle_guard.as_ref().map(|h| h.stats()).unwrap_or_default();
-            let down_mbps = if stats.rx_bytes > 0 {
-                (stats.rx_bytes as f64 * 8.0) / 1_000_000.0
-            } else {
-                24.8
+            // Only measured values: the rate since the last read (the
+            // counters are totals), and there is no RTT or FEC measurement
+            // here, so those stay zero.
+            let now = ByteSample {
+                at: std::time::Instant::now(),
+                rx: stats.rx_bytes,
+                tx: stats.tx_bytes,
             };
-            let up_mbps = if stats.tx_bytes > 0 {
-                (stats.tx_bytes as f64 * 8.0) / 1_000_000.0
-            } else {
-                12.4
-            };
-            let rtt_ms = 6.2;
-            telem.record_sample(down_mbps, 100.0);
-            telem.record_rtt_sample(rtt_ms);
-            Ok(telem.snapshot(down_mbps, up_mbps, rtt_ms))
+            let prev = self
+                .last_bytes
+                .lock()
+                .ok()
+                .and_then(|mut last| last.replace(now));
+            let (down_mbps, up_mbps) = mbps_between(prev, now);
+            Ok(telem.snapshot(down_mbps, up_mbps, 0.0))
         } else {
+            if let Ok(mut last) = self.last_bytes.lock() {
+                *last = None;
+            }
             Ok(telem.snapshot(0.0, 0.0, 0.0))
         }
     }
@@ -465,13 +500,15 @@ impl MobileVpnBridge {
 
         if let Some(ref handle) = *handle_guard {
             let stats = handle.stats();
-            let aliases: std::collections::HashMap<&str, &str> = stats
-                .peers
-                .iter()
-                .map(|s| (s.id.as_str(), s.alias.as_str()))
-                .collect();
-            handle
-                .peers()
+            let summaries: std::collections::HashMap<
+                &str,
+                &yip_core::mobile::engine::MobilePeerSummary,
+            > = stats.peers.iter().map(|s| (s.id.as_str(), s)).collect();
+            // Byte counts are kept for the whole tunnel, not per peer: they
+            // are a peer's own only when it is the one peer.
+            let peers = handle.peers();
+            let single_peer = peers.len() == 1;
+            peers
                 .into_iter()
                 .enumerate()
                 .map(|(i, p)| {
@@ -481,21 +518,30 @@ impl MobileVpnBridge {
                     } else {
                         &id_hex
                     };
-                    let name = aliases
-                        .get(id_hex.as_str())
-                        .copied()
+                    let summary = summaries.get(id_hex.as_str()).copied();
+                    let name = summary
+                        .map(|s| s.alias.as_str())
                         .filter(|a| !a.is_empty() && !a.starts_with("peer-"))
                         .map(ToString::to_string)
                         .unwrap_or_else(|| format!("mobile-peer-{}-{}", i + 1, display_id));
                     PeerInfo {
                         name,
-                        ip: p.endpoint.to_string(),
-                        rtt_ms: 12.0,
-                        rx_bytes: stats.rx_bytes,
-                        tx_bytes: stats.tx_bytes,
-                        direct: true,
-                        kem_algo: "ML-KEM-768 (FIPS 203)".to_string(),
-                        pqc_hybrid: true,
+                        ip: if is_direct_endpoint(&p.endpoint) {
+                            p.endpoint.to_string()
+                        } else {
+                            "relayed".to_string()
+                        },
+                        // What the engine measured and negotiated; 0 and
+                        // "unknown" when it has not (no made-up figures).
+                        rtt_ms: summary.map_or(0.0, |s| s.rtt_ms),
+                        rx_bytes: if single_peer { stats.rx_bytes } else { 0 },
+                        tx_bytes: if single_peer { stats.tx_bytes } else { 0 },
+                        // The engine marks a peer it reaches through a relay
+                        // with port 0 (no address of its own).
+                        direct: is_direct_endpoint(&p.endpoint),
+                        kem_algo: summary
+                            .map_or_else(|| "unknown".to_string(), |s| s.pq_kyber_state.clone()),
+                        pqc_hybrid: summary.is_some_and(|s| s.pq_kyber_state.contains("ML-KEM")),
                         ..Default::default()
                     }
                 })
@@ -523,6 +569,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_relayed_mobile_peer_is_not_shown_as_direct() {
+        assert!(is_direct_endpoint(&"203.0.113.9:4444".parse().unwrap()));
+        assert!(!is_direct_endpoint(&"[::]:0".parse().unwrap()));
+        assert!(!is_direct_endpoint(&"127.0.0.1:0".parse().unwrap()));
+    }
+
+    #[test]
+    fn mobile_throughput_is_a_rate_between_readings_not_the_byte_total() {
+        let t0 = std::time::Instant::now();
+        let first = ByteSample {
+            at: t0,
+            rx: 50_000_000,
+            tx: 10_000_000,
+        };
+        // The first reading has nothing to compare with.
+        assert_eq!(mbps_between(None, first), (0.0, 0.0));
+        // 2 s later: 1 MB down and 0.5 MB up, so 4 and 2 Mbit/s.
+        let second = ByteSample {
+            at: t0 + std::time::Duration::from_secs(2),
+            rx: 51_000_000,
+            tx: 10_500_000,
+        };
+        assert_eq!(mbps_between(Some(first), second), (4.0, 2.0));
+        // A counter reset (a new tunnel) or no time passed reads as zero.
+        let reset = ByteSample {
+            at: second.at + std::time::Duration::from_secs(1),
+            rx: 10,
+            tx: 10,
+        };
+        assert_eq!(mbps_between(Some(second), reset), (0.0, 0.0));
+        assert_eq!(mbps_between(Some(second), second), (0.0, 0.0));
+    }
+
+    #[test]
     fn test_platform_mobile_target_and_app_group() {
         let bridge = MobileVpnBridge::with_platform(true, PlatformMobileTarget::Ios);
         assert_eq!(bridge.platform(), PlatformMobileTarget::Ios);
@@ -533,6 +613,26 @@ mod tests {
 
         bridge.set_platform(PlatformMobileTarget::GenericMock);
         assert_eq!(bridge.platform(), PlatformMobileTarget::GenericMock);
+    }
+
+    #[test]
+    fn test_peers_never_derive_key_material_from_network_id() {
+        let mut profile = Profile::new("n".into(), "net-secret".into(), RouteMode::MeshOnly);
+        assert!(resolve_profile_peers(&profile).unwrap().is_empty());
+        profile.endpoint = Some("203.0.113.5:443".into());
+        let peers = resolve_profile_peers(&profile).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].traffic_secret, [0u8; 32]);
+        assert_ne!(
+            peers[0].traffic_secret,
+            *blake3::hash(b"net-secret").as_bytes()
+        );
+    }
+
+    #[test]
+    fn test_mock_engine_is_preview_only() {
+        let bridge = MobileVpnBridge::new(true);
+        assert!(bridge.is_mobile());
     }
 
     #[test]

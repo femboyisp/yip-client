@@ -95,7 +95,7 @@ async fn desktop_attaches_to_a_stock_yipd_and_sees_traffic() {
     let busy_frames = Arc::new(AtomicUsize::new(0));
     let (f, b) = (Arc::clone(&frames), Arc::clone(&busy_frames));
     state.set_link_sink(Arc::new(move |u| {
-        if let LinkUpdate::Telemetry(frame) = u {
+        if let LinkUpdate::Telemetry(frame, _) = u {
             f.fetch_add(1, Ordering::SeqCst);
             if frame.snapshot.traffic.rx_bytes > 0 && frame.snapshot.traffic.tx_bytes > 0 {
                 b.fetch_add(1, Ordering::SeqCst);

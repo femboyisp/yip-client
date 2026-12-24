@@ -652,31 +652,42 @@ fn is_refusal(v: &serde_json::Value) -> bool {
     v.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
 }
 
+/// A telemetry frame and its FEC `recovery_rate_ratio` as yipd sent it
+/// (`None` when `null` or missing: nothing to recover, see
+/// [`crate::ipc::telemetry_frame_from_json`]).
+pub type StreamedFrame = (TelemetryFrame, Option<f64>);
+
 /// The frame in a stream line, or `None` for a line that is not one (an
-/// interleaved reply).
-fn stream_frame(v: serde_json::Value) -> Result<Option<TelemetryFrame>, ControlError> {
-    if v.get("telemetry").is_none() {
+/// interleaved reply). yipd sends `recovery_rate_ratio: null` when nothing
+/// was lost (yip #579), which the typed frame cannot hold: it is read
+/// through [`crate::ipc::telemetry_frame_from_json`].
+fn stream_frame(v: serde_json::Value) -> Result<Option<StreamedFrame>, ControlError> {
+    let Some(telemetry) = v.get("telemetry") else {
         return Ok(None);
-    }
-    match serde_json::from_value(v) {
-        Ok(ControlResponse::Telemetry { telemetry, .. }) => Ok(Some(telemetry)),
-        Ok(other) => Err(unexpected("subscribe", &other)),
-        Err(e) => Err(ControlError::Protocol(format!(
-            "invalid telemetry frame: {e}"
-        ))),
-    }
+    };
+    crate::ipc::telemetry_frame_from_json(telemetry.clone())
+        .map(Some)
+        .map_err(|e| ControlError::Protocol(format!("invalid telemetry frame: {e}")))
 }
 
 /// A `subscribe` stream: [`TelemetryFrame`]s at the requested interval.
 #[derive(Debug)]
 pub struct TelemetryStream {
     conn: ControlConnection,
-    pending: Option<TelemetryFrame>,
+    pending: Option<StreamedFrame>,
 }
 
 impl TelemetryStream {
     /// The next frame; `Ok(None)` once `yipd` closes the stream.
     pub async fn next_frame(&mut self) -> Result<Option<TelemetryFrame>, ControlError> {
+        Ok(self.next_frame_with_fec_rate().await?.map(|(frame, _)| frame))
+    }
+
+    /// [`next_frame`](Self::next_frame), with the FEC recovery ratio as
+    /// yipd sent it.
+    pub async fn next_frame_with_fec_rate(
+        &mut self,
+    ) -> Result<Option<StreamedFrame>, ControlError> {
         if let Some(f) = self.pending.take() {
             return Ok(Some(f));
         }
@@ -702,8 +713,8 @@ impl TelemetryStream {
     pub async fn next_frame_within(
         &mut self,
         idle: std::time::Duration,
-    ) -> Result<Option<TelemetryFrame>, ControlError> {
-        tokio::time::timeout(idle, self.next_frame())
+    ) -> Result<Option<StreamedFrame>, ControlError> {
+        tokio::time::timeout(idle, self.next_frame_with_fec_rate())
             .await
             .map_err(|_| ControlError::Io(format!("no telemetry from yipd for {idle:?}")))?
     }

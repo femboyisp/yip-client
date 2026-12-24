@@ -11,6 +11,8 @@
   interface Props {
     telemetry: TelemetrySnapshot;
     fecSamples?: number[];
+    /** The FEC rate is a measurement (live frame or reported counters). */
+    fecRateKnown?: boolean;
     connected: boolean;
     activeProfile?: Profile;
     onupdateprofile?: (updated: Profile) => void | Promise<void>;
@@ -19,6 +21,7 @@
   let {
     telemetry,
     fecSamples = Array(30).fill(0),
+    fecRateKnown = false,
     connected,
     activeProfile,
     onupdateprofile,
@@ -27,6 +30,7 @@
   let savingControl = $state(false);
   let controlError = $state<string | null>(null);
 
+  const fecKnown = $derived(connected && fecRateKnown);
   const safeFecRate = $derived(
     Number.isFinite(telemetry.fec_recovery_rate)
       ? Math.max(0, Math.min(100, telemetry.fec_recovery_rate))
@@ -155,15 +159,15 @@
       <span class="text-neutral-700">|</span>
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">RTT:</span>
-        <span class="font-semibold text-optimalGreen">
-          {telemetry.avg_rtt_ms.toFixed(1)} ms
+        <span class="font-semibold {telemetry.avg_rtt_ms > 0 ? 'text-optimalGreen' : 'text-neutral-500'}">
+          {telemetry.avg_rtt_ms > 0 ? `${telemetry.avg_rtt_ms.toFixed(1)} ms` : 'NO DATA'}
         </span>
       </div>
       <span class="text-neutral-700">|</span>
       <div class="flex items-center gap-1.5">
         <span class="text-neutral-600">FEC RECOVERED:</span>
         <span class="font-semibold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-          {connected ? `${safeFecRate.toFixed(1)}%` : '0.0%'}
+          {fecKnown ? `${safeFecRate.toFixed(1)}%` : 'NO DATA'}
         </span>
       </div>
     </div>
@@ -195,7 +199,7 @@
     <div class="relative bg-black border border-cardBorder rounded p-3 overflow-hidden">
       <div class="text-[10px] font-mono text-neutral-500 uppercase mb-2 flex justify-between">
         <span>FEC RECOVERY RATE (1 HZ)</span>
-        <span class="text-optimalGreen">{connected ? `${safeFecRate.toFixed(1)}%` : 'IDLE'}</span>
+        <span class="text-optimalGreen">{fecKnown ? `${safeFecRate.toFixed(1)}%` : 'NO DATA'}</span>
       </div>
       <div class="relative flex items-end justify-between gap-1 h-20">
         {#each fecSamples as sample, idx (idx)}
@@ -212,7 +216,7 @@
     </div>
   </div>
 
-  <!-- Quick Route, Anti-DPI & Kill-Switch Toggles (#53) -->
+  <!-- Quick route, anti-DPI and DNS settings (saved to the profile) -->
   {#if activeProfile}
     <div class="pt-3 border-t border-cardBorder/60 flex flex-wrap items-center justify-between gap-3 font-mono text-[10px]">
       <div class="flex items-center gap-1.5 flex-wrap">
@@ -251,17 +255,20 @@
         type="button"
         disabled={savingControl}
         onclick={toggleDnsShield}
-        title="Route all DNS queries through the encrypted tunnel (DNS Leak Shield)"
+        title="Saved to the profile; yipd does not apply DNS settings yet"
         class="px-2.5 py-1 rounded border uppercase transition-colors cursor-pointer {dnsShieldOn
           ? 'border-neonOrange bg-neonOrange/15 text-neonOrange font-bold'
           : 'border-cardBorder bg-black text-neutral-400 hover:border-neutral-600'}"
       >
-        DNS SHIELD: {dnsShieldOn ? 'ON' : 'OFF'}
+        DNS VIA TUNNEL: {dnsShieldOn ? 'ON' : 'OFF'}
       </button>
+    </div>
+    <div class="text-[10px] font-mono text-neutral-500 pt-1" data-testid="quick-controls-apply-status">
+      ROUTE, ANTI-DPI AND DNS ARE SAVED TO THE PROFILE, NOT APPLIED BY YIPD
     </div>
     {#if controlError}
       <div class="text-[10px] font-mono text-red-400 pt-1">
-        Failed to apply setting: {controlError}
+        Failed to save setting: {controlError}
       </div>
     {/if}
   {/if}

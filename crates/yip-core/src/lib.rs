@@ -2,12 +2,14 @@
 
 pub mod audit;
 pub mod certificate;
+pub mod clock;
 pub mod control;
 pub mod crypto;
 pub mod device;
 pub mod dns;
 pub mod errors;
 pub mod ipc;
+pub mod key_backup;
 pub mod mnemonic;
 pub mod mobile;
 pub mod mock;

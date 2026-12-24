@@ -460,6 +460,35 @@ async fn garbage_and_hangups_are_protocol_and_io_errors() {
     ));
 }
 
+/// yipd 0.3.0 sends `recovery_rate_ratio: null` when nothing was lost
+/// (yip #579): the frame is read, with no ratio, and a number comes
+/// through as sent.
+#[tokio::test]
+async fn a_null_fec_ratio_is_read_as_no_ratio() {
+    let (_d, path) = sock();
+    let with_ratio = |seq: u64, ratio: serde_json::Value| {
+        let mut v: serde_json::Value = serde_json::from_str(&frame(seq)).unwrap();
+        v["telemetry"]["snapshot"]["fec"]["recovery_rate_ratio"] = ratio;
+        v.to_string()
+    };
+    serve(
+        &path,
+        vec![vec![
+            Expect("hello"),
+            Send(hello_ok()),
+            Expect("subscribe"),
+            Send(ack("subscribed")),
+            Send(with_ratio(0, serde_json::Value::Null)),
+            Send(with_ratio(1, serde_json::json!(0.75))),
+        ]],
+    );
+    let mut s = client(&path).subscribe(1000, false).await.unwrap();
+    let (f, ratio) = s.next_frame_with_fec_rate().await.unwrap().unwrap();
+    assert_eq!((f.seq, ratio), (0, None));
+    let (f, ratio) = s.next_frame_with_fec_rate().await.unwrap().unwrap();
+    assert_eq!((f.seq, ratio), (1, Some(0.75)));
+}
+
 #[tokio::test]
 async fn subscribe_streams_frames_until_yipd_closes() {
     let (_d, path) = sock();
@@ -663,7 +692,7 @@ fn collector() -> (
     let sink = move |up: LinkUpdate| {
         u.lock().unwrap().push(match up {
             LinkUpdate::Status(s) => format!("status {}", s.device),
-            LinkUpdate::Telemetry(f) => format!("frame {}", f.seq),
+            LinkUpdate::Telemetry(f, _) => format!("frame {}", f.seq),
             LinkUpdate::Retrying(e) => format!(
                 "retry {}",
                 serde_json::to_value(&e).unwrap()["kind"].as_str().unwrap()

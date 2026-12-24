@@ -4797,6 +4797,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "yip-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -4807,6 +4808,7 @@ dependencies = [
  "base64 0.21.7",
  "bip39",
  "blake3",
+ "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "jni",
@@ -4822,6 +4824,7 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "wintun",
+ "x25519-dalek",
  "yip-crypto",
  "yip-device",
  "yip-membership",
@@ -4829,6 +4832,7 @@ dependencies = [
  "yip-rendezvous",
  "yip-transport",
  "yip-wire",
+ "zeroize",
 ]
 
 [[package]]

@@ -226,16 +226,16 @@
                 </div>
                 <div>
                   <span class="text-neutral-600">CURRENT EPOCH:</span>
-                  <span class="text-optimalGreen font-bold">e:{session.current_epoch ?? 0}</span>
+                  <span class="text-optimalGreen font-bold">e:{session.current_epoch ?? '?'}</span>
                   {#if session.current_epoch_age_secs !== null && session.current_epoch_age_secs !== undefined}
                     <span class="text-neutral-500 text-[9px]">({session.current_epoch_age_secs}s)</span>
                   {/if}
                 </div>
                 <div>
-                  <span class="text-neutral-600">SEND COUNTER:</span> {session.send_counter ?? 0}
+                  <span class="text-neutral-600">SEND COUNTER:</span> {session.send_counter ?? 'NO DATA'}
                 </div>
                 <div>
-                  <span class="text-neutral-600">REPLAY WINDOW:</span> {session.replay_floor ?? 0}..{session.replay_latest ?? 0}
+                  <span class="text-neutral-600">REPLAY WINDOW:</span> {session.replay_floor ?? '?'}..{session.replay_latest ?? '?'}
                 </div>
                 {#if session.endpoint}
                   <div class="col-span-2 truncate">

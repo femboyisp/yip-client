@@ -40,8 +40,9 @@ impl Default for LinkOptions {
 pub enum LinkUpdate {
     /// `status` after each (re)connection.
     Status(NodeStatus),
-    /// A telemetry frame.
-    Telemetry(TelemetryFrame),
+    /// A telemetry frame, with its FEC recovery ratio as yipd sent it
+    /// (`None`: nothing to recover).
+    Telemetry(TelemetryFrame, Option<f64>),
     /// An attempt failed in a way that may pass (yipd not running yet,
     /// restarting, busy); the link waits and tries again. For the UI to
     /// say why it is still connecting.
@@ -218,7 +219,7 @@ impl DaemonLink {
             (Duration::from_millis(self.opts.telemetry_interval_ms) * 3).max(self.opts.min_idle);
         loop {
             match stream.next_frame_within(idle).await {
-                Ok(Some(frame)) => on_update(LinkUpdate::Telemetry(frame)),
+                Ok(Some((frame, fec_rate))) => on_update(LinkUpdate::Telemetry(frame, fec_rate)),
                 Ok(None) => return ControlError::Io("yipd closed the telemetry stream".into()),
                 Err(e) => return e,
             }

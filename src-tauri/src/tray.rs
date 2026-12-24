@@ -30,6 +30,28 @@ pub fn format_tray_tooltip(
     }
 }
 
+/// Tooltip suffix while yipd is not applying the active profile's split
+/// rules (see `AppState::split_warning`).
+pub fn with_split_warning(tooltip: String, split_warning: Option<&str>) -> String {
+    match split_warning {
+        Some(_) => format!("{tooltip} • split rules NOT applied"),
+        None => tooltip,
+    }
+}
+
+/// Menu line for a split warning: kept short, the full text is on the split
+/// card.
+pub fn split_warning_label(warning: &str) -> String {
+    const MAX: usize = 80;
+    let short: String = warning.chars().take(MAX).collect();
+    let ellipsis = if warning.chars().count() > MAX {
+        "…"
+    } else {
+        ""
+    };
+    format!("Split rules NOT applied: {short}{ellipsis}")
+}
+
 /// Builds the system tray context menu reflecting the current daemon and profile state.
 pub fn build_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
@@ -37,6 +59,7 @@ pub fn build_tray_menu<R: Runtime>(
     active_profile: Option<&Profile>,
     profiles: &[Profile],
     overlay_ip: Option<&str>,
+    split_warning: Option<&str>,
 ) -> Result<Menu<R>, tauri::Error> {
     let active_name = active_profile.map(|p| p.name.as_str()).unwrap_or("Default");
     let active_id = active_profile.map(|p| p.id.as_str());
@@ -49,6 +72,17 @@ pub fn build_tray_menu<R: Runtime>(
         format!("○ DISCONNECTED [{active_name}]")
     };
     let status_item = MenuItem::with_id(app, "tray_status", &status_text, false, None::<&str>)?;
+    let warning_item = split_warning
+        .map(|w| {
+            MenuItem::with_id(
+                app,
+                "split_warning",
+                split_warning_label(w),
+                false,
+                None::<&str>,
+            )
+        })
+        .transpose()?;
 
     // 2. Click-to-connect / disconnect action item
     let toggle_item = if connected {
@@ -99,20 +133,19 @@ pub fn build_tray_menu<R: Runtime>(
     // 5. Exit application
     let quit_item = MenuItem::with_id(app, "quit", "Quit Yip", true, None::<&str>)?;
 
-    Menu::with_items(
-        app,
-        &[
-            &status_item,
-            &toggle_item,
-            &sep1,
-            &profiles_submenu,
-            &sep2,
-            &show_item,
-            &hide_item,
-            &sep3,
-            &quit_item,
-        ],
-    )
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<R>> = vec![&status_item];
+    if let Some(w) = &warning_item {
+        items.push(w);
+    }
+    items.push(&toggle_item);
+    items.push(&sep1);
+    items.push(&profiles_submenu);
+    items.push(&sep2);
+    items.push(&show_item);
+    items.push(&hide_item);
+    items.push(&sep3);
+    items.push(&quit_item);
+    Menu::with_items(app, &items)
 }
 
 /// Dynamically updates the tray icon's tooltip and context menu from
@@ -139,17 +172,28 @@ pub fn update_tray<R: Runtime>(app: &AppHandle<R>) {
         (active, profiles, prefs, avg_rtt)
     };
 
-    let tooltip = format_tray_tooltip(
-        connected,
-        None,
-        active.as_ref().map(|p| p.name.as_str()),
-        avg_rtt,
-        prefs.show_latency,
+    let split_warning = state.split_warning();
+    let tooltip = with_split_warning(
+        format_tray_tooltip(
+            connected,
+            None,
+            active.as_ref().map(|p| p.name.as_str()),
+            avg_rtt,
+            prefs.show_latency,
+        ),
+        split_warning.as_deref(),
     );
 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(tooltip));
-        if let Ok(menu) = build_tray_menu(app, connected, active.as_ref(), &profiles, None) {
+        if let Ok(menu) = build_tray_menu(
+            app,
+            connected,
+            active.as_ref(),
+            &profiles,
+            None,
+            split_warning.as_deref(),
+        ) {
             let _ = tray.set_menu(Some(menu));
         }
     }
@@ -188,12 +232,16 @@ pub async fn update_tray_async<R: Runtime>(app: AppHandle<R>) {
         0.0
     };
 
-    let tooltip = format_tray_tooltip(
-        status.connected,
-        status.overlay_ip.as_deref(),
-        active_profile.as_ref().map(|p| p.name.as_str()),
-        avg_rtt,
-        prefs.show_latency,
+    let split_warning = state.split_warning();
+    let tooltip = with_split_warning(
+        format_tray_tooltip(
+            status.connected,
+            status.overlay_ip.as_deref(),
+            active_profile.as_ref().map(|p| p.name.as_str()),
+            avg_rtt,
+            prefs.show_latency,
+        ),
+        split_warning.as_deref(),
     );
 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
@@ -204,10 +252,19 @@ pub async fn update_tray_async<R: Runtime>(app: AppHandle<R>) {
             active_profile.as_ref(),
             &profiles,
             status.overlay_ip.as_deref(),
+            split_warning.as_deref(),
         ) {
             let _ = tray.set_menu(Some(menu));
         }
     }
+}
+
+/// A tray action failed: kept for the window and sent to it, so it is not
+/// only on stderr.
+fn report_tray_error<R: Runtime>(app: &AppHandle<R>, message: String) {
+    eprintln!("yip tray: {message}");
+    app.state::<AppState>().report_tray_error(message.clone());
+    let _ = app.emit("tray-error", message);
 }
 
 /// Dispatches tray menu item click events.
@@ -242,7 +299,11 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event_id: &str) {
                     store.and_then(|s| s.get_active().map(|p| p.id.clone()))
                 };
                 if let Some(id) = active_id {
-                    let _ = state.connect_profile_inner(&id).await;
+                    // A refused split push is kept in split_warning, which
+                    // the tray and the split card show.
+                    if let Err(e) = state.connect_profile_inner(&id).await {
+                        report_tray_error(&app_clone, e);
+                    }
                     update_tray_async(app_clone.clone()).await;
                     let _ = app_clone.emit("status-changed", ());
                 }
@@ -253,18 +314,24 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event_id: &str) {
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_clone.state::<AppState>();
-                let should_reconnect = {
+                let save_error = {
                     let mut store = match state.profiles.lock() {
                         Ok(s) => s,
                         Err(_) => return,
                     };
                     let _ = store.set_active(Some(profile_id.clone()));
-                    let _ = store.save();
-                    true
+                    store.save().err().map(|e| e.to_string())
                 };
-
-                if should_reconnect {
-                    let _ = state.connect_profile_inner(&profile_id).await;
+                // A successful connect saves the active profile again, and
+                // reports its own save failure.
+                if let Err(e) = state.connect_profile_inner(&profile_id).await {
+                    let message = match save_error {
+                        Some(save) => {
+                            format!("{e}; the active profile could not be saved either: {save}")
+                        }
+                        None => e,
+                    };
+                    report_tray_error(&app_clone, message);
                 }
                 update_tray_async(app_clone.clone()).await;
                 let _ = app_clone.emit("profile-changed", profile_id);
@@ -298,7 +365,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<TrayIcon<R>, tauri::
         prefs.show_latency,
     );
 
-    let menu = build_tray_menu(app, false, active.as_ref(), &profiles, None)?;
+    let menu = build_tray_menu(app, false, active.as_ref(), &profiles, None, None)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(&tooltip)

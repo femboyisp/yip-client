@@ -10,6 +10,10 @@ name = "yip_app"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 
+[features]
+# Embedded mobile engine on an in-memory packet channel: preview only (#110).
+mobile-preview = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -20,6 +24,7 @@ serde_json = "1.0"
 tokio = { version = "1.43", features = ["full"] }
 blake3 = "1.5"
 yip-core = { path = "../crates/yip-core" }
+zeroize = "1.8"
 
 [dev-dependencies]
 tempfile = "3.17"

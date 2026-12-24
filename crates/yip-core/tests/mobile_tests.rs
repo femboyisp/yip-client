@@ -3267,3 +3267,77 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
     cli_handle.stop();
     gw_handle.stop();
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn test_c_abi_build_peer_register_body_is_signed() {
+    use ed25519_dalek::{Signature, SigningKey, Verifier};
+    use yip_core::mobile::ffi_c::yip_mobile_build_peer_register_body;
+
+    let secret = [0x42u8; 32];
+    let verifying_key = SigningKey::from_bytes(&secret).verifying_key();
+    let key_hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let (net, node, ip, cert, key) = (
+        c("0123456789abcdef0123456789abcdef"),
+        c("node-1"),
+        c("fd00:7969:70::42/64"),
+        c("deadbeef"),
+        c(&key_hex),
+    );
+
+    let ptr = unsafe {
+        yip_mobile_build_peer_register_body(
+            net.as_ptr(),
+            node.as_ptr(),
+            ip.as_ptr(),
+            cert.as_ptr(),
+            1_733_446_493_000,
+            key.as_ptr(),
+        )
+    };
+    assert!(!ptr.is_null());
+    let body = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { yip_mobile_tunnel_free_string(ptr) };
+
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["cert"], "deadbeef");
+    assert_eq!(json["timestamp_ms"], 1_733_446_493_000u64);
+    let sig_hex = json["signature"].as_str().unwrap();
+    let sig_bytes: Vec<u8> = (0..sig_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).unwrap())
+        .collect();
+    let sig = Signature::from_slice(&sig_bytes).unwrap();
+    verifying_key
+        .verify(
+            b"yip-peer-register:0123456789abcdef0123456789abcdef:node-1:fd00:7969:70::42/64:1733446493000",
+            &sig,
+        )
+        .expect("C ABI register body must carry a valid member signature");
+
+    // No unsigned fallback: missing cert, missing key or a bad key yields NULL.
+    let empty = c("");
+    let bad_key = c("abcd");
+    for (cert_ptr, key_ptr) in [
+        (empty.as_ptr(), key.as_ptr()),
+        (cert.as_ptr(), std::ptr::null()),
+        (cert.as_ptr(), bad_key.as_ptr()),
+        (std::ptr::null(), key.as_ptr()),
+    ] {
+        let ptr = unsafe {
+            yip_mobile_build_peer_register_body(
+                net.as_ptr(),
+                node.as_ptr(),
+                ip.as_ptr(),
+                cert_ptr,
+                1,
+                key_ptr,
+            )
+        };
+        assert!(ptr.is_null());
+    }
+}

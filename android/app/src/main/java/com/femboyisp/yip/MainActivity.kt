@@ -30,6 +30,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         VpnRepository.initialize(applicationContext)
+        // The phrase older versions stored never backed up the keys (#114):
+        // delete it at start, and Settings says a new backup is needed.
+        Thread {
+            com.femboyisp.yip.security.KeystoreVault.deleteLegacyMnemonic(applicationContext)
+        }.start()
         VpnRepository.current.vpnPrepareHandler = {
             val prepareIntent = VpnService.prepare(this)
             if (prepareIntent != null) {

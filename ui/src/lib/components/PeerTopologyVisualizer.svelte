@@ -181,7 +181,7 @@
       </div>
       <div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-black border border-neonOrange/30 text-neonOrange">
         <span class="text-[10px]">AVG RTT:</span>
-        <span class="font-bold">{connected && topology ? topology.avg_rtt_ms.toFixed(1) : '0.0'} ms</span>
+        <span class="font-bold">{connected && topology && topology.avg_rtt_ms > 0 ? `${topology.avg_rtt_ms.toFixed(1)} ms` : 'NO DATA'}</span>
       </div>
     </div>
   </div>
@@ -350,7 +350,7 @@
                 font-size="9"
                 font-weight="bold"
               >
-                {link.rtt_ms.toFixed(0)}ms
+                {link.rtt_ms > 0 ? `${link.rtt_ms.toFixed(0)}ms` : '?'}
               </text>
             </g>
           {/if}
@@ -508,15 +508,15 @@
         <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
           <div class="text-[10px] text-neutral-500 uppercase">RTT LATENCY</div>
           <div class="font-semibold mt-1 {selectedNode.is_self ? 'text-neutral-400' : selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
-            {selectedNode.is_self ? '0.0 ms (LOCAL)' : `${selectedNode.rtt_ms.toFixed(1)} ms`}
+            {selectedNode.is_self ? 'LOCAL' : selectedNode.rtt_ms > 0 ? `${selectedNode.rtt_ms.toFixed(1)} ms` : 'NO DATA'}
           </div>
         </div>
 
         <!-- Category -->
         <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
           <div class="text-[10px] text-neutral-500 uppercase">RTT CATEGORY</div>
-          <div class="font-semibold mt-1 {selectedNode.is_self || selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
-            {selectedNode.is_self ? 'OPTIMAL' : selectedNode.rtt_ms < 15 ? 'OPTIMAL' : selectedNode.rtt_ms <= 50 ? 'NORMAL' : 'ELEVATED'}
+          <div class="font-semibold mt-1 {selectedNode.is_self ? 'text-neutral-400' : selectedNode.rtt_ms <= 0 ? 'text-neutral-500' : selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
+            {selectedNode.is_self ? 'LOCAL' : selectedNode.rtt_ms <= 0 ? 'NO DATA' : selectedNode.rtt_ms < 15 ? 'OPTIMAL' : selectedNode.rtt_ms <= 50 ? 'NORMAL' : 'ELEVATED'}
           </div>
         </div>
 
