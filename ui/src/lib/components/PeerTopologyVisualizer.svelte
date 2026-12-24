@@ -551,8 +551,6 @@
             {formatBytes(selectedNode.rx_bytes)} / {formatBytes(selectedNode.tx_bytes)}
           </div>
         </div>
-
-        </div>
       </div>
     </div>
   {/if}
