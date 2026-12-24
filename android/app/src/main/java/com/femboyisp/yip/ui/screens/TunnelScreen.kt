@@ -226,10 +226,12 @@ fun TunnelScreen(
                 },
                 unit = "ms",
                 icon = Icons.Filled.Speed,
-                accentColor = when {
-                    vpnState.rttMs == null -> TextSecondary
-                    vpnState.rttMs < 30.0 -> ConnectedGreen
-                    else -> NeonOrange
+                accentColor = vpnState.rttMs.let { rtt ->
+                    when {
+                        rtt == null -> TextSecondary
+                        rtt < 30.0 -> ConnectedGreen
+                        else -> NeonOrange
+                    }
                 },
                 modifier = Modifier.weight(1f)
             )
