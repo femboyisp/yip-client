@@ -49,9 +49,8 @@ fn normalize_telemetry_frame(
         Some((prev_rx, prev_tx, prev_at)) => {
             let dt = now.saturating_duration_since(prev_at).as_secs_f64();
             if dt > 0.05 && rx >= prev_rx && tx >= prev_tx {
-                let mbps = |delta: u64| {
-                    ((delta as f64 * 8.0) / (dt * 1_000_000.0) * 10.0).round() / 10.0
-                };
+                let mbps =
+                    |delta: u64| ((delta as f64 * 8.0) / (dt * 1_000_000.0) * 10.0).round() / 10.0;
                 (Some(mbps(rx - prev_rx)), Some(mbps(tx - prev_tx)))
             } else {
                 (None, None)

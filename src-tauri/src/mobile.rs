@@ -5,8 +5,8 @@ use tokio::runtime::Runtime;
 use yip_core::certificate::hex_encode;
 use yip_core::ipc::{DaemonStatus, PeerInfo};
 use yip_core::mobile::{
-    EgressProtector, MobileConfig, MobilePeer, MobileStats, MobileTunnelEngine,
-    MobileTunnelHandle, MockPacketChannel, MockPacketController, DEFAULT_IOS_MTU,
+    EgressProtector, MobileConfig, MobilePeer, MobileStats, MobileTunnelEngine, MobileTunnelHandle,
+    MockPacketChannel, MockPacketController, DEFAULT_IOS_MTU,
 };
 use yip_core::profile::{Profile, RouteMode};
 use yip_core::telemetry::{TelemetryEngine, TelemetrySnapshot};
@@ -147,7 +147,9 @@ struct ByteSample {
 /// first reading, a counter reset or no time passed, never a made-up 0.0
 /// nor a cumulative total shown as a rate.
 fn mbps_between(prev: Option<ByteSample>, now: ByteSample) -> (Option<f64>, Option<f64>) {
-    let Some(prev) = prev else { return (None, None) };
+    let Some(prev) = prev else {
+        return (None, None);
+    };
     let secs = now.at.saturating_duration_since(prev.at).as_secs_f64();
     if secs <= 0.0 || now.rx < prev.rx || now.tx < prev.tx {
         return (None, None);
