@@ -13,8 +13,8 @@ use yip_core::ipc::{
 };
 use yip_core::key_backup::{
     backup_text_hash, current_backup_status, display_safe, extra_secrets, key_fingerprint,
-    open_key_backup, open_key_backup_detailed, profile_hash, seal_profile_keys, similar_profiles,
-    trust_settings, SealedKeyBackup,
+    open_key_backup, open_key_backup_detailed, profile_differences, profile_hash,
+    seal_profile_keys, similar_profiles, trust_settings, SealedKeyBackup,
 };
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
