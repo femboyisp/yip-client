@@ -54,15 +54,9 @@ public struct StatsView: View {
         return m.reduce(0.0, +) / Double(m.count)
     }
 
-    private var jitter: Double? {
-        let history = measuredLatency
-        guard history.count > 1 else { return nil }
-        var diffSum = 0.0
-        for i in 0..<(history.count - 1) {
-            diffSum += abs(history[i + 1] - history[i])
-        }
-        return diffSum / Double(history.count - 1)
-    }
+    /// No jitter: the readings are the engine's smoothed RTT averaged over
+    /// peers and polled, not packet samples, so their spread is not jitter.
+    private var jitter: Double? { nil }
 
     private func msText(_ v: Double?, prefix: String = "") -> String {
         v.map { prefix + String(format: "%.1f ms", $0) } ?? "not measured"
@@ -304,7 +298,7 @@ public struct StatsView: View {
                         Text("ROUND-TRIP LATENCY & JITTER")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
-                        Text("Transport RTT Jitter")
+                        Text("Transport RTT")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(.textPrimary)
                     }

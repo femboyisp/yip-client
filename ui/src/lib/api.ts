@@ -1272,8 +1272,8 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
       unrecoverable_burst_drops: 0,
     },
     routes: [...mockRoutes],
-    // Like the app: nothing records RTT samples yet (yipd reports a
-    // smoothed estimate per peer), so there are no percentiles to show.
+    // Like the app: nothing records RTT samples yet (yipd reports one
+    // handshake round trip per peer), so there are no percentiles to show.
     histogram: {
       buckets: [
         ['< 5ms', 0],

@@ -345,17 +345,19 @@ private fun RatePill(
     }
 }
 
-/** Min, average, max and jitter of the measured readings; null when there are too few. */
-internal data class LatencyStats(val min: Float?, val avg: Float?, val max: Float?, val jitter: Float?)
+/**
+ * Min, average and max of the measured readings; null when there are none.
+ * No jitter: the readings are the engine's smoothed RTT averaged over peers
+ * and polled, not packet samples, so their spread is not jitter.
+ */
+internal data class LatencyStats(val min: Float?, val avg: Float?, val max: Float?, val jitter: Float? = null)
 
 internal fun latencyStats(history: List<Float>): LatencyStats {
     val measured = history.filter { it > 0f }
     return LatencyStats(
         min = measured.minOrNull(),
         avg = measured.takeIf { it.isNotEmpty() }?.average()?.toFloat(),
-        max = measured.maxOrNull(),
-        jitter = measured.takeIf { it.size > 1 }
-            ?.zipWithNext { a, b -> kotlin.math.abs(a - b) }?.average()?.toFloat()
+        max = measured.maxOrNull()
     )
 }
 
@@ -413,7 +415,7 @@ private fun LatencyJitterCard(
                             color = TextSecondary
                         )
                         Text(
-                            text = "Transport RTT Jitter",
+                            text = "Transport RTT",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
                         )

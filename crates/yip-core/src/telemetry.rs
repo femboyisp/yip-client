@@ -37,9 +37,11 @@ pub struct JitterHistogram {
     pub jitter_ms: f64,
     /// How many RTT samples the figures come from. 0 means nothing was
     /// measured, and the figures must be shown as no data, not as 0 ms.
-    /// Nothing records samples yet: yipd reports a smoothed RTT estimate
-    /// per peer, not individual samples, and percentiles or jitter of an
-    /// estimate would not mean what they say.
+    /// Nothing records samples yet: yipd's per-peer `rtt_ms` is the round
+    /// trip of the last handshake or rekey, one reading per handshake, and
+    /// a poll cannot tell a new reading from the same one read again (on
+    /// mobile it is the engine's smoothed estimate). Percentiles or jitter
+    /// over polled copies would not mean what they say.
     #[serde(default)]
     pub sample_count: usize,
 }

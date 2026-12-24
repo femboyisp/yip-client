@@ -22,8 +22,7 @@ class LatencyStatsTest {
         assertEquals(10f, stats.min!!, 0.001f)
         assertEquals(15f, stats.avg!!, 0.001f)
         assertEquals(20f, stats.max!!, 0.001f)
-        assertEquals(10f, stats.jitter!!, 0.001f)
-        // One reading: no jitter.
-        assertNull(latencyStats(listOf(12f)).jitter)
+        // Smoothed, polled readings are not samples: no jitter from them.
+        assertNull(stats.jitter)
     }
 }

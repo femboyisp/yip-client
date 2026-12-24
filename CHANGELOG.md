@@ -34,11 +34,11 @@
   found by the name it chose itself is marked, found by its alias it is
   not), and a long name no longer hides it.
 - Desktop: the latency panel's p50/p90/p99 and jitter read NO DATA instead
-  of 0.0 ms. Nothing records individual RTT samples (yipd reports a smoothed
-  estimate per peer), so there are no percentiles to show.
-- Desktop: the topology view shows the route metric yipd reported for a
-  peer, or NO ROUTE REPORTED, instead of a made-up hop metric of 10, 20 or
-  30. A peer with no measured RTT is drawn grey (NOT MEASURED), not OPTIMAL,
+  of 0.0 ms. Nothing records individual RTT samples (yipd reports the round
+  trip of each peer's last handshake), so there are no percentiles to show.
+- Desktop: the topology view no longer makes up a hop metric of 10, 20 or
+  30. It shows a route's metric only when one was reported for the peer;
+  nothing reports routes yet, so it reads NO ROUTE REPORTED. A peer with no measured RTT is drawn grey (NOT MEASURED), not OPTIMAL,
   and is left out of AVG RTT.
 - Desktop: two relayed mobile peers (both shown as "relayed") are two rows
   and two topology nodes again: rows and nodes are keyed by the peer's key,
@@ -56,8 +56,8 @@
 - Android, iOS, macOS and Tauri mobile: a name the controller gave a peer is
   marked "(unverified name)". A peer with no measured RTT reads "not
   measured" in grey and is left out of the average; the latency card counts
-  only measured readings and no longer shows a jitter of 1.2 ms with no
-  data. A peer with no handshake yet reads "no handshake yet", not "rekey 0s
+  only measured readings and no longer shows a jitter (it was 1.2 ms with
+  no data, and the polled readings are not samples). A peer with no handshake yet reads "no handshake yet", not "rekey 0s
   ago".
 - iOS: a key backup file is read with a size limit and refused one byte
   past it, off the main thread, instead of being read whole first.
