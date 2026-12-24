@@ -3029,7 +3029,9 @@ mod tests {
     #[cfg(unix)]
     fn app_with_profile_a(dir: &std::path::Path, path: std::path::PathBuf) -> (AppState, String) {
         let state = AppState::new(
-            IpcClient::new(path).with_trust(test_trust()).with_timeout(std::time::Duration::from_millis(300)),
+            IpcClient::new(path)
+                .with_trust(test_trust())
+                .with_timeout(std::time::Duration::from_millis(300)),
             ProfileStore::new(dir.join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),

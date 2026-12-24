@@ -680,7 +680,10 @@ pub struct TelemetryStream {
 impl TelemetryStream {
     /// The next frame; `Ok(None)` once `yipd` closes the stream.
     pub async fn next_frame(&mut self) -> Result<Option<TelemetryFrame>, ControlError> {
-        Ok(self.next_frame_with_fec_rate().await?.map(|(frame, _)| frame))
+        Ok(self
+            .next_frame_with_fec_rate()
+            .await?
+            .map(|(frame, _)| frame))
     }
 
     /// [`next_frame`](Self::next_frame), with the FEC recovery ratio as
