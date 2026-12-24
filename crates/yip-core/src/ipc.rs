@@ -410,10 +410,15 @@ impl TelemetrySubscription {
     pub async fn next_frame_with_fec_rate(
         &mut self,
     ) -> Result<Option<(TelemetryFrame, Option<f64>)>, YipError> {
-        while let Some(line) = self
-            .lines
-            .next_line()
+        // A hung yipd sends nothing: the subscription then counts as ended.
+        while let Some(line) = tokio::time::timeout(FRAME_TIMEOUT, self.lines.next_line())
             .await
+            .map_err(|_| {
+                YipError::Ipc(format!(
+                    "yipd sent no telemetry frame for {} s",
+                    FRAME_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|e| YipError::Ipc(format!("Failed to read telemetry frame: {e}")))?
         {
             let val: serde_json::Value = serde_json::from_str(&line)
@@ -474,6 +479,93 @@ pub fn telemetry_frame_from_json(
 #[derive(Debug, Clone)]
 pub struct IpcClient {
     socket_path: PathBuf,
+    /// Limit for one request, from connecting to the reply, so a hung yipd
+    /// cannot block a caller (and a lock it holds) for ever.
+    timeout: std::time::Duration,
+}
+
+/// What is known about a failed IPC request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcOutcome {
+    /// yipd answered and refused (`ok: false`), with its error code if any.
+    Refused { code: Option<String> },
+    /// Nothing reached yipd: it could not be reached, or `hello` failed.
+    NotSent,
+    /// No answer within the time limit: yipd may or may not have acted.
+    TimedOut,
+    /// The request may have reached yipd, but no valid answer came back
+    /// (a dropped connection, an invalid reply): the outcome is not known.
+    Unknown,
+}
+
+/// A failed IPC request, with what is known about its outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcFailure {
+    pub outcome: IpcOutcome,
+    pub error: YipError,
+}
+
+impl IpcFailure {
+    fn unknown(msg: String) -> Self {
+        Self {
+            outcome: IpcOutcome::Unknown,
+            error: YipError::Ipc(msg),
+        }
+    }
+
+    fn not_sent(error: YipError) -> Self {
+        Self {
+            outcome: IpcOutcome::NotSent,
+            error,
+        }
+    }
+
+    fn refused(code: Option<String>, msg: String) -> Self {
+        Self {
+            outcome: IpcOutcome::Refused { code },
+            error: YipError::Ipc(msg),
+        }
+    }
+
+    /// yipd refused the request as a command it does not know: asking
+    /// again will not help.
+    pub fn is_unknown_command(&self) -> bool {
+        match &self.outcome {
+            IpcOutcome::Refused { code } => {
+                let msg = self.error.to_string().to_ascii_lowercase();
+                code.as_deref() == Some("unknown_command")
+                    || msg.contains("unknown command")
+                    || msg.contains("unknown variant")
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for IpcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+/// Default limit for one IPC request.
+pub const IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Limit for `cert_renew`, which waits for yipd to reach its CA.
+pub const CERT_RENEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// A subscription that sends no frame for this long is treated as ended.
+pub const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn within<T>(
+    limit: std::time::Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, YipError>>,
+) -> Result<T, YipError> {
+    tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+        Err(YipError::Ipc(format!(
+            "yipd did not answer {what} within {} ms",
+            limit.as_millis()
+        )))
+    })
 }
 
 impl Default for IpcClient {
@@ -515,7 +607,14 @@ impl IpcClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            timeout: IPC_TIMEOUT,
         }
+    }
+
+    /// The same client with another limit per request.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Returns the socket path this client connects to.
@@ -638,43 +737,66 @@ impl IpcClient {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        Self::write_and_read_one_detailed(lines, writer, cmd)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::write_and_read_one`], telling a refusal by yipd from a
+    /// transport failure whose outcome is not known.
+    async fn write_and_read_one_detailed<R, W>(
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
+        cmd: &serde_json::Value,
+    ) -> Result<serde_json::Value, IpcFailure>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         let payload = format!("{cmd}\n");
         writer
             .write_all(payload.as_bytes())
             .await
-            .map_err(|e| YipError::Ipc(format!("Failed to write query to yipd: {e}")))?;
+            .map_err(|e| IpcFailure::unknown(format!("Failed to write query to yipd: {e}")))?;
 
-        if let Some(line) = lines
+        let Some(line) = lines
             .next_line()
             .await
-            .map_err(|e| YipError::Ipc(format!("Failed to read response from yipd: {e}")))?
-        {
-            let res: serde_json::Value = serde_json::from_str(&line)
-                .map_err(|e| YipError::Ipc(format!("Invalid response JSON: {e}")))?;
-            if res.get("status").and_then(|s| s.as_str()) == Some("error") {
-                let msg = res
-                    .get("message")
-                    .or_else(|| res.get("error"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("unknown error");
-                return Err(YipError::Ipc(msg.to_string()));
-            }
-            if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-                let msg = res
-                    .get("error")
-                    .and_then(|m| m.as_str())
-                    .or_else(|| res.get("message").and_then(|m| m.as_str()))
-                    .unwrap_or("daemon error");
-                return Err(YipError::Ipc(msg.to_string()));
-            }
-            Ok(res)
-        } else {
-            Err(YipError::Ipc("Empty response from yipd".to_string()))
+            .map_err(|e| IpcFailure::unknown(format!("Failed to read response from yipd: {e}")))?
+        else {
+            return Err(IpcFailure::unknown("Empty response from yipd".to_string()));
+        };
+        let res: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|e| IpcFailure::unknown(format!("Invalid response JSON: {e}")))?;
+        let code = res
+            .get("code")
+            .and_then(|c| c.as_str())
+            .map(|c| c.to_string());
+        if res.get("status").and_then(|s| s.as_str()) == Some("error") {
+            let msg = res
+                .get("message")
+                .or_else(|| res.get("error"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown error");
+            return Err(IpcFailure::refused(code, msg.to_string()));
         }
+        if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+            let msg = res
+                .get("error")
+                .and_then(|m| m.as_str())
+                .or_else(|| res.get("message").and_then(|m| m.as_str()))
+                .unwrap_or("daemon error");
+            return Err(IpcFailure::refused(code, msg.to_string()));
+        }
+        Ok(res)
     }
 
     /// Negotiates protocol v1 with `yipd` (`hello`) and returns the agreed version.
     pub async fn hello(&self) -> Result<u32, YipError> {
+        within(self.timeout, "hello", self.hello_inner()).await
+    }
+
+    async fn hello_inner(&self) -> Result<u32, YipError> {
         let (reader, mut writer) = self.connect_io().await?;
         let mut lines = BufReader::new(reader).lines();
         match Self::negotiate_hello_io(&mut lines, &mut writer).await? {
@@ -690,16 +812,79 @@ impl IpcClient {
     /// Send a JSON command payload (after negotiating `hello` v1) and await the
     /// single-line JSON response.
     pub async fn send_query(&self, cmd: &serde_json::Value) -> Result<serde_json::Value, YipError> {
-        let (reader, mut writer) = self.connect_io().await?;
+        self.send_query_within(cmd, self.timeout).await
+    }
+
+    async fn send_query_within(
+        &self,
+        cmd: &serde_json::Value,
+        limit: std::time::Duration,
+    ) -> Result<serde_json::Value, YipError> {
+        self.send_query_detailed_within(cmd, limit)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::send_query`], saying what is known about the outcome when
+    /// it fails: refused by yipd, not sent, timed out, or unknown.
+    pub async fn send_query_detailed(
+        &self,
+        cmd: &serde_json::Value,
+    ) -> Result<serde_json::Value, IpcFailure> {
+        self.send_query_detailed_within(cmd, self.timeout).await
+    }
+
+    async fn send_query_detailed_within(
+        &self,
+        cmd: &serde_json::Value,
+        limit: std::time::Duration,
+    ) -> Result<serde_json::Value, IpcFailure> {
+        let what = cmd
+            .get("cmd")
+            .and_then(|c| c.as_str())
+            .unwrap_or("a request")
+            .to_string();
+        match tokio::time::timeout(limit, self.send_query_inner(cmd)).await {
+            Ok(result) => result,
+            Err(_) => Err(IpcFailure {
+                outcome: IpcOutcome::TimedOut,
+                error: YipError::Ipc(format!(
+                    "yipd did not answer {what} within {} ms",
+                    limit.as_millis()
+                )),
+            }),
+        }
+    }
+
+    async fn send_query_inner(
+        &self,
+        cmd: &serde_json::Value,
+    ) -> Result<serde_json::Value, IpcFailure> {
+        let (reader, mut writer) = self.connect_io().await.map_err(IpcFailure::not_sent)?;
         let mut lines = BufReader::new(reader).lines();
         if cmd.get("cmd").and_then(|c| c.as_str()) != Some("hello") {
-            let _ = Self::negotiate_hello_io(&mut lines, &mut writer).await?;
+            let _ = Self::negotiate_hello_io(&mut lines, &mut writer)
+                .await
+                .map_err(IpcFailure::not_sent)?;
         }
-        Self::write_and_read_one(&mut lines, &mut writer, cmd).await
+        Self::write_and_read_one_detailed(&mut lines, &mut writer, cmd).await
     }
 
     /// Open a persistent v1 telemetry subscription (`hello` + `subscribe`).
     pub async fn subscribe(
+        &self,
+        interval_ms: u64,
+        peers: bool,
+    ) -> Result<TelemetrySubscription, YipError> {
+        within(
+            self.timeout,
+            "subscribe",
+            self.subscribe_inner(interval_ms, peers),
+        )
+        .await
+    }
+
+    async fn subscribe_inner(
         &self,
         interval_ms: u64,
         peers: bool,
@@ -771,7 +956,10 @@ impl IpcClient {
     /// (e.g. the caller lacks the admin grant); the error says why.
     pub async fn cert_renew(&self) -> Result<DaemonCertRenew, YipError> {
         let res = self
-            .send_query(&serde_json::json!({ "cmd": "cert_renew" }))
+            .send_query_within(
+                &serde_json::json!({ "cmd": "cert_renew" }),
+                CERT_RENEW_TIMEOUT,
+            )
             .await?;
         serde_json::from_value(res)
             .map_err(|e| YipError::Ipc(format!("Invalid cert_renew response: {e}")))
@@ -779,21 +967,37 @@ impl IpcClient {
 
     /// Query the daemon's active split-tunnel policy and counters (`get_split_tunnel`).
     pub async fn get_split_tunnel(&self) -> Result<DaemonSplitTunnelStatus, YipError> {
+        self.get_split_tunnel_detailed().await.map_err(|f| f.error)
+    }
+
+    /// [`Self::get_split_tunnel`], saying why it failed.
+    pub async fn get_split_tunnel_detailed(&self) -> Result<DaemonSplitTunnelStatus, IpcFailure> {
         let res = self
-            .send_query(&serde_json::json!({ "cmd": "get_split_tunnel" }))
+            .send_query_detailed(&serde_json::json!({ "cmd": "get_split_tunnel" }))
             .await?;
         serde_json::from_value(res)
-            .map_err(|e| YipError::Ipc(format!("Invalid get_split_tunnel response: {e}")))
+            .map_err(|e| IpcFailure::unknown(format!("Invalid get_split_tunnel response: {e}")))
     }
 
     /// Apply a split-tunnel policy live on `yipd` (`set_split_tunnel`).
     pub async fn set_split_tunnel(&self, cfg: &SplitTunnelConfig) -> Result<(), YipError> {
+        self.set_split_tunnel_detailed(cfg)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::set_split_tunnel`], saying whether yipd refused the rules or
+    /// the outcome is not known (a timeout, a dropped connection).
+    pub async fn set_split_tunnel_detailed(
+        &self,
+        cfg: &SplitTunnelConfig,
+    ) -> Result<(), IpcFailure> {
         let mode = match cfg.mode {
             SplitMode::Exclude => "exclude",
             SplitMode::Include => "include",
         };
         let _ = self
-            .send_query(&serde_json::json!({
+            .send_query_detailed(&serde_json::json!({
                 "cmd": "set_split_tunnel",
                 "enabled": cfg.enabled,
                 "mode": mode,

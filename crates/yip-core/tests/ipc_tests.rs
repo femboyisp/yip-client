@@ -821,7 +821,7 @@ async fn test_list_peers_reads_alias_name_and_controller_name_separately() {
     let sock_path = dir.path().join("yipd_named_peers.sock");
     serve_once(
         &sock_path,
-        br#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"Laptop","name":"laptop","name_source":"local_alias","controller_name":"node-17","node_addr":"fd00:yip:4f9a::7","endpoint":"198.51.100.7:443","state":"Established","transport":"udp","rtt_ms":9,"future_field":{"x":1}},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"nas","node_addr":"fd00:yip:4f9a::8","endpoint":null,"state":"Idle","transport":"relay","rtt_ms":null},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"node_addr":"fd00:yip:4f9a::9","endpoint":"203.0.113.9:443","state":"Established","last_activity_ms":5,"tx_bytes":1,"rx_bytes":2,"tx_packets":1,"rx_packets":1,"fec_recovered":0,"transport":"udp","rtt_ms":12,"fec_ratio_pct":0},{"public_key":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"alias":"Mum's laptop","name":"zoa-laptop","name_source":"ca_pinned","name_collision":true,"node_addr":"fd00:yip:4f9a::a","state":"Established","transport":"udp"},{"public_key":[5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5],"name":"db","name_source":"gossip_hint","controller_name":"db-primary","node_addr":"fd00:yip:4f9a::b","state":"Established","transport":"udp"}]}"#,
+        br#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"Laptop","name":"laptop","name_source":"local_alias","controller_name":"node-17","node_addr":"fd00:yip:4f9a::7","endpoint":"198.51.100.7:443","state":"Established","transport":"udp","rtt_ms":9,"future_field":{"x":1}},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"nas","node_addr":"fd00:yip:4f9a::8","endpoint":null,"state":"Idle","transport":"relay","rtt_ms":null},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"node_addr":"fd00:yip:4f9a::9","endpoint":"203.0.113.9:443","state":"Established","last_activity_ms":5,"tx_bytes":1,"rx_bytes":2,"tx_packets":1,"rx_packets":1,"fec_recovered":0,"transport":"udp","rtt_ms":12,"fec_ratio_pct":0},{"public_key":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"alias":"Mum's laptop","name":"mum-s-laptop","name_source":"local_alias","name_collision":true,"node_addr":"fd00:yip:4f9a::a","state":"Established","transport":"udp"},{"public_key":[5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5],"name":"db","name_source":"gossip_hint","controller_name":"db-primary","node_addr":"fd00:yip:4f9a::b","state":"Established","transport":"udp"}]}"#,
     );
 
     let peers = IpcClient::new(&sock_path).list_peers().await.unwrap();
@@ -850,11 +850,16 @@ async fn test_list_peers_reads_alias_name_and_controller_name_separately() {
     assert_eq!(peers[2].resolved_name, None);
     assert_eq!(peers[2].ip, "fd00:yip:4f9a::9");
 
-    // An alias that is not a valid DNS label: yipd's name comes from the
-    // certificate and is shown beside the alias. The collision flag does
-    // not mark anything.
+    // An alias with characters a DNS label can't hold: yipd reports its
+    // label form (mum-s-laptop, source local_alias). It differs from the
+    // alias, so it is shown beside it. The collision flag marks nothing.
     assert_eq!(peers[3].name, "Mum's laptop");
-    assert_eq!(peers[3].resolved_name_shown.as_deref(), Some("zoa-laptop"));
+    assert_eq!(peers[3].resolved_name.as_deref(), Some("mum-s-laptop"));
+    assert_eq!(peers[3].name_source.as_deref(), Some("local_alias"));
+    assert_eq!(
+        peers[3].resolved_name_shown.as_deref(),
+        Some("mum-s-laptop")
+    );
     assert!(!peers[3].name_unverified);
 
     // A name the peer claimed itself (gossip hint): shown, but unverified,
@@ -891,7 +896,7 @@ fn test_peer_names_fall_back_in_order_and_survive_a_round_trip() {
     // The app's own serialisation reads back the same.
     for peer in [
         parse(serde_json::json!({
-            "alias": "Mum's laptop", "name": "zoa-laptop", "name_source": "ca_pinned",
+            "alias": "Mum's laptop", "name": "mum-s-laptop", "name_source": "local_alias",
             "controller_name": "node-17"
         })),
         only_controller,
@@ -1196,4 +1201,25 @@ async fn test_ipc_client_v1_hello_fallback_and_subscribe_guard() {
     assert!(frame_err.to_string().contains("stream aborted"));
     // EOF on next_frame returns Ok(None).
     assert!(err_sub.next_frame().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_a_hung_yipd_times_out_instead_of_blocking() {
+    let dir = tempdir().unwrap();
+    let socket_path = dir.path().join("hung.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    // Accepts connections and never answers.
+    let _hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let client = IpcClient::new(socket_path).with_timeout(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let err = client.status().await.unwrap_err().to_string();
+    assert!(err.contains("did not answer"), "{err}");
+    assert!(client.subscribe(1000, false).await.is_err());
+    assert!(client.get_split_tunnel().await.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
 }

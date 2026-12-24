@@ -655,6 +655,16 @@ pub struct Profile {
     pub created_at: String,
 }
 
+/// A fresh profile id: 16 random bytes from the OS, hex. For profiles that
+/// must not collide with an existing one, such as an imported ticket
+/// (`Profile::new` derives the id from the name and network ID).
+pub fn random_profile_id() -> Result<String, YipError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| YipError::Profile(format!("No randomness for a profile id: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 impl Profile {
     /// Check the settings the app later applies or pushes to yipd (split
     /// rules, DAITA, FEC, DNS). Used on profiles that did not come through
@@ -918,9 +928,28 @@ impl ProfileStore {
         Ok(())
     }
 
+    /// Add a new profile. An id that already exists is refused: adding
+    /// never replaces a profile (and its keys). Use [`Self::replace`] for an
+    /// edit or a confirmed restore.
     pub fn add(&mut self, profile: Profile) -> Result<(), YipError> {
-        self.data.profiles.retain(|p| p.id != profile.id);
+        if self.get(&profile.id).is_some() {
+            return Err(YipError::Profile(format!(
+                "A profile with id {} already exists",
+                profile.id
+            )));
+        }
         self.data.profiles.push(profile);
+        Ok(())
+    }
+
+    /// Store `profile`, replacing the one with the same id if there is one
+    /// (in place), or adding it. Only for explicit edits and confirmed
+    /// restores.
+    pub fn replace(&mut self, profile: Profile) -> Result<(), YipError> {
+        match self.data.profiles.iter_mut().find(|p| p.id == profile.id) {
+            Some(slot) => *slot = profile,
+            None => self.data.profiles.push(profile),
+        }
         Ok(())
     }
 

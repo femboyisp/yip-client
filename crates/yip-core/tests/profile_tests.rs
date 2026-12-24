@@ -110,7 +110,13 @@ fn test_profile_update_existing() {
     // Add again with different endpoint
     let mut p1_updated = Profile::new("mesh-1".into(), "net1".into(), RouteMode::FullExitNode);
     p1_updated.endpoint = Some("5.6.7.8:443".into());
-    store.add(p1_updated).unwrap();
+    // Adding never replaces: the same id is refused and nothing changes.
+    assert!(store.add(p1_updated.clone()).is_err());
+    assert_eq!(
+        store.get(&id).unwrap().endpoint.as_deref(),
+        Some("1.2.3.4:443")
+    );
+    store.replace(p1_updated).unwrap();
 
     assert_eq!(store.list().len(), 1);
     let retrieved = store.get(&id).unwrap();

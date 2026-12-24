@@ -8,12 +8,13 @@ use yip_core::audit::{
 use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
-    DaemonCertRenew, DaemonCertStatus, DaemonStatus, IpcClient, PeerCryptoStatus, PeerInfo,
+    DaemonCertRenew, DaemonCertStatus, DaemonSplitTunnelStatus, DaemonStatus, IpcClient,
+    IpcFailure, IpcOutcome, PeerCryptoStatus, PeerInfo,
 };
 use yip_core::key_backup::{
     backup_text_hash, current_backup_status, display_safe, extra_secrets, key_fingerprint,
-    open_key_backup, open_key_backup_detailed, profile_hash, seal_profile_keys, similar_profiles,
-    trust_settings, SealedKeyBackup,
+    open_key_backup, open_key_backup_detailed, profile_differences, profile_hash,
+    seal_profile_keys, similar_profiles, trust_settings, SealedKeyBackup,
 };
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
@@ -49,9 +50,312 @@ pub struct DaitaShapingResult {
     pub overhead_pct: f64,
 }
 
+/// Which secrets a profile holds, for the UI: presence only, never values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileSecrets {
+    pub local_private_key: bool,
+    pub member_signing_key: bool,
+    pub obfuscation_key: bool,
+    pub control_ticket: bool,
+    pub control_signing_key: bool,
+}
+
+/// A profile as the web view gets it: every setting, no secret values.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileForUi {
+    #[serde(flatten)]
+    pub profile: Profile,
+    pub secrets: ProfileSecrets,
+}
+
+/// `p` without its secrets, and which of them it holds.
+pub fn profile_for_ui(p: &Profile) -> ProfileForUi {
+    let secrets = ProfileSecrets {
+        local_private_key: p.local_private_hex.is_some(),
+        member_signing_key: p.member_sign_private_hex.is_some(),
+        obfuscation_key: p.obf_psk_hex.is_some(),
+        control_ticket: p.control_ticket.is_some(),
+        control_signing_key: p.control_sign_private_hex.is_some(),
+    };
+    let mut profile = p.clone();
+    for secret in [
+        &mut profile.local_private_hex,
+        &mut profile.member_sign_private_hex,
+        &mut profile.obf_psk_hex,
+        &mut profile.control_ticket,
+        &mut profile.control_sign_private_hex,
+    ] {
+        if let Some(mut value) = secret.take() {
+            zeroize::Zeroize::zeroize(&mut value);
+        }
+    }
+    ProfileForUi { profile, secrets }
+}
+
+/// The web view never holds secrets, so a profile it sends back keeps the
+/// stored ones (none for a new profile), and the stored backup status.
+fn keep_stored_secrets(incoming: &mut Profile, stored: Option<&Profile>) {
+    incoming.local_private_hex = stored.and_then(|p| p.local_private_hex.clone());
+    incoming.member_sign_private_hex = stored.and_then(|p| p.member_sign_private_hex.clone());
+    incoming.obf_psk_hex = stored.and_then(|p| p.obf_psk_hex.clone());
+    incoming.control_ticket = stored.and_then(|p| p.control_ticket.clone());
+    incoming.control_sign_private_hex = stored.and_then(|p| p.control_sign_private_hex.clone());
+    incoming.mnemonic_backup = stored.and_then(|p| p.mnemonic_backup.clone());
+}
+
 /// How a restore would change the profile that already has the backup's id.
 fn existing_info(existing: &Profile, backup: &Profile, backup_fp: &str) -> ExistingProfileInfo {
     yip_core::key_backup::existing_profile_info(existing, backup, backup_fp)
+}
+
+/// What importing a network ticket would add, shown before anything is
+/// saved. Text from the ticket is display-safe (escaped).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TicketImportPreview {
+    pub profile_name: String,
+    pub network_id: String,
+    pub route_mode: String,
+    /// True when the ticket carries this node's private keys. (No key
+    /// fingerprint: it covers the profile id, which is assigned on import.)
+    pub has_keys: bool,
+    /// Every setting that differs from a fresh profile for this network,
+    /// as the profile will hold it (escaped and capped, as in #113).
+    pub settings: Vec<yip_core::mnemonic::ProfileSetting>,
+    /// Settings beyond what a ticket normally carries (exit gateway,
+    /// control URL, relays, DNS, split rules, ...): each needs confirming.
+    pub unusual_settings: Vec<String>,
+    /// Profiles with the same name or network ID: importing adds another.
+    pub similar_profiles: Vec<yip_core::mnemonic::SimilarProfile>,
+    /// Hash of the exact ticket text: the import must present it.
+    pub ticket_hash: String,
+    /// True when the import needs the user's explicit confirmation.
+    pub needs_confirmation: bool,
+}
+
+/// Parse a ticket into a profile, keeping every credential it carries, and
+/// check it as a restored profile is checked.
+fn profile_from_ticket(ticket: &str) -> Result<Profile, String> {
+    let json = yip_core::mobile::parse_mobile_ticket(ticket)?;
+    let mut profile: Profile = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    // A fresh random id: never one derived from the name and network (which
+    // an existing profile may have) or taken from a pasted profile JSON.
+    // Adding refuses an existing id anyway, so an import never replaces.
+    profile.id = yip_core::profile::random_profile_id().map_err(|e| e.to_string())?;
+    profile.mnemonic_backup = None;
+    profile.validate_settings().map_err(|e| {
+        format!(
+            "The ticket's settings are invalid: {}",
+            display_safe(&e.to_string())
+        )
+    })?;
+    // Keys that are present must be usable: a malformed key is refused now,
+    // not when the profile is backed up or used.
+    if profile.local_private_hex.is_some() {
+        key_fingerprint(&profile).map_err(|e| format!("The ticket's keys are invalid: {e}"))?;
+    }
+    Ok(profile)
+}
+
+/// How yipd's split rules differ from the active profile's (display-safe).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SplitDrift {
+    pub profile_id: String,
+    /// Set when yipd could not say what rules it holds (an error, a
+    /// timeout or an unknown command); the yipd fields are empty then.
+    pub unreadable: Option<String>,
+    pub yipd_enabled: bool,
+    pub yipd_mode: String,
+    pub yipd_cidrs: Vec<String>,
+    pub profile_enabled: bool,
+    pub profile_mode: String,
+    pub profile_cidrs: Vec<String>,
+}
+
+/// Why a split push failed.
+#[derive(Debug, Clone)]
+pub enum PushFailure {
+    /// The rules are invalid: nothing was sent.
+    Invalid(String),
+    /// The request failed, with what is known about its outcome.
+    Ipc(IpcFailure),
+}
+
+impl std::fmt::Display for PushFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PushFailure::Invalid(e) => f.write_str(e),
+            PushFailure::Ipc(e) => e.fmt(f),
+        }
+    }
+}
+
+/// What a resync after a gap (or a retry of one) did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResyncOutcome {
+    /// Skipped: no profile active, or no split settings and no warning.
+    NotNeeded,
+    /// yipd's rules match the profile's: nothing sent, warning cleared.
+    InSync,
+    /// yipd's split tunnel was off: the profile's rules were pushed.
+    Pushed(Result<SplitTunnelConfig, String>),
+    /// yipd runs other rules: left alone, warning set.
+    AskUser,
+    /// yipd's rules could not be read: left alone, warning set. `retry` is
+    /// false for an unknown command, which asking again will not change.
+    Unknown { retry: bool },
+    /// A retry stopped: the profile changed, a gap or an explicit push
+    /// came, or yipd stopped answering.
+    Stopped,
+}
+
+impl ResyncOutcome {
+    /// The warning or yipd's rules may have changed: refresh the tray.
+    pub fn changed_state(&self) -> bool {
+        !matches!(self, ResyncOutcome::NotNeeded | ResyncOutcome::Stopped)
+    }
+}
+
+/// What to do with the split rules when yipd is back after a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapAction {
+    /// yipd already holds the profile's rules, or the profile has none.
+    Nothing,
+    /// yipd's split tunnel is off (a restarted yipd): push the profile's.
+    Push,
+    /// yipd holds other rules, or could not say which: show it, let the
+    /// user choose.
+    AskUser,
+}
+
+fn split_mode_name(mode: SplitMode) -> &'static str {
+    match mode {
+        SplitMode::Exclude => "exclude",
+        SplitMode::Include => "include",
+    }
+}
+
+/// yipd enforces enabled, mode and CIDRs (not domains or apps). Two
+/// disabled configs match whatever they list.
+pub fn split_matches(yipd: &DaemonSplitTunnelStatus, profile: &SplitTunnelConfig) -> bool {
+    if !yipd.enabled && !profile.enabled {
+        return true;
+    }
+    let mut a: Vec<&str> = yipd.cidrs.iter().map(|c| c.trim()).collect();
+    let mut b: Vec<&str> = profile.cidrs.iter().map(|c| c.trim()).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    yipd.enabled == profile.enabled
+        && yipd
+            .mode
+            .trim()
+            .eq_ignore_ascii_case(split_mode_name(profile.mode))
+        && a == b
+}
+
+/// The decision after a gap: `profile` is the active profile's split
+/// settings (`None`: it has none).
+pub fn gap_action(
+    profile: Option<&SplitTunnelConfig>,
+    yipd: &DaemonSplitTunnelStatus,
+) -> GapAction {
+    let Some(profile) = profile else {
+        return GapAction::Nothing;
+    };
+    if split_matches(yipd, profile) {
+        GapAction::Nothing
+    } else if !yipd.enabled {
+        GapAction::Push
+    } else {
+        GapAction::AskUser
+    }
+}
+
+/// Tracks whether yipd has been seen since the last gap, so the split
+/// rules are checked once each time it comes back: the first telemetry
+/// frame of a subscription, or, for a yipd without `subscribe`, the first
+/// status that answers.
+#[derive(Debug, Default)]
+pub struct YipdGapTracker {
+    seen: bool,
+}
+
+impl YipdGapTracker {
+    /// yipd answered. True the first time after a gap (or at start).
+    pub fn yipd_seen(&mut self) -> bool {
+        !std::mem::replace(&mut self.seen, true)
+    }
+
+    /// The stream ended or yipd did not answer: it may restart, and a
+    /// restart, however quick, loses its split rules.
+    pub fn gap(&mut self) {
+        self.seen = false;
+    }
+}
+
+/// yipd joins the network its own yipd.conf names: it has no command that
+/// takes a profile's keys, certificate or endpoint (#115), so selecting a
+/// profile for another network does not move yipd. Returns the warning to
+/// show when yipd reports a different network than the profile's. An
+/// absent or empty id on either side is unknown, not different: yipd
+/// without CA membership reports an empty network id.
+pub fn yipd_network_mismatch(
+    yipd_network: Option<&str>,
+    profile_network: Option<&str>,
+) -> Option<String> {
+    let yipd = yipd_network.map(str::trim).filter(|id| !id.is_empty())?;
+    let profile = profile_network.map(str::trim).filter(|id| !id.is_empty())?;
+    if yipd.trim().eq_ignore_ascii_case(profile.trim()) {
+        return None;
+    }
+    Some(format!(
+        "yipd stays on network {}: it has no command that takes this profile's keys, so it joins the network its own yipd.conf names, not {}",
+        display_safe(yipd),
+        display_safe(profile)
+    ))
+}
+
+/// Fields a ticket normally carries; any other non-default setting in an
+/// import needs the user's confirmation.
+const TICKET_FIELDS: &[&str] = &[
+    "endpoint",
+    "assigned_ip",
+    "ca_root_pubkey",
+    "roots",
+    "member_cert",
+    "private keys or tickets",
+];
+
+/// The settings of an imported profile that differ from a fresh profile
+/// for the same network, and which of them are unusual for a ticket.
+fn ticket_settings(profile: &Profile) -> (Vec<yip_core::mnemonic::ProfileSetting>, Vec<String>) {
+    let mut baseline = Profile::new(
+        profile.name.clone(),
+        profile.network_id.clone(),
+        profile.route_mode,
+    );
+    baseline.id = profile.id.clone();
+    let diffs = profile_differences(&baseline, profile);
+    let unusual = diffs
+        .iter()
+        .filter(|d| !TICKET_FIELDS.contains(&d.field.as_str()))
+        .map(|d| d.field.clone())
+        .collect();
+    let settings = diffs
+        .into_iter()
+        .map(|d| {
+            let secret = d.field == "private keys or tickets";
+            yip_core::mnemonic::ProfileSetting {
+                value: if secret {
+                    "present (not shown)".into()
+                } else {
+                    d.backup
+                },
+                full_value: if secret { None } else { d.full_backup },
+                field: d.field,
+            }
+        })
+        .collect();
+    (settings, unusual)
 }
 
 /// What yipd does with an applied split config. yipd drops what its rules
@@ -157,6 +461,14 @@ pub struct AppState {
     /// when no profile was active), so it is never shown next to another
     /// profile's rules.
     split_warning: Mutex<Option<(Option<String>, String)>>,
+    /// Set when the selected profile is for another network than the one
+    /// yipd runs (#115).
+    network_warning: Mutex<Option<String>>,
+    /// The last tray action that failed, until the window has shown it.
+    tray_error: Mutex<Option<String>>,
+    /// Bumped by every explicit split push and every yipd gap: a retry of
+    /// an unreadable split state stops when it changes.
+    split_epoch: std::sync::atomic::AtomicU64,
     /// The peers of the last `list_peers` reply, by node address: the
     /// names the telemetry stream does not carry.
     peer_names: Mutex<PeerNames>,
@@ -189,8 +501,16 @@ impl AppState {
             last_nat_report: Mutex::new(None),
             split_push_lock: tokio::sync::Mutex::new(()),
             split_warning: Mutex::new(None),
+            network_warning: Mutex::new(None),
+            tray_error: Mutex::new(None),
+            split_epoch: std::sync::atomic::AtomicU64::new(0),
             peer_names: Mutex::new(PeerNames::new()),
         }
+    }
+
+    /// Why the selected profile is not the network yipd runs, if it is not.
+    pub fn network_warning(&self) -> Option<String> {
+        self.network_warning.lock().ok().and_then(|w| w.clone())
     }
 
     /// The peers of the last `list_peers` reply, by node address.
@@ -266,12 +586,30 @@ impl AppState {
     /// is active or it has none). yipd's rules are global, so this runs on
     /// every switch, delete and restore of the active profile. Pushes are
     /// serialised and each reads the active profile only once it holds the
-    /// lock, so quick switches cannot land out of order. If yipd refuses
-    /// the rules, "off" is pushed instead so the previous network's rules do
-    /// not linger; the outcome is kept for the split card and the tray.
+    /// lock, so quick switches cannot land out of order. If yipd explicitly
+    /// refuses the rules, "off" is pushed instead so the previous network's
+    /// rules do not linger (see [`Self::sync_split_locked`] for the other
+    /// failures); the outcome is kept for the split card and the tray.
     /// Returns the config yipd now applies. Desktop only.
     pub async fn sync_split_to_active(&self) -> Result<SplitTunnelConfig, String> {
+        // An explicit push (connect, rule edit, the split card's button):
+        // any retry of an unreadable state stops.
+        self.split_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _turn = self.split_push_lock.lock().await;
+        let active = self.active_profile_id();
+        self.sync_split_locked(active.as_deref()).await
+    }
+
+    /// [`Self::sync_split_to_active`] for a caller that holds
+    /// `split_push_lock` and decided for the profile `expected`: if the
+    /// active profile changed since, nothing is sent (its own push follows).
+    ///
+    /// "Off" is pushed only when yipd explicitly refused the rules. After a
+    /// timeout or a dropped connection, yipd may have applied them: its
+    /// rules are read back, and if that fails too, yipd is left alone and
+    /// the warning says its state is unknown.
+    async fn sync_split_locked(&self, expected: Option<&str>) -> Result<SplitTunnelConfig, String> {
         let (about, config) = {
             let store = self.profiles.lock().map_err(|e| e.to_string())?;
             let active = store.get_active();
@@ -282,46 +620,217 @@ impl AppState {
                     .unwrap_or_default(),
             )
         };
+        if about.as_deref() != expected {
+            return Err("The active profile changed meanwhile: its own split push follows".into());
+        }
         let result = match self.push_split_to_yipd(&config).await {
             Ok(()) => Ok(config),
-            Err(e) => {
-                let off = SplitTunnelConfig::default();
-                Err(match self.push_split_to_yipd(&off).await {
-                    Ok(()) => format!(
-                        "yipd did not apply this network's split rules ({e}); split tunnel was turned off in yipd instead, so no split rules are enforced"
-                    ),
-                    Err(off_err) => format!(
-                        "yipd did not apply this network's split rules ({e}), and turning split tunnel off failed too ({off_err}): yipd may still apply the previous network's rules"
-                    ),
-                })
-            }
+            Err(PushFailure::Invalid(e)) => Err(format!(
+                "this network's split rules are invalid and were not sent ({}); yipd keeps the rules it had, which may be the previous network's: fix this profile's split rules",
+                display_safe(&e)
+            )),
+            Err(PushFailure::Ipc(f)) => match f.outcome {
+                IpcOutcome::Refused { .. } => {
+                    let off = SplitTunnelConfig::default();
+                    Err(match self.push_split_to_yipd(&off).await {
+                        Ok(()) => format!(
+                            "yipd refused this network's split rules ({f}); split tunnel was turned off in yipd instead, so no split rules are enforced and traffic they blocked now flows"
+                        ),
+                        Err(off_err) => format!(
+                            "yipd refused this network's split rules ({f}), and turning split tunnel off failed too ({off_err}): yipd may still apply the previous network's rules"
+                        ),
+                    })
+                }
+                IpcOutcome::NotSent => Err(format!(
+                    "yipd could not be reached ({f}), so this network's split rules were not applied"
+                )),
+                IpcOutcome::TimedOut | IpcOutcome::Unknown => {
+                    match self.client.get_split_tunnel_detailed().await {
+                        Ok(yipd) if split_matches(&yipd, &config) => {
+                            self.record_enforced(&config);
+                            Ok(config)
+                        }
+                        Ok(_) => Err(format!(
+                            "yipd did not confirm this network's split rules ({f}) and runs other rules; they were left as they are"
+                        )),
+                        Err(read) => Err(format!(
+                            "yipd did not confirm this network's split rules ({f}), and reading them back failed ({read}): the split state in yipd is unknown and was left as it is"
+                        )),
+                    }
+                }
+            },
         };
         self.set_split_warning(about, result.as_ref().err().cloned());
         result
     }
 
     /// yipd is back after a gap (its stream ended, or the app just
-    /// started): push the active profile's split rules again, since a
-    /// restarted yipd holds none. A failed push sets the warning.
+    /// started): yipd keeps split rules in memory only, so a restarted yipd
+    /// holds none. yipd's rules are compared with the active profile's
+    /// first (see [`gap_action`]), all under `split_push_lock`:
+    /// - they match: nothing is sent, and a split warning is cleared;
+    /// - yipd's are off (a restarted yipd): the profile's are pushed;
+    /// - yipd's differ (set with the CLI, say): left alone, and the warning
+    ///   says so, so the tray shows it too;
+    /// - yipd cannot say (an error, a timeout): left alone, warned, and
+    ///   [`Self::retry_unknown_split`] tries again; an unknown command is
+    ///   not retried.
     ///
-    /// Nothing is pushed when no profile is active or the active one has no
-    /// split settings, and no split warning is shown: that would send "off"
-    /// and clear rules set with the yipd CLI (perhaps used as a kill
-    /// switch), and a restarted yipd is off already. With a warning shown,
-    /// the push clears it. A connect or a rule edit still pushes.
-    pub async fn resync_split_after_gap(&self) -> Option<Result<SplitTunnelConfig, String>> {
-        let has_own_rules = self
-            .profiles
-            .lock()
-            .ok()?
-            .get_active()
-            .is_some_and(|p| p.split_tunnel.is_some());
-        // A warning (say "not applied" from a connect while yipd was down)
-        // is cleared by a push once yipd is back, even without settings.
-        if !has_own_rules && self.split_warning().is_none() {
-            return None;
+    /// Skipped when the active profile has no split settings and no warning
+    /// is shown: there is nothing to apply and nothing to clear. A warning
+    /// never leads to overwriting different rules.
+    pub async fn resync_split_after_gap(&self) -> ResyncOutcome {
+        let _turn = self.split_push_lock.lock().await;
+        self.resync_locked().await
+    }
+
+    async fn resync_locked(&self) -> ResyncOutcome {
+        let Some((id, own)) = self.profiles.lock().ok().and_then(|s| {
+            s.get_active()
+                .map(|p| (p.id.clone(), p.split_tunnel.clone()))
+        }) else {
+            return ResyncOutcome::NotNeeded;
+        };
+        if own.is_none() && self.split_warning().is_none() {
+            return ResyncOutcome::NotNeeded;
         }
-        Some(self.sync_split_to_active().await)
+        let target = own.unwrap_or_default();
+        match self.client.get_split_tunnel_detailed().await {
+            Ok(yipd) => match gap_action(Some(&target), &yipd) {
+                GapAction::Nothing => {
+                    self.set_split_warning(Some(id), None);
+                    ResyncOutcome::InSync
+                }
+                GapAction::Push => ResyncOutcome::Pushed(self.sync_split_locked(Some(&id)).await),
+                GapAction::AskUser => {
+                    self.set_split_warning(
+                        Some(id),
+                        Some(
+                            "yipd runs other split rules than this network's (set with the yipd CLI, or there before the app started); they were left as they are: replace them from the split card".into(),
+                        ),
+                    );
+                    ResyncOutcome::AskUser
+                }
+            },
+            Err(f) => {
+                self.set_split_warning(
+                    Some(id),
+                    Some(format!(
+                        "Could not read yipd's split rules; this profile's rules may not be applied ({})",
+                        display_safe(&f.to_string())
+                    )),
+                );
+                ResyncOutcome::Unknown {
+                    retry: !f.is_unknown_command(),
+                }
+            }
+        }
+    }
+
+    /// yipd's split rules could not be read after a gap: read them again
+    /// with a backoff (`first`, doubling up to `cap`) while yipd answers,
+    /// then decide as [`Self::resync_split_after_gap`] does. The lock is
+    /// not held between tries. Stops when the active profile changes, a
+    /// new gap starts, an explicit push runs or yipd stops answering.
+    pub async fn retry_unknown_split(
+        &self,
+        first: std::time::Duration,
+        cap: std::time::Duration,
+    ) -> ResyncOutcome {
+        use std::sync::atomic::Ordering;
+        let epoch = self.split_epoch.load(Ordering::SeqCst);
+        let profile = self.active_profile_id();
+        let unchanged = || {
+            self.split_epoch.load(Ordering::SeqCst) == epoch && self.active_profile_id() == profile
+        };
+        let mut delay = first;
+        loop {
+            tokio::time::sleep(delay).await;
+            if !unchanged() || self.client.status().await.is_err() {
+                return ResyncOutcome::Stopped;
+            }
+            let turn = self.split_push_lock.lock().await;
+            if !unchanged() {
+                return ResyncOutcome::Stopped;
+            }
+            match self.resync_locked().await {
+                ResyncOutcome::Unknown { retry: true } => {}
+                other => return other,
+            }
+            drop(turn);
+            delay = (delay * 2).min(cap);
+        }
+    }
+
+    /// The telemetry stream ended or yipd stopped answering.
+    pub fn note_yipd_gap(&self) {
+        self.split_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How yipd's split rules differ from the active profile's, if they do:
+    /// a change made with the CLI, or rules yipd held when the app started.
+    /// `None` when they match or no profile is active.
+    pub async fn split_drift_inner(&self) -> Result<Option<SplitDrift>, String> {
+        let Some((profile_id, own)) = self.profiles.lock().ok().and_then(|s| {
+            s.get_active()
+                .map(|p| (p.id.clone(), p.split_tunnel.clone().unwrap_or_default()))
+        }) else {
+            return Ok(None);
+        };
+        let yipd = match self.client.get_split_tunnel().await {
+            Ok(yipd) => yipd,
+            Err(e) => {
+                // yipd down: other warnings say so. yipd up but cannot say
+                // what rules it holds: this profile's may not be applied.
+                if self.client.status().await.is_err() || !own.enabled {
+                    return Ok(None);
+                }
+                return Ok(Some(SplitDrift {
+                    profile_id,
+                    unreadable: Some(format!(
+                        "Could not read yipd's split rules; this profile's rules may not be applied ({})",
+                        display_safe(&e.to_string())
+                    )),
+                    yipd_enabled: false,
+                    yipd_mode: String::new(),
+                    yipd_cidrs: Vec::new(),
+                    profile_enabled: own.enabled,
+                    profile_mode: split_mode_name(own.mode).to_string(),
+                    profile_cidrs: own.cidrs.iter().map(|c| display_safe(c)).collect(),
+                }));
+            }
+        };
+        if split_matches(&yipd, &own) {
+            return Ok(None);
+        }
+        Ok(Some(SplitDrift {
+            profile_id,
+            unreadable: None,
+            yipd_enabled: yipd.enabled,
+            yipd_mode: display_safe(&yipd.mode),
+            yipd_cidrs: yipd
+                .cidrs
+                .iter()
+                .take(32)
+                .map(|c| display_safe(c))
+                .collect(),
+            profile_enabled: own.enabled,
+            profile_mode: split_mode_name(own.mode).to_string(),
+            profile_cidrs: own.cidrs.iter().map(|c| display_safe(c)).collect(),
+        }))
+    }
+
+    /// A tray action failed: kept until the window shows it.
+    pub fn report_tray_error(&self, message: String) {
+        if let Ok(mut e) = self.tray_error.lock() {
+            *e = Some(message);
+        }
+    }
+
+    /// The last failed tray action, once.
+    pub fn take_tray_error(&self) -> Option<String> {
+        self.tray_error.lock().ok().and_then(|mut e| e.take())
     }
 
     pub fn tray_preferences(&self) -> TrayPreferences {
@@ -342,7 +851,27 @@ impl AppState {
         if self.mobile_bridge.is_mobile() {
             self.mobile_bridge.get_mobile_status()
         } else {
-            self.client.status().await.map_err(|e| e.to_string())
+            let status = self.client.status().await.map_err(|e| e.to_string());
+            self.update_network_warning(status.as_ref().ok());
+            status
+        }
+    }
+
+    /// Work the network warning out again from yipd's current status and
+    /// the active profile, so it is there from app start and goes once
+    /// yipd runs the right network. Without a status (yipd unreachable)
+    /// yipd's network is unknown and nothing is claimed.
+    fn update_network_warning(&self, status: Option<&DaemonStatus>) {
+        let profile_network = self
+            .profiles
+            .lock()
+            .ok()
+            .and_then(|store| store.get_active().map(|p| p.network_id.clone()));
+        let warning = status.and_then(|status| {
+            yipd_network_mismatch(status.network_id.as_deref(), profile_network.as_deref())
+        });
+        if let Ok(mut w) = self.network_warning.lock() {
+            *w = warning;
         }
     }
 
@@ -363,31 +892,40 @@ impl AppState {
         } else {
             // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
             // Verify yipd is reachable and mark the profile active in the UI store.
-            if self.client.status().await.is_err() {
-                // The tray marks the profile active before connecting: if
-                // yipd can't be reached, its split rules were not pushed.
-                // Decided under the push lock, with yipd asked again, so a
-                // push that succeeded meanwhile is never overwritten.
-                let _turn = self.split_push_lock.lock().await;
-                if let Err(e) = self.client.status().await {
-                    // yipd keeps split rules in memory only: if it restarted
-                    // it holds none, even for this same profile. A warning
-                    // already given for this profile is kept.
-                    let has_own = self.split_warning.lock().ok().is_some_and(|w| {
-                        w.as_ref()
-                            .is_some_and(|(about, _)| about.as_deref() == Some(profile_id))
-                    });
-                    if !has_own && self.is_active_profile(profile_id) {
-                        self.set_split_warning(
-                            Some(profile_id.to_string()),
-                            Some(format!(
-                                "yipd could not be reached ({e}), so this network's split rules were not applied"
-                            )),
-                        );
+            let status = match self.client.status().await {
+                Ok(status) => status,
+                Err(_) => {
+                    // The tray marks the profile active before connecting: if
+                    // yipd can't be reached, its split rules were not pushed.
+                    // Decided under the push lock, with yipd asked again, so a
+                    // push that succeeded meanwhile is never overwritten. The
+                    // lock is released at the end of this arm, before the
+                    // push below takes it.
+                    let _turn = self.split_push_lock.lock().await;
+                    match self.client.status().await {
+                        Ok(status) => status,
+                        Err(e) => {
+                            // yipd keeps split rules in memory only: if it
+                            // restarted it holds none, even for this same
+                            // profile. A warning already given for this
+                            // profile is kept.
+                            let has_own = self.split_warning.lock().ok().is_some_and(|w| {
+                                w.as_ref()
+                                    .is_some_and(|(about, _)| about.as_deref() == Some(profile_id))
+                            });
+                            if !has_own && self.is_active_profile(profile_id) {
+                                self.set_split_warning(
+                                    Some(profile_id.to_string()),
+                                    Some(format!(
+                                        "yipd could not be reached ({e}), so this network's split rules were not applied"
+                                    )),
+                                );
+                            }
+                            return Err(e.to_string());
+                        }
                     }
-                    return Err(e.to_string());
                 }
-            }
+            };
             let (switched, save_error) = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
                 match store.set_active(Some(profile_id.to_string())) {
@@ -396,6 +934,9 @@ impl AppState {
                     Err(_) => (false, None),
                 }
             };
+            // Kept for the UI, not returned as an error: it is the normal
+            // state until yipd can take a profile's keys (#115).
+            self.update_network_warning(Some(&status));
             // yipd's split rules are global: replace the previous network's
             // rules with this profile's (or none), so they don't outlive the
             // switch. Pushed even if saving failed: the switch happened.
@@ -437,10 +978,52 @@ impl AppState {
         Ok(store.list())
     }
 
+    /// Save an edited profile: replaces the profile with the same id.
     pub fn save_profile_inner(&self, profile: Profile) -> Result<(), String> {
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        store.add(profile).map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
+        let mut next = store.clone();
+        next.replace(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
+        Ok(())
+    }
+
+    /// Add a new profile (the enrol dialog). An existing id is refused, so
+    /// adding never replaces a profile or its keys.
+    /// Profiles for the web view: no secret values (see [`profile_for_ui`]).
+    pub fn list_profiles_for_ui_inner(&self) -> Result<Vec<ProfileForUi>, String> {
+        Ok(self
+            .list_profiles_inner()?
+            .iter()
+            .map(profile_for_ui)
+            .collect())
+    }
+
+    /// Save a profile edited in the web view: its secrets are the stored
+    /// ones, whatever it sent.
+    pub fn save_profile_from_ui_inner(&self, mut profile: Profile) -> Result<(), String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let stored = store.get(&profile.id);
+        keep_stored_secrets(&mut profile, stored);
+        let mut next = store.clone();
+        next.replace(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
+        Ok(())
+    }
+
+    /// Add a profile made in the web view: it holds no secrets.
+    pub fn add_profile_from_ui_inner(&self, mut profile: Profile) -> Result<(), String> {
+        keep_stored_secrets(&mut profile, None);
+        self.add_profile_inner(profile)
+    }
+
+    pub fn add_profile_inner(&self, profile: Profile) -> Result<(), String> {
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let mut next = store.clone();
+        next.add(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
         Ok(())
     }
 
@@ -554,8 +1137,10 @@ impl AppState {
     /// Callers hold `split_push_lock`. The config is validated first, and
     /// domain and app rules are not sent: yipd does not enforce them, and an
     /// app given as a path is refused for anyone but root and yipd's user.
-    async fn push_split_to_yipd(&self, config: &SplitTunnelConfig) -> Result<(), String> {
-        config.validate().map_err(|e| e.to_string())?;
+    async fn push_split_to_yipd(&self, config: &SplitTunnelConfig) -> Result<(), PushFailure> {
+        config
+            .validate()
+            .map_err(|e| PushFailure::Invalid(e.to_string()))?;
         let enforced = SplitTunnelConfig {
             enabled: config.enabled,
             mode: config.mode,
@@ -564,9 +1149,15 @@ impl AppState {
             apps: Vec::new(),
         };
         self.client
-            .set_split_tunnel(&enforced)
+            .set_split_tunnel_detailed(&enforced)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(PushFailure::Ipc)?;
+        self.record_enforced(config);
+        Ok(())
+    }
+
+    /// Record how many CIDRs yipd now enforces.
+    fn record_enforced(&self, config: &SplitTunnelConfig) {
         if let Ok(mut telem) = self.telemetry.lock() {
             let mut stats = telem.bypass_stats().clone();
             stats.active_excluded_cidrs = if config.enabled {
@@ -579,7 +1170,6 @@ impl AppState {
             stats.active_excluded_apps = 0;
             telem.set_bypass_stats(stats);
         }
-        Ok(())
     }
 
     /// Save the split-tunnel policy to the profile and, if it is the active
@@ -1076,11 +1666,73 @@ impl AppState {
                 ));
             }
         }
+        // Replacing is explicit here: confirmed above, bound to the preview.
+        let mut next = store.clone();
+        next.replace(profile).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
+        Ok(result)
+    }
+
+    /// Show what a network ticket would add (#115), without saving anything.
+    pub fn preview_ticket_import_inner(&self, ticket: &str) -> Result<TicketImportPreview, String> {
+        let profile = profile_from_ticket(ticket)?;
+        let store = self.profiles.lock().map_err(|e| e.to_string())?;
+        let similar = similar_profiles(&store.list(), &profile);
+        let (settings, unusual_settings) = ticket_settings(&profile);
+        Ok(TicketImportPreview {
+            profile_name: display_safe(&profile.name),
+            network_id: display_safe(&profile.network_id),
+            route_mode: profile.route_mode.as_str().to_string(),
+            has_keys: profile.local_private_hex.is_some(),
+            settings,
+            needs_confirmation: !similar.is_empty() || !unusual_settings.is_empty(),
+            unusual_settings,
+            similar_profiles: similar,
+            ticket_hash: backup_text_hash(ticket),
+        })
+    }
+
+    /// Import a network ticket as a new profile, keeping its keys,
+    /// certificate, CA and PSK (#115). Bound to the preview by
+    /// `ticket_hash`; a profile with the same name or network ID is added
+    /// alongside only with `confirm`. Saved like a restore: transactionally,
+    /// to the owner-only profiles.json, never to the keyring. Returns the
+    /// new profile's id.
+    pub fn import_ticket_inner(
+        &self,
+        ticket: &str,
+        ticket_hash: &str,
+        confirm: bool,
+    ) -> Result<String, String> {
+        if backup_text_hash(ticket) != ticket_hash {
+            return Err("The ticket differs from the one previewed; paste it again".into());
+        }
+        let profile = profile_from_ticket(ticket)?;
+        let id = profile.id.clone();
+        let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
+        // Checked under the lock, against the profiles as they are now.
+        if !similar_profiles(&store.list(), &profile).is_empty() && !confirm {
+            return Err(
+                "A profile with this name or network ID already exists; confirm adding another"
+                    .into(),
+            );
+        }
+        let (_, unusual) = ticket_settings(&profile);
+        if !unusual.is_empty() && !confirm {
+            return Err(format!(
+                "The ticket sets more than a network ticket normally does ({}); confirm to import it",
+                unusual.join(", ")
+            ));
+        }
+        if store.get(&profile.id).is_some() {
+            return Err("Refusing to import over an existing profile".into());
+        }
         let mut next = store.clone();
         next.add(profile).map_err(|e| e.to_string())?;
         next.save().map_err(|e| e.to_string())?;
         *store = next;
-        Ok(result)
+        Ok(id)
     }
 
     /// The backup status, recomputed against the profile's current keys.
@@ -1169,7 +1821,8 @@ impl AppState {
                 peer_id,
                 None,
                 0,
-                "ML-KEM-768",
+                // yipd's reply names no algorithm or epoch: not filled in.
+                "unknown",
                 format!("Initiated manual rekey for peer {peer_id}"),
                 serde_json::json!({ "result": res }),
             );
@@ -1246,13 +1899,18 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<Profile>, String> {
-    state.list_profiles_inner()
+pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileForUi>, String> {
+    state.list_profiles_for_ui_inner()
 }
 
 #[tauri::command]
 pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), String> {
-    state.save_profile_inner(profile)
+    state.save_profile_from_ui_inner(profile)
+}
+
+#[tauri::command]
+pub fn add_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), String> {
+    state.add_profile_from_ui_inner(profile)
 }
 
 #[tauri::command]
@@ -1264,6 +1922,53 @@ pub async fn delete_profile(
     let result = state.delete_profile_synced(&profile_id).await;
     refresh_tray(&app).await;
     result
+}
+
+/// How yipd's split rules differ from the active profile's, if they do.
+#[tauri::command]
+pub async fn get_split_drift(state: State<'_, AppState>) -> Result<Option<SplitDrift>, String> {
+    state.split_drift_inner().await
+}
+
+/// Replace yipd's split rules with the active profile's (the user chose
+/// this after seeing the difference).
+#[tauri::command]
+pub async fn apply_active_split_rules(
+    state: State<'_, AppState>,
+) -> Result<SplitTunnelConfig, String> {
+    state.sync_split_to_active().await
+}
+
+/// The last failed tray action, once.
+#[tauri::command]
+pub fn take_tray_error(state: State<'_, AppState>) -> Option<String> {
+    state.take_tray_error()
+}
+
+/// Why the selected profile is not the network yipd runs, if it is not.
+#[tauri::command]
+pub fn get_yipd_network_warning(state: State<'_, AppState>) -> Option<String> {
+    state.network_warning()
+}
+
+#[tauri::command]
+pub async fn preview_ticket_import(
+    state: State<'_, AppState>,
+    ticket: String,
+) -> Result<TicketImportPreview, String> {
+    let ticket = Zeroizing::new(ticket);
+    state.preview_ticket_import_inner(&ticket)
+}
+
+#[tauri::command]
+pub async fn import_ticket(
+    state: State<'_, AppState>,
+    ticket: String,
+    ticket_hash: String,
+    confirm: Option<bool>,
+) -> Result<String, String> {
+    let ticket = Zeroizing::new(ticket);
+    state.import_ticket_inner(&ticket, &ticket_hash, confirm.unwrap_or(false))
 }
 
 /// Why yipd is not applying the active profile's split rules, if it is not.
@@ -1392,8 +2097,10 @@ pub async fn update_daita_config(
     state: State<'_, AppState>,
     profile_id: String,
     config: DaitaConfig,
-) -> Result<Profile, String> {
-    state.update_daita_config_inner(&profile_id, config)
+) -> Result<ProfileForUi, String> {
+    state
+        .update_daita_config_inner(&profile_id, config)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1423,8 +2130,10 @@ pub async fn update_fec_config(
     state: State<'_, AppState>,
     profile_id: String,
     config: FecConfig,
-) -> Result<Profile, String> {
-    state.update_fec_config_inner(&profile_id, config)
+) -> Result<ProfileForUi, String> {
+    state
+        .update_fec_config_inner(&profile_id, config)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1470,8 +2179,10 @@ pub async fn update_dns_config(
     state: State<'_, AppState>,
     profile_id: String,
     config: MagicDnsConfig,
-) -> Result<Profile, String> {
-    state.update_dns_config_inner(&profile_id, config)
+) -> Result<ProfileForUi, String> {
+    state
+        .update_dns_config_inner(&profile_id, config)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1479,8 +2190,10 @@ pub async fn rename_profile_device(
     state: State<'_, AppState>,
     profile_id: String,
     device_name: String,
-) -> Result<Profile, String> {
-    state.rename_profile_device_inner(&profile_id, &device_name)
+) -> Result<ProfileForUi, String> {
+    state
+        .rename_profile_device_inner(&profile_id, &device_name)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1488,8 +2201,10 @@ pub async fn set_profile_mdns(
     state: State<'_, AppState>,
     profile_id: String,
     enabled: bool,
-) -> Result<Profile, String> {
-    state.set_profile_mdns_inner(&profile_id, enabled)
+) -> Result<ProfileForUi, String> {
+    state
+        .set_profile_mdns_inner(&profile_id, enabled)
+        .map(|p| profile_for_ui(&p))
 }
 
 #[tauri::command]
@@ -1813,15 +2528,392 @@ mod tests {
         let mock = MockYipd::bind(&socket_path).await.unwrap();
         let fresh = state.client.get_split_tunnel().await.unwrap();
         assert!(!fresh.enabled, "a restarted yipd starts with split off");
-        assert!(state.resync_split_after_gap().await.unwrap().is_ok());
+        assert!(matches!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Pushed(Ok(_))
+        ));
         let d = state.client.get_split_tunnel().await.unwrap();
         assert!(d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()]);
         assert_eq!(state.split_warning(), None);
 
-        // A refused push after the gap sets the warning.
+        // yipd already holds them: the next gap pushes nothing.
+        assert_eq!(state.resync_split_after_gap().await, ResyncOutcome::InSync);
+
+        // Another restart, and yipd refuses the push: the warning is set.
+        drop(mock);
+        let mock = MockYipd::bind(&socket_path).await.unwrap();
         mock.set_split_refusal(yip_core::mock::SplitRefusal::Enabled);
-        assert!(state.resync_split_after_gap().await.unwrap().is_err());
-        assert!(state.split_warning().is_some());
+        assert!(matches!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Pushed(Err(_))
+        ));
+        // An explicit refusal: "off" pushed, and the warning says traffic
+        // the rules blocked now flows.
+        let w = state.split_warning().unwrap();
+        assert!(w.contains("turned off") && w.contains("now flows"), "{w}");
+    }
+
+    #[tokio::test]
+    async fn test_rules_set_with_the_cli_are_shown_not_overwritten() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        a.split_tunnel = Some(split(true, &["10.0.0.0/8"]));
+        state.save_profile_inner(a.clone()).unwrap();
+        state.connect_profile_inner(&a.id).await.unwrap();
+        assert_eq!(state.split_drift_inner().await.unwrap(), None);
+
+        // Changed with the CLI: the difference shows up, and a gap does not
+        // overwrite it.
+        let cli = split(true, &["192.168.0.0/16"]);
+        state.push_split_to_yipd(&cli).await.unwrap();
+        let drift = state.split_drift_inner().await.unwrap().expect("differs");
+        assert_eq!(drift.profile_id, a.id);
+        assert_eq!(drift.yipd_cidrs, vec!["192.168.0.0/16".to_string()]);
+        assert_eq!(drift.profile_cidrs, vec!["10.0.0.0/8".to_string()]);
+        assert_eq!(state.resync_split_after_gap().await, ResyncOutcome::AskUser);
+        // The backend warning is set too, so the tray shows it.
+        assert!(state.split_warning().unwrap().contains("other split rules"));
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert_eq!(
+            d.cidrs,
+            vec!["192.168.0.0/16".to_string()],
+            "CLI rules kept"
+        );
+
+        // The user chooses the profile's rules.
+        state.sync_split_to_active().await.unwrap();
+        assert_eq!(state.split_drift_inner().await.unwrap(), None);
+    }
+
+    /// How the fake yipd answers `get_split_tunnel` once, before it
+    /// reports its state.
+    #[cfg(unix)]
+    enum FakeGet {
+        Fail,
+    }
+
+    /// A scriptable yipd: answers hello and status, keeps split rules, and
+    /// can fail, hang or refuse in the ways a real one might.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct FakeSplit {
+        enabled: bool,
+        mode: String,
+        cidrs: Vec<String>,
+        get_script: std::collections::VecDeque<FakeGet>,
+        get_unknown: bool,
+        get_hang: bool,
+        set_hang_after_apply: bool,
+        set_hang_without_apply: bool,
+        pushes: usize,
+        /// The network id `status` reports; `None` leaves the field out.
+        network_id: Option<String>,
+    }
+
+    #[cfg(unix)]
+    fn fake_yipd(path: &std::path::Path, fake: FakeSplit) -> Arc<Mutex<FakeSplit>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let shared = Arc::new(Mutex::new(fake));
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let state = Arc::clone(&shared);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                        // None: never answer.
+                        let reply: Option<serde_json::Value> = {
+                            let mut f = state.lock().unwrap();
+                            match v["cmd"].as_str().unwrap_or("") {
+                                "hello" => {
+                                    Some(serde_json::json!({"ok": true, "protocol_version": 1}))
+                                }
+                                "status" => Some(match &f.network_id {
+                                    Some(id) => serde_json::json!({
+                                        "ok": true, "connected": true, "network_id": id
+                                    }),
+                                    None => serde_json::json!({"ok": true, "connected": true}),
+                                }),
+                                "get_split_tunnel" if f.get_unknown => Some(serde_json::json!({
+                                    "ok": false, "code": "unknown_command", "error": "unknown command"
+                                })),
+                                "get_split_tunnel" => match f.get_script.pop_front() {
+                                    Some(FakeGet::Fail) => Some(serde_json::json!({
+                                        "ok": false, "code": "internal", "error": "busy"
+                                    })),
+                                    None if f.get_hang => None,
+                                    None => Some(serde_json::json!({
+                                        "ok": true,
+                                        "enabled": f.enabled,
+                                        "mode": f.mode,
+                                        "cidrs": f.cidrs,
+                                    })),
+                                },
+                                "set_split_tunnel" => {
+                                    f.pushes += 1;
+                                    if f.set_hang_without_apply {
+                                        None
+                                    } else {
+                                        f.enabled = v["enabled"].as_bool().unwrap_or(false);
+                                        f.mode = v["mode"].as_str().unwrap_or("exclude").into();
+                                        f.cidrs = v["cidrs"]
+                                            .as_array()
+                                            .map(|a| {
+                                                a.iter()
+                                                    .filter_map(|c| c.as_str().map(String::from))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        (!f.set_hang_after_apply)
+                                            .then(|| serde_json::json!({"ok": true}))
+                                    }
+                                }
+                                _ => Some(serde_json::json!({
+                                    "ok": false, "code": "unknown_command", "error": "unknown command"
+                                })),
+                            }
+                        };
+                        match reply {
+                            Some(r) => {
+                                let _ = writer.write_all(format!("{r}\n").as_bytes()).await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    }
+                });
+            }
+        });
+        shared
+    }
+
+    /// An app on `path` with profile A (split on, 10.0.0.0/8) active, and a
+    /// short IPC time limit.
+    #[cfg(unix)]
+    fn app_with_profile_a(dir: &std::path::Path, path: std::path::PathBuf) -> (AppState, String) {
+        let state = AppState::new(
+            IpcClient::new(path).with_timeout(std::time::Duration::from_millis(300)),
+            ProfileStore::new(dir.join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        a.split_tunnel = Some(split(true, &["10.0.0.0/8"]));
+        {
+            let mut store = state.profiles.lock().unwrap();
+            store.add(a.clone()).unwrap();
+            store.set_active(Some(a.id.clone())).unwrap();
+        }
+        (state, a.id)
+    }
+
+    #[cfg(unix)]
+    fn cli_rules() -> FakeSplit {
+        FakeSplit {
+            enabled: true,
+            mode: "exclude".into(),
+            cidrs: vec!["192.168.0.0/16".into()],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    async fn unreadable_split_case(fake: FakeSplit, retry: bool) {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(&socket_path, fake);
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        // The automatic resync does not push over rules it cannot read,
+        // and the backend warning says so (the tray shows it).
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Unknown { retry }
+        );
+        assert_eq!(yipd.lock().unwrap().pushes, 0);
+        let w = state.split_warning().unwrap();
+        assert!(
+            w.starts_with(
+                "Could not read yipd's split rules; this profile's rules may not be applied"
+            ),
+            "{w}"
+        );
+        // The split card says so too.
+        let drift = state.split_drift_inner().await.unwrap().expect("shown");
+        assert!(drift.unreadable.is_some());
+        assert_eq!(drift.profile_cidrs, vec!["10.0.0.0/8".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unreadable_split_rules_unknown_command_is_not_retried() {
+        unreadable_split_case(
+            FakeSplit {
+                get_unknown: true,
+                ..cli_rules()
+            },
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unreadable_split_rules_timeout_is_retried_not_overwritten() {
+        unreadable_split_case(
+            FakeSplit {
+                get_hang: true,
+                ..cli_rules()
+            },
+            true,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_retry_after_a_failed_read_pushes_when_yipd_is_off() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                get_script: [FakeGet::Fail].into(),
+                ..Default::default()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Unknown { retry: true }
+        );
+        let ms = std::time::Duration::from_millis;
+        assert!(matches!(
+            state.retry_unknown_split(ms(10), ms(40)).await,
+            ResyncOutcome::Pushed(Ok(_))
+        ));
+        let f = yipd.lock().unwrap();
+        assert_eq!(f.pushes, 1);
+        assert!(f.enabled && f.cidrs == vec!["10.0.0.0/8".to_string()]);
+        drop(f);
+        assert_eq!(state.split_warning(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_retry_after_a_failed_read_leaves_different_rules_alone() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                get_script: [FakeGet::Fail, FakeGet::Fail].into(),
+                ..cli_rules()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::Unknown { retry: true }
+        );
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(
+            state.retry_unknown_split(ms(10), ms(40)).await,
+            ResyncOutcome::AskUser
+        );
+        let f = yipd.lock().unwrap();
+        assert_eq!(f.pushes, 0, "CLI rules not overwritten");
+        assert_eq!(f.cidrs, vec!["192.168.0.0/16".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_retry_stops_on_a_gap_or_an_explicit_push() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                get_script: [FakeGet::Fail].into(),
+                ..Default::default()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        let ms = std::time::Duration::from_millis;
+        let (outcome, ()) = tokio::join!(state.retry_unknown_split(ms(200), ms(400)), async {
+            tokio::time::sleep(ms(20)).await;
+            state.note_yipd_gap();
+        });
+        assert_eq!(outcome, ResyncOutcome::Stopped);
+        assert_eq!(yipd.lock().unwrap().pushes, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_timeout_after_yipd_applied_the_rules_counts_as_applied() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                set_hang_after_apply: true,
+                ..cli_rules()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        let applied = state.sync_split_to_active().await.unwrap();
+        assert_eq!(applied.cidrs, vec!["10.0.0.0/8".to_string()]);
+        let f = yipd.lock().unwrap();
+        assert_eq!(f.pushes, 1, "no \"off\" after the timeout");
+        assert!(f.enabled && f.cidrs == vec!["10.0.0.0/8".to_string()]);
+        drop(f);
+        assert_eq!(state.split_warning(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_timeout_with_an_unreadable_state_leaves_yipd_alone() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(
+            &socket_path,
+            FakeSplit {
+                set_hang_without_apply: true,
+                get_hang: true,
+                ..cli_rules()
+            },
+        );
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        let err = state.sync_split_to_active().await.unwrap_err();
+        assert!(err.contains("unknown and was left as it is"), "{err}");
+        let f = yipd.lock().unwrap();
+        assert_eq!(f.pushes, 1, "no \"off\" pushed over an unknown state");
+        assert_eq!(f.cidrs, vec!["192.168.0.0/16".to_string()]);
+        drop(f);
+        assert!(state.split_warning().unwrap().contains("unknown"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_push_for_a_profile_no_longer_active_is_not_sent() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let yipd = fake_yipd(&socket_path, FakeSplit::default());
+        let (state, _) = app_with_profile_a(dir.path(), socket_path);
+        // Decided for another profile; A is active now.
+        let _turn = state.split_push_lock.lock().await;
+        assert!(state.sync_split_locked(Some("other")).await.is_err());
+        assert_eq!(yipd.lock().unwrap().pushes, 0);
+        assert_eq!(state.split_warning(), None);
     }
 
     #[tokio::test]
@@ -1844,12 +2936,119 @@ mod tests {
         }
         assert!(state.connect_profile_inner(&a.id).await.is_err());
         assert!(state.split_warning().unwrap().contains("not applied"));
-        // yipd starts: the resync pushes and the warning goes.
+        // yipd starts with split off, like the profile: in sync, the
+        // warning goes, and nothing is sent.
         let _mock = MockYipd::bind(&socket_path).await.unwrap();
-        assert!(state.resync_split_after_gap().await.unwrap().is_ok());
+        assert_eq!(state.resync_split_after_gap().await, ResyncOutcome::InSync);
         assert_eq!(state.split_warning(), None);
-        // No warning and no settings now: the next gap sends nothing.
-        assert!(state.resync_split_after_gap().await.is_none());
+        // No warning and no settings now: the next gap is skipped.
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::NotNeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_warning_never_overwrites_different_cli_rules() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let state = AppState::new(
+            IpcClient::new(socket_path.clone()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        {
+            let mut store = state.profiles.lock().unwrap();
+            store.add(a.clone()).unwrap();
+            store.set_active(Some(a.id.clone())).unwrap();
+        }
+        assert!(state.connect_profile_inner(&a.id).await.is_err());
+        assert!(state.split_warning().is_some());
+        // yipd starts and someone sets rules with the CLI: kept.
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let cli = split(true, &["10.0.0.0/8"]);
+        state.push_split_to_yipd(&cli).await.unwrap();
+        assert_eq!(state.resync_split_after_gap().await, ResyncOutcome::AskUser);
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()]);
+    }
+
+    #[test]
+    fn test_gap_action_compares_first() {
+        let yipd = |enabled: bool, mode: &str, cidrs: &[&str]| DaemonSplitTunnelStatus {
+            enabled,
+            mode: mode.into(),
+            cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        };
+        let own = split(true, &["10.0.0.0/8", "172.16.0.0/12"]);
+        // No split settings: nothing, whatever yipd holds.
+        assert_eq!(
+            gap_action(None, &yipd(true, "exclude", &["1.0.0.0/8"])),
+            GapAction::Nothing
+        );
+        // Same rules (any order): nothing.
+        assert_eq!(
+            gap_action(
+                Some(&own),
+                &yipd(true, "exclude", &["172.16.0.0/12", "10.0.0.0/8"])
+            ),
+            GapAction::Nothing
+        );
+        // yipd off (restarted): push.
+        assert_eq!(
+            gap_action(Some(&own), &yipd(false, "exclude", &[])),
+            GapAction::Push
+        );
+        // Different rules or mode: ask.
+        assert_eq!(
+            gap_action(Some(&own), &yipd(true, "exclude", &["10.0.0.0/8"])),
+            GapAction::AskUser
+        );
+        assert_eq!(
+            gap_action(
+                Some(&own),
+                &yipd(true, "include", &["10.0.0.0/8", "172.16.0.0/12"])
+            ),
+            GapAction::AskUser
+        );
+        // Both off: nothing.
+        assert_eq!(
+            gap_action(
+                Some(&split(false, &["10.0.0.0/8"])),
+                &yipd(false, "exclude", &[])
+            ),
+            GapAction::Nothing
+        );
+    }
+
+    #[test]
+    fn test_gap_tracker_checks_once_per_return_of_yipd() {
+        let mut gap = YipdGapTracker::default();
+        assert!(gap.yipd_seen(), "app start counts as a gap");
+        assert!(!gap.yipd_seen());
+        assert!(!gap.yipd_seen());
+        // The stream ended (even a quick yipd restart): checked again.
+        gap.gap();
+        assert!(gap.yipd_seen());
+        assert!(!gap.yipd_seen());
+    }
+
+    #[tokio::test]
+    async fn test_tray_errors_are_kept_for_the_window_once() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        assert_eq!(state.take_tray_error(), None);
+        state.report_tray_error("Switched, but could not save the active profile: x".into());
+        assert!(state.take_tray_error().unwrap().contains("could not save"));
+        assert_eq!(state.take_tray_error(), None);
     }
 
     #[tokio::test]
@@ -1866,7 +3065,10 @@ mod tests {
         // Rules set with the CLI, no profile active: left alone.
         let cli = split(true, &["10.0.0.0/8"]);
         state.push_split_to_yipd(&cli).await.unwrap();
-        assert!(state.resync_split_after_gap().await.is_none());
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::NotNeeded
+        );
         // Active profile without split settings: still left alone.
         let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
         assert!(a.split_tunnel.is_none());
@@ -1875,7 +3077,10 @@ mod tests {
             store.add(a.clone()).unwrap();
             store.set_active(Some(a.id.clone())).unwrap();
         }
-        assert!(state.resync_split_after_gap().await.is_none());
+        assert_eq!(
+            state.resync_split_after_gap().await,
+            ResyncOutcome::NotNeeded
+        );
         let d = state.client.get_split_tunnel().await.unwrap();
         assert!(
             d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()],
@@ -1954,11 +3159,21 @@ mod tests {
             let mut store = state.profiles.lock().unwrap();
             let mut bad = b.clone();
             bad.split_tunnel = Some(split(true, &["10.0.0.0/33"]));
-            store.add(bad).unwrap();
+            store.replace(bad).unwrap();
         }
         let err = state.connect_profile_inner(&b_id).await.unwrap_err();
         assert!(err.contains("Invalid CIDR"), "{err}");
-        assert!(!state.client.get_split_tunnel().await.unwrap().enabled);
+        // Not sent, and no "off" either: yipd keeps the rules it had.
+        let d = state.client.get_split_tunnel().await.unwrap();
+        assert!(d.enabled && d.cidrs == vec!["10.0.0.0/8".to_string()]);
+        let w = state.split_warning().unwrap();
+        assert!(
+            w.contains("yipd keeps the rules it had")
+                && w.contains("previous network's")
+                && w.contains("10.0.0.0/33"),
+            "{w}"
+        );
+        assert!(err.starts_with("Switched profile, but"), "{err}");
         state.save_profile_inner(b.clone()).unwrap();
 
         // Concurrent switches: yipd ends with the rules of the profile that
@@ -1979,7 +3194,7 @@ mod tests {
             let mut store = state.profiles.lock().unwrap();
             let mut restored = a.clone();
             restored.split_tunnel = Some(split(true, &["172.16.0.0/12"]));
-            store.add(restored).unwrap();
+            store.replace(restored).unwrap();
         }
         state.resync_if_active(&b_id).await;
         assert_eq!(
@@ -2138,6 +3353,355 @@ mod tests {
             .preview_key_backup_inner(&phrase, None, &sealed(&unrelated))
             .unwrap();
         assert!(pv.similar_profiles.is_empty());
+    }
+
+    #[test]
+    fn test_ticket_import_keeps_keys_and_confirms_lookalikes() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let ticket = serde_json::json!({
+            "v": 1,
+            "name": "Office",
+            "network_id": "00112233445566778899aabbccddeeff",
+            "endpoint": "198.51.100.7:51820",
+            "overlay_ipv6": "fd00:7969:70::9/64",
+            "ca_public": "44".repeat(32),
+            "cert": "deadbeef",
+            "roots": "f00d",
+            "local_private": "11".repeat(32),
+            "member_sign_private": "22".repeat(32),
+            "obf_psk": "33".repeat(32),
+        })
+        .to_string();
+
+        // An existing profile with the same name and network ID (so the same
+        // `Profile::new` id) and its own keys: the import must not touch it.
+        let mut existing = Profile::new(
+            "Office".into(),
+            "00112233445566778899aabbccddeeff".into(),
+            RouteMode::MeshOnly,
+        );
+        existing.local_private_hex = Some("aa".repeat(32));
+        existing.member_sign_private_hex = Some("bb".repeat(32));
+        let existing_id = existing.id.clone();
+        state.save_profile_inner(existing.clone()).unwrap();
+        let pv = state.preview_ticket_import_inner(&ticket).unwrap();
+        assert!(pv.needs_confirmation && pv.similar_profiles[0].same_name);
+        assert!(state
+            .import_ticket_inner(&ticket, &pv.ticket_hash, false)
+            .is_err());
+        let other = state
+            .import_ticket_inner(&ticket, &pv.ticket_hash, true)
+            .unwrap();
+        assert_ne!(other, existing_id);
+        let kept = state.list_profiles_inner().unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            kept.iter().find(|p| p.id == existing_id).unwrap(),
+            &existing,
+            "untouched"
+        );
+        assert!(state.delete_profile_inner(&existing_id).unwrap());
+        assert!(state.delete_profile_inner(&other).unwrap());
+        // Adding never replaces, whoever calls it.
+        state.add_profile_inner(existing.clone()).unwrap();
+        assert!(state.add_profile_inner(existing.clone()).is_err());
+        assert!(state.delete_profile_inner(&existing_id).unwrap());
+
+        let pv = state.preview_ticket_import_inner(&ticket).unwrap();
+        assert!(pv.has_keys);
+        assert_eq!(pv.route_mode, "MeshOnly");
+        assert!(pv.unusual_settings.is_empty(), "{:?}", pv.unusual_settings);
+        // Every non-default setting is listed; keys only as present.
+        let fields: Vec<&str> = pv.settings.iter().map(|s| s.field.as_str()).collect();
+        for f in [
+            "endpoint",
+            "assigned_ip",
+            "ca_root_pubkey",
+            "roots",
+            "member_cert",
+        ] {
+            assert!(fields.contains(&f), "{f}: {fields:?}");
+        }
+        assert!(pv
+            .settings
+            .iter()
+            .all(|s| !s.value.contains(&"11".repeat(32))));
+        assert!(!pv.needs_confirmation && pv.similar_profiles.is_empty());
+        assert!(
+            state.list_profiles_inner().unwrap().is_empty(),
+            "a preview saves nothing"
+        );
+        assert!(state
+            .import_ticket_inner(&format!("{ticket} "), &pv.ticket_hash, false)
+            .is_err());
+
+        let id = state
+            .import_ticket_inner(&ticket, &pv.ticket_hash, false)
+            .unwrap();
+        let saved = state.list_profiles_inner().unwrap();
+        let p = saved.iter().find(|p| p.id == id).unwrap();
+        // Every credential the ticket carried is kept.
+        assert_eq!(
+            p.local_private_hex.as_deref(),
+            Some("11".repeat(32).as_str())
+        );
+        assert_eq!(
+            p.member_sign_private_hex.as_deref(),
+            Some("22".repeat(32).as_str())
+        );
+        assert_eq!(p.obf_psk_hex.as_deref(), Some("33".repeat(32).as_str()));
+        assert_eq!(p.member_cert_hex.as_deref(), Some("deadbeef"));
+        assert_eq!(p.ca_root_pubkey.as_deref(), Some("44".repeat(32).as_str()));
+        assert_eq!(p.roots_hex.as_deref(), Some("f00d"));
+        assert_eq!(p.endpoint.as_deref(), Some("198.51.100.7:51820"));
+        // So the imported profile can be backed up.
+        assert_eq!(
+            current_backup_status(p).fingerprint,
+            key_fingerprint(p).unwrap()
+        );
+
+        // The same ticket again: same network, so the import needs confirming.
+        let pv2 = state.preview_ticket_import_inner(&ticket).unwrap();
+        assert!(pv2.needs_confirmation && pv2.similar_profiles[0].same_network);
+        let err = state
+            .import_ticket_inner(&ticket, &pv2.ticket_hash, false)
+            .unwrap_err();
+        assert!(err.contains("confirm"), "{err}");
+        let id2 = state
+            .import_ticket_inner(&ticket, &pv2.ticket_hash, true)
+            .unwrap();
+        assert_ne!(id, id2);
+        assert_eq!(state.list_profiles_inner().unwrap().len(), 2);
+
+        // A whole-profile JSON cannot pick an existing id or a backup status.
+        let mut forged = p.clone();
+        forged.name = "Forged".into();
+        forged.network_id = "ffeeddccbbaa99887766554433221100".into();
+        forged.mnemonic_backup = Some(MnemonicBackupStatus {
+            profile_id: id.clone(),
+            backed_up: true,
+            verified_at: None,
+            fingerprint: "x".into(),
+        });
+        let forged_text = serde_json::to_string(&forged).unwrap();
+        let pv3 = state.preview_ticket_import_inner(&forged_text).unwrap();
+        let id3 = state
+            .import_ticket_inner(&forged_text, &pv3.ticket_hash, false)
+            .unwrap();
+        assert_ne!(id3, id);
+        let all = state.list_profiles_inner().unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all
+            .iter()
+            .find(|q| q.id == id3)
+            .unwrap()
+            .mnemonic_backup
+            .is_none());
+        assert_eq!(all.iter().find(|q| q.id == id).unwrap().name, "Office");
+
+        // Malformed keys and bad split rules are refused before saving.
+        let bad_key = ticket.replace(&"11".repeat(32), "zz");
+        assert!(state
+            .preview_ticket_import_inner(&bad_key)
+            .unwrap_err()
+            .contains("keys are invalid"));
+        let mut bad_split = forged.clone();
+        bad_split.split_tunnel = Some(SplitTunnelConfig {
+            enabled: true,
+            mode: SplitMode::Exclude,
+            cidrs: vec!["10.0.0.0/33".into()],
+            domains: vec![],
+            apps: vec![],
+        });
+        let bad_split = serde_json::to_string(&bad_split).unwrap();
+        assert!(state
+            .preview_ticket_import_inner(&bad_split)
+            .unwrap_err()
+            .contains("settings are invalid"));
+
+        // A parameter or field given twice is refused.
+        let dup_param = "yip://join?name=a&net=b&network_id=c";
+        assert!(state
+            .preview_ticket_import_inner(dup_param)
+            .unwrap_err()
+            .contains("Duplicate parameter"));
+        let dup_field = format!(
+            r#"{{"name":"x","network_id":"y","local_private":"{}","local_private":"{}"}}"#,
+            "11".repeat(32),
+            "aa".repeat(32)
+        );
+        assert!(state
+            .preview_ticket_import_inner(&dup_field)
+            .unwrap_err()
+            .contains("duplicate field"));
+        let dup_unknown = r#"{"name":"x","network_id":"y","relays":["a:1"],"relays":["b:2"]}"#;
+        assert!(state.preview_ticket_import_inner(dup_unknown).is_err());
+
+        // Settings beyond a normal ticket (here an exit gateway) are shown
+        // and need confirming.
+        let exit = serde_json::json!({
+            "name": "Exit",
+            "network_id": "1234",
+            "exit_gateway_endpoint": "203.0.113.9:51820",
+        })
+        .to_string();
+        let pv = state.preview_ticket_import_inner(&exit).unwrap();
+        assert!(pv.needs_confirmation);
+        assert_eq!(
+            pv.unusual_settings,
+            vec!["exit_gateway_endpoint".to_string()]
+        );
+        assert!(pv
+            .settings
+            .iter()
+            .any(|s| s.field == "exit_gateway_endpoint" && s.value == "203.0.113.9:51820"));
+        let err = state
+            .import_ticket_inner(&exit, &pv.ticket_hash, false)
+            .unwrap_err();
+        assert!(err.contains("exit_gateway_endpoint"), "{err}");
+        assert!(state
+            .import_ticket_inner(&exit, &pv.ticket_hash, true)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_web_view_never_gets_secrets_and_cannot_change_them() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new(
+            IpcClient::new(dir.path().join("no-yipd.sock")),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut p = Profile::new("Keyed".into(), "net-k".into(), RouteMode::MeshOnly);
+        p.local_private_hex = Some("11".repeat(32));
+        p.member_sign_private_hex = Some("22".repeat(32));
+        p.obf_psk_hex = Some("33".repeat(32));
+        p.control_ticket = Some("tkt".into());
+        state.save_profile_inner(p.clone()).unwrap();
+
+        let listed = state.list_profiles_for_ui_inner().unwrap();
+        let json = serde_json::to_string(&listed).unwrap();
+        for secret in [
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "tkt".into(),
+        ] {
+            assert!(!json.contains(&secret), "secret sent to the web view");
+        }
+        let s = &listed[0].secrets;
+        assert!(
+            s.local_private_key && s.member_signing_key && s.obfuscation_key && s.control_ticket
+        );
+        assert!(!s.control_signing_key);
+
+        // The UI edits a setting and sends the profile back without keys:
+        // the stored keys stay.
+        let mut edited: Profile =
+            serde_json::from_value(serde_json::to_value(&listed[0]).unwrap()).unwrap();
+        edited.auto_connect = true;
+        state.save_profile_from_ui_inner(edited.clone()).unwrap();
+        let stored = &state.list_profiles_inner().unwrap()[0];
+        assert!(stored.auto_connect);
+        assert_eq!(stored.local_private_hex, p.local_private_hex);
+        assert_eq!(stored.control_ticket, p.control_ticket);
+        // Nor can it set keys.
+        edited.local_private_hex = Some("44".repeat(32));
+        state.save_profile_from_ui_inner(edited).unwrap();
+        assert_eq!(
+            state.list_profiles_inner().unwrap()[0].local_private_hex,
+            p.local_private_hex
+        );
+        let mut new = Profile::new("New".into(), "net-n".into(), RouteMode::MeshOnly);
+        new.local_private_hex = Some("55".repeat(32));
+        state.add_profile_from_ui_inner(new.clone()).unwrap();
+        let added = state
+            .list_profiles_inner()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == new.id)
+            .unwrap();
+        assert_eq!(added.local_private_hex, None);
+    }
+
+    #[test]
+    fn test_yipd_network_mismatch_is_reported() {
+        assert_eq!(yipd_network_mismatch(Some("ABCD"), Some("abcd")), None);
+        // yipd without CA membership reports an empty id: unknown.
+        assert_eq!(yipd_network_mismatch(Some(""), Some("abcd")), None);
+        assert_eq!(yipd_network_mismatch(Some("  "), Some("abcd")), None);
+        assert_eq!(yipd_network_mismatch(Some("abcd"), Some("")), None);
+        assert_eq!(yipd_network_mismatch(None, Some("abcd")), None);
+        assert_eq!(yipd_network_mismatch(Some("abcd"), None), None);
+        let w = yipd_network_mismatch(Some("e4f892a0"), Some("net-\u{202e}b")).unwrap();
+        assert!(w.contains("yipd stays on network e4f892a0"), "{w}");
+        assert!(w.contains("\\u{202e}"), "{w}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn network_warning_follows_yipds_status_from_app_start_until_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("yipd.sock");
+        let (state, _a) = app_with_profile_a(dir.path(), sock.clone());
+        let fake = fake_yipd(
+            &sock,
+            FakeSplit {
+                network_id: Some("net-b".into()),
+                ..cli_rules()
+            },
+        );
+
+        // App start: no connect yet, the first status refresh shows it.
+        assert_eq!(state.network_warning(), None);
+        state.get_status_inner().await.unwrap();
+        let w = state
+            .network_warning()
+            .expect("yipd runs net-b, A is net-a");
+        assert!(w.contains("yipd stays on network net-b"), "{w}");
+
+        // yipd fixed (and restarted) on A's network: the next refresh clears it.
+        fake.lock().unwrap().network_id = Some("net-a".into());
+        state.get_status_inner().await.unwrap();
+        assert_eq!(state.network_warning(), None);
+
+        // yipd without CA membership reports an empty id: no banner.
+        fake.lock().unwrap().network_id = Some(String::new());
+        state.get_status_inner().await.unwrap();
+        assert_eq!(state.network_warning(), None);
+
+        // An older yipd that sends no id: unknown, no banner either.
+        fake.lock().unwrap().network_id = None;
+        state.get_status_inner().await.unwrap();
+        assert_eq!(state.network_warning(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn network_warning_is_dropped_when_yipd_cannot_be_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("yipd.sock");
+        let (state, _a) = app_with_profile_a(dir.path(), sock.clone());
+        let fake = fake_yipd(
+            &sock,
+            FakeSplit {
+                network_id: Some("net-b".into()),
+                ..cli_rules()
+            },
+        );
+        state.get_status_inner().await.unwrap();
+        assert!(state.network_warning().is_some());
+        drop(fake);
+        std::fs::remove_file(&sock).unwrap();
+        assert!(state.get_status_inner().await.is_err());
+        assert_eq!(state.network_warning(), None, "yipd's network is unknown");
     }
 
     #[test]
@@ -2603,13 +4167,13 @@ mod tests {
         assert!(dns_cfg.enabled);
         assert_eq!(dns_cfg.magic_domain, "yip");
 
-        // Resolve static record
+        // No sample static records: gateway.yip is not a mesh name.
+        assert!(dns_cfg.records.is_empty());
         let res_static = state
             .resolve_dns_query_inner("gateway.yip", Some(&prof2_id))
             .await
             .unwrap();
-        assert_eq!(res_static.resolved_ips, vec!["fd00:yip:4f9a::1"]);
-        assert_eq!(res_static.resolver_type, "MagicDNS Static Record");
+        assert!(res_static.resolved_ips.is_empty());
 
         // Resolve mesh peer by endpoint
         let res_peer = state
@@ -2633,8 +4197,10 @@ mod tests {
             .resolve_dns_query_inner("quad9.net", Some(&prof2_id))
             .await
             .unwrap();
-        assert_eq!(res_ext.resolver_type, "Quad9 9.9.9.9 (DoH / DNSSEC)");
-        assert_eq!(res_ext.resolved_ips, vec!["216.21.3.9"]);
+        // Outside the mesh: no made-up upstream address or timing.
+        assert_eq!(res_ext.resolver_type, yip_core::dns::NOT_IN_MESH);
+        assert!(res_ext.resolved_ips.is_empty());
+        assert_eq!(res_ext.latency_ms, None);
 
         // 16. BIP-39 Mnemonic Generation, Quiz Verification & Node Recovery
         let gen_res = state.generate_node_mnemonic_inner(None).unwrap();

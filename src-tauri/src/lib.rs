@@ -145,6 +145,40 @@ fn fec_recovery_percent(recovered: u64, bursts: u64, ratio: Option<f64>) -> Opti
         .map(|r| (r * 100.0).clamp(0.0, 100.0))
 }
 
+/// yipd is back after a gap: check its split rules against the active
+/// profile's (see `AppState::resync_split_after_gap`), then refresh the tray
+/// and the window. Rules that could not be read are read again in the
+/// background, with a backoff, until the state is known.
+#[cfg(desktop)]
+async fn resync_split_after_gap(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let outcome = state.resync_split_after_gap().await;
+    if outcome.changed_state() {
+        refresh_split_status(app).await;
+    }
+    if matches!(outcome, commands::ResyncOutcome::Unknown { retry: true }) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<AppState>();
+            let outcome = state
+                .retry_unknown_split(
+                    std::time::Duration::from_secs(1),
+                    std::time::Duration::from_secs(30),
+                )
+                .await;
+            if outcome.changed_state() {
+                refresh_split_status(&app).await;
+            }
+        });
+    }
+}
+
+#[cfg(desktop)]
+async fn refresh_split_status(app: &tauri::AppHandle) {
+    tray::update_tray_async(app.clone()).await;
+    let _ = app.emit("status-changed", ());
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_minimized = std::env::args().any(|arg| arg == "--minimized" || arg == "-m");
@@ -180,53 +214,65 @@ pub fn run() {
                     let ipc = IpcClient::new(stream_sock);
                     let mut backoff_ms: u64 = 500;
                     let mut prev_bytes: Option<(u64, u64, std::time::Instant)> = None;
+                    // yipd keeps split rules in memory only: each time it
+                    // comes back (app start, the stream ended, even for a
+                    // quick restart) they are checked once.
+                    let mut gap = commands::YipdGapTracker::default();
                     let mut last_names_read: Option<std::time::Instant> = None;
                     loop {
                         let mut got_frame = false;
-                        if let Ok(mut sub) = ipc.subscribe(1000, true).await {
-                            while let Ok(Some((frame, fec_rate))) =
-                                sub.next_frame_with_fec_rate().await
-                            {
-                                if !got_frame {
-                                    // First frame of this subscription: the
-                                    // app just started, or the stream ended
-                                    // (yipd may have restarted, even quickly)
-                                    // and yipd keeps split rules in memory
-                                    // only. Push them again; a failed push
-                                    // sets the warning.
-                                    let state = stream_app.state::<AppState>();
-                                    if state.resync_split_after_gap().await.is_some() {
-                                        tray::update_tray_async(stream_app.clone()).await;
-                                        let _ = stream_app.emit("status-changed", ());
-                                    }
-                                }
-                                got_frame = true;
-                                backoff_ms = 500;
-                                let state = stream_app.state::<AppState>();
-                                let names = state.peer_names();
-                                let mut ev = normalize_telemetry_frame(
-                                    &frame,
-                                    fec_rate,
-                                    &mut prev_bytes,
-                                    &names,
-                                );
-                                // A peer appeared or was renamed: read the
-                                // names again (at most every few seconds)
-                                // and name this frame's peers with them.
-                                let stale =
-                                    frame_peers(&frame, &names).is_some_and(|(_, stale)| stale);
-                                if stale
-                                    && last_names_read.is_none_or(|at: std::time::Instant| {
-                                        at.elapsed() >= std::time::Duration::from_secs(3)
-                                    })
+                        match ipc.subscribe(1000, true).await {
+                            Ok(mut sub) => {
+                                // Every IPC call has a time limit, and a
+                                // stream that goes quiet counts as ended.
+                                while let Ok(Some((frame, fec_rate))) =
+                                    sub.next_frame_with_fec_rate().await
                                 {
-                                    last_names_read = Some(std::time::Instant::now());
-                                    if state.list_peers_inner().await.is_ok() {
-                                        ev.peers = frame_peers(&frame, &state.peer_names())
-                                            .map(|(peers, _)| peers);
+                                    if gap.yipd_seen() {
+                                        resync_split_after_gap(&stream_app).await;
                                     }
+                                    got_frame = true;
+                                    backoff_ms = 500;
+                                    let state = stream_app.state::<AppState>();
+                                    let names = state.peer_names();
+                                    let mut ev = normalize_telemetry_frame(
+                                        &frame,
+                                        fec_rate,
+                                        &mut prev_bytes,
+                                        &names,
+                                    );
+                                    // A peer appeared or was renamed: read
+                                    // the names again (at most every few
+                                    // seconds) and name this frame's peers.
+                                    let stale =
+                                        frame_peers(&frame, &names).is_some_and(|(_, stale)| stale);
+                                    if stale
+                                        && last_names_read.is_none_or(|at: std::time::Instant| {
+                                            at.elapsed() >= std::time::Duration::from_secs(3)
+                                        })
+                                    {
+                                        last_names_read = Some(std::time::Instant::now());
+                                        if state.list_peers_inner().await.is_ok() {
+                                            ev.peers = frame_peers(&frame, &state.peer_names())
+                                                .map(|(peers, _)| peers);
+                                        }
+                                    }
+                                    let _ = stream_app.emit("yip-telemetry", &ev);
                                 }
-                                let _ = stream_app.emit("yip-telemetry", &ev);
+                                gap.gap();
+                                stream_app.state::<AppState>().note_yipd_gap();
+                            }
+                            // A yipd without `subscribe` sends no frames: its
+                            // status says when it is back instead.
+                            Err(_) => {
+                                if ipc.status().await.is_ok() {
+                                    if gap.yipd_seen() {
+                                        resync_split_after_gap(&stream_app).await;
+                                    }
+                                } else {
+                                    gap.gap();
+                                    stream_app.state::<AppState>().note_yipd_gap();
+                                }
                             }
                         }
                         if !got_frame {
@@ -304,6 +350,13 @@ pub fn run() {
             commands::preview_key_backup,
             commands::get_split_push_warning,
             commands::get_active_profile_id,
+            commands::get_yipd_network_warning,
+            commands::get_split_drift,
+            commands::apply_active_split_rules,
+            commands::take_tray_error,
+            commands::preview_ticket_import,
+            commands::import_ticket,
+            commands::add_profile,
             commands::get_mnemonic_backup_status,
             commands::create_key_backup,
             commands::verify_key_backup,

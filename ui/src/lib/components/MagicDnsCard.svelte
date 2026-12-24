@@ -31,13 +31,10 @@
     doh_provider: 'Cloudflare',
     route_all_dns: true,
     mdns_enabled: false,
-    records: [
-      { name: 'gateway.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::1', ttl_secs: 300 },
-      { name: 'derp.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::ff', ttl_secs: 300 },
-    ],
+    records: [],
   });
 
-  let testDomain = $state('gateway.yip');
+  let testDomain = $state('');
   let resolving = $state(false);
   let queryResult = $state<DnsResolutionResult | null>(null);
   let errorMessage = $state<string | null>(null);
@@ -338,6 +335,8 @@
               <span class="text-neutral-300 font-semibold">{rec.name}</span>
               <span class="text-optimalGreen font-mono text-[10px]">{rec.value}</span>
             </div>
+          {:else}
+            <div class="text-[11px] text-neutral-500" data-testid="dns-no-records">NO LOCAL RECORDS</div>
           {/each}
         </div>
       </div>
@@ -348,7 +347,7 @@
   <div class="mt-4 p-3 bg-black border border-cardBorder rounded font-mono space-y-3">
     <div class="flex items-center justify-between text-xs text-neutral-400 font-semibold border-b border-cardBorder pb-2">
       <span>INTERACTIVE DOMAIN RESOLUTION INSPECTOR</span>
-      <span class="text-[10px] text-neutral-500">// SIMULATED FLOW</span>
+      <span class="text-[10px] text-neutral-500">// FROM THE SAVED CONFIG AND PEER LIST</span>
     </div>
 
     <!-- Input Form & Quick Pick Buttons -->
@@ -357,7 +356,7 @@
         <input
           type="text"
           bind:value={testDomain}
-          placeholder="e.g. gateway.yip or quad9.net"
+          placeholder="a peer name, e.g. laptop.yip"
           class="w-full bg-neutral-950 border border-cardBorder rounded px-3 py-1.5 text-xs text-neutral-200 focus:outline-hidden focus:border-neonOrange font-mono"
         />
       </div>
@@ -377,35 +376,27 @@
     <!-- Quick preset chips -->
     <div class="flex flex-wrap items-center gap-2 text-[10px] text-neutral-500">
       <span>PRESETS:</span>
+      {#each config.records as rec}
+        <button
+          type="button"
+          onclick={() => {
+            testDomain = rec.name;
+            handleResolveQuery(rec.name);
+          }}
+          class="px-2 py-0.5 rounded bg-neutral-900 border border-cardBorder hover:border-neutral-600 text-neutral-300"
+        >
+          {rec.name}
+        </button>
+      {/each}
       <button
         type="button"
         onclick={() => {
-          testDomain = 'gateway.yip';
-          handleResolveQuery('gateway.yip');
+          testDomain = 'example.com';
+          handleResolveQuery('example.com');
         }}
         class="px-2 py-0.5 rounded bg-neutral-900 border border-cardBorder hover:border-neutral-600 text-neutral-300"
       >
-        gateway.yip
-      </button>
-      <button
-        type="button"
-        onclick={() => {
-          testDomain = 'core-relay-us-east.yip';
-          handleResolveQuery('core-relay-us-east.yip');
-        }}
-        class="px-2 py-0.5 rounded bg-neutral-900 border border-cardBorder hover:border-neutral-600 text-neutral-300"
-      >
-        core-relay-us-east.yip
-      </button>
-      <button
-        type="button"
-        onclick={() => {
-          testDomain = 'quad9.net';
-          handleResolveQuery('quad9.net');
-        }}
-        class="px-2 py-0.5 rounded bg-neutral-900 border border-cardBorder hover:border-neutral-600 text-neutral-300"
-      >
-        quad9.net
+        example.com
       </button>
     </div>
 
@@ -421,12 +412,19 @@
             <span class="px-2 py-0.5 rounded border border-optimalGreen/50 bg-optimalGreen/10 text-optimalGreen text-[10px]">
               {queryResult.resolver_type.toUpperCase()}
             </span>
-            <span class="text-neutral-400 font-mono text-[10px]">
-              {queryResult.latency_ms} ms RTT
-            </span>
+            {#if queryResult.latency_ms !== null}
+              <span class="text-neutral-400 font-mono text-[10px]" data-testid="dns-peer-rtt">
+                PEER RTT {queryResult.latency_ms} ms
+              </span>
+            {/if}
           </div>
         </div>
 
+        {#if queryResult.resolved_ips.length === 0}
+          <div class="text-[11px] text-neutral-300" data-testid="dns-not-in-mesh">
+            NOT A MESH NAME: THE SYSTEM'S DNS ANSWERS IT. THE APP LOOKED NOTHING UP, SO THERE IS NO ADDRESS TO SHOW.
+          </div>
+        {:else}
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
           <div>
             <span class="text-neutral-500">RESOLVED IP(S):</span>
@@ -441,10 +439,11 @@
             </div>
           </div>
         </div>
+        {/if}
 
         <div class="pt-1 flex items-center gap-2 text-[10px] text-neutral-500">
           <span class="w-1.5 h-1.5 rounded-full bg-neutral-600"></span>
-          <span>SIMULATED FROM THE SAVED CONFIG — NO DNS QUERY WAS SENT</span>
+          <span>ANSWERED FROM THE SAVED RECORDS AND PEER LIST — NO DNS QUERY WAS SENT</span>
         </div>
       </div>
     {/if}

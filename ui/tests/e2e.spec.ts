@@ -222,10 +222,11 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Click Enroll Network button
     await page.getByRole('button', { name: 'Enroll Network' }).click();
 
-    // Verify modal closed and new network is enrolled and active
+    // Verify modal closed and the new network is enrolled, not switched to
     await expect(page.getByText('ENROLL MESH NETWORK')).not.toBeVisible();
     await expect(page.getByText('[4]')).toBeVisible();
-    await expect(page.getByText('quantum-tokyo-link').first()).toBeVisible();
+    await expect(page.getByText('NET: tokyo-9988-pqc')).toHaveCount(0);
+    await page.getByRole('button', { name: /quantum-tokyo-link/i }).click();
     await expect(page.getByText('NET: tokyo-9988-pqc')).toBeVisible();
   });
 
@@ -423,7 +424,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText("SIMULATED SESSION FINGERPRINT (LOCAL TEST, NOT YIPD'S SESSION):")).toBeVisible();
     await expect(page.getByText('● QUANTUM RESISTANT')).toHaveCount(0);
 
-    // 6. Strict Zero-Emoji Rule check
+    // 7. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();
@@ -767,22 +768,25 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(quad9Btn).toBeVisible();
     await quad9Btn.click();
 
-    // 4. Test Interactive Query for gateway.yip (MagicDNS Static Record)
+    // 4. No made-up sample records.
+    await expect(page.getByTestId('dns-no-records')).toBeVisible();
+
+    // 5. A mesh peer name: its address and its measured RTT.
+    await page.getByPlaceholder('a peer name, e.g. laptop.yip').fill('core-relay-us-east.yip');
     const resolveBtn = page.getByRole('button', { name: /RESOLVE DOMAIN/i });
     await expect(resolveBtn).toBeVisible();
     await resolveBtn.click();
+    await expect(page.getByText('MAGICDNS PEER DIRECT')).toBeVisible();
+    await expect(page.getByTestId('dns-peer-rtt')).toBeVisible();
+    await expect(page.getByText('ANSWERED FROM THE SAVED RECORDS AND PEER LIST — NO DNS QUERY WAS SENT')).toBeVisible();
 
-    await expect(page.getByText('MAGICDNS STATIC RECORD')).toBeVisible();
-    await expect(page.locator('div').filter({ hasText: /^fd00:yip:4f9a::1$/ })).toBeVisible();
-    await expect(page.getByText('SIMULATED FROM THE SAVED CONFIG — NO DNS QUERY WAS SENT')).toBeVisible();
-
-    // 5. Test Interactive Query for quad9.net (Upstream DoH Fallback)
-    const quad9Chip = page.getByRole('button', { name: 'quad9.net' });
-    await expect(quad9Chip).toBeVisible();
-    await quad9Chip.click();
-
-    await expect(page.getByText('QUAD9 9.9.9.9 (DOH / DNSSEC)')).toBeVisible();
-    await expect(page.getByText('216.21.3.9')).toBeVisible();
+    // 6. A name outside the mesh: no invented upstream address or timing,
+    //    whatever DoH provider is saved.
+    await page.getByRole('button', { name: 'example.com' }).click();
+    await expect(page.getByTestId('dns-not-in-mesh')).toBeVisible();
+    await expect(page.getByTestId('dns-peer-rtt')).toHaveCount(0);
+    await expect(page.getByText('216.21.3.9')).toHaveCount(0);
+    await expect(page.getByText('QUAD9 9.9.9.9 (DOH / DNSSEC)')).toHaveCount(0);
 
     // 6. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -938,6 +942,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('switch-error')).toContainText('PROFILE SWITCH INCOMPLETE');
     await expect(page.getByTestId('split-push-warning')).toContainText('SPLIT RULES NOT APPLIED');
     await expect(page.getByTestId('split-push-warning')).toContainText('turned off in yipd');
+    // The card does not claim this profile's rules are in force.
+    await expect(page.getByText(/yipd currently BLOCKS/)).toHaveCount(0);
     await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
 
     // yipd accepts the next switch: both warnings go away.
@@ -1068,6 +1074,111 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // A click on the profile already shown still switches.
     await page.getByRole('button', { name: /femboy-mesh/i }).first().click();
     await expect(warning).toHaveCount(0);
+  });
+
+  test('35. Ticket import keeps the keys; a second import of the same network needs confirming', async ({ page }) => {
+    await page.goto('/');
+    const ticket = `yip://join?ticket=${Buffer.from(
+      JSON.stringify({
+        v: 1,
+        name: 'keyed-office',
+        network_id: 'office-net-115',
+        route_mode: 'MeshOnly',
+        created_at: '2026-12-01T00:00:00Z',
+        local_private: '11'.repeat(32),
+        member_sign_private: '22'.repeat(32),
+      })
+    ).toString('base64')}`;
+    const openImport = async () => {
+      await page.getByRole('button', { name: /Join Network/i }).click();
+      await page.getByRole('button', { name: 'Import / Scan QR' }).click();
+      await page.locator('#ticket-input').fill(ticket);
+    };
+
+    await openImport();
+    await expect(page.getByTestId('ticket-keys')).toContainText('KEYS: IN THE TICKET');
+    await expect(page.getByTestId('ticket-similar-warning')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Enroll Network' }).click();
+    // Imported, not switched to.
+    await expect(page.getByText('NET: office-net-115')).toHaveCount(0);
+    await page.getByRole('button', { name: /keyed-office/i }).click();
+    await expect(page.getByText('NET: office-net-115')).toBeVisible();
+    // The imported profile holds keys, so it can be backed up.
+    await expect(page.getByTestId('backup-keyless')).toHaveCount(0);
+    await expect(page.getByTestId('mnemonic-word')).toHaveCount(24);
+
+    await openImport();
+    await expect(page.getByTestId('ticket-similar-warning')).toContainText('"keyed-office" ALREADY HAS THE SAME NAME AND NETWORK ID');
+    const enroll = page.getByRole('button', { name: 'Enroll Network' });
+    await expect(enroll).toBeDisabled();
+    await page.getByTestId('confirm-import').check();
+    await expect(enroll).toBeEnabled();
+  });
+
+  test("34. Ticket dialog shows Rust's reading of the ticket; duplicates and unusual settings are flagged", async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: /Join Network/i }).click();
+    await page.getByRole('button', { name: 'Import / Scan QR' }).click();
+    const input = page.locator('#ticket-input');
+
+    // A parameter given twice is refused.
+    await input.fill('yip://join?name=a&net=b&network_id=c');
+    await expect(page.getByText(/Duplicate parameter 'net'/)).toBeVisible();
+    await expect(page.getByTestId('ticket-preview')).toHaveCount(0);
+
+    // The Rust side reads the ticket differently from decodeTicket: only
+    // its reading is shown.
+    await page.evaluate(() => {
+      (window as unknown as { __YIP_PREVIEW_TICKET_PREVIEW__?: unknown }).__YIP_PREVIEW_TICKET_PREVIEW__ = {
+        profile_name: 'rust-name',
+        network_id: 'rust-net',
+        route_mode: 'ExitNode',
+        has_keys: false,
+        settings: [{ field: 'exit_gateway_endpoint', value: '203.0.113.9:51820' }],
+        unusual_settings: ['exit_gateway_endpoint'],
+        similar_profiles: [],
+        ticket_hash: 'h',
+        needs_confirmation: true,
+      };
+    });
+    const js = `yip://join?ticket=${Buffer.from(
+      JSON.stringify({ v: 1, name: 'js-name', network_id: 'js-net', route_mode: 'MeshOnly' })
+    ).toString('base64')}`;
+    await input.fill(js);
+    const preview = page.getByTestId('ticket-preview');
+    await expect(preview).toContainText('rust-name');
+    await expect(preview).toContainText('rust-net');
+    await expect(preview).not.toContainText('js-name');
+    await expect(page.getByTestId('ticket-settings')).toContainText('203.0.113.9:51820');
+    await expect(page.getByTestId('ticket-unusual-warning')).toContainText('EXIT GATEWAY ENDPOINT');
+    const enroll = page.getByRole('button', { name: 'Enroll Network' });
+    await expect(enroll).toBeDisabled();
+    await page.getByTestId('confirm-import').check();
+    await expect(enroll).toBeEnabled();
+  });
+
+  test('36. Split rules set with the yipd CLI are shown, not overwritten, until the user replaces them', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_CLI_SPLIT_RULES__?: boolean }).__YIP_PREVIEW_CLI_SPLIT_RULES__ = true;
+    });
+    await page.goto('/');
+    const drift = page.getByTestId('split-drift');
+    await expect(drift).toContainText('YIPD RUNS OTHER SPLIT RULES THAN THIS PROFILE');
+    await expect(drift).toContainText('yipd: exclude 0.0.0.0/0');
+    expect((await page.textContent('body'))!).not.toContain('yipd currently BLOCKS');
+    await page.getByTestId('apply-profile-split-rules').click();
+    await expect(drift).toHaveCount(0);
+  });
+
+  test("37. A failed check of yipd's split rules is shown, not taken as 'no difference'", async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_SPLIT_DRIFT_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_DRIFT_FAILS__ = true;
+    });
+    await page.goto('/');
+    await expect(page.getByTestId('split-drift-unverified')).toContainText("Could not verify yipd's split rules");
+    const body = (await page.textContent('body'))!;
+    expect(body).not.toContain('yipd currently BLOCKS');
+    expect(body).not.toContain('BLOCKS LISTED CIDRS');
   });
 
   test('38. Peer names: an unverified name says so in text, the controller\'s different name and a suffixed DNS name are shown', async ({ page }) => {

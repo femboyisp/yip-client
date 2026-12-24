@@ -6,6 +6,7 @@
     type SplitTunnelConfig,
     type BypassStats,
     type SplitTunnelUpdate,
+    type SplitDrift,
   } from '$lib/api';
 
   interface Props {
@@ -16,9 +17,28 @@
     splitWarning?: string | null;
     /** The profile shown is not the active one: yipd does not get its rules. */
     notApplied?: boolean;
+    /** yipd runs other rules than this profile (set with the CLI, say). */
+    splitDrift?: SplitDrift | null;
+    /** Comparing yipd's rules with this profile's failed. */
+    splitDriftUnverified?: boolean;
+    /** The user chose to replace yipd's rules with this profile's. */
+    onapplyprofilerules?: () => void | Promise<void>;
   }
 
-  let { activeProfile, onupdate, splitWarning = null, notApplied = false }: Props = $props();
+  let {
+    activeProfile,
+    onupdate,
+    splitWarning = null,
+    notApplied = false,
+    splitDrift = null,
+    splitDriftUnverified = false,
+    onapplyprofilerules,
+  }: Props = $props();
+  let applyingProfileRules = $state(false);
+  function describeRules(enabled: boolean, mode: string, cidrs: string[]): string {
+    if (!enabled) return 'off';
+    return `${mode} ${cidrs.length > 0 ? cidrs.join(', ') : '(no CIDRs)'}`;
+  }
 
   let config = $state<SplitTunnelConfig>({
     enabled: false,
@@ -179,7 +199,7 @@
           SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE
         </h2>
         <div class="text-[10px] text-neutral-500">
-          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{notApplied ? (config.mode === 'Exclude' ? 'EXCLUDE' : 'INCLUDE') : config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
+          PROFILE: <span class="text-neutral-300">{activeProfile?.name ?? 'DEFAULT'}</span> • POLICY: <span class="text-neonOrange">{notApplied || splitWarning || splitDrift || splitDriftUnverified ? (config.mode === 'Exclude' ? 'EXCLUDE' : 'INCLUDE') : config.mode === 'Exclude' ? 'EXCLUDE / BLOCKS LISTED CIDRS' : 'INCLUDE / BLOCKS ALL OTHER TRAFFIC'}</span>
         </div>
       </div>
     </div>
@@ -218,10 +238,53 @@
     </div>
   {/if}
 
+  {#if splitDriftUnverified && !splitDrift}
+    <div class="p-2.5 rounded bg-red-950/40 border border-red-700 text-red-300 text-[11px] font-bold leading-snug" data-testid="split-drift-unverified">
+      Could not verify yipd's split rules
+    </div>
+  {/if}
+
+  {#if splitDrift}
+    <div class="p-2.5 rounded bg-red-950/40 border border-red-700 text-red-300 text-[11px] leading-snug space-y-1" data-testid="split-drift">
+      {#if splitDrift.unreadable}
+        <div class="font-bold">{splitDrift.unreadable}</div>
+      {:else}
+        <div class="font-bold">YIPD RUNS OTHER SPLIT RULES THAN THIS PROFILE (SET WITH THE CLI, OR BEFORE THE APP STARTED)</div>
+        <div>yipd: {describeRules(splitDrift.yipd_enabled, splitDrift.yipd_mode, splitDrift.yipd_cidrs)}</div>
+      {/if}
+      <div>this profile: {describeRules(splitDrift.profile_enabled, splitDrift.profile_mode, splitDrift.profile_cidrs)}</div>
+      <div>yipd's rules are left as they are unless you replace them.</div>
+      <button
+        type="button"
+        data-testid="apply-profile-split-rules"
+        disabled={applyingProfileRules}
+        class="mt-1 px-2 py-0.5 border border-red-700 text-[10px] cursor-pointer"
+        onclick={async () => {
+          applyingProfileRules = true;
+          try {
+            await onapplyprofilerules?.();
+          } finally {
+            applyingProfileRules = false;
+          }
+        }}
+      >
+        REPLACE YIPD'S RULES WITH THIS PROFILE'S
+      </button>
+    </div>
+  {/if}
+
   <!-- What yipd really does with these rules today (femboyisp/yip#559). -->
   <div class="p-2.5 rounded bg-amber-950/30 border border-amber-500/40 text-amber-300 text-[11px] leading-snug">
     {#if notApplied}
       These rules are saved to this profile only: this is not the active network.
+    {:else if splitWarning}
+      These rules are saved to this profile; yipd is not running them (see the warning above).
+    {:else if splitDriftUnverified}
+      These rules are saved to this profile; whether yipd runs them could not be checked.
+    {:else if splitDrift}
+      {splitDrift.unreadable
+        ? 'yipd could not say which split rules it runs.'
+        : 'These rules are saved to this profile only: yipd runs the rules shown above.'}
     {:else if !activeProfile?.split_tunnel}
       This profile has no split rules on.
     {:else if !config.enabled}

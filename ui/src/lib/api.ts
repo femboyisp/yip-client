@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { decodeTicket } from './ticket';
 
 export interface DaemonStatus {
   connected: boolean;
@@ -290,12 +291,24 @@ export interface DnsResolutionResult {
   query: string;
   resolved_ips: string[];
   resolver_type: string;
-  latency_ms: number;
+  /** The peer's measured tunnel RTT for a mesh peer answer, else null. */
+  latency_ms: number | null;
   dnssec_authenticated: boolean;
   authority: string;
 }
 
+/** Which secrets a profile holds; their values never reach the web view. */
+export interface ProfileSecrets {
+  local_private_key: boolean;
+  member_signing_key: boolean;
+  obfuscation_key: boolean;
+  control_ticket: boolean;
+  control_signing_key: boolean;
+}
+
 export interface Profile {
+  /** Present on profiles from the app; ignored when sent back. */
+  secrets?: ProfileSecrets;
   id: string;
   name: string;
   network_id: string;
@@ -825,6 +838,173 @@ export interface SplitPushWarning {
   message: string;
 }
 
+/** What importing a network ticket would add (#115). */
+export interface TicketImportPreview {
+  profile_name: string;
+  network_id: string;
+  route_mode: string;
+  /** True when the ticket carries this node's private keys. */
+  has_keys: boolean;
+  /** Every non-default setting the profile will hold (escaped, capped). */
+  settings: ProfileSetting[];
+  /** Settings beyond a normal ticket (exit gateway, DNS, ...): need confirming. */
+  unusual_settings: string[];
+  similar_profiles: SimilarProfile[];
+  /** Hash of the exact ticket text: passed back to `importTicket`. */
+  ticket_hash: string;
+  needs_confirmation: boolean;
+}
+
+export async function previewTicketImport(ticket: string): Promise<TicketImportPreview> {
+  if (isTauriEnvironment()) {
+    return await invoke<TicketImportPreview>('preview_ticket_import', { ticket });
+  }
+  // E2E hook: stand in for a Rust reading that differs from decodeTicket's.
+  const override = (window as unknown as { __YIP_PREVIEW_TICKET_PREVIEW__?: TicketImportPreview })
+    .__YIP_PREVIEW_TICKET_PREVIEW__;
+  if (override) return override;
+  const t = decodeTicket(ticket);
+  const similar = mockProfiles
+    .filter((p) => p.name.toLowerCase() === t.name.toLowerCase() || p.network_id === t.network_id)
+    .map((p) => ({
+      profile_name: p.name,
+      same_name: p.name.toLowerCase() === t.name.toLowerCase(),
+      same_network: p.network_id === t.network_id,
+    }));
+  const settings: ProfileSetting[] = [];
+  if (t.endpoint) settings.push({ field: 'endpoint', value: t.endpoint });
+  if (t.local_private) settings.push({ field: 'private keys or tickets', value: 'present (not shown)' });
+  return {
+    profile_name: t.name,
+    network_id: t.network_id,
+    route_mode: t.route_mode,
+    has_keys: !!t.local_private,
+    settings,
+    unusual_settings: [],
+    similar_profiles: similar,
+    ticket_hash: previewSealTag(ticket, ''),
+    needs_confirmation: similar.length > 0,
+  };
+}
+
+/**
+ * Import a network ticket as a new profile, keeping its keys, certificate,
+ * CA and PSK (#115). Returns the new profile's id.
+ */
+export async function importTicket(ticket: string, ticketHash: string, confirm = false): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('import_ticket', { ticket, ticketHash, confirm });
+  }
+  const preview = await previewTicketImport(ticket);
+  if (preview.ticket_hash !== ticketHash) {
+    throw new Error('The ticket differs from the one previewed; paste it again');
+  }
+  if (preview.needs_confirmation && !confirm) {
+    throw new Error('A profile with this name or network ID already exists; confirm adding another');
+  }
+  const t = decodeTicket(ticket);
+  const id = `prof-${Date.now()}`;
+  mockProfiles = [
+    ...mockProfiles,
+    { id, name: t.name, network_id: t.network_id, route_mode: t.route_mode, endpoint: t.endpoint },
+  ];
+  // A ticket without keys gives a keyless profile, which cannot be backed up.
+  mockBackupStatus[id] = {
+    profile_id: id,
+    backed_up: false,
+    verified_at: null,
+    fingerprint: t.local_private ? PREVIEW_FINGERPRINT : '',
+  };
+  return id;
+}
+
+/** Why the selected profile is not the network yipd runs, if it is not (#115). */
+export async function getYipdNetworkWarning(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('get_yipd_network_warning');
+  }
+  return null;
+}
+
+/** How yipd's split rules differ from the active profile's (display-safe). */
+export interface SplitDrift {
+  profile_id: string;
+  /** Set when yipd could not say what rules it holds; yipd_* are empty then. */
+  unreadable: string | null;
+  yipd_enabled: boolean;
+  yipd_mode: string;
+  yipd_cidrs: string[];
+  profile_enabled: boolean;
+  profile_mode: string;
+  profile_cidrs: string[];
+}
+
+/**
+ * Browser preview only: set `window.__YIP_PREVIEW_CLI_SPLIT_RULES__ = true`
+ * to have the mock yipd run other split rules than the active profile, as
+ * after a change with the yipd CLI, until the profile's are applied.
+ */
+let mockCliRulesReplaced = false;
+function previewCliSplitRules(): boolean {
+  return (
+    !mockCliRulesReplaced &&
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_CLI_SPLIT_RULES__?: boolean }).__YIP_PREVIEW_CLI_SPLIT_RULES__ === true
+  );
+}
+
+/** How yipd's split rules differ from the active profile's, if they do (#115). */
+export async function getSplitDrift(): Promise<SplitDrift | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<SplitDrift | null>('get_split_drift');
+  }
+  if (
+    (window as unknown as { __YIP_PREVIEW_SPLIT_DRIFT_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_DRIFT_FAILS__ === true
+  ) {
+    throw new Error('preview: get_split_drift failed');
+  }
+  if (!previewCliSplitRules()) return null;
+  const active = mockProfiles.find((p) => p.id === mockActiveProfileId);
+  return {
+    profile_id: mockActiveProfileId,
+    unreadable: null,
+    yipd_enabled: true,
+    yipd_mode: 'exclude',
+    yipd_cidrs: ['0.0.0.0/0'],
+    profile_enabled: active?.split_tunnel?.enabled ?? false,
+    profile_mode: (active?.split_tunnel?.mode ?? 'Exclude').toLowerCase(),
+    profile_cidrs: active?.split_tunnel?.cidrs ?? [],
+  };
+}
+
+/** Replace yipd's split rules with the active profile's (#115). */
+export async function applyActiveSplitRules(): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke('apply_active_split_rules');
+    return;
+  }
+  assertPreviewYipdOnline();
+  mockCliRulesReplaced = true;
+}
+
+/** The last failed tray action, once (#115). */
+export async function takeTrayError(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('take_tray_error');
+  }
+  return null;
+}
+
+/** Called when a tray action fails (#115). */
+export async function subscribeTrayError(onError: (message: string) => void): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<string>('tray-error', (event) => {
+    onError(event.payload);
+  });
+}
+
 /** Why yipd is not applying the active profile's split rules, if it is not. */
 export async function getSplitPushWarning(): Promise<SplitPushWarning | null> {
   if (isTauriEnvironment()) {
@@ -860,6 +1040,8 @@ export async function connectProfile(profileId: string): Promise<void> {
   mockConnected = true;
   mockActiveProfileId = profileId;
   mockSwitchedSinceLoad = true;
+  // A connect pushes the profile's split rules.
+  mockCliRulesReplaced = true;
   if (previewSplitPushFails()) {
     mockSplitWarning =
       "yipd did not apply this network's split rules (preview: refused); split tunnel was turned off in yipd instead, so no split rules are enforced";
@@ -881,6 +1063,18 @@ export async function listProfiles(): Promise<Profile[]> {
     return await invoke<Profile[]>('list_profiles');
   }
   return [...mockProfiles];
+}
+
+/** Add a new profile; an existing id is refused (adding never replaces). */
+export async function addProfile(profile: Profile): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke('add_profile', { profile });
+    return;
+  }
+  if (mockProfiles.some((p) => p.id === profile.id)) {
+    throw new Error(`A profile with id ${profile.id} already exists`);
+  }
+  mockProfiles.push({ ...profile, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
 }
 
 export async function saveProfile(profile: Profile): Promise<void> {
@@ -1609,10 +1803,7 @@ let mockDnsConfig: MagicDnsConfig = {
   ],
   doh_provider: 'Cloudflare',
   route_all_dns: true,
-  records: [
-    { name: 'gateway.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::1', ttl_secs: 300 },
-    { name: 'derp.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::ff', ttl_secs: 300 },
-  ],
+  records: [],
 };
 
 export async function getDnsConfig(profileId?: string): Promise<MagicDnsConfig> {
@@ -1689,7 +1880,7 @@ export async function resolveDnsQuery(
           query,
           resolved_ips: [rec.value],
           resolver_type: 'MagicDNS Static Record',
-          latency_ms: 0.2,
+          latency_ms: null,
           dnssec_authenticated: false,
           authority: `local-authority:${mockDnsConfig.magic_domain}`,
         };
@@ -1708,27 +1899,14 @@ export async function resolveDnsQuery(
     }
   }
 
-  const providerName =
-    typeof mockDnsConfig.doh_provider === 'string'
-      ? mockDnsConfig.doh_provider
-      : 'Custom';
-
-  const providerMap: Record<string, { label: string; ip: string; rtt: number }> = {
-    Cloudflare: { label: 'Cloudflare 1.1.1.1 (DoH)', ip: '104.21.48.91', rtt: 12.4 },
-    Quad9: { label: 'Quad9 9.9.9.9 (DoH / DNSSEC)', ip: '216.21.3.9', rtt: 15.1 },
-    Mullvad: { label: 'Mullvad AdBlock (DoH)', ip: '194.242.2.3', rtt: 18.2 },
-    Custom: { label: 'Custom DoH Resolver', ip: '198.51.100.1', rtt: 14.0 },
-  };
-
-  const choice = providerMap[providerName] ?? providerMap.Cloudflare;
-
+  // Not a mesh name: the system's DNS answers it (as in yip-core).
   return {
     query,
-    resolved_ips: [choice.ip],
-    resolver_type: choice.label,
-    latency_ms: choice.rtt,
+    resolved_ips: [],
+    resolver_type: "Not in the mesh: answered by the system's DNS",
+    latency_ms: null,
     dnssec_authenticated: false,
-    authority: `encrypted-upstream:${providerName.toLowerCase()}-doh`,
+    authority: 'system-dns',
   };
 }
 

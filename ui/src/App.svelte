@@ -7,6 +7,13 @@
     getSplitPushWarning,
     getActiveProfileId,
     subscribeProfileChanged,
+    getYipdNetworkWarning,
+    getSplitDrift,
+    applyActiveSplitRules,
+    takeTrayError,
+    subscribeTrayError,
+    importTicket,
+    addProfile,
     disconnect,
     listPeers,
     getTelemetry,
@@ -25,6 +32,7 @@
     type SplitTunnelConfig,
     type DaitaConfig,
     type SplitTunnelUpdate,
+    type SplitDrift,
   } from '$lib/api';
   import HeroCard from '$lib/components/HeroCard.svelte';
   import CertificateStatusCard from '$lib/components/CertificateStatusCard.svelte';
@@ -96,8 +104,15 @@
   // when it was picked, it was just restored, or none is saved): yipd gets
   // the active profile's rules, not the shown one's.
   let shownIsNotActive = $state(false);
+  // yipd runs other split rules than the active profile (a CLI change, or
+  // rules it held when the app started): shown, never overwritten silently.
+  let splitDrift = $state<SplitDrift | null>(null);
+  // The comparison itself failed: not the same as "no difference".
+  let splitDriftUnverified = $state(false);
   const NOT_ACTIVE_WARNING =
     'This is not the active network: its split rules are not applied. Select it again to switch.';
+  // Set when the selected profile is for another network than yipd runs.
+  let networkWarning = $state<string | null>(null);
   let switchError = $state<string | null>(null);
 
   // Every profile switch goes through here: a failure (yipd down, or yipd
@@ -122,6 +137,18 @@
         // Never shown next to another profile's rules.
         splitWarning = w && w.profile_id === activeProfileId ? w.message : null;
       }
+      networkWarning = await getYipdNetworkWarning();
+      let drift: SplitDrift | null = null;
+      splitDriftUnverified = false;
+      if (!shownIsNotActive) {
+        try {
+          drift = await getSplitDrift();
+        } catch (e) {
+          console.warn("Could not verify yipd's split rules:", e);
+          splitDriftUnverified = true;
+        }
+      }
+      splitDrift = drift && drift.profile_id === activeProfileId ? drift : null;
     } catch (e) {
       console.warn('Failed to read the split-rule status:', e);
     }
@@ -244,12 +271,19 @@
   }
 
   async function handleAddProfile(profile: Profile) {
-    await saveProfile(profile);
+    await addProfile(profile);
     profiles = await listProfiles();
     activeProfileId = profile.id;
     if (status.connected) {
       await switchTo(profile.id);
     }
+    await refreshData();
+  }
+
+  async function handleImportTicket(ticket: string, ticketHash: string, confirm: boolean) {
+    // Added, not switched to: the user picks it from the list.
+    await importTicket(ticket, ticketHash, confirm);
+    profiles = await listProfiles();
     await refreshData();
   }
 
@@ -267,6 +301,7 @@
     let destroyed = false;
     let unlistenTelemetry: (() => void) | null = null;
     let unlistenProfileChanged: (() => void) | null = null;
+    let unlistenTrayError: (() => void) | null = null;
     let lastStatusRefreshMs = 0;
 
     async function init() {
@@ -298,6 +333,26 @@
           }
         } catch (e) {
           console.warn('Cannot follow profile switches from the tray:', e);
+        }
+        // A failed tray action is shown here, not only on stderr.
+        const showTrayError = (message: string) => {
+          switchError = `TRAY: ${message}`;
+        };
+        try {
+          const pending = await takeTrayError();
+          if (pending) showTrayError(pending);
+          const unlistenTray = await subscribeTrayError(() => {
+            void takeTrayError().then((m) => {
+              if (m) showTrayError(m);
+            });
+          });
+          if (destroyed) {
+            unlistenTray();
+          } else {
+            unlistenTrayError = unlistenTray;
+          }
+        } catch (e) {
+          console.warn('Cannot show tray errors:', e);
         }
         await refreshData();
         lastStatusRefreshMs = Date.now();
@@ -358,6 +413,7 @@
         unlistenTelemetry();
       }
       unlistenProfileChanged?.();
+      unlistenTrayError?.();
     };
   });
 </script>
@@ -372,6 +428,7 @@
     avgRttMs={telemetry.avg_rtt_ms}
     onselect={handleSelectProfile}
     onadd={handleAddProfile}
+    onimport={handleImportTicket}
     onedit={handleEditProfile}
   />
 
@@ -384,6 +441,16 @@
         class="px-6 py-2 bg-neonOrange/15 border-b border-neonOrange/50 text-[11px] font-mono font-bold text-neonOrange tracking-wider"
       >
         BROWSER PREVIEW — DEMO DATA, NO TUNNEL. RUN THE DESKTOP APP TO SEE YIPD'S REAL STATE.
+      </div>
+    {/if}
+
+    {#if networkWarning}
+      <div
+        role="status"
+        data-testid="yipd-network-warning"
+        class="px-6 py-2 bg-amber-950/40 border-b border-amber-600 text-[11px] font-mono font-bold text-amber-300"
+      >
+        NOT THE NETWORK YIPD RUNS: {networkWarning}
       </div>
     {/if}
 
@@ -464,6 +531,16 @@
         {activeProfile}
         {splitWarning}
         notApplied={shownIsNotActive}
+        {splitDrift}
+        {splitDriftUnverified}
+        onapplyprofilerules={async () => {
+          try {
+            await applyActiveSplitRules();
+          } catch (e) {
+            switchError = `SPLIT RULES NOT APPLIED: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          await refreshData();
+        }}
         bypassStats={telemetry.bypass_stats}
         onupdate={handleUpdateSplitTunnel}
       />
