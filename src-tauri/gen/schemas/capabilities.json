@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"The main window: the app's own commands (allowed by default) and listening to the events the app emits (`tunnel-state`, `yip-link-retry`, `yip-telemetry`).","local":true,"windows":["main"],"permissions":["core:event:default"]}}
+{"default":{"identifier":"default","description":"The main window may listen for the app's events (`tunnel-state`, `yip-link-retry`, `yip-telemetry`, `profile-changed`, `tray-error`).","local":true,"windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten"]}}

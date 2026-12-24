@@ -47,7 +47,7 @@ fn test_magic_dns_config_default_and_validation() {
     assert!(config.enabled);
     assert_eq!(config.magic_domain, "yip");
     assert_eq!(config.upstreams.len(), 2);
-    assert_eq!(config.records.len(), 2);
+    assert!(config.records.is_empty(), "no sample records");
     assert!(config.route_all_dns);
     assert!(config.validate().is_ok());
 }
@@ -89,18 +89,33 @@ fn test_magic_dns_validation_failures() {
 
 #[test]
 fn test_magic_dns_resolve_static_records() {
-    let config = MagicDnsConfig::default();
+    // No sample records by default.
+    assert!(MagicDnsConfig::default().records.is_empty());
+
+    let mut config = MagicDnsConfig::default();
+    for (name, value) in [
+        ("gateway.yip", "fd00:7969:70::1"),
+        ("derp.yip", "fd00:7969:70::ff"),
+    ] {
+        config.records.push(DnsRecord {
+            name: name.to_string(),
+            record_type: "AAAA".to_string(),
+            value: value.to_string(),
+            ttl_secs: 300,
+        });
+    }
     let peers = vec![];
 
     let res = config.resolve_query("gateway.yip", &peers);
     assert_eq!(res.query, "gateway.yip");
-    assert_eq!(res.resolved_ips, vec!["fd00:yip:4f9a::1"]);
+    assert_eq!(res.resolved_ips, vec!["fd00:7969:70::1"]);
     assert_eq!(res.resolver_type, "MagicDNS Static Record");
-    assert!(res.dnssec_authenticated);
+    assert!(!res.dnssec_authenticated, "nothing validates DNSSEC");
     assert_eq!(res.authority, "local-authority:yip");
+    assert_eq!(res.latency_ms, None, "no query was timed");
 
     let res_derp = config.resolve_query("derp.yip.", &peers);
-    assert_eq!(res_derp.resolved_ips, vec!["fd00:yip:4f9a::ff"]);
+    assert_eq!(res_derp.resolved_ips, vec!["fd00:7969:70::ff"]);
 }
 
 #[test]
@@ -127,35 +142,45 @@ fn test_magic_dns_resolve_mesh_peer() {
     // Resolve by plain node name
     let res2 = config.resolve_query("core-node-1", &peers);
     assert_eq!(res2.resolved_ips, vec!["fd00:yip:4f9a::42"]);
+    // The peer's measured RTT, or none when yipd has not measured one.
+    assert_eq!(res2.latency_ms, Some(4.2));
+    let unmeasured = vec![PeerInfo {
+        rtt_ms: 0.0,
+        ..peers[0].clone()
+    }];
+    assert_eq!(
+        config.resolve_query("core-node-1", &unmeasured).latency_ms,
+        None
+    );
 }
 
 #[test]
-fn test_magic_dns_resolve_upstream_fallback() {
+fn test_magic_dns_names_outside_the_mesh_get_no_made_up_answer() {
     let mut config = MagicDnsConfig::default();
     let peers = vec![];
 
-    // Cloudflare fallback
-    let res = config.resolve_query("example.com", &peers);
-    assert_eq!(res.resolved_ips, vec!["93.184.216.34"]);
-    assert_eq!(res.resolver_type, "Cloudflare 1.1.1.1 (DoH)");
-
-    // Quad9 fallback
-    config.doh_provider = DohProvider::Quad9;
-    let res2 = config.resolve_query("quad9.net", &peers);
-    assert_eq!(res2.resolved_ips, vec!["216.21.3.9"]);
-    assert_eq!(res2.resolver_type, "Quad9 9.9.9.9 (DoH / DNSSEC)");
-
-    // Mullvad fallback
-    config.doh_provider = DohProvider::Mullvad;
-    let res3 = config.resolve_query("ipv6.test", &peers);
-    assert_eq!(res3.resolved_ips, vec!["2606:4700:4700::1111"]);
-    assert_eq!(res3.resolver_type, "Mullvad AdBlock (DoH)");
-
-    // Custom fallback
-    config.doh_provider = DohProvider::Custom("https://custom.dns/query".to_string());
-    let res4 = config.resolve_query("any.domain.com", &peers);
-    assert_eq!(res4.resolved_ips, vec!["104.21.48.91"]);
-    assert_eq!(res4.resolver_type, "Custom DoH Resolver");
+    // Whatever the provider, a name outside the mesh gets no address, no
+    // timing and no provider claim: the system's DNS answers it.
+    for provider in [
+        DohProvider::Cloudflare,
+        DohProvider::Quad9,
+        DohProvider::Mullvad,
+        DohProvider::Custom("https://custom.dns/query".to_string()),
+    ] {
+        config.doh_provider = provider;
+        for name in ["example.com", "quad9.net", "ipv6.test", "any.domain.com"] {
+            let res = config.resolve_query(name, &peers);
+            assert!(
+                res.resolved_ips.is_empty(),
+                "{name}: {:?}",
+                res.resolved_ips
+            );
+            assert_eq!(res.resolver_type, yip_core::dns::NOT_IN_MESH);
+            assert_eq!(res.latency_ms, None);
+            assert!(!res.dnssec_authenticated);
+            assert_eq!(res.authority, "system-dns");
+        }
+    }
 }
 
 #[test]
@@ -194,4 +219,34 @@ fn test_profile_store_update_magic_dns_config() {
     assert!(store
         .update_magic_dns_config("nonexistent-id", new_dns)
         .is_err());
+}
+
+#[test]
+fn old_sample_records_are_dropped_when_a_saved_profile_is_read() {
+    let saved = serde_json::json!({
+        "records": [
+            { "name": "gateway.yip", "record_type": "AAAA", "value": "fd00:yip:4f9a::1", "ttl_secs": 300 },
+            { "name": "derp.yip", "record_type": "AAAA", "value": "fd00:yip:4f9a::ff", "ttl_secs": 300 },
+            { "name": "gateway.yip", "record_type": "AAAA", "value": "fd00:7969:70::1", "ttl_secs": 60 },
+            { "name": "nas.yip", "record_type": "AAAA", "value": "fd00:7969:70::8", "ttl_secs": 60 }
+        ]
+    });
+    let config: MagicDnsConfig = serde_json::from_value(saved).unwrap();
+    let kept: Vec<(&str, &str)> = config
+        .records
+        .iter()
+        .map(|r| (r.name.as_str(), r.value.as_str()))
+        .collect();
+    // The user's own gateway.yip (another address) and nas.yip stay.
+    assert_eq!(
+        kept,
+        vec![
+            ("gateway.yip", "fd00:7969:70::1"),
+            ("nas.yip", "fd00:7969:70::8")
+        ]
+    );
+    assert!(config
+        .resolve_query("derp.yip", &[])
+        .resolved_ips
+        .is_empty());
 }

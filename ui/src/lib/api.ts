@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { decodeTicket } from './ticket';
 
 export interface DaemonStatus {
   connected: boolean;
@@ -10,7 +11,20 @@ export interface DaemonStatus {
 }
 
 export interface PeerInfo {
+  /** The label shown: the operator's alias, else yipd's resolved name, else the controller's name, else a key-based name. */
   name: string;
+  /** The alias the operator set (yipd `alias`). */
+  alias?: string;
+  /** yipd's resolved DNS name (yipd `name`, yip #508). */
+  resolved_name?: string | null;
+  /** Where yipd's resolved name came from (`local_alias`, `ca_pinned`, `gossip_hint`, ...). */
+  name_source?: string;
+  /** The name the network's controller gave the peer (yip #596). */
+  controller_name?: string;
+  /** The shown name is a claim nobody vouched for (gossip hint, controller suggestion). */
+  name_unverified?: boolean;
+  /** yipd's resolved name when it is more than the alias in DNS-label form. */
+  resolved_name_shown?: string;
   ip: string;
   rtt_ms: number;
   rx_bytes: number;
@@ -145,6 +159,7 @@ export interface MeshTopologyGraph {
 }
 
 export type NatType =
+  | 'Unknown'
   | 'DirectPublic'
   | 'FullCone'
   | 'RestrictedCone'
@@ -169,19 +184,23 @@ export interface IceCandidate {
   endpoint: string;
   protocol: string;
   priority: number;
-  rtt_ms: number;
+  /** Measured STUN round trip; null when not measured. */
+  rtt_ms: number | null;
   selected: boolean;
 }
 
+/** A real RFC 5389 binding probe from the app's own socket. */
 export interface NatTraversalReport {
+  stun_server: string;
   nat_type: NatType;
   external_ip: string | null;
   local_endpoint: string;
-  hairpinning: boolean;
-  ipv6_direct: boolean;
-  port_mapping: PortMappingStatus;
+  /** Not tested by a binding request: null. */
+  hairpinning: boolean | null;
+  ipv6_direct: boolean | null;
   candidates: IceCandidate[];
   probe_timestamp: string;
+  notes: string[];
 }
 
 export interface SplitTunnelConfig {
@@ -265,12 +284,24 @@ export interface DnsResolutionResult {
   query: string;
   resolved_ips: string[];
   resolver_type: string;
-  latency_ms: number;
+  /** The peer's measured tunnel RTT for a mesh peer answer, else null. */
+  latency_ms: number | null;
   dnssec_authenticated: boolean;
   authority: string;
 }
 
+/** Which secrets a profile holds; their values never reach the web view. */
+export interface ProfileSecrets {
+  local_private_key: boolean;
+  member_signing_key: boolean;
+  obfuscation_key: boolean;
+  control_ticket: boolean;
+  control_signing_key: boolean;
+}
+
 export interface Profile {
+  /** Present on profiles from the app; ignored when sent back. */
+  secrets?: ProfileSecrets;
   id: string;
   name: string;
   network_id: string;
@@ -286,12 +317,15 @@ export interface Profile {
   certificate?: MeshCertificate;
   ca_server?: string;
   ca_root_pubkey?: string;
+  /** Peer-directory node ID set by the mobile apps (#114); kept unchanged. */
+  directory_node_id?: string | null;
   created_at?: string;
   updated_at?: string;
   mnemonic_backup?: MnemonicBackupStatus | null;
   crypto_workers?: number;
   device_name?: string | null;
   mdns_enabled?: boolean;
+  relays?: string[];
 }
 
 export interface MnemonicGenerationResult {
@@ -333,11 +367,90 @@ export interface MnemonicBackupStatus {
 
 export interface NodeRestoreResult {
   success: boolean;
-  overlay_ipv6: string;
-  ed25519_pubkey: string;
-  mlkem768_fingerprint: string;
+  profile_id: string;
   profile_name: string;
   network_id: string;
+  overlay_ipv6: string;
+  /** Hash of the restored public keys. */
+  fingerprint: string;
+  /** Invalid settings sections reset to defaults (display-safe). */
+  reset_settings: string[];
+}
+
+/** What a backup would restore, shown before anything changes. */
+export interface ProfileSetting {
+  field: string;
+  value: string;
+  /** The uncut (still escaped) value, when `value` was cut. */
+  full_value?: string;
+}
+
+export interface ProfileDifference {
+  field: string;
+  current: string;
+  backup: string;
+  full_current?: string;
+  full_backup?: string;
+}
+
+export interface ExistingProfileInfo {
+  profile_name: string;
+  /** Empty when the existing profile holds no keys. */
+  fingerprint: string;
+  same_keys: boolean;
+  /** Settings that differ from the backup's. */
+  differences: ProfileDifference[];
+  /** Hash of the existing profile as previewed: passed back on restore. */
+  profile_hash: string;
+  /** Keys or settings differ: restoring needs explicit confirmation. */
+  needs_confirmation: boolean;
+}
+
+export interface KeyBackupPreview {
+  profile_id: string;
+  profile_name: string;
+  network_id: string;
+  fingerprint: string;
+  created_at: string;
+  /** Everything in the backup that affects traffic or trust. */
+  settings: ProfileSetting[];
+  /** Hash of the exact file text previewed: passed back on restore. */
+  backup_hash: string;
+  /** Set when a profile with the same id already exists. */
+  existing: ExistingProfileInfo | null;
+  /** Other profiles (different id) with the same name or network ID. */
+  similar_profiles: SimilarProfile[];
+  /** Invalid sections that the restore resets; the keys still restore. */
+  reset_settings: string[];
+  /** Sealed fields this version does not know and drops. */
+  unknown_fields: string[];
+  /** Secrets besides the private keys, by name (never shown). */
+  extra_secrets: string[];
+}
+
+/** A profile with a different id that shares the backup's name or network. */
+export interface SimilarProfile {
+  profile_name: string;
+  same_name: boolean;
+  same_network: boolean;
+}
+
+/** Largest backup file the app reads, in bytes (matches the Rust side). */
+export const MAX_BACKUP_BYTES = 256 * 1024;
+
+/** A sealed key backup file (keys sealed under the recovery phrase). */
+export interface KeyBackupFile {
+  file_name: string;
+  contents: string;
+  fingerprint: string;
+  network_id: string;
+}
+
+/** Outcome of saving a split-tunnel policy. */
+export interface SplitTunnelUpdate {
+  profile: Profile;
+  applied: boolean;
+  message: string;
 }
 
 export interface FecCounters {
@@ -381,7 +494,7 @@ export interface TelemetrySnapshot {
   hybrid_security_bits?: number;
   bypass_stats?: BypassStats;
   daita_stats?: DaitaStats;
-  clean_loss_pct?: number;
+  clean_loss_pct?: number | null;
   crypto_workers?: number;
 }
 
@@ -428,6 +541,9 @@ export interface PeerCryptoStatus {
 // In-browser mock fallback state for testing and browser preview
 let mockConnected = true;
 let mockActiveProfileId = 'femboy-core';
+// Set by any switch: until then, `__YIP_PREVIEW_NO_ACTIVE_PROFILE__` makes
+// the preview start with no saved active profile.
+let mockSwitchedSinceLoad = false;
 
 let mockProfiles: Profile[] = [
   {
@@ -521,6 +637,11 @@ let mockPeers: PeerInfo[] = [
   },
   {
     name: 'node-tokyo-edge',
+    // A name the peer claimed itself; the controller calls it otherwise.
+    resolved_name: 'node-tokyo-edge',
+    name_source: 'gossip_hint',
+    controller_name: 'tokyo-1',
+    name_unverified: true,
     ip: 'fd00:yip:4f9a::fe',
     rtt_ms: 84.1,
     rx_bytes: 924000,
@@ -541,6 +662,11 @@ let mockPeers: PeerInfo[] = [
   },
   {
     name: 'hetzner-backup-gw',
+    // The operator's alias; yipd gave the DNS name a suffix.
+    alias: 'hetzner-backup-gw',
+    resolved_name: 'hetzner-backup-gw-2',
+    name_source: 'local_alias',
+    resolved_name_shown: 'hetzner-backup-gw-2',
     ip: 'fd00:yip:4f9a::89',
     rtt_ms: 28.7,
     rx_bytes: 3105000,
@@ -657,14 +783,240 @@ let mockCryptoSessions: PeerCryptoStatus[] = [
   }
 ];
 
-function isTauriEnvironment(): boolean {
+function inTauri(): boolean {
   return typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+}
+
+/**
+ * True only in the browser preview: the Vite dev server (`npm run dev`, which
+ * the Playwright suite uses) or a build with `VITE_YIP_PREVIEW=1`, and never
+ * inside the desktop app. Only then do the in-memory demo mocks below answer;
+ * a release bundle opened outside Tauri calls `invoke` and fails, showing no
+ * data rather than invented data (#110). The UI shows a banner while true.
+ */
+export const PREVIEW_MODE: boolean =
+  !inTauri() && (import.meta.env.DEV || import.meta.env.VITE_YIP_PREVIEW === '1');
+
+/** False only in the browser preview, where the demo mocks answer instead. */
+function isTauriEnvironment(): boolean {
+  return !PREVIEW_MODE;
+}
+
+/**
+ * Browser preview only: set `window.__YIP_PREVIEW_YIPD_OFFLINE__ = true` to
+ * make the preview behave as if yipd stopped (used by the E2E suite).
+ */
+function previewYipdOffline(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_YIPD_OFFLINE__?: boolean }).__YIP_PREVIEW_YIPD_OFFLINE__ === true
+  );
+}
+
+/**
+ * Browser preview only: set `window.__YIP_PREVIEW_SPLIT_PUSH_FAILS__ = true`
+ * to make yipd refuse split rules on a profile switch (E2E suite).
+ */
+function previewSplitPushFails(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_SPLIT_PUSH_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_PUSH_FAILS__ === true
+  );
+}
+let mockSplitWarning: string | null = null;
+
+/** Why yipd is not applying a profile's split rules, and which profile. */
+export interface SplitPushWarning {
+  profile_id: string | null;
+  message: string;
+}
+
+/** What importing a network ticket would add (#115). */
+export interface TicketImportPreview {
+  profile_name: string;
+  network_id: string;
+  route_mode: string;
+  /** True when the ticket carries this node's private keys. */
+  has_keys: boolean;
+  /** Every non-default setting the profile will hold (escaped, capped). */
+  settings: ProfileSetting[];
+  /** Settings beyond a normal ticket (exit gateway, DNS, ...): need confirming. */
+  unusual_settings: string[];
+  similar_profiles: SimilarProfile[];
+  /** Hash of the exact ticket text: passed back to `importTicket`. */
+  ticket_hash: string;
+  needs_confirmation: boolean;
+}
+
+export async function previewTicketImport(ticket: string): Promise<TicketImportPreview> {
+  if (isTauriEnvironment()) {
+    return await invoke<TicketImportPreview>('preview_ticket_import', { ticket });
+  }
+  // E2E hook: stand in for a Rust reading that differs from decodeTicket's.
+  const override = (window as unknown as { __YIP_PREVIEW_TICKET_PREVIEW__?: TicketImportPreview })
+    .__YIP_PREVIEW_TICKET_PREVIEW__;
+  if (override) return override;
+  const t = decodeTicket(ticket);
+  const similar = mockProfiles
+    .filter((p) => p.name.toLowerCase() === t.name.toLowerCase() || p.network_id === t.network_id)
+    .map((p) => ({
+      profile_name: p.name,
+      same_name: p.name.toLowerCase() === t.name.toLowerCase(),
+      same_network: p.network_id === t.network_id,
+    }));
+  const settings: ProfileSetting[] = [];
+  if (t.endpoint) settings.push({ field: 'endpoint', value: t.endpoint });
+  if (t.local_private) settings.push({ field: 'private keys or tickets', value: 'present (not shown)' });
+  return {
+    profile_name: t.name,
+    network_id: t.network_id,
+    route_mode: t.route_mode,
+    has_keys: !!t.local_private,
+    settings,
+    unusual_settings: [],
+    similar_profiles: similar,
+    ticket_hash: previewSealTag(ticket, ''),
+    needs_confirmation: similar.length > 0,
+  };
+}
+
+/**
+ * Import a network ticket as a new profile, keeping its keys, certificate,
+ * CA and PSK (#115). Returns the new profile's id.
+ */
+export async function importTicket(ticket: string, ticketHash: string, confirm = false): Promise<string> {
+  if (isTauriEnvironment()) {
+    return await invoke<string>('import_ticket', { ticket, ticketHash, confirm });
+  }
+  const preview = await previewTicketImport(ticket);
+  if (preview.ticket_hash !== ticketHash) {
+    throw new Error('The ticket differs from the one previewed; paste it again');
+  }
+  if (preview.needs_confirmation && !confirm) {
+    throw new Error('A profile with this name or network ID already exists; confirm adding another');
+  }
+  const t = decodeTicket(ticket);
+  const id = `prof-${Date.now()}`;
+  mockProfiles = [
+    ...mockProfiles,
+    { id, name: t.name, network_id: t.network_id, route_mode: t.route_mode, endpoint: t.endpoint },
+  ];
+  // A ticket without keys gives a keyless profile, which cannot be backed up.
+  mockBackupStatus[id] = {
+    profile_id: id,
+    backed_up: false,
+    verified_at: null,
+    fingerprint: t.local_private ? PREVIEW_FINGERPRINT : '',
+  };
+  return id;
+}
+
+/** Why the selected profile is not the network yipd runs, if it is not (#115). */
+export async function getYipdNetworkWarning(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('get_yipd_network_warning');
+  }
+  return null;
+}
+
+/** How yipd's split rules differ from the active profile's (display-safe). */
+export interface SplitDrift {
+  profile_id: string;
+  /** Set when yipd could not say what rules it holds; yipd_* are empty then. */
+  unreadable: string | null;
+  yipd_enabled: boolean;
+  yipd_mode: string;
+  yipd_cidrs: string[];
+  profile_enabled: boolean;
+  profile_mode: string;
+  profile_cidrs: string[];
+}
+
+/**
+ * Browser preview only: set `window.__YIP_PREVIEW_CLI_SPLIT_RULES__ = true`
+ * to have the mock yipd run other split rules than the active profile, as
+ * after a change with the yipd CLI, until the profile's are applied.
+ */
+let mockCliRulesReplaced = false;
+function previewCliSplitRules(): boolean {
+  return (
+    !mockCliRulesReplaced &&
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_CLI_SPLIT_RULES__?: boolean }).__YIP_PREVIEW_CLI_SPLIT_RULES__ === true
+  );
+}
+
+/** How yipd's split rules differ from the active profile's, if they do (#115). */
+export async function getSplitDrift(): Promise<SplitDrift | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<SplitDrift | null>('get_split_drift');
+  }
+  if (
+    (window as unknown as { __YIP_PREVIEW_SPLIT_DRIFT_FAILS__?: boolean }).__YIP_PREVIEW_SPLIT_DRIFT_FAILS__ === true
+  ) {
+    throw new Error('preview: get_split_drift failed');
+  }
+  if (!previewCliSplitRules()) return null;
+  const active = mockProfiles.find((p) => p.id === mockActiveProfileId);
+  return {
+    profile_id: mockActiveProfileId,
+    unreadable: null,
+    yipd_enabled: true,
+    yipd_mode: 'exclude',
+    yipd_cidrs: ['0.0.0.0/0'],
+    profile_enabled: active?.split_tunnel?.enabled ?? false,
+    profile_mode: (active?.split_tunnel?.mode ?? 'Exclude').toLowerCase(),
+    profile_cidrs: active?.split_tunnel?.cidrs ?? [],
+  };
+}
+
+/** Replace yipd's split rules with the active profile's (#115). */
+export async function applyActiveSplitRules(): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke('apply_active_split_rules');
+    return;
+  }
+  assertPreviewYipdOnline();
+  mockCliRulesReplaced = true;
+}
+
+/** The last failed tray action, once (#115). */
+export async function takeTrayError(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('take_tray_error');
+  }
+  return null;
+}
+
+/** Called when a tray action fails (#115). */
+export async function subscribeTrayError(onError: (message: string) => void): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<string>('tray-error', (event) => {
+    onError(event.payload);
+  });
+}
+
+/** Why yipd is not applying the active profile's split rules, if it is not. */
+export async function getSplitPushWarning(): Promise<SplitPushWarning | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<SplitPushWarning | null>('get_split_push_warning');
+  }
+  return mockSplitWarning === null ? null : { profile_id: mockActiveProfileId, message: mockSplitWarning };
+}
+
+function assertPreviewYipdOnline() {
+  if (previewYipdOffline()) {
+    throw new Error('yipd is not running (preview)');
+  }
 }
 
 export async function getStatus(): Promise<DaemonStatus> {
   if (isTauriEnvironment()) {
     return await invoke<DaemonStatus>('get_status');
   }
+  assertPreviewYipdOnline();
   return {
     connected: mockConnected,
     overlay_ip: mockConnected ? 'fd00:yip:4f9a::2a' : null,
@@ -677,8 +1029,18 @@ export async function connectProfile(profileId: string): Promise<void> {
     await invoke('connect_profile', { profileId });
     return;
   }
+  assertPreviewYipdOnline();
   mockConnected = true;
   mockActiveProfileId = profileId;
+  mockSwitchedSinceLoad = true;
+  // A connect pushes the profile's split rules.
+  mockCliRulesReplaced = true;
+  if (previewSplitPushFails()) {
+    mockSplitWarning =
+      "yipd did not apply this network's split rules (preview: refused); split tunnel was turned off in yipd instead, so no split rules are enforced";
+    throw new Error(`Switched profile, but ${mockSplitWarning}`);
+  }
+  mockSplitWarning = null;
 }
 
 export async function disconnect(): Promise<void> {
@@ -694,6 +1056,18 @@ export async function listProfiles(): Promise<Profile[]> {
     return await invoke<Profile[]>('list_profiles');
   }
   return [...mockProfiles];
+}
+
+/** Add a new profile; an existing id is refused (adding never replaces). */
+export async function addProfile(profile: Profile): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke('add_profile', { profile });
+    return;
+  }
+  if (mockProfiles.some((p) => p.id === profile.id)) {
+    throw new Error(`A profile with id ${profile.id} already exists`);
+  }
+  mockProfiles.push({ ...profile, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
 }
 
 export async function saveProfile(profile: Profile): Promise<void> {
@@ -726,6 +1100,7 @@ export async function listPeers(): Promise<PeerInfo[]> {
   if (isTauriEnvironment()) {
     return await invoke<PeerInfo[]>('list_peers');
   }
+  assertPreviewYipdOnline();
   return mockConnected ? [...mockPeers] : [];
 }
 
@@ -763,6 +1138,7 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
   if (isTauriEnvironment()) {
     return await invoke<TelemetrySnapshot>('get_telemetry');
   }
+  assertPreviewYipdOnline();
 
   if (!mockConnected) {
     return {
@@ -882,6 +1258,7 @@ export async function checkCertificate(): Promise<CertificateInfo> {
   if (isTauriEnvironment()) {
     return await invoke<CertificateInfo>('check_certificate');
   }
+  assertPreviewYipdOnline();
 
   // Browser preview (no Tauri, no yipd): demo values only.
   const now = Math.floor(Date.now() / 1000);
@@ -912,131 +1289,6 @@ export async function renewCertificate(): Promise<CertRenewResult> {
   }
   return { renewed: false, message: 'certificate renewal started', new_not_after: null };
 }
-
-export interface BenchmarkContender {
-  name: string;
-  architecture: string;
-  clean_mbps: number;
-  loss_1pct_mbps: number;
-  loss_3pct_mbps: number;
-  loss_5pct_mbps: number;
-  loss_10pct_mbps: number;
-  clean_udp_loss_pct: number;
-  app_loss_at_5pct_loss_pct: number;
-}
-
-export const HERO_BENCHMARK_MATRIX_2GBPS: BenchmarkContender[] = [
-  {
-    name: 'yip',
-    architecture: 'Userspace + RS-FEC + Crypto Pool',
-    clean_mbps: 1980,
-    loss_1pct_mbps: 1940,
-    loss_3pct_mbps: 1910,
-    loss_5pct_mbps: 1880,
-    loss_10pct_mbps: 1050,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 0.0,
-  },
-  {
-    name: 'wireguard',
-    architecture: 'In-Tree Kernel Module (wg0)',
-    clean_mbps: 1985,
-    loss_1pct_mbps: 38,
-    loss_3pct_mbps: 22,
-    loss_5pct_mbps: 14,
-    loss_10pct_mbps: 4,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.2,
-  },
-  {
-    name: 'amneziawg',
-    architecture: 'In-Tree Kernel Module (awg0)',
-    clean_mbps: 1970,
-    loss_1pct_mbps: 36,
-    loss_3pct_mbps: 20,
-    loss_5pct_mbps: 13,
-    loss_10pct_mbps: 4,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.2,
-  },
-  {
-    name: 'wireguard-go',
-    architecture: 'Userspace Go (wg-go0)',
-    clean_mbps: 1840,
-    loss_1pct_mbps: 31,
-    loss_3pct_mbps: 17,
-    loss_5pct_mbps: 10,
-    loss_10pct_mbps: 3,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.4,
-  },
-  {
-    name: 'tailscale',
-    architecture: 'Userspace Go + WireGuard',
-    clean_mbps: 1760,
-    loss_1pct_mbps: 28,
-    loss_3pct_mbps: 15,
-    loss_5pct_mbps: 9,
-    loss_10pct_mbps: 2,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.5,
-  },
-  {
-    name: 'netbird',
-    architecture: 'Userspace Go + WireGuard',
-    clean_mbps: 1740,
-    loss_1pct_mbps: 27,
-    loss_3pct_mbps: 14,
-    loss_5pct_mbps: 8,
-    loss_10pct_mbps: 2,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.6,
-  },
-  {
-    name: 'nebula',
-    architecture: 'Userspace Go Noise-IK Mesh',
-    clean_mbps: 1690,
-    loss_1pct_mbps: 24,
-    loss_3pct_mbps: 12,
-    loss_5pct_mbps: 7,
-    loss_10pct_mbps: 2,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 5.8,
-  },
-  {
-    name: 'zerotier',
-    architecture: 'Userspace C++ Dual-Layer',
-    clean_mbps: 1420,
-    loss_1pct_mbps: 19,
-    loss_3pct_mbps: 9,
-    loss_5pct_mbps: 5,
-    loss_10pct_mbps: 1,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 6.2,
-  },
-  {
-    name: 'n2n',
-    architecture: 'Userspace C Edge P2P',
-    clean_mbps: 1310,
-    loss_1pct_mbps: 16,
-    loss_3pct_mbps: 8,
-    loss_5pct_mbps: 4,
-    loss_10pct_mbps: 1,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 6.5,
-  },
-  {
-    name: 'openvpn',
-    architecture: 'Userspace OpenSSL (tun0)',
-    clean_mbps: 245,
-    loss_1pct_mbps: 11,
-    loss_3pct_mbps: 4,
-    loss_5pct_mbps: 2,
-    loss_10pct_mbps: 0,
-    clean_udp_loss_pct: 0.0,
-    app_loss_at_5pct_loss_pct: 7.1,
-  },
-];
 
 export async function setCryptoWorkers(workers: number): Promise<void> {
   if (isTauriEnvironment()) {
@@ -1108,9 +1360,9 @@ export async function getSplitTunnelConfig(
 export async function updateSplitTunnelConfig(
   profileId: string,
   config: SplitTunnelConfig
-): Promise<Profile> {
+): Promise<SplitTunnelUpdate> {
   if (isTauriEnvironment()) {
-    return await invoke<Profile>('update_split_tunnel_config', {
+    return await invoke<SplitTunnelUpdate>('update_split_tunnel_config', {
       profileId,
       config,
     });
@@ -1120,7 +1372,11 @@ export async function updateSplitTunnelConfig(
     throw new Error(`Profile ${profileId} not found`);
   }
   prof.split_tunnel = { ...config };
-  return { ...prof };
+  return {
+    profile: { ...prof },
+    applied: false,
+    message: 'Saved to profile, not applied: browser preview has no yipd',
+  };
 }
 
 export async function evaluateSplitRoute(
@@ -1465,83 +1721,39 @@ export async function simulateFecLoss(
   };
 }
 
-let mockNatReport: NatTraversalReport = {
-  nat_type: 'FullCone',
-  external_ip: '198.51.100.77',
-  local_endpoint: '192.168.1.142:443',
-  hairpinning: true,
-  ipv6_direct: true,
-  port_mapping: {
-    protocol: 'Upnp',
-    external_port: 443,
-    internal_port: 443,
-    lease_duration_secs: 7200,
-    active: true,
-  },
-  candidates: [
-    {
-      id: 'cand-host-v6',
-      candidate_type: 'Host',
-      endpoint: '[2600:1700:8490::42]:443',
-      protocol: 'UDP',
-      priority: 2130706431,
-      rtt_ms: 2.1,
-      selected: true,
-    },
-    {
-      id: 'cand-host-v4',
-      candidate_type: 'Host',
-      endpoint: '192.168.1.142:443',
-      protocol: 'UDP',
-      priority: 2113929215,
-      rtt_ms: 0.8,
-      selected: false,
-    },
-    {
-      id: 'cand-srflx-stun',
-      candidate_type: 'Srflx',
-      endpoint: '198.51.100.77:443',
-      protocol: 'UDP',
-      priority: 1694498815,
-      rtt_ms: 14.8,
-      selected: false,
-    },
-    {
-      id: 'cand-relay-derp',
-      candidate_type: 'Relay',
-      endpoint: 'relay-us-east.yip.mesh:443',
-      protocol: 'DERP/HTTPS',
-      priority: 16777215,
-      rtt_ms: 28.4,
-      selected: false,
-    },
-  ],
-  probe_timestamp: '2026-10-28T21:00:00Z',
-};
+let mockNatReport: NatTraversalReport | null = null;
 
-export async function getNatStatus(): Promise<NatTraversalReport> {
+/** The last real STUN probe, or null if none ran. */
+export async function getNatStatus(): Promise<NatTraversalReport | null> {
   if (isTauriEnvironment()) {
-    return await invoke<NatTraversalReport>('get_nat_status');
+    return await invoke<NatTraversalReport | null>('get_nat_status');
   }
-  return { ...mockNatReport };
+  return mockNatReport ? { ...mockNatReport } : null;
 }
 
-export async function runStunProbe(stunServer?: string): Promise<NatTraversalReport> {
+/** Run a real STUN binding probe against `stunServer` (required). */
+export async function runStunProbe(stunServer: string): Promise<NatTraversalReport> {
   if (isTauriEnvironment()) {
     return await invoke<NatTraversalReport>('run_stun_probe', { stunServer });
   }
-
-  const updatedCandidates = mockNatReport.candidates.map((cand) => ({
-    ...cand,
-    rtt_ms: +(cand.rtt_ms + (Math.random() * 1.5 - 0.7)).toFixed(1),
-  }));
-
+  if (!stunServer.trim()) {
+    throw new Error('Enter a STUN server (host:port) to probe');
+  }
+  // Preview only: documentation addresses (RFC 5737), clearly not a real probe.
   mockNatReport = {
-    ...mockNatReport,
-    candidates: updatedCandidates,
+    stun_server: stunServer.trim(),
+    nat_type: 'Unknown',
+    external_ip: '203.0.113.10',
+    local_endpoint: '192.0.2.10:50000',
+    hairpinning: null,
+    ipv6_direct: null,
+    candidates: [
+      { id: 'host-v4', candidate_type: 'Host', endpoint: '192.0.2.10:50000', protocol: 'UDP', priority: 2130706431, rtt_ms: null, selected: false },
+      { id: 'srflx-v4', candidate_type: 'Srflx', endpoint: '203.0.113.10:50000', protocol: 'UDP', priority: 1694498815, rtt_ms: 12.5, selected: false },
+    ],
     probe_timestamp: new Date().toISOString(),
+    notes: ['Browser preview: demo data, no packet was sent.'],
   };
-
   return { ...mockNatReport };
 }
 
@@ -1555,10 +1767,7 @@ let mockDnsConfig: MagicDnsConfig = {
   ],
   doh_provider: 'Cloudflare',
   route_all_dns: true,
-  records: [
-    { name: 'gateway.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::1', ttl_secs: 300 },
-    { name: 'derp.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::ff', ttl_secs: 300 },
-  ],
+  records: [],
 };
 
 export async function getDnsConfig(profileId?: string): Promise<MagicDnsConfig> {
@@ -1635,8 +1844,8 @@ export async function resolveDnsQuery(
           query,
           resolved_ips: [rec.value],
           resolver_type: 'MagicDNS Static Record',
-          latency_ms: 0.2,
-          dnssec_authenticated: true,
+          latency_ms: null,
+          dnssec_authenticated: false,
           authority: `local-authority:${mockDnsConfig.magic_domain}`,
         };
       }
@@ -1648,33 +1857,20 @@ export async function resolveDnsQuery(
         resolved_ips: ['fd00:yip:4f9a::2'],
         resolver_type: 'MagicDNS Peer Direct',
         latency_ms: 6.2,
-        dnssec_authenticated: true,
+        dnssec_authenticated: false,
         authority: 'mesh-node:core-relay-us-east',
       };
     }
   }
 
-  const providerName =
-    typeof mockDnsConfig.doh_provider === 'string'
-      ? mockDnsConfig.doh_provider
-      : 'Custom';
-
-  const providerMap: Record<string, { label: string; ip: string; rtt: number }> = {
-    Cloudflare: { label: 'Cloudflare 1.1.1.1 (DoH)', ip: '104.21.48.91', rtt: 12.4 },
-    Quad9: { label: 'Quad9 9.9.9.9 (DoH / DNSSEC)', ip: '216.21.3.9', rtt: 15.1 },
-    Mullvad: { label: 'Mullvad AdBlock (DoH)', ip: '194.242.2.3', rtt: 18.2 },
-    Custom: { label: 'Custom DoH Resolver', ip: '198.51.100.1', rtt: 14.0 },
-  };
-
-  const choice = providerMap[providerName] ?? providerMap.Cloudflare;
-
+  // Not a mesh name: the system's DNS answers it (as in yip-core).
   return {
     query,
-    resolved_ips: [choice.ip],
-    resolver_type: choice.label,
-    latency_ms: choice.rtt,
-    dnssec_authenticated: true,
-    authority: `encrypted-upstream:${providerName.toLowerCase()}-doh`,
+    resolved_ips: [],
+    resolver_type: "Not in the mesh: answered by the system's DNS",
+    latency_ms: null,
+    dnssec_authenticated: false,
+    authority: 'system-dns',
   };
 }
 
@@ -1816,49 +2012,235 @@ export async function verifyMnemonicQuiz(
   return true;
 }
 
+/** Preview only: the demo "backup file" seals nothing. */
+const PREVIEW_FINGERPRINT = '00000000preview0000000000000000';
+
+/**
+ * Seal the profile's real keys under the phrase and return the backup file.
+ * The backend checks the quiz answers itself; nothing is marked backed up
+ * until {@link verifyKeyBackup} reopens the saved file.
+ */
+export async function createKeyBackup(
+  profileId: string,
+  phrase: string,
+  quizAnswers: [number, string][],
+  passphrase?: string
+): Promise<KeyBackupFile> {
+  if (isTauriEnvironment()) {
+    return await invoke<KeyBackupFile>('create_key_backup', {
+      profileId,
+      phrase,
+      passphrase: passphrase || null,
+      quizAnswers,
+    });
+  }
+  if (!(await verifyMnemonicQuiz(phrase, quizAnswers))) {
+    throw new Error('The quiz answers do not match the recovery phrase');
+  }
+  const prof = mockProfiles.find((p) => p.id === profileId);
+  return {
+    file_name: `${prof?.name ?? 'profile'}.yipkeys`,
+    contents: JSON.stringify({
+      format: 'yip-key-backup',
+      preview: true,
+      profile_id: profileId,
+      seal: previewSealTag(phrase, passphrase ?? ''),
+    }),
+    fingerprint: PREVIEW_FINGERPRINT,
+    network_id: prof?.network_id ?? '',
+  };
+}
+
+/** Reopen a saved backup file with the phrase; marks the profile backed up. */
+export async function verifyKeyBackup(
+  profileId: string,
+  contents: string,
+  phrase: string,
+  passphrase?: string
+): Promise<MnemonicBackupStatus> {
+  if (isTauriEnvironment()) {
+    return await invoke<MnemonicBackupStatus>('verify_key_backup', {
+      profileId,
+      contents,
+      phrase,
+      passphrase: passphrase || null,
+    });
+  }
+  const parsed = parsePreviewBackup(contents);
+  if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {
+    throw new Error('Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed');
+  }
+  const status: MnemonicBackupStatus = {
+    profile_id: profileId,
+    backed_up: true,
+    verified_at: new Date().toISOString(),
+    fingerprint: PREVIEW_FINGERPRINT,
+  };
+  mockBackupStatus[profileId] = status;
+  return status;
+}
+
+/** Restore a profile, with its real keys, from a backup file and its phrase. */
+/** Browser preview only: a non-secret tag standing in for the real seal. */
+function previewSealTag(phrase: string, passphrase: string): string {
+  let h = 2166136261;
+  for (const ch of `${phrase.trim().split(/\s+/).join(' ')}\u0000${passphrase}`) {
+    h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+  }
+  return h.toString(16);
+}
+
+/**
+ * Preview backup files are plain JSON. `overrides` stands in for a backup
+ * whose sealed profile differs from the one saved here (E2E suite).
+ */
+interface PreviewBackupFile {
+  format?: string;
+  profile_id?: string;
+  seal?: string;
+  overrides?: Partial<Pick<Profile, 'id' | 'name' | 'network_id' | 'endpoint' | 'relays'>>;
+}
+
+function parsePreviewBackup(contents: string): PreviewBackupFile {
+  if (contents.length > MAX_BACKUP_BYTES) {
+    throw new Error(`Not a yip key backup file: larger than ${MAX_BACKUP_BYTES} bytes`);
+  }
+  let parsed: PreviewBackupFile;
+  try {
+    parsed = JSON.parse(contents);
+  } catch {
+    throw new Error('Not a yip key backup file');
+  }
+  if (parsed.format !== 'yip-key-backup') {
+    throw new Error('Not a yip key backup file');
+  }
+  return parsed;
+}
+
+/** Open a backup and show what it would restore, without changing anything. */
+export async function previewKeyBackup(
+  phrase: string,
+  backupContents: string,
+  passphrase?: string
+): Promise<KeyBackupPreview> {
+  if (isTauriEnvironment()) {
+    return await invoke<KeyBackupPreview>('preview_key_backup', {
+      phrase,
+      passphrase: passphrase || null,
+      backupContents,
+    });
+  }
+  const parsed = parsePreviewBackup(backupContents);
+  if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {
+    throw new Error('Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed');
+  }
+  const { backup, existing } = previewBackupProfile(parsed);
+  const differences = existing
+    ? PREVIEW_SETTING_FIELDS.filter(
+        (f) => JSON.stringify(existing[f] ?? null) !== JSON.stringify(backup[f] ?? null)
+      ).map((f) => ({ field: f, current: previewValue(existing[f]), backup: previewValue(backup[f]) }))
+    : [];
+  const loose = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return {
+    profile_id: backup.id,
+    profile_name: backup.name,
+    network_id: backup.network_id,
+    fingerprint: PREVIEW_FINGERPRINT,
+    created_at: new Date().toISOString(),
+    settings: PREVIEW_SETTING_FIELDS.map((f) => ({ field: f, value: previewValue(backup[f]) })),
+    backup_hash: previewSealTag(backupContents, ''),
+    existing: existing
+      ? {
+          profile_name: existing.name,
+          fingerprint: PREVIEW_FINGERPRINT,
+          same_keys: true,
+          differences,
+          profile_hash: previewSealTag(JSON.stringify(existing), ''),
+          needs_confirmation: differences.length > 0,
+        }
+      : null,
+    similar_profiles: mockProfiles
+      .filter((p) => p.id !== backup.id)
+      .map((p) => ({
+        profile_name: p.name,
+        same_name: p.name === backup.name || (loose(backup.name) !== '' && loose(p.name) === loose(backup.name)),
+        same_network: p.network_id.toLowerCase() === backup.network_id.toLowerCase(),
+      }))
+      .filter((s) => s.same_name || s.same_network),
+    reset_settings: [],
+    unknown_fields: [],
+    extra_secrets: [],
+  };
+}
+
+const PREVIEW_SETTING_FIELDS = ['name', 'network_id', 'endpoint', 'route_mode', 'relays'] as const;
+
+/** Display form like the Rust side's: lists one entry per line. */
+function previewValue(v: unknown): string {
+  if (v === null || v === undefined) return 'none';
+  if (Array.isArray(v)) return v.length === 0 ? 'none' : v.map(String).join('\n');
+  return String(v);
+}
+
+function previewBackupProfile(parsed: PreviewBackupFile): { backup: Profile; existing: Profile | undefined } {
+  const base = mockProfiles.find((p) => p.id === parsed.profile_id);
+  const backup = {
+    ...(base ?? { id: parsed.profile_id ?? '', name: 'restored', network_id: '', route_mode: 'MeshOnly' }),
+    ...parsed.overrides,
+  } as Profile;
+  return { backup, existing: mockProfiles.find((p) => p.id === backup.id) };
+}
+
+/**
+ * Restore a profile and its keys, bound to a preview: `backupHash` and
+ * `existingProfileHash` come from `previewKeyBackup`, and the restore is
+ * refused if the file or the existing profile changed since. A profile whose
+ * keys or settings differ is replaced only with `replaceExisting`.
+ */
 export async function restoreNodeFromMnemonic(
   phrase: string,
-  passphrase?: string,
-  pin?: string,
-  profileName?: string,
-  networkId?: string
+  backupContents: string,
+  passphrase: string | undefined,
+  backupHash: string,
+  existingProfileHash: string | null,
+  replaceExisting = false
 ): Promise<NodeRestoreResult> {
   if (isTauriEnvironment()) {
     return await invoke<NodeRestoreResult>('restore_node_from_mnemonic', {
       phrase,
       passphrase: passphrase || null,
-      pin: pin || null,
-      profileName: profileName || null,
-      networkId: networkId || null,
+      backupContents,
+      backupHash,
+      existingProfileHash,
+      replaceExisting,
     });
   }
-
-  const name = profileName || 'restored-node';
-  const net = networkId || 'femboy-mesh-primary';
-
-  const restoredProf: Profile = {
-    id: `profile-${Date.now()}`,
-    name,
-    network_id: net,
-    route_mode: 'MeshOnly',
-    assigned_ip: 'fd00:yip:4f9a:2a11:7969:7001:abcd:0024',
-    mnemonic_backup: {
-      profile_id: `profile-${Date.now()}`,
-      backed_up: true,
-      verified_at: new Date().toISOString(),
-      fingerprint: '3a8f...9e21',
-    },
-  };
-
-  mockProfiles.push(restoredProf);
-
+  if (previewSealTag(backupContents, '') !== backupHash) {
+    throw new Error('The backup file differs from the one previewed; open it again before restoring');
+  }
+  const parsed = parsePreviewBackup(backupContents);
+  if (parsed.seal !== previewSealTag(phrase, passphrase ?? '')) {
+    throw new Error('Cannot open the backup: wrong recovery phrase or passphrase, or the file was changed');
+  }
+  const { backup, existing } = previewBackupProfile(parsed);
+  const preview = await previewKeyBackup(phrase, backupContents, passphrase);
+  if ((preview.existing ? preview.existing.profile_hash : null) !== existingProfileHash) {
+    throw new Error('The existing profile changed since the preview; open the backup again before restoring');
+  }
+  if (existing && preview.existing?.needs_confirmation && !replaceExisting) {
+    throw new Error(
+      `A profile with this id ("${existing.name}") already exists with different keys or settings; confirm replacing it to restore`
+    );
+  }
+  mockProfiles = [...mockProfiles.filter((p) => p.id !== backup.id), { ...backup }];
   return {
     success: true,
-    overlay_ipv6: 'fd00:yip:4f9a:2a11:7969:7001:abcd:0024',
-    ed25519_pubkey: 'ed25519_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
-    mlkem768_fingerprint: 'f6b28190c4de1705',
-    profile_name: name,
-    network_id: net,
+    profile_id: backup.id,
+    profile_name: backup.name,
+    network_id: backup.network_id,
+    overlay_ipv6: backup.assigned_ip ?? '',
+    fingerprint: PREVIEW_FINGERPRINT,
+    reset_settings: [],
   };
 }
 
@@ -1871,41 +2253,15 @@ export async function getMnemonicBackupStatus(
     });
   }
 
+  // Preview profiles stand in for profiles that hold their own keys.
   return (
     mockBackupStatus[profileId] ?? {
       profile_id: profileId,
       backed_up: false,
       verified_at: null,
-      fingerprint: '3a8f...9e21',
+      fingerprint: PREVIEW_FINGERPRINT,
     }
   );
-}
-
-export async function setMnemonicBackupStatus(
-  profileId: string,
-  verified: boolean
-): Promise<MnemonicBackupStatus> {
-  if (isTauriEnvironment()) {
-    return await invoke<MnemonicBackupStatus>('set_mnemonic_backup_status', {
-      profileId,
-      verified,
-    });
-  }
-
-  const updated: MnemonicBackupStatus = {
-    profile_id: profileId,
-    backed_up: verified,
-    verified_at: verified ? new Date().toISOString() : null,
-    fingerprint: '3a8f...9e21',
-  };
-  mockBackupStatus[profileId] = updated;
-
-  const prof = mockProfiles.find((p) => p.id === profileId);
-  if (prof) {
-    prof.mnemonic_backup = updated;
-  }
-
-  return updated;
 }
 
 export async function getAuditLogs(
@@ -2075,7 +2431,8 @@ export interface TelemetryStreamFrame {
   seq: number;
   down_mbps: number;
   up_mbps: number;
-  fec_recovery_rate: number;
+  /** null until yipd has recovered or lost something (shown as NO DATA). */
+  fec_recovery_rate: number | null;
   avg_rtt_ms: number;
   peers?: PeerInfo[] | null;
 }
@@ -2156,6 +2513,28 @@ export function describeTunnelState(
  * Subscribe to live `yipd` telemetry frames pushed over the desktop IPC `subscribe` stream (#88).
  * Returns an unlisten function (no-op when running outside Tauri).
  */
+/** The active profile's id (the one the tray and yipd use), if any. */
+export async function getActiveProfileId(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('get_active_profile_id');
+  }
+  const noneSaved =
+    !mockSwitchedSinceLoad &&
+    (window as unknown as { __YIP_PREVIEW_NO_ACTIVE_PROFILE__?: boolean }).__YIP_PREVIEW_NO_ACTIVE_PROFILE__ === true;
+  if (noneSaved) return null;
+  return mockProfiles.some((p) => p.id === mockActiveProfileId) ? mockActiveProfileId : null;
+}
+
+/** Calls `onChange` with the new id whenever the tray switches profile. */
+export async function subscribeProfileChanged(onChange: (profileId: string) => void): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<string>('profile-changed', (event) => {
+    onChange(event.payload);
+  });
+}
+
 export async function subscribeTelemetry(
   onFrame: (frame: TelemetryStreamFrame) => void
 ): Promise<() => void> {

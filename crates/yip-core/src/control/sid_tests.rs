@@ -269,15 +269,18 @@ async fn a_live_pipe_reports_its_owner_and_server() {
     assert!(mine.check_pipe(p, &info).is_ok());
 }
 
-/// yipd's pipe DACL grants clients exactly `0x12019b` (no
-/// `FILE_CREATE_PIPE_INSTANCE`). A pipe granting only that to this user:
-/// tokio's default open (`GENERIC_WRITE`) is denied, ours opens and can
-/// still read the owner.
+/// yipd's pipe DACL grants clients exactly `0x12019b`: everything a
+/// client needs, but not `FILE_CREATE_PIPE_INSTANCE`, so no client can add
+/// an instance of yipd's pipe and answer yipd's clients itself. On a pipe
+/// granting only that to this user, a second server instance is refused,
+/// our open works and can still read the owner. (Windows lets tokio's
+/// default client open through as well: CI showed it, so the client side
+/// of the DACL is not what this test checks.)
 #[cfg(windows)]
 #[allow(unsafe_code)]
 #[tokio::test]
 async fn a_pipe_granting_only_the_client_mask_opens() {
-    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -294,43 +297,49 @@ async fn a_pipe_granting_only_the_client_mask_opens() {
         .user_sid
         .unwrap();
 
-    let sddl: Vec<u16> = format!("D:P(A;;0x12019b;;;{me})")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: a NUL-terminated SDDL string; `sd` receives a LocalAlloc'd
-    // descriptor, freed below.
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            std::ptr::null_mut(),
-        )
-    };
-    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
-    let mut sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
-    let name = format!(r"\\.\pipe\yip-mask-test-{}", std::process::id());
-    // SAFETY: `sa` and the descriptor it points to are valid for the call.
-    let _server = unsafe {
-        ServerOptions::new()
-            .first_pipe_instance(true)
-            .create_with_security_attributes_raw(
-                &name,
-                (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+    // A pipe whose DACL grants `mask` to this user and nothing to anyone.
+    let pipe_granting = |mask: u32, tag: &str| -> (String, NamedPipeServer) {
+        let sddl: Vec<u16> = format!("D:P(A;;{mask:#x};;;{me})")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated SDDL string; `sd` receives a LocalAlloc'd
+        // descriptor, freed below.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
             )
-    }
-    .unwrap();
-    // SAFETY: frees the descriptor allocated above, once.
-    unsafe { LocalFree(sd) };
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let name = format!(r"\\.\pipe\yip-mask-{tag}-{}", std::process::id());
+        // SAFETY: `sa` and the descriptor it points to are valid for the call.
+        let server = unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .create_with_security_attributes_raw(
+                    &name,
+                    (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+                )
+        }
+        .unwrap();
+        // SAFETY: frees the descriptor allocated above, once.
+        unsafe { LocalFree(sd) };
+        (name, server)
+    };
 
-    let denied = ClientOptions::new().open(&name).unwrap_err();
-    assert_eq!(denied.raw_os_error(), Some(5), "{denied}");
+    let (name, _server) = pipe_granting(super::PIPE_CLIENT_ACCESS, "client");
+    // Not `first_pipe_instance`: that alone would be refused the same way.
+    let squat = ServerOptions::new().create(&name).unwrap_err();
+    assert_eq!(squat.raw_os_error(), Some(5), "{squat}");
     let client = super::winpipe::open_pipe(Path::new(&name)).unwrap();
     let info = super::trust::pipe_server(&client);
     assert!(
@@ -339,4 +348,9 @@ async fn a_pipe_granting_only_the_client_mask_opens() {
         info.owner_sid
     );
     assert_eq!(super::PIPE_CLIENT_ACCESS, 0x0012_019b);
+
+    // Control: with FILE_CREATE_PIPE_INSTANCE (0x4) granted too, the same
+    // second instance is created, so the refusal above is the mask's.
+    let (name, _server) = pipe_granting(super::PIPE_CLIENT_ACCESS | 0x4, "instance");
+    let _second = ServerOptions::new().create(&name).unwrap();
 }

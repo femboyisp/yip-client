@@ -14,7 +14,8 @@ public struct SettingsView: View {
     @State private var showMnemonicSheet: Bool = false
     @State private var showQrScannerSheet: Bool = false
     @State private var toastMessage: String?
-    @State private var recoveryMnemonic: String = ""
+    @State private var backupStatus: String = "Checking backup status..."
+    @State private var legacyNotice: Bool = UserDefaults.standard.bool(forKey: KeyBackupStore.legacyNoticeKey)
 
     public init() {}
 
@@ -42,6 +43,16 @@ public struct SettingsView: View {
                     // 4. Network Actions Card
                     networkActionsCard
 
+                    if legacyNotice {
+                        Text("The recovery phrase older versions of this app showed never backed up your keys and could not restore anything. It has been deleted. Make a new key backup. (Tap to dismiss.)")
+                            .font(.system(size: 12))
+                            .foregroundColor(.warningYellow)
+                            .onTapGesture {
+                                legacyNotice = false
+                                UserDefaults.standard.removeObject(forKey: KeyBackupStore.legacyNoticeKey)
+                            }
+                    }
+
                     if let toast = toastMessage {
                         toastBanner(toast)
                     }
@@ -50,15 +61,14 @@ public struct SettingsView: View {
                 .padding(.vertical, 16)
             }
         }
-        .sheet(isPresented: $showMnemonicSheet) {
-            mnemonicSheet
+        .sheet(isPresented: $showMnemonicSheet, onDismiss: refreshBackupStatus) {
+            KeyBackupSheet(vpn: vpn, onClose: { showMnemonicSheet = false })
         }
         .sheet(isPresented: $showQrScannerSheet) {
             QrScannerSheet()
         }
-        .onAppear {
-            loadOrGenerateMnemonic()
-        }
+        .onAppear(perform: refreshBackupStatus)
+        .onChange(of: vpn.activeProfile) { _, _ in refreshBackupStatus() }
     }
 
     // MARK: - Subviews
@@ -453,8 +463,8 @@ public struct SettingsView: View {
             actionRow(
                 icon: "key",
                 iconColor: .warningYellow,
-                title: "Backup Mnemonic",
-                subtitle: "Display 24-word post-quantum seed phrase",
+                title: "Key Backup",
+                subtitle: backupStatus,
                 action: {
                     showMnemonicSheet = true
                 }
@@ -513,66 +523,6 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - Mnemonic Sheet
-
-    private var mnemonicSheet: some View {
-        ZStack {
-            Color.surfaceElevated.ignoresSafeArea()
-
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 20))
-                        .foregroundColor(.warningYellow)
-                    Text("Post-Quantum Recovery Seed")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.textPrimary)
-                }
-
-                Text("Do not share this 24-word phrase with anyone. It is not used for your mesh identity yet: that still comes from the network ticket.")
-                    .font(.system(size: 12))
-                    .foregroundColor(.textSecondary)
-
-                Text(recoveryMnemonic.isEmpty ? "Generating hardware-protected identity..." : recoveryMnemonic)
-                    .font(.system(size: 13, weight: .regular, design: .monospaced))
-                    .foregroundColor(.textPrimary)
-                    .lineSpacing(6)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.oledBlack)
-                    .cornerRadius(12)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12).stroke(Color.cardBorder, lineWidth: 1)
-                    )
-
-                Button(action: {
-                    copyToClipboard(recoveryMnemonic)
-                    showMnemonicSheet = false
-                    showToast("Recovery seed copied to clipboard")
-                }) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 14))
-                        Text("COPY RECOVERY SEED")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    }
-                    .foregroundColor(.neonOrange)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(Color.surfaceCard)
-                    .cornerRadius(10)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10).stroke(Color.cardBorder, lineWidth: 1)
-                    )
-                }
-
-                Spacer()
-            }
-            .padding(20)
-        }
-        .presentationDetents([.medium])
-    }
-
     private func toastBanner(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 12, weight: .medium))
@@ -598,37 +548,23 @@ public struct SettingsView: View {
         }
     }
 
-    private func copyToClipboard(_ text: String) {
-        #if canImport(UIKit)
-        UIPasteboard.general.string = text
-        #elseif canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #endif
-    }
-
-    private func loadOrGenerateMnemonic() {
-        if !recoveryMnemonic.isEmpty { return }
-        let vault = KeychainVault()
-        if let data = try? vault.loadSecret(key: KeychainVault.KnownKey.nodeIdentitySeed),
-           let saved = String(data: data, encoding: .utf8), !saved.isEmpty {
-            self.recoveryMnemonic = saved
+    /// Recomputed against the profile's current keys: a rekeyed profile
+    /// reads as not backed up even if an older backup was verified.
+    private func refreshBackupStatus() {
+        guard let profile = vpn.activeProfile else {
+            backupStatus = "No profile selected"
             return
         }
-
-        #if canImport(CYipCore)
-        if let ptr = yip_mobile_generate_mnemonic() {
-            let jsonString = String(cString: ptr)
-            yip_mobile_tunnel_free_string(ptr)
-            if let data = jsonString.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let phrase = json["phrase"] as? String {
-                self.recoveryMnemonic = phrase
-                if let phraseData = phrase.data(using: .utf8) {
-                    try? vault.saveSecret(key: KeychainVault.KnownKey.nodeIdentitySeed, secretData: phraseData)
-                }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text: String
+            do {
+                let stored = KeyBackupStore.loadStatus(profileId: profile.id, vault: KeychainVault())
+                let (ok, at) = try KeyBackup.status(profile, stored: stored)
+                text = ok ? "Backed up (verified \(at ?? "?"))" : "NOT backed up"
+            } catch {
+                text = "Backup status unavailable: \(error.localizedDescription)"
             }
+            DispatchQueue.main.async { backupStatus = text }
         }
-        #endif
     }
 }

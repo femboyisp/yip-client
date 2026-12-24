@@ -248,7 +248,10 @@ pub struct MagicDnsConfig {
     /// Opt-in per-network mesh mDNS discovery (off by default, mirroring yipd #383 / #64).
     #[serde(default)]
     pub mdns_enabled: bool,
-    #[serde(default = "default_records")]
+    #[serde(
+        default = "default_records",
+        deserialize_with = "records_without_old_samples"
+    )]
     pub records: Vec<DnsRecord>,
 }
 
@@ -279,21 +282,33 @@ fn default_upstreams() -> Vec<UpstreamDns> {
     ]
 }
 
+/// No static records until the user adds some (the old sample records
+/// named hosts that do not exist, with addresses that do not parse).
 fn default_records() -> Vec<DnsRecord> {
-    vec![
-        DnsRecord {
-            name: "gateway.yip".to_string(),
-            record_type: "AAAA".to_string(),
-            value: "fd00:yip:4f9a::1".to_string(),
-            ttl_secs: 300,
-        },
-        DnsRecord {
-            name: "derp.yip".to_string(),
-            record_type: "AAAA".to_string(),
-            value: "fd00:yip:4f9a::ff".to_string(),
-            ttl_secs: 300,
-        },
-    ]
+    Vec::new()
+}
+
+/// The sample records older versions saved into every profile: dropped
+/// when a profile is read, so they stop resolving. A record of the user's
+/// with the same name and another address is kept.
+const OLD_SAMPLE_RECORDS: [(&str, &str); 2] = [
+    ("gateway.yip", "fd00:yip:4f9a::1"),
+    ("derp.yip", "fd00:yip:4f9a::ff"),
+];
+
+fn records_without_old_samples<'de, D>(deserializer: D) -> Result<Vec<DnsRecord>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let records = Vec::<DnsRecord>::deserialize(deserializer)?;
+    Ok(records
+        .into_iter()
+        .filter(|r| {
+            !OLD_SAMPLE_RECORDS
+                .iter()
+                .any(|(name, value)| r.name == *name && r.value == *value)
+        })
+        .collect())
 }
 
 impl Default for MagicDnsConfig {
@@ -311,14 +326,66 @@ impl Default for MagicDnsConfig {
     }
 }
 
+/// `resolver_type` for a name outside the mesh, which the system's DNS
+/// answers.
+pub const NOT_IN_MESH: &str = "Not in the mesh: answered by the system's DNS";
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DnsResolutionResult {
     pub query: String,
     pub resolved_ips: Vec<String>,
     pub resolver_type: String,
-    pub latency_ms: f64,
+    /// The peer's measured tunnel RTT for a mesh peer answer; `None`
+    /// otherwise. No DNS query is sent or timed here.
+    pub latency_ms: Option<f64>,
+    /// Whether the answer was DNSSEC-validated. Nothing here validates
+    /// DNSSEC, so it is always false.
     pub dnssec_authenticated: bool,
     pub authority: String,
+}
+
+/// Whether `raw` names `label`: equal ignoring case, or equal in DNS-label
+/// form.
+fn label_matches(label: &str, raw: &str) -> bool {
+    let raw = raw.trim();
+    !raw.is_empty() && (label == raw.to_lowercase() || label == sanitize_dns_label(raw))
+}
+
+/// The one peer `label` names, or `None` when none or several do.
+fn only_match<'a>(
+    label: &str,
+    peers: &'a [PeerInfo],
+    name: impl Fn(&PeerInfo) -> Option<&str>,
+) -> Option<&'a PeerInfo> {
+    let mut found = peers
+        .iter()
+        .filter(|p| name(p).is_some_and(|n| label_matches(label, n)));
+    match (found.next(), found.next()) {
+        (Some(peer), None) => Some(peer),
+        _ => None,
+    }
+}
+
+/// The peer a MagicDNS label names. yipd's resolved name is unique on the
+/// node, so it is tried first across all peers; then the operator's alias,
+/// the controller's name and, for a peer with no reported name, its
+/// key-based name, each only when exactly one peer has it. The order of
+/// the peer list never decides.
+fn find_peer_by_label<'a>(label: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
+    peers
+        .iter()
+        .find(|p| {
+            p.resolved_name
+                .as_deref()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(label))
+        })
+        .or_else(|| only_match(label, peers, |p| p.alias.as_deref()))
+        .or_else(|| only_match(label, peers, |p| p.controller_name.as_deref()))
+        .or_else(|| {
+            only_match(label, peers, |p| {
+                (!p.has_reported_name()).then_some(p.name.as_str())
+            })
+        })
 }
 
 impl MagicDnsConfig {
@@ -356,8 +423,9 @@ impl MagicDnsConfig {
         Ok(())
     }
 
-    /// Resolves a domain name according to MagicDNS overlay splitting rules
-    /// or falls back to encrypted DoH/DoT upstream resolvers.
+    /// Resolves a name from the saved static records and the mesh peers. A
+    /// name outside the mesh is left to the system's DNS: nothing is looked
+    /// up, so the answer has no address.
     pub fn resolve_query(&self, query: &str, peers: &[PeerInfo]) -> DnsResolutionResult {
         let clean = query.trim().trim_end_matches('.').to_lowercase();
 
@@ -370,8 +438,8 @@ impl MagicDnsConfig {
                         query: query.to_string(),
                         resolved_ips: vec![rec.value.clone()],
                         resolver_type: "MagicDNS Static Record".to_string(),
-                        latency_ms: 0.2,
-                        dnssec_authenticated: true,
+                        latency_ms: None,
+                        dnssec_authenticated: false,
                         authority: format!("local-authority:{}", self.magic_domain),
                     };
                 }
@@ -405,52 +473,28 @@ impl MagicDnsConfig {
             };
 
             if let Some(target_label) = candidate_label {
-                for peer in peers {
-                    let raw_name = peer.name.trim();
-                    if raw_name.is_empty() {
-                        continue;
-                    }
-                    let peer_name = raw_name.to_lowercase();
-                    let peer_label = sanitize_dns_label(raw_name);
-                    if target_label == peer_name || target_label == peer_label {
-                        return DnsResolutionResult {
-                            query: query.to_string(),
-                            resolved_ips: vec![peer.ip.clone()],
-                            resolver_type: "MagicDNS Peer Direct".to_string(),
-                            latency_ms: peer.rtt_ms.max(0.4),
-                            dnssec_authenticated: true,
-                            authority: format!("mesh-node:{}", peer.name),
-                        };
-                    }
+                if let Some(peer) = find_peer_by_label(target_label, peers) {
+                    return DnsResolutionResult {
+                        query: query.to_string(),
+                        resolved_ips: vec![peer.ip.clone()],
+                        resolver_type: "MagicDNS Peer Direct".to_string(),
+                        latency_ms: (peer.rtt_ms > 0.0).then_some(peer.rtt_ms),
+                        dnssec_authenticated: false,
+                        authority: format!("mesh-node:{}", peer.name),
+                    };
                 }
             }
         }
 
-        // 3. Upstream fallback using DoH/DoT
-        let (resolver, latency) = match self.doh_provider {
-            DohProvider::Cloudflare => ("Cloudflare 1.1.1.1 (DoH)", 12.4),
-            DohProvider::Quad9 => ("Quad9 9.9.9.9 (DoH / DNSSEC)", 15.1),
-            DohProvider::Mullvad => ("Mullvad AdBlock (DoH)", 18.2),
-            DohProvider::Custom(_) => ("Custom DoH Resolver", 14.0),
-        };
-
-        let synthetic_ip = if clean == "example.com" {
-            "93.184.216.34".to_string()
-        } else if clean == "quad9.net" {
-            "216.21.3.9".to_string()
-        } else if clean.contains("v6") || clean.contains("ipv6") {
-            "2606:4700:4700::1111".to_string()
-        } else {
-            "104.21.48.91".to_string()
-        };
-
+        // 3. Not a mesh name: the system's DNS answers it. Nothing is
+        //    looked up here, so there is no address and no timing to show.
         DnsResolutionResult {
             query: query.to_string(),
-            resolved_ips: vec![synthetic_ip],
-            resolver_type: resolver.to_string(),
-            latency_ms: latency,
-            dnssec_authenticated: true,
-            authority: format!("encrypted-upstream:{}", self.doh_provider.endpoint_url()),
+            resolved_ips: Vec::new(),
+            resolver_type: NOT_IN_MESH.to_string(),
+            latency_ms: None,
+            dnssec_authenticated: false,
+            authority: "system-dns".to_string(),
         }
     }
 }
@@ -533,6 +577,82 @@ mod tests {
         let res = cfg.resolve_query("zoa-laptop.home-mesh.yip", &peers);
         assert_eq!(res.resolved_ips, vec!["fd00::42"]);
         assert_eq!(res.resolver_type, "MagicDNS Peer Direct");
+
+        // A peer shown by its alias still resolves by yipd's resolved name.
+        let mut named = PeerInfo {
+            alias: Some("Mum's laptop".to_string()),
+            resolved_name: Some("laptop-7".to_string()),
+            name_source: Some("ca_pinned".to_string()),
+            ip: "fd00::77".to_string(),
+            ..PeerInfo::default()
+        };
+        named.relabel();
+        let res = cfg.resolve_query("laptop-7.home-mesh.yip", &[named]);
+        assert_eq!(res.resolved_ips, vec!["fd00::77"]);
+        assert!(!res.dnssec_authenticated);
+    }
+
+    fn peer(ip: &str, f: impl FnOnce(&mut PeerInfo)) -> PeerInfo {
+        let mut p = PeerInfo {
+            ip: ip.to_string(),
+            ..PeerInfo::default()
+        };
+        f(&mut p);
+        p.relabel();
+        p
+    }
+
+    #[test]
+    fn magic_dns_name_conflict_follows_yipds_resolved_names_not_list_order() {
+        // The controller calls A `db`; member X names itself `db`. yipd
+        // gives `db` to X and `db-2` to A. A comes first in the list.
+        let cfg = MagicDnsConfig::default();
+        let a = peer("fd00::a", |p| {
+            p.controller_name = Some("db".into());
+            p.resolved_name = Some("db-2".into());
+            p.name_source = Some("controller_name".into());
+        });
+        let x = peer("fd00::b", |p| {
+            p.resolved_name = Some("db".into());
+            p.name_source = Some("gossip_hint".into());
+        });
+        let peers = vec![a, x];
+        assert_eq!(
+            cfg.resolve_query("db", &peers).resolved_ips,
+            vec!["fd00::b"]
+        );
+        assert_eq!(
+            cfg.resolve_query("db.home-mesh.yip", &peers).resolved_ips,
+            vec!["fd00::b"]
+        );
+        assert_eq!(
+            cfg.resolve_query("db-2", &peers).resolved_ips,
+            vec!["fd00::a"]
+        );
+
+        // An alias beats a controller's name.
+        let peers = vec![
+            peer("fd00::c", |p| p.controller_name = Some("nas".into())),
+            peer("fd00::d", |p| p.alias = Some("NAS".into())),
+        ];
+        assert_eq!(
+            cfg.resolve_query("nas", &peers).resolved_ips,
+            vec!["fd00::d"]
+        );
+
+        // A controller's name two peers share names neither.
+        let peers = vec![
+            peer("fd00::e", |p| p.controller_name = Some("web".into())),
+            peer("fd00::f", |p| p.controller_name = Some("web".into())),
+        ];
+        let res = cfg.resolve_query("web", &peers);
+        assert_ne!(res.resolver_type, "MagicDNS Peer Direct");
+        // One peer with it: it resolves.
+        let peers = vec![peer("fd00::e", |p| p.controller_name = Some("web".into()))];
+        assert_eq!(
+            cfg.resolve_query("web", &peers).resolved_ips,
+            vec!["fd00::e"]
+        );
 
         // External FQDNs and over-deep `.yip` names must NOT hijack to mesh peers!
         let ext = cfg.resolve_query("zoa-laptop.example.com", &peers);

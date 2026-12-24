@@ -3,8 +3,10 @@
 //! yipd's pipe (femboyisp/yip#548) grants its control clients `0x12019b`:
 //! read and write data, attributes and extended attributes, `READ_CONTROL`
 //! and `SYNCHRONIZE`, but not `FILE_CREATE_PIPE_INSTANCE`, so a client
-//! cannot add instances of yipd's pipe. tokio's `ClientOptions` asks for
-//! `GENERIC_WRITE`, which includes that right, and would be denied.
+//! cannot add instances of yipd's pipe. The app asks for exactly that mask
+//! rather than tokio's `GENERIC_READ | GENERIC_WRITE`, which Windows also
+//! lets through (CI showed it), so the access it holds is what yipd grants
+//! and no more.
 #![allow(unsafe_code)]
 
 use std::os::windows::ffi::OsStrExt;

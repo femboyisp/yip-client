@@ -70,8 +70,26 @@ export function decodeTicket(raw: string): NetworkTicket {
   let jsonStr = '';
 
   if (cleaned.startsWith('yip://')) {
+    let url: URL;
     try {
-      const url = new URL(cleaned);
+      url = new URL(cleaned);
+    } catch {
+      throw new Error('Malformed yip:// invitation link');
+    }
+    // A parameter given twice is refused, as on the Rust side.
+    const aliases: Record<string, string> = {
+      network_id: 'net',
+      networkid: 'net',
+      route_mode: 'mode',
+      routemode: 'mode',
+    };
+    const seen = new Set<string>();
+    for (const key of url.searchParams.keys()) {
+      const k = aliases[key.toLowerCase()] ?? key.toLowerCase();
+      if (seen.has(k)) throw new Error(`Duplicate parameter '${k}' in yip:// link`);
+      seen.add(k);
+    }
+    try {
       const ticketParam = url.searchParams.get('ticket');
       if (ticketParam) {
         jsonStr = decodeBase64Payload(ticketParam);

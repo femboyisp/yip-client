@@ -4,6 +4,16 @@
     getStatus,
     listProfiles,
     connectProfile,
+    getSplitPushWarning,
+    getActiveProfileId,
+    subscribeProfileChanged,
+    getYipdNetworkWarning,
+    getSplitDrift,
+    applyActiveSplitRules,
+    takeTrayError,
+    subscribeTrayError,
+    importTicket,
+    addProfile,
     disconnect,
     listPeers,
     getTelemetry,
@@ -19,6 +29,7 @@
     describeTunnelState,
     isAttached,
     type TunnelState,
+    PREVIEW_MODE,
     type DaemonStatus,
     type Profile,
     type PeerInfo,
@@ -26,6 +37,8 @@
     type CertificateInfo,
     type SplitTunnelConfig,
     type DaitaConfig,
+    type SplitTunnelUpdate,
+    type SplitDrift,
   } from '$lib/api';
   import HeroCard from '$lib/components/HeroCard.svelte';
   import CertificateStatusCard from '$lib/components/CertificateStatusCard.svelte';
@@ -43,9 +56,9 @@
   import MnemonicWizardCard from '$lib/components/MnemonicWizardCard.svelte';
 
   let status = $state<DaemonStatus>({
-    connected: true,
-    overlay_ip: 'fd00:yip:4f9a::2a',
-    network_id: 'femboy-mesh-primary',
+    connected: false,
+    overlay_ip: null,
+    network_id: null,
   });
 
   let tunnel = $state<TunnelState>({ state: 'connected' });
@@ -67,18 +80,92 @@
     return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0;
   }
 
-  let telemetry = $state<TelemetrySnapshot>({
-    down_mbps: 24.8,
-    up_mbps: 6.2,
-    fec_recovery_rate: 100.0,
-    avg_rtt_ms: 6.2,
-    sparkline_samples: [
-      18, 24, 32, 28, 45, 52, 60, 58, 64, 72, 85, 78, 65, 70, 80,
-      88, 92, 85, 76, 79, 84, 91, 95, 88, 82, 86, 90, 94, 92, 89,
-    ],
-  });
+  // No data until yipd reports some: zeros, never a canned sample (#110).
+  function emptyTelemetry(): TelemetrySnapshot {
+    return {
+      down_mbps: 0,
+      up_mbps: 0,
+      fec_recovery_rate: 0,
+      avg_rtt_ms: 0,
+      sparkline_samples: [],
+    };
+  }
+  let telemetry = $state<TelemetrySnapshot>(emptyTelemetry());
+  // When yipd last pushed a telemetry frame; while frames arrive, the live
+  // figures come from them, never from the polled snapshot (zeros).
+  let lastStreamMs = 0;
+  // The FEC rate shown is a measurement: from a live frame, or from a
+  // snapshot that carries counters. Otherwise it is shown as NO DATA.
+  let fecRateKnown = $state(false);
+  const STREAM_FRESH_MS = 3000;
+  // The graph is cleared whenever the label goes back to NO DATA, so it
+  // never shows old rates next to it.
+  function setFecRateKnown(known: boolean) {
+    if (fecRateKnown && !known) {
+      fecSamples = Array(30).fill(0);
+    }
+    fecRateKnown = known;
+  }
+
+  // Why yipd is not applying the active profile's split rules, if so, and
+  // the last profile-switch error. Kept until a later switch succeeds.
+  let splitWarning = $state<string | null>(null);
+  // The profile shown is not the one the app has active (yipd was down
+  // when it was picked, it was just restored, or none is saved): yipd gets
+  // the active profile's rules, not the shown one's.
+  let shownIsNotActive = $state(false);
+  // yipd runs other split rules than the active profile (a CLI change, or
+  // rules it held when the app started): shown, never overwritten silently.
+  let splitDrift = $state<SplitDrift | null>(null);
+  // The comparison itself failed: not the same as "no difference".
+  let splitDriftUnverified = $state(false);
+  const NOT_ACTIVE_WARNING =
+    'This is not the active network: its split rules are not applied. Select it again to switch.';
+  // Set when the selected profile is for another network than yipd runs.
+  let networkWarning = $state<string | null>(null);
+  let switchError = $state<string | null>(null);
+
+  // Every profile switch goes through here: a failure (yipd down, or yipd
+  // refusing the split rules) is shown, and the caller still refreshes.
+  async function switchTo(id: string) {
+    try {
+      await connectProfile(id);
+      switchError = null;
+    } catch (e) {
+      switchError = `PROFILE SWITCH INCOMPLETE: ${e instanceof Error ? e.message : String(e)}`;
+      console.warn('Profile switch incomplete:', e);
+    }
+  }
+
+  async function refreshSplitWarning() {
+    try {
+      const [w, active] = await Promise.all([getSplitPushWarning(), getActiveProfileId()]);
+      shownIsNotActive = activeProfileId !== null && active !== activeProfileId;
+      if (shownIsNotActive) {
+        splitWarning = NOT_ACTIVE_WARNING;
+      } else {
+        // Never shown next to another profile's rules.
+        splitWarning = w && w.profile_id === activeProfileId ? w.message : null;
+      }
+      networkWarning = await getYipdNetworkWarning();
+      let drift: SplitDrift | null = null;
+      splitDriftUnverified = false;
+      if (!shownIsNotActive) {
+        try {
+          drift = await getSplitDrift();
+        } catch (e) {
+          console.warn("Could not verify yipd's split rules:", e);
+          splitDriftUnverified = true;
+        }
+      }
+      splitDrift = drift && drift.profile_id === activeProfileId ? drift : null;
+    } catch (e) {
+      console.warn('Failed to read the split-rule status:', e);
+    }
+  }
 
   async function refreshData() {
+    void refreshSplitWarning();
     try {
       tunnel = await getTunnelState();
       if (tunnel.state === 'connected') {
@@ -92,19 +179,45 @@
       ]);
       status = newStatus;
       peers = newPeers;
-      telemetry = newTelemetry;
-      certInfo = newCert;
-      if (newStatus.connected) {
-        fecSamples = [...fecSamples.slice(-29), clampFec(newTelemetry.fec_recovery_rate)];
+      if (newStatus.connected && Date.now() - lastStreamMs < STREAM_FRESH_MS) {
+        // Frames are arriving: keep their figures and graph, take only
+        // what the frames do not carry from the snapshot.
+        telemetry = {
+          ...newTelemetry,
+          down_mbps: telemetry.down_mbps,
+          up_mbps: telemetry.up_mbps,
+          avg_rtt_ms: telemetry.avg_rtt_ms,
+          fec_recovery_rate: telemetry.fec_recovery_rate,
+          sparkline_samples: telemetry.sparkline_samples,
+        };
+      } else {
+        telemetry = newTelemetry;
+        // The desktop poll has no measured rate (zeros, no counters).
+        setFecRateKnown(newStatus.connected && !!newTelemetry.fec_counters);
+        if (fecRateKnown) {
+          fecSamples = [...fecSamples.slice(-29), clampFec(newTelemetry.fec_recovery_rate)];
+        }
       }
+      certInfo = newCert;
     } catch (e) {
       console.warn('Failed to poll telemetry or status (daemon offline):', e);
+      // Frames still arriving: yipd is up, keep the live figures. The poll
+      // clears them once frames have stopped.
+      if (Date.now() - lastStreamMs < STREAM_FRESH_MS) {
+        return;
+      }
+      // yipd stopped: drop everything it last reported instead of showing
+      // stale figures as if they were current.
       status = {
         connected: false,
         overlay_ip: null,
         network_id: null,
       };
       peers = [];
+      telemetry = emptyTelemetry();
+      certInfo = null;
+      setFecRateKnown(false);
+      fecSamples = Array(30).fill(0);
     }
   }
 
@@ -114,11 +227,12 @@
     return result.message;
   }
 
-  async function handleUpdateSplitTunnel(config: SplitTunnelConfig) {
+  async function handleUpdateSplitTunnel(config: SplitTunnelConfig): Promise<SplitTunnelUpdate> {
     const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-    const updated = await updateSplitTunnelConfig(targetId, config);
-    profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
+    const result = await updateSplitTunnelConfig(targetId, config);
+    profiles = profiles.map((p) => (p.id === result.profile.id ? result.profile : p));
     await refreshData();
+    return result;
   }
 
   async function handleUpdateDaita(config: DaitaConfig) {
@@ -136,26 +250,29 @@
     profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
   }
 
-  async function handleProfileRestored() {
+  async function handleProfileRestored(result: { profile_id: string }) {
     profiles = await listProfiles();
-    if (profiles.length > 0) {
+    if (profiles.some((p) => p.id === result.profile_id)) {
+      activeProfileId = result.profile_id;
+    } else if (profiles.length > 0) {
       activeProfileId = profiles[profiles.length - 1].id;
     }
     await refreshData();
   }
 
   async function toggleConnection() {
-    try {
-      // The app's link decides, not whether yipd reported a tunnel.
-      if (isAttached(tunnel)) {
+    // The app's link decides, not whether yipd reported a tunnel.
+    if (isAttached(tunnel)) {
+      try {
         await disconnect();
-      } else {
-        const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
-        await connectProfile(targetId);
+        switchError = null;
+      } catch (e) {
+        switchError = `DISCONNECT FAILED: ${e instanceof Error ? e.message : String(e)}`;
       }
-    } catch (e) {
-      // The tunnel state carries the reason too; keep this for the mock UI.
-      tunnel = { state: 'error', detail: String(e) };
+    } else {
+      const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+      // A failure to reach yipd also arrives as the tunnel state's reason.
+      await switchTo(targetId);
     }
     tunnel = await getTunnelState().catch(() => tunnel);
     await refreshData();
@@ -164,18 +281,25 @@
   async function handleSelectProfile(id: string) {
     activeProfileId = id;
     if (status.connected) {
-      await connectProfile(id);
+      await switchTo(id);
     }
     await refreshData();
   }
 
   async function handleAddProfile(profile: Profile) {
-    await saveProfile(profile);
+    await addProfile(profile);
     profiles = await listProfiles();
     activeProfileId = profile.id;
     if (status.connected) {
-      await connectProfile(profile.id);
+      await switchTo(profile.id);
     }
+    await refreshData();
+  }
+
+  async function handleImportTicket(ticket: string, ticketHash: string, confirm: boolean) {
+    // Added, not switched to: the user picks it from the list.
+    await importTicket(ticket, ticketHash, confirm);
+    profiles = await listProfiles();
     await refreshData();
   }
 
@@ -183,7 +307,7 @@
     await saveProfile(profile);
     profiles = await listProfiles();
     if (status.connected && profile.id === activeProfileId) {
-      await connectProfile(profile.id);
+      await switchTo(profile.id);
     }
     await refreshData();
   }
@@ -194,14 +318,59 @@
     let unlistenTelemetry: (() => void) | null = null;
     let unlistenTunnel: (() => void) | null = null;
     let lastStreamMs = 0;
+    let unlistenProfileChanged: (() => void) | null = null;
+    let unlistenTrayError: (() => void) | null = null;
     let lastStatusRefreshMs = 0;
 
     async function init() {
       try {
         const loadedProfiles = await listProfiles();
         profiles = loadedProfiles;
-        if (loadedProfiles.length > 0) {
+        // Start on the profile the tray and yipd use, not the first listed.
+        const active = await getActiveProfileId().catch(() => null);
+        if (active && loadedProfiles.some((p) => p.id === active)) {
+          activeProfileId = active;
+        } else if (loadedProfiles.length > 0) {
           activeProfileId = loadedProfiles[0].id;
+        }
+        // Follow switches made from the tray: the active profile is read
+        // back from the app, not taken from the event. Each subscription
+        // has its own try, so one failing does not stop the other.
+        try {
+          const unlistenProfile = await subscribeProfileChanged(() => {
+            void (async () => {
+              const id = await getActiveProfileId().catch(() => null);
+              if (id) activeProfileId = id;
+              await refreshData();
+            })();
+          });
+          if (destroyed) {
+            unlistenProfile();
+          } else {
+            unlistenProfileChanged = unlistenProfile;
+          }
+        } catch (e) {
+          console.warn('Cannot follow profile switches from the tray:', e);
+        }
+        // A failed tray action is shown here, not only on stderr.
+        const showTrayError = (message: string) => {
+          switchError = `TRAY: ${message}`;
+        };
+        try {
+          const pending = await takeTrayError();
+          if (pending) showTrayError(pending);
+          const unlistenTray = await subscribeTrayError(() => {
+            void takeTrayError().then((m) => {
+              if (m) showTrayError(m);
+            });
+          });
+          if (destroyed) {
+            unlistenTray();
+          } else {
+            unlistenTrayError = unlistenTray;
+          }
+        } catch (e) {
+          console.warn('Cannot show tray errors:', e);
         }
         // Listen first, then read: a change between the two is not lost.
         const unlistenState = await subscribeTunnelState((t) => {
@@ -226,32 +395,41 @@
         tunnel = await getTunnelState();
         await refreshData();
         lastStatusRefreshMs = Date.now();
-        const unlisten = await subscribeTelemetry((frame) => {
-          const now = Date.now();
-          lastStreamMs = now;
-          const totalMbps = Math.round((frame.down_mbps + frame.up_mbps) * 10) / 10;
-          telemetry = {
-            ...telemetry,
-            down_mbps: frame.down_mbps,
-            up_mbps: frame.up_mbps,
-            avg_rtt_ms: frame.avg_rtt_ms,
-            fec_recovery_rate: frame.fec_recovery_rate,
-            sparkline_samples: [...telemetry.sparkline_samples.slice(-29), totalMbps],
-          };
-          fecSamples = [...fecSamples.slice(-29), clampFec(frame.fec_recovery_rate)];
-          if (Array.isArray(frame.peers)) {
-            peers = frame.peers;
+        try {
+          const unlisten = await subscribeTelemetry((frame) => {
+            const now = Date.now();
+            lastStreamMs = now;
+            // null: yipd has recovered and lost nothing yet (NO DATA).
+            const fecRate = frame.fec_recovery_rate;
+            setFecRateKnown(typeof fecRate === 'number' && Number.isFinite(fecRate));
+            const totalMbps = Math.round((frame.down_mbps + frame.up_mbps) * 10) / 10;
+            telemetry = {
+              ...telemetry,
+              down_mbps: frame.down_mbps,
+              up_mbps: frame.up_mbps,
+              avg_rtt_ms: frame.avg_rtt_ms,
+              fec_recovery_rate: fecRate ?? 0,
+              sparkline_samples: [...telemetry.sparkline_samples.slice(-29), totalMbps],
+            };
+            if (fecRateKnown) {
+              fecSamples = [...fecSamples.slice(-29), clampFec(fecRate ?? 0)];
+            }
+            if (Array.isArray(frame.peers)) {
+              peers = frame.peers;
+            }
+            // If daemon just came online or status/cert is >15s old, refresh status & certInfo.
+            if (!status.connected || now - lastStatusRefreshMs >= 15000) {
+              lastStatusRefreshMs = now;
+              void refreshData();
+            }
+          });
+          if (destroyed) {
+            unlisten();
+          } else {
+            unlistenTelemetry = unlisten;
           }
-          // If daemon just came online or status/cert is >15s old, refresh status & certInfo.
-          if (!status.connected || now - lastStatusRefreshMs >= 15000) {
-            lastStatusRefreshMs = now;
-            void refreshData();
-          }
-        });
-        if (destroyed) {
-          unlisten();
-        } else {
-          unlistenTelemetry = unlisten;
+        } catch (e) {
+          console.warn('Cannot subscribe to live telemetry:', e);
         }
       } catch (e) {
         console.warn('Init error', e);
@@ -261,7 +439,7 @@
     init();
     timer = window.setInterval(() => {
       // Skip 1s poll when yipd `subscribe` frames are arriving live (#88).
-      if (Date.now() - lastStreamMs >= 3000) {
+      if (Date.now() - lastStreamMs >= STREAM_FRESH_MS) {
         lastStatusRefreshMs = Date.now();
         refreshData();
       }
@@ -276,6 +454,8 @@
       if (unlistenTunnel) {
         unlistenTunnel();
       }
+      unlistenProfileChanged?.();
+      unlistenTrayError?.();
     };
   });
 </script>
@@ -290,11 +470,43 @@
     avgRttMs={telemetry.avg_rtt_ms}
     onselect={handleSelectProfile}
     onadd={handleAddProfile}
+    onimport={handleImportTicket}
     onedit={handleEditProfile}
   />
 
   <!-- Main View Area -->
   <main class="flex-1 h-full min-h-0 flex flex-col min-w-0 bg-oled overflow-y-auto">
+    {#if PREVIEW_MODE}
+      <div
+        role="status"
+        data-testid="preview-banner"
+        class="px-6 py-2 bg-neonOrange/15 border-b border-neonOrange/50 text-[11px] font-mono font-bold text-neonOrange tracking-wider"
+      >
+        BROWSER PREVIEW — DEMO DATA, NO TUNNEL. RUN THE DESKTOP APP TO SEE YIPD'S REAL STATE.
+      </div>
+    {/if}
+
+    {#if networkWarning}
+      <div
+        role="status"
+        data-testid="yipd-network-warning"
+        class="px-6 py-2 bg-amber-950/40 border-b border-amber-600 text-[11px] font-mono font-bold text-amber-300"
+      >
+        NOT THE NETWORK YIPD RUNS: {networkWarning}
+      </div>
+    {/if}
+
+    {#if switchError}
+      <div
+        role="alert"
+        data-testid="switch-error"
+        class="px-6 py-2 bg-red-950/40 border-b border-red-700 text-[11px] font-mono font-bold text-red-300 flex items-center justify-between gap-3"
+      >
+        <span>{switchError}</span>
+        <button type="button" class="px-2 py-0.5 border border-red-700 text-[10px]" onclick={() => (switchError = null)}>DISMISS</button>
+      </div>
+    {/if}
+
     <!-- Top System Header Bar -->
     <header class="border-b border-cardBorder bg-neutral-950/40 px-6 py-3 flex items-center justify-between text-xs font-mono">
       <div class="flex items-center gap-3">
@@ -344,13 +556,14 @@
       <EqualizerSparkline
         {telemetry}
         {fecSamples}
+        {fecRateKnown}
         connected={status.connected}
         {activeProfile}
         onupdateprofile={async (updated) => {
           const prev = profiles.find((p) => p.id === updated.id);
           profiles = profiles.map((p) => (p.id === updated.id ? updated : p));
           if (status.connected && prev && prev.route_mode !== updated.route_mode) {
-            await connectProfile(updated.id);
+            await switchTo(updated.id);
             await refreshData();
           }
         }}
@@ -359,6 +572,7 @@
       <!-- 4. Mesh Diagnostics & Telemetry Jitter Engine -->
       <DiagnosticPanel
         {telemetry}
+        {fecRateKnown}
         connected={status.connected}
       />
 
@@ -370,6 +584,18 @@
       <!-- 5. Split-Tunnel Application & Route Exclusion Engine -->
       <SplitTunnelCard
         {activeProfile}
+        {splitWarning}
+        notApplied={shownIsNotActive}
+        {splitDrift}
+        {splitDriftUnverified}
+        onapplyprofilerules={async () => {
+          try {
+            await applyActiveSplitRules();
+          } catch (e) {
+            switchError = `SPLIT RULES NOT APPLIED: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          await refreshData();
+        }}
         bypassStats={telemetry.bypass_stats}
         onupdate={handleUpdateSplitTunnel}
       />
@@ -393,10 +619,8 @@
         connected={status.connected}
       />
 
-      <!-- 9. Interactive NAT Traversal Debugger & STUN/UPnP/DERP Candidate Matrix -->
-      <NatTraversalCard
-        connected={status.connected}
-      />
+      <!-- 9. Real STUN binding probe (RFC 5389) -->
+      <NatTraversalCard />
 
       <!-- 10. MagicDNS Overlay Splitter & Encrypted DoH/DoT Resolver -->
       <MagicDnsCard
@@ -427,7 +651,7 @@
       <div class="flex items-center gap-3">
         <span>KEM: {telemetry.active_kem && telemetry.active_kem !== 'unknown' ? telemetry.active_kem.split(' ')[0] : 'unknown'}</span>
         <span class="text-neutral-700">•</span>
-        <span>KEY STORE: OS KEYRING</span>
+        <span title="Private keys are stored in profiles.json, not in the OS keyring">PROFILE KEYS: PROFILES.JSON (OWNER-ONLY ON UNIX), NOT THE OS KEYRING</span>
       </div>
     </footer>
   </main>
