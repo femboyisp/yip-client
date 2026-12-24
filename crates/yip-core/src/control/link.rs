@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::{ControlClient, ControlError, NodeStatus, TelemetryFrame};
-use crate::tunnel::{TunnelState, TunnelStateMachine};
+use crate::tunnel::{TunnelLease, TunnelState, TunnelStateMachine};
 
 /// How a [`DaemonLink`] watches `yipd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,45 +107,61 @@ impl DaemonLink {
     where
         F: FnMut(LinkUpdate) + Send,
     {
-        if let Err(e) = self.machine.begin_connect() {
-            return Err(ControlError::Protocol(e.to_string()));
-        }
-        self.run_started(stop, on_update).await
+        let lease = self
+            .machine
+            .begin_attempt()
+            .map_err(|e| ControlError::Protocol(e.to_string()))?;
+        self.run_started(lease, stop, on_update).await
     }
 
-    /// [`run`](Self::run) for a machine the caller already moved to
-    /// Connecting (under its own lock, so two links cannot both start).
+    /// [`run`](Self::run) for an attempt the caller already started (under
+    /// its own lock, so two links cannot both start) with
+    /// [`TunnelStateMachine::begin_attempt`]. The link moves the machine
+    /// only through `lease`: once a newer attempt has started, this one
+    /// changes no state and reports no updates, even if it is still running
+    /// after being stopped or aborted.
     pub async fn run_started<F>(
         self,
+        lease: TunnelLease,
         mut stop: watch::Receiver<bool>,
         mut on_update: F,
     ) -> Result<(), ControlError>
     where
         F: FnMut(LinkUpdate) + Send,
     {
+        let current = lease.clone();
+        let mut on_update = move |update: LinkUpdate| {
+            if current.is_current() {
+                on_update(update);
+            }
+        };
         let mut backoff = self.opts.initial_backoff;
         let mut denied = 0u32;
         loop {
             let outcome = tokio::select! {
                 biased;
                 _ = stopped(&mut stop) => None,
-                r = self.session(&mut on_update) => Some(r),
+                r = self.session(&lease, &mut on_update) => Some(r),
             };
             let Some(err) = outcome else {
-                self.machine.disconnect();
+                let _ = lease.disconnect();
                 return Ok(());
             };
-            let state = self.machine.state();
-            if state == TunnelState::Connected {
+            if !lease.is_current() || !lease.state().is_active() {
+                // Stopped from outside (detached, or replaced by a newer
+                // attempt) while this attempt ran.
+                return Ok(());
+            }
+            if lease.state() == TunnelState::Connected {
                 // A working link dropped: start over.
                 backoff = self.opts.initial_backoff;
                 denied = 0;
-                let _ = self.machine.mark_reconnecting();
+                let _ = lease.mark_reconnecting();
             }
             let retry = match &err {
                 e if e.is_transient() => true,
                 ControlError::PermissionDenied { .. }
-                    if self.machine.state() == TunnelState::Reconnecting
+                    if lease.state() == TunnelState::Reconnecting
                         && denied < PERMISSION_GRACE_ATTEMPTS =>
                 {
                     denied += 1;
@@ -154,18 +170,17 @@ impl DaemonLink {
                 _ => false,
             };
             if !retry {
-                let _ = self.machine.fail(err.to_string());
+                let _ = lease.fail(err.to_string());
                 return Err(err);
             }
-            if !self.machine.state().is_active() {
-                // Stopped from outside (detached) while this attempt ran.
+            if !lease.is_current() || !lease.state().is_active() {
                 return Ok(());
             }
             on_update(LinkUpdate::Retrying(err));
             tokio::select! {
                 biased;
                 _ = stopped(&mut stop) => {
-                    self.machine.disconnect();
+                    let _ = lease.disconnect();
                     return Ok(());
                 }
                 _ = tokio::time::sleep(backoff) => {}
@@ -176,7 +191,7 @@ impl DaemonLink {
 
     /// One connection: connect, `status`, then stream telemetry until it
     /// ends. Always ends in the error that ended it.
-    async fn session<F>(&self, on_update: &mut F) -> ControlError
+    async fn session<F>(&self, lease: &TunnelLease, on_update: &mut F) -> ControlError
     where
         F: FnMut(LinkUpdate) + Send,
     {
@@ -195,7 +210,10 @@ impl DaemonLink {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let _ = self.machine.mark_connected();
+        if let Err(e) = lease.mark_connected() {
+            // Detached or replaced while this session was opening.
+            return ControlError::Protocol(e.to_string());
+        }
         let idle =
             (Duration::from_millis(self.opts.telemetry_interval_ms) * 3).max(self.opts.min_idle);
         loop {

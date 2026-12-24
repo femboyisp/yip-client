@@ -76,7 +76,8 @@ impl TunnelEvent {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("tunnel cannot take `{event}` while {from}")]
 pub struct InvalidTransition {
-    /// The state name the event arrived in.
+    /// The state name the event arrived in, or `"superseded"` for a
+    /// [`TunnelLease`] whose attempt a newer one replaced.
     pub from: &'static str,
     /// The refused event's name.
     pub event: &'static str,
@@ -132,11 +133,20 @@ pub type StateCallback = Arc<dyn Fn(&TunnelState) + Send + Sync>;
 /// [`TunnelState::on`] and tells subscribers about each change.
 #[derive(Clone, Default)]
 pub struct TunnelStateMachine {
-    state: Arc<RwLock<TunnelState>>,
+    state: Arc<RwLock<Slot>>,
     listeners: Arc<RwLock<Vec<StateCallback>>>,
     /// Serializes notifications (see [`apply`](Self::apply)). A listener
     /// must not call `apply` itself.
     notify: Arc<std::sync::Mutex<()>>,
+}
+
+/// The state, and how many times it has entered Connecting: the attempt a
+/// [`TunnelLease`] belongs to. One lock, so a lease's check and its
+/// transition cannot be split by another attempt.
+#[derive(Default)]
+struct Slot {
+    state: TunnelState,
+    attempt: u64,
 }
 
 impl std::fmt::Debug for TunnelStateMachine {
@@ -159,6 +169,7 @@ impl TunnelStateMachine {
         self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state
             .clone()
     }
 
@@ -176,17 +187,36 @@ impl TunnelStateMachine {
     /// accepted silently), and are given the current state, so the last
     /// call they see is always the state the machine is in.
     pub fn apply(&self, event: TunnelEvent) -> Result<TunnelState, InvalidTransition> {
-        let next = {
+        self.apply_for(None, event).map(|(next, _)| next)
+    }
+
+    /// [`apply`](Self::apply), refused unless the machine is still in
+    /// `attempt` (when given). Returns the new state and its attempt.
+    fn apply_for(
+        &self,
+        attempt: Option<u64>,
+        event: TunnelEvent,
+    ) -> Result<(TunnelState, u64), InvalidTransition> {
+        let (next, attempt) = {
             let mut guard = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let next = guard.on(&event)?;
-            if *guard == next {
-                return Ok(next);
+            if attempt.is_some_and(|a| a != guard.attempt) {
+                return Err(InvalidTransition {
+                    from: "superseded",
+                    event: event.as_str(),
+                });
             }
-            *guard = next.clone();
-            next
+            let next = guard.state.on(&event)?;
+            if guard.state == next {
+                return Ok((next, guard.attempt));
+            }
+            if next == TunnelState::Connecting {
+                guard.attempt += 1;
+            }
+            guard.state = next.clone();
+            (next, guard.attempt)
         };
         // Notifications run one at a time and each reads the state when it
         // starts, not `next`: any notification after the last change reads
@@ -206,7 +236,18 @@ impl TunnelStateMachine {
         for cb in listeners.iter() {
             cb(&now);
         }
-        Ok(next)
+        Ok((next, attempt))
+    }
+
+    /// [`TunnelEvent::Connect`], handing back a [`TunnelLease`]: the only
+    /// way the task running this attempt should move the machine, so that
+    /// once a later attempt has started it can no longer change anything.
+    pub fn begin_attempt(&self) -> Result<TunnelLease, InvalidTransition> {
+        let (_, attempt) = self.apply_for(None, TunnelEvent::Connect)?;
+        Ok(TunnelLease {
+            machine: self.clone(),
+            attempt,
+        })
     }
 
     /// [`TunnelEvent::Connect`].
@@ -233,6 +274,60 @@ impl TunnelStateMachine {
     pub fn disconnect(&self) -> TunnelState {
         self.apply(TunnelEvent::Disconnect)
             .unwrap_or(TunnelState::Disconnected)
+    }
+}
+
+/// One connection attempt's hold on a [`TunnelStateMachine`], from
+/// [`TunnelStateMachine::begin_attempt`]. Once the machine has entered
+/// Connecting again (a newer attempt), every transition through this lease
+/// is refused and changes nothing: a stopped task that is still running
+/// cannot undo the attempt that replaced it.
+#[derive(Debug, Clone)]
+pub struct TunnelLease {
+    machine: TunnelStateMachine,
+    attempt: u64,
+}
+
+impl TunnelLease {
+    /// The machine's state (whoever set it).
+    pub fn state(&self) -> TunnelState {
+        self.machine.state()
+    }
+
+    /// Whether no newer attempt has started since this one.
+    pub fn is_current(&self) -> bool {
+        self.machine
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempt
+            == self.attempt
+    }
+
+    /// [`TunnelEvent::Established`], for this attempt only.
+    pub fn mark_connected(&self) -> Result<TunnelState, InvalidTransition> {
+        self.apply(TunnelEvent::Established)
+    }
+
+    /// [`TunnelEvent::LinkLost`], for this attempt only.
+    pub fn mark_reconnecting(&self) -> Result<TunnelState, InvalidTransition> {
+        self.apply(TunnelEvent::LinkLost)
+    }
+
+    /// [`TunnelEvent::Fail`], for this attempt only.
+    pub fn fail(&self, reason: impl Into<String>) -> Result<TunnelState, InvalidTransition> {
+        self.apply(TunnelEvent::Fail(reason.into()))
+    }
+
+    /// [`TunnelEvent::Disconnect`], for this attempt only.
+    pub fn disconnect(&self) -> Result<TunnelState, InvalidTransition> {
+        self.apply(TunnelEvent::Disconnect)
+    }
+
+    fn apply(&self, event: TunnelEvent) -> Result<TunnelState, InvalidTransition> {
+        self.machine
+            .apply_for(Some(self.attempt), event)
+            .map(|(next, _)| next)
     }
 }
 
@@ -394,5 +489,56 @@ mod tests {
             t2.join().unwrap();
             assert_eq!(*last.read().unwrap(), sm.state());
         }
+    }
+
+    /// Once a newer attempt has started, the old attempt's lease can no
+    /// longer move the machine: not to Connected, Error, Reconnecting or
+    /// Disconnected. The new attempt's lease still can.
+    #[test]
+    fn a_superseded_lease_changes_nothing() {
+        let sm = TunnelStateMachine::new();
+        let states = Arc::new(RwLock::new(Vec::new()));
+        let s = Arc::clone(&states);
+        sm.subscribe(Arc::new(move |st| s.write().unwrap().push(st.as_str())));
+
+        let old = sm.begin_attempt().unwrap();
+        assert!(old.is_current());
+        sm.disconnect(); // detached
+        let new = sm.begin_attempt().unwrap();
+        assert!(!old.is_current() && new.is_current());
+
+        for refused in [
+            old.mark_connected(),
+            old.mark_reconnecting(),
+            old.fail("stale"),
+            old.disconnect(),
+        ] {
+            assert_eq!(refused.unwrap_err().from, "superseded");
+        }
+        assert_eq!(sm.state(), TunnelState::Connecting);
+
+        assert_eq!(new.mark_connected().unwrap(), TunnelState::Connected);
+        assert!(old.disconnect().is_err());
+        assert_eq!(sm.state(), TunnelState::Connected);
+        assert_eq!(new.disconnect().unwrap(), TunnelState::Disconnected);
+        assert_eq!(
+            *states.read().unwrap(),
+            ["connecting", "disconnected", "connecting", "connected", "disconnected"]
+        );
+    }
+
+    /// A lease is not tied to the plain methods: a Disconnect from outside
+    /// (no new attempt) leaves it current, and the table still applies.
+    #[test]
+    fn a_lease_follows_the_transition_table() {
+        let sm = TunnelStateMachine::new();
+        let lease = sm.begin_attempt().unwrap();
+        assert!(sm.begin_attempt().is_err(), "already connecting");
+        assert!(lease.is_current());
+        assert_eq!(lease.fail("needs the user").unwrap().as_str(), "error");
+        assert!(lease.mark_connected().is_err());
+        sm.disconnect();
+        assert!(lease.is_current());
+        assert!(lease.mark_connected().is_err(), "disconnected");
     }
 }

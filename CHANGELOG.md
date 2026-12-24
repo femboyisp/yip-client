@@ -6,6 +6,7 @@
 - **yip-core links the real yip crates, and the desktop path uses only them.** Those crates are `yip-proto`, `yip-wire`, `yip-crypto`, `yip-transport`, `yip-rendezvous`, `yip-membership` and `yip-device`, pinned to a yip main commit until 0.3.0 is on crates.io (`TODO(0.3.0)` in `crates/yip-core/Cargo.toml`). The mobile engine still has its own payload cipher and key derivations; replacing them is open on #52. (#52)
 - **The desktop talks to the local `yipd` over its versioned control socket** (control protocol v1, femboyisp/yip#369) and runs no tunnel itself. Connect attaches the app to yipd; Disconnect detaches it, and the tunnel keeps running under the yipd service. (#52)
 - **One tunnel state machine** (Disconnected, Connecting, Connected, Reconnecting, Error) with an explicit transition table drives the desktop UI. The mobile engine also uses it. (#52)
+- Each yipd link moves the state machine only through a lease on its own connection attempt, so a detached link that is still winding down can no longer reset a newer attempt to Disconnected. (#52)
 - Certificates are encoded and verified with `yip-membership`, not a copy of its wire layout. (#52)
 
 ### Added

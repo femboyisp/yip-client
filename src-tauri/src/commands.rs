@@ -189,9 +189,12 @@ impl AppState {
         }
         // Connecting is entered here, synchronously, so the state never
         // says Connecting without a task behind it.
-        if self.tunnel.begin_connect().is_err() {
+        // The lease keeps an old link that is still winding down (abort
+        // does not wait for a task in the middle of a poll) from moving the
+        // state after this attempt has started.
+        let Ok(lease) = self.tunnel.begin_attempt() else {
             return;
-        }
+        };
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let link = DaemonLink::new(
             self.client.control_client(),
@@ -201,7 +204,7 @@ impl AppState {
         let sink = self.link_sink.lock().ok().and_then(|s| s.clone());
         let task = tauri::async_runtime::spawn(async move {
             let _ = link
-                .run_started(stop_rx, move |update| {
+                .run_started(lease, stop_rx, move |update| {
                     if let Some(sink) = &sink {
                         sink(update);
                     }
