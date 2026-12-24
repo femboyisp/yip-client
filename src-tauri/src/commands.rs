@@ -983,7 +983,8 @@ impl AppState {
     /// ones, whatever it sent.
     pub fn save_profile_from_ui_inner(&self, mut profile: Profile) -> Result<(), String> {
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        keep_stored_secrets(&mut profile, store.get(&profile.id));
+        let stored = store.get(&profile.id);
+        keep_stored_secrets(&mut profile, stored);
         let mut next = store.clone();
         next.replace(profile).map_err(|e| e.to_string())?;
         next.save().map_err(|e| e.to_string())?;
