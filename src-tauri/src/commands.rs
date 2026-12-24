@@ -62,7 +62,7 @@ pub struct ProfileSecrets {
 }
 
 /// A profile as the web view gets it: every setting, no secret values.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ProfileForUi {
     #[serde(flatten)]
     pub profile: Profile,
@@ -378,10 +378,11 @@ pub fn split_effect_message(config: &SplitTunnelConfig) -> String {
     format!("Applied by yipd: {effect} (yip#559); domain and app rules are saved only")
 }
 
-/// Outcome of saving a split-tunnel policy: whether yipd applied it.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+/// Outcome of saving a split-tunnel policy: whether yipd applied it, and
+/// the UI view of the profile.
+#[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct SplitTunnelUpdate {
-    pub profile: Profile,
+    pub profile: ProfileForUi,
     pub applied: bool,
     pub message: String,
 }
@@ -486,6 +487,11 @@ pub struct AppState {
     /// Desktop: the user disconnected (detached from yipd) and has not
     /// connected since. Warnings about that connection are hidden then.
     disconnected: std::sync::atomic::AtomicBool,
+    /// Desktop: counts Connects and Disconnects. Changed together with
+    /// `disconnected`, under the `link` lock. A Connect remembers the value
+    /// its attach set and goes on only while it is unchanged, so a
+    /// Disconnect (or a newer Connect) while it waits for yipd wins.
+    connection: std::sync::atomic::AtomicU64,
 }
 
 /// Receives each status and telemetry frame the yipd link reads.
@@ -532,6 +538,7 @@ impl AppState {
             link: Mutex::new(None),
             link_sink: Mutex::new(None),
             disconnected: std::sync::atomic::AtomicBool::new(false),
+            connection: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -555,16 +562,23 @@ impl AppState {
 
     /// Desktop: start watching yipd over its control socket, unless a link
     /// is already up or trying. Progress and failures (not running, not in
-    /// the `yip` group, ...) arrive as tunnel states.
-    pub fn attach_daemon(&self) {
+    /// the `yip` group, ...) arrive as tunnel states. Returns this
+    /// connection's number (see [`Self::is_current_connection`]).
+    pub fn attach_daemon(&self) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
         if self.mobile_bridge.is_mobile() {
-            return;
+            return self.connection.load(SeqCst);
         }
         let Ok(mut slot) = self.link.lock() else {
-            return;
+            return self.connection.load(SeqCst);
         };
-        self.disconnected
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.disconnected.store(false, SeqCst);
+        let connection = self.connection.fetch_add(1, SeqCst) + 1;
+        self.attach_locked(&mut slot);
+        connection
+    }
+
+    fn attach_locked(&self, slot: &mut Option<RunningLink>) {
         // Everything below happens under the slot lock, so two attaches (or
         // an attach and a detach) cannot interleave.
         if self.tunnel.state().is_active() {
@@ -603,12 +617,20 @@ impl AppState {
         *slot = Some(RunningLink { stop, task });
     }
 
-    /// Desktop: stop watching yipd. The tunnel keeps running under yipd.
+    /// Desktop: the user disconnected; stop watching yipd. The tunnel keeps
+    /// running under yipd. The `disconnected` flag and the connection count
+    /// change under the `link` lock, like in [`Self::attach_daemon`], so
+    /// the two never interleave.
     pub fn detach_daemon(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
         let Ok(mut slot) = self.link.lock() else {
+            self.disconnected.store(true, SeqCst);
+            self.connection.fetch_add(1, SeqCst);
             self.tunnel.disconnect();
             return;
         };
+        self.disconnected.store(true, SeqCst);
+        self.connection.fetch_add(1, SeqCst);
         if let Some(running) = slot.take() {
             let _ = running.stop.send(true);
             running.task.abort();
@@ -664,6 +686,12 @@ impl AppState {
         self.disconnected.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether no Disconnect or other Connect came after the attach that
+    /// returned `connection`.
+    pub fn is_current_connection(&self, connection: u64) -> bool {
+        self.connection.load(std::sync::atomic::Ordering::SeqCst) == connection
+    }
+
     /// The active profile's id, if any.
     pub fn active_profile_id(&self) -> Option<String> {
         self.profiles
@@ -717,6 +745,20 @@ impl AppState {
         self.sync_split_locked(active.as_deref()).await
     }
 
+    /// [`Self::sync_split_to_active`] for a Connect: nothing is pushed if a
+    /// Disconnect (or a newer Connect) came after it, checked under
+    /// `split_push_lock` right before the push.
+    async fn sync_split_for_connection(&self, connection: u64) -> Result<(), String> {
+        self.split_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _turn = self.split_push_lock.lock().await;
+        if !self.is_current_connection(connection) {
+            return Ok(());
+        }
+        let active = self.active_profile_id();
+        self.sync_split_locked(active.as_deref()).await.map(|_| ())
+    }
+
     /// [`Self::sync_split_to_active`] for a caller that holds
     /// `split_push_lock` and decided for the profile `expected`: if the
     /// active profile changed since, nothing is sent (its own push follows).
@@ -746,6 +788,9 @@ impl AppState {
                 display_safe(&e)
             )),
             Err(PushFailure::Ipc(f)) => match f.outcome {
+                IpcOutcome::Refused { .. } if self.is_disconnected() => Err(format!(
+                    "yipd refused this network's split rules ({f}); disconnected meanwhile, so yipd was left as it is"
+                )),
                 IpcOutcome::Refused { .. } => {
                     let off = SplitTunnelConfig::default();
                     Err(match self.push_split_to_yipd(&off).await {
@@ -903,15 +948,17 @@ impl AppState {
         }) else {
             return Ok(None);
         };
+        let yipd = self.client.get_split_tunnel().await;
+        // Read after the reply: a Disconnect while yipd answered counts.
         let disconnected = self.is_disconnected();
-        let yipd = match self.client.get_split_tunnel().await {
+        let yipd = match yipd {
             Ok(yipd) => yipd,
             // Disconnected: only rules yipd is known to still apply count.
             Err(_) if disconnected => return Ok(None),
             Err(e) => {
                 // yipd down: other warnings say so. yipd up but cannot say
                 // what rules it holds: this profile's may not be applied.
-                if self.client.status().await.is_err() || !own.enabled {
+                if self.client.status().await.is_err() || !own.enabled || self.is_disconnected() {
                     return Ok(None);
                 }
                 return Ok(Some(SplitDrift {
@@ -1035,7 +1082,7 @@ impl AppState {
             // failures (not running, not in the `yip` group, ...) through the
             // tunnel state. The status check below returns the reason at once
             // and decides about the profile and its split rules.
-            self.attach_daemon();
+            let connection = self.attach_daemon();
             let status = match self.client.status().await {
                 Ok(status) => status,
                 Err(_) => {
@@ -1048,6 +1095,9 @@ impl AppState {
                     let _turn = self.split_push_lock.lock().await;
                     match self.client.status().await {
                         Ok(status) => status,
+                        // Disconnected meanwhile: nothing is about this
+                        // connection any more.
+                        Err(_) if !self.is_current_connection(connection) => return Ok(()),
                         Err(e) => {
                             // yipd keeps split rules in memory only: if it
                             // restarted it holds none, even for this same
@@ -1070,6 +1120,11 @@ impl AppState {
                     }
                 }
             };
+            // A Disconnect while yipd was answering: the Disconnect wins,
+            // and this Connect neither switches nor pushes.
+            if !self.is_current_connection(connection) {
+                return Ok(());
+            }
             let (switched, save_error) = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
                 match store.set_active(Some(profile_id.to_string())) {
@@ -1085,7 +1140,7 @@ impl AppState {
             // rules with this profile's (or none), so they don't outlive the
             // switch. Pushed even if saving failed: the switch happened.
             let push_error = if switched {
-                self.sync_split_to_active().await.err()
+                self.sync_split_for_connection(connection).await.err()
             } else {
                 None
             };
@@ -1117,13 +1172,14 @@ impl AppState {
             // visible (see `split_drift_inner`).
             // Flag and epoch first: a gap check or retry already running
             // stops at its next check (`resync_locked`,
-            // `retry_unknown_split`). The warning is cleared under
+            // `retry_unknown_split`), and a Connect waiting for yipd stops
+            // before it switches or pushes. The warning is cleared under
             // `split_push_lock`, after any push that holds it now.
-            self.disconnected
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // The flag and the connection count change under the link
+            // lock (`detach_daemon`), so a Connect in flight sees it.
+            self.detach_daemon();
             self.split_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.detach_daemon();
             let _turn = self.split_push_lock.lock().await;
             self.set_split_warning(None, None);
             Ok(())
@@ -1328,26 +1384,26 @@ impl AppState {
 
         if !is_active {
             return Ok(SplitTunnelUpdate {
-                profile: updated,
+                profile: profile_for_ui(&updated),
                 applied: false,
                 message: "Saved to profile, not applied: this is not the active network".into(),
             });
         }
         if self.mobile_bridge.is_mobile() {
             return Ok(SplitTunnelUpdate {
-                profile: updated,
+                profile: profile_for_ui(&updated),
                 applied: false,
                 message: "Saved to profile, not applied: takes effect on the next connect".into(),
             });
         }
         match self.sync_split_to_active().await {
             Ok(applied) => Ok(SplitTunnelUpdate {
-                profile: updated,
+                profile: profile_for_ui(&updated),
                 applied: true,
                 message: split_effect_message(&applied),
             }),
             Err(e) => Ok(SplitTunnelUpdate {
-                profile: updated,
+                profile: profile_for_ui(&updated),
                 applied: false,
                 message: format!("Saved to profile, not applied: {e}"),
             }),
@@ -1525,6 +1581,36 @@ impl AppState {
         } else {
             Ok(MagicDnsConfig::default())
         }
+    }
+
+    /// [`Self::update_dns_config_inner`], returning the UI view of the profile.
+    pub fn update_dns_config_for_ui(
+        &self,
+        profile_id: &str,
+        config: MagicDnsConfig,
+    ) -> Result<ProfileForUi, String> {
+        self.update_dns_config_inner(profile_id, config)
+            .map(|p| profile_for_ui(&p))
+    }
+
+    /// [`Self::rename_profile_device_inner`], returning the UI view.
+    pub fn rename_profile_device_for_ui(
+        &self,
+        profile_id: &str,
+        device_name: &str,
+    ) -> Result<ProfileForUi, String> {
+        self.rename_profile_device_inner(profile_id, device_name)
+            .map(|p| profile_for_ui(&p))
+    }
+
+    /// [`Self::set_profile_mdns_inner`], returning the UI view.
+    pub fn set_profile_mdns_for_ui(
+        &self,
+        profile_id: &str,
+        enabled: bool,
+    ) -> Result<ProfileForUi, String> {
+        self.set_profile_mdns_inner(profile_id, enabled)
+            .map(|p| profile_for_ui(&p))
     }
 
     pub fn update_dns_config_inner(
@@ -2312,9 +2398,7 @@ pub async fn update_dns_config(
     profile_id: String,
     config: MagicDnsConfig,
 ) -> Result<ProfileForUi, String> {
-    state
-        .update_dns_config_inner(&profile_id, config)
-        .map(|p| profile_for_ui(&p))
+    state.update_dns_config_for_ui(&profile_id, config)
 }
 
 #[tauri::command]
@@ -2323,9 +2407,7 @@ pub async fn rename_profile_device(
     profile_id: String,
     device_name: String,
 ) -> Result<ProfileForUi, String> {
-    state
-        .rename_profile_device_inner(&profile_id, &device_name)
-        .map(|p| profile_for_ui(&p))
+    state.rename_profile_device_for_ui(&profile_id, &device_name)
 }
 
 #[tauri::command]
@@ -2334,9 +2416,7 @@ pub async fn set_profile_mdns(
     profile_id: String,
     enabled: bool,
 ) -> Result<ProfileForUi, String> {
-    state
-        .set_profile_mdns_inner(&profile_id, enabled)
-        .map(|p| profile_for_ui(&p))
+    state.set_profile_mdns_for_ui(&profile_id, enabled)
 }
 
 #[tauri::command]
@@ -2774,6 +2854,209 @@ mod tests {
         let yipd = state.client.get_split_tunnel().await.unwrap();
         assert!(yipd.enabled && yipd.cidrs == vec!["10.0.0.0/8".to_string()]);
         assert_eq!(state.split_warning(), None);
+    }
+
+    /// Every command the web view can call that returns a profile or a
+    /// configuration returns no secret value: checked on the output of
+    /// each one for a profile holding all five secrets, and on the source
+    /// for every registered command (none returns a whole `Profile`, and
+    /// the native provider config is not registered).
+    #[tokio::test]
+    async fn no_command_returns_a_secret_to_the_web_view() {
+        let secrets = [
+            "5ec7e7000000000000000000000000000000000000000000000000000000a001",
+            "5ec7e7000000000000000000000000000000000000000000000000000000a002",
+            "5ec7e7000000000000000000000000000000000000000000000000000000a003",
+            "5ec7e7-control-ticket-a004",
+            "5ec7e7000000000000000000000000000000000000000000000000000000a005",
+        ];
+        let (_dir, _mock, state, a) = connected_with_split_rules().await;
+        let mut p = state.profiles.lock().unwrap().get(&a.id).cloned().unwrap();
+        p.local_private_hex = Some(secrets[0].into());
+        p.member_sign_private_hex = Some(secrets[1].into());
+        p.obf_psk_hex = Some(secrets[2].into());
+        p.control_ticket = Some(secrets[3].into());
+        p.control_sign_private_hex = Some(secrets[4].into());
+        state.profiles.lock().unwrap().replace(p).unwrap();
+
+        let mut outputs: Vec<(&str, String)> = Vec::new();
+        let mut add = |name, v: serde_json::Value| outputs.push((name, v.to_string()));
+        add(
+            "list_profiles",
+            serde_json::to_value(state.list_profiles_for_ui_inner().unwrap()).unwrap(),
+        );
+        add(
+            "update_split_tunnel_config",
+            serde_json::to_value(
+                state
+                    .update_split_tunnel_config_inner(&a.id, split(true, &["10.0.0.0/8"]))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        add(
+            "update_dns_config",
+            serde_json::to_value(
+                state
+                    .update_dns_config_for_ui(&a.id, MagicDnsConfig::default())
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        add(
+            "rename_profile_device",
+            serde_json::to_value(state.rename_profile_device_for_ui(&a.id, "laptop").unwrap())
+                .unwrap(),
+        );
+        add(
+            "set_profile_mdns",
+            serde_json::to_value(state.set_profile_mdns_for_ui(&a.id, true).unwrap()).unwrap(),
+        );
+        add(
+            "get_split_tunnel_config",
+            serde_json::to_value(state.get_split_tunnel_config_inner(&a.id).unwrap()).unwrap(),
+        );
+        add(
+            "get_dns_config",
+            serde_json::to_value(state.get_dns_config_inner(Some(&a.id)).unwrap()).unwrap(),
+        );
+        add(
+            "export_diagnostics",
+            serde_json::Value::String(state.export_diagnostics_inner().await.unwrap()),
+        );
+        add(
+            "get_audit_logs",
+            serde_json::to_value(state.get_audit_logs_inner(None, None).unwrap()).unwrap(),
+        );
+        add(
+            "export_audit_logs",
+            serde_json::Value::String(state.export_audit_logs_inner("json", None, None).unwrap()),
+        );
+        for (name, out) in &outputs {
+            for secret in secrets {
+                assert!(
+                    !out.contains(secret),
+                    "{name} returns a secret value: {out}"
+                );
+            }
+        }
+        // The check above is not vacuous: the stored profile holds them.
+        let stored = serde_json::to_string(&state.profiles.lock().unwrap().get(&a.id)).unwrap();
+        assert!(secrets.iter().all(|s| stored.contains(s)));
+
+        // Every registered command, from the source: none returns a whole
+        // profile, and the provider config is not among them.
+        let lib = include_str!("lib.rs");
+        let handler = &lib[lib.find("generate_handler![").unwrap()..];
+        let handler = &handler[..handler.find("])").unwrap()];
+        let registered: Vec<&str> = handler
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("commands::"))
+            .map(|l| l.trim_end_matches(','))
+            .collect();
+        assert!(registered.len() > 40, "{registered:?}");
+        assert!(!registered.contains(&"get_mobile_provider_config"));
+        let src = include_str!("commands.rs");
+        for name in &registered {
+            let at = src
+                .find(&format!("pub fn {name}("))
+                .or_else(|| src.find(&format!("pub async fn {name}(")))
+                .unwrap_or_else(|| panic!("command {name} not found"));
+            let sig = &src[at..at + src[at..].find('{').unwrap()];
+            let ret = sig.rsplit("->").next().unwrap_or_default();
+            for whole in ["<Profile>", "<Profile,", "Vec<Profile>", "-> Profile"] {
+                assert!(
+                    !ret.contains(whole) && !sig.ends_with(whole),
+                    "{name} returns a whole profile: {sig}"
+                );
+            }
+        }
+    }
+
+    /// A Disconnect while Connect waits for yipd's status wins: the
+    /// Connect neither switches the profile nor pushes its rules, and the
+    /// app stays disconnected.
+    #[tokio::test]
+    async fn a_disconnect_while_connect_waits_for_yipd_wins() {
+        let (_dir, mock, state, a) = connected_with_split_rules().await;
+        let state = Arc::new(state);
+        let mut b = Profile::new("B".into(), "net-b".into(), RouteMode::MeshOnly);
+        b.split_tunnel = Some(split(true, &["192.168.0.0/16"]));
+        state.save_profile_inner(b.clone()).unwrap();
+        state.disconnect_inner().await.unwrap();
+        // yipd holds no rules, so any push would show.
+        state
+            .client
+            .set_split_tunnel(&SplitTunnelConfig::default())
+            .await
+            .unwrap();
+        let gate = mock.hold("status");
+        let st = Arc::clone(&state);
+        let b_id = b.id.clone();
+        let connect = tokio::spawn(async move { st.connect_profile_inner(&b_id).await });
+        gate.arrived().await;
+        assert!(!state.is_disconnected(), "the Connect has attached");
+        state.disconnect_inner().await.unwrap();
+        gate.release();
+        connect.await.unwrap().unwrap();
+
+        assert!(state.is_disconnected());
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
+        assert!(state.is_active_profile(&a.id), "B was not switched to");
+        let yipd = state.client.get_split_tunnel().await.unwrap();
+        assert!(!yipd.enabled, "nothing pushed: {yipd:?}");
+        assert_eq!(state.split_warning(), None);
+
+        // A Connect afterwards switches and pushes as usual.
+        state.connect_profile_inner(&b.id).await.unwrap();
+        assert!(state.is_active_profile(&b.id));
+        let yipd = state.client.get_split_tunnel().await.unwrap();
+        assert_eq!(yipd.cidrs, vec!["192.168.0.0/16".to_string()]);
+    }
+
+    /// A Disconnect while yipd's split rules are being read for the drift
+    /// check: the answer is about the state after the Disconnect, not a
+    /// warning about the connection that ended.
+    #[tokio::test]
+    async fn a_disconnect_while_yipds_rules_are_read_counts() {
+        let (_dir, mock, state, _a) = connected_with_split_rules().await;
+        let state = Arc::new(state);
+        // yipd's rules differ from the profile's: drift while connected.
+        state
+            .client
+            .set_split_tunnel(&SplitTunnelConfig::default())
+            .await
+            .unwrap();
+        let gate = mock.hold("get_split_tunnel");
+        let st = Arc::clone(&state);
+        let drift = tokio::spawn(async move { st.split_drift_inner().await });
+        gate.arrived().await;
+        state.disconnect_inner().await.unwrap();
+        gate.release();
+        // yipd applies no rules, and the comparison was about the
+        // connection that ended: nothing to show.
+        assert_eq!(drift.await.unwrap().unwrap(), None);
+
+        // With rules still applied, they are shown as after the Disconnect.
+        state.connect_profile_inner(&_a.id).await.unwrap();
+        state
+            .client
+            .set_split_tunnel(&split(true, &["172.16.0.0/12"]))
+            .await
+            .unwrap();
+        let gate = mock.hold("get_split_tunnel");
+        let st = Arc::clone(&state);
+        let drift = tokio::spawn(async move { st.split_drift_inner().await });
+        gate.arrived().await;
+        state.disconnect_inner().await.unwrap();
+        gate.release();
+        let left = drift
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("yipd still applies rules");
+        assert!(left.after_disconnect, "{left:?}");
     }
 
     /// Split rules yipd still applies after Disconnect (yipd keeps
@@ -4294,7 +4577,7 @@ mod tests {
             .update_split_tunnel_config_inner(&prof2_id, active_split_cfg.clone())
             .await
             .unwrap();
-        assert!(update.profile.split_tunnel.is_some());
+        assert!(update.profile.profile.split_tunnel.is_some());
         assert!(update.applied, "{}", update.message);
         assert!(update.message.contains("blocked"));
         let daemon_split = state.client.get_split_tunnel().await.unwrap();

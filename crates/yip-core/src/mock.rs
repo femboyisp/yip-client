@@ -18,7 +18,37 @@ pub struct MockYipd {
     socket_path: PathBuf,
     is_connected: Arc<AtomicBool>,
     split_refusal: Arc<std::sync::atomic::AtomicU8>,
+    holds: Holds,
     handle: JoinHandle<()>,
+}
+
+/// Commands whose replies are held, with their gates.
+type Holds = Arc<std::sync::Mutex<Vec<(String, Arc<ReplyGate>)>>>;
+
+/// Holds the replies to one command until [`ReplyGate::release`] (see
+/// [`MockYipd::hold`]).
+#[derive(Debug)]
+pub struct ReplyGate {
+    arrived: tokio::sync::Notify,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl ReplyGate {
+    /// Waits until a request for the held command has arrived.
+    pub async fn arrived(&self) {
+        self.arrived.notified().await;
+    }
+
+    /// Lets every held reply (and every later one) go out.
+    pub fn release(&self) {
+        self.open.send_replace(true);
+    }
+
+    async fn wait(&self) {
+        self.arrived.notify_one();
+        let mut rx = self.open.subscribe();
+        let _ = rx.wait_for(|open| *open).await;
+    }
 }
 
 /// Which `set_split_tunnel` requests the mock refuses (see
@@ -57,6 +87,8 @@ impl MockYipd {
         let conn_flag = Arc::clone(&is_connected);
         let split_refusal = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let refusal_flag = Arc::clone(&split_refusal);
+        let holds: Holds = Arc::default();
+        let holds_shared = Arc::clone(&holds);
         let split_state = Arc::new(Mutex::new((
             false,
             "exclude".to_string(),
@@ -70,6 +102,7 @@ impl MockYipd {
                 let conn = Arc::clone(&conn_flag);
                 let split_shared = Arc::clone(&split_state);
                 let refusal = Arc::clone(&refusal_flag);
+                let holds = Arc::clone(&holds_shared);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.split();
                     let mut lines = BufReader::new(reader).lines();
@@ -80,6 +113,12 @@ impl MockYipd {
                             Err(_) => continue,
                         };
                         let cmd = parsed["cmd"].as_str().unwrap_or("");
+                        let gate = holds.lock().ok().and_then(|h| {
+                            h.iter().find(|(c, _)| c == cmd).map(|(_, g)| Arc::clone(g))
+                        });
+                        if let Some(gate) = gate {
+                            gate.wait().await;
+                        }
                         let mut follow_up_frame: Option<serde_json::Value> = None;
                         let response = match cmd {
                             "hello" => {
@@ -368,6 +407,7 @@ impl MockYipd {
             socket_path: path.to_path_buf(),
             is_connected,
             split_refusal,
+            holds,
             handle,
         })
     }
@@ -385,6 +425,21 @@ impl MockYipd {
     /// Manually mutate the mock's connection status.
     pub fn set_connected(&self, connected: bool) {
         self.is_connected.store(connected, Ordering::SeqCst);
+    }
+
+    /// Holds every reply to `cmd` (`"status"`, `"get_split_tunnel"`, ...)
+    /// until the returned gate is released, to test what happens while a
+    /// request is in flight.
+    pub fn hold(&self, cmd: &str) -> Arc<ReplyGate> {
+        let gate = Arc::new(ReplyGate {
+            arrived: tokio::sync::Notify::new(),
+            open: tokio::sync::watch::channel(false).0,
+        });
+        if let Ok(mut h) = self.holds.lock() {
+            h.retain(|(c, _)| c != cmd);
+            h.push((cmd.to_string(), Arc::clone(&gate)));
+        }
+        gate
     }
 
     /// Make `set_split_tunnel` fail, to test how a refused push is handled.
