@@ -248,6 +248,9 @@
     <div class="p-2.5 rounded bg-red-950/40 border border-red-700 text-red-300 text-[11px] leading-snug space-y-1" data-testid="split-drift">
       {#if splitDrift.unreadable}
         <div class="font-bold">{splitDrift.unreadable}</div>
+      {:else if splitDrift.after_disconnect}
+        <div class="font-bold" data-testid="split-rules-after-disconnect">DISCONNECTED, BUT YIPD KEEPS RUNNING AND STILL APPLIES SPLIT RULES</div>
+        <div>yipd: {describeRules(splitDrift.yipd_enabled, splitDrift.yipd_mode, splitDrift.yipd_cidrs)}</div>
       {:else}
         <div class="font-bold">YIPD RUNS OTHER SPLIT RULES THAN THIS PROFILE (SET WITH THE CLI, OR BEFORE THE APP STARTED)</div>
         <div>yipd: {describeRules(splitDrift.yipd_enabled, splitDrift.yipd_mode, splitDrift.yipd_cidrs)}</div>

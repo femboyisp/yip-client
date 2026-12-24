@@ -170,6 +170,10 @@ pub struct SplitDrift {
     pub profile_enabled: bool,
     pub profile_mode: String,
     pub profile_cidrs: Vec<String>,
+    /// The app is disconnected from yipd, and yipd (which keeps running)
+    /// still applies these split rules: shown so they are not forgotten.
+    #[serde(default)]
+    pub after_disconnect: bool,
 }
 
 /// Why a split push failed.
@@ -478,6 +482,9 @@ pub struct AppState {
     pub tunnel: TunnelStateMachine,
     link: Mutex<Option<RunningLink>>,
     link_sink: Mutex<Option<LinkSink>>,
+    /// Desktop: the user disconnected (detached from yipd) and has not
+    /// connected since. Warnings about that connection are hidden then.
+    disconnected: std::sync::atomic::AtomicBool,
 }
 
 /// Receives each status and telemetry frame the yipd link reads.
@@ -523,6 +530,7 @@ impl AppState {
             tunnel: TunnelStateMachine::new(),
             link: Mutex::new(None),
             link_sink: Mutex::new(None),
+            disconnected: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -554,6 +562,8 @@ impl AppState {
         let Ok(mut slot) = self.link.lock() else {
             return;
         };
+        self.disconnected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         // Everything below happens under the slot lock, so two attaches (or
         // an attach and a detach) cannot interleave.
         if self.tunnel.state().is_active() {
@@ -626,6 +636,9 @@ impl AppState {
     /// The warning with the profile it is about, for the window to compare
     /// with the profile it shows.
     pub fn split_warning_for_ui(&self) -> Option<SplitPushWarning> {
+        if self.is_disconnected() {
+            return None; // about the connection that ended
+        }
         let active = self.active_profile_id();
         self.split_warning
             .lock()
@@ -643,6 +656,11 @@ impl AppState {
         if let Ok(mut w) = self.split_warning.lock() {
             *w = warning.map(|msg| (about, msg));
         }
+    }
+
+    /// Desktop: the user disconnected and has not connected since.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The active profile's id, if any.
@@ -875,8 +893,11 @@ impl AppState {
         }) else {
             return Ok(None);
         };
+        let disconnected = self.is_disconnected();
         let yipd = match self.client.get_split_tunnel().await {
             Ok(yipd) => yipd,
+            // Disconnected: only rules yipd is known to still apply count.
+            Err(_) if disconnected => return Ok(None),
             Err(e) => {
                 // yipd down: other warnings say so. yipd up but cannot say
                 // what rules it holds: this profile's may not be applied.
@@ -895,10 +916,17 @@ impl AppState {
                     profile_enabled: own.enabled,
                     profile_mode: split_mode_name(own.mode).to_string(),
                     profile_cidrs: own.cidrs.iter().map(|c| display_safe(c)).collect(),
+                    after_disconnect: false,
                 }));
             }
         };
-        if split_matches(&yipd, &own) {
+        if disconnected {
+            // The comparison with the profile was about the connection
+            // that ended. Rules yipd still applies stay visible.
+            if !yipd.enabled {
+                return Ok(None);
+            }
+        } else if split_matches(&yipd, &own) {
             return Ok(None);
         }
         Ok(Some(SplitDrift {
@@ -915,6 +943,7 @@ impl AppState {
             profile_enabled: own.enabled,
             profile_mode: split_mode_name(own.mode).to_string(),
             profile_cidrs: own.cidrs.iter().map(|c| display_safe(c)).collect(),
+            after_disconnect: disconnected,
         }))
     }
 
@@ -1072,11 +1101,14 @@ impl AppState {
             Ok(())
         } else {
             // Detach the app from yipd. yipd has no `disconnect` command; the
-            // tunnel keeps running under its service manager.
+            // tunnel keeps running under its service manager. The selected
+            // profile stays; only the connection's state and its warnings
+            // (split pushes, drift) go. Rules yipd still applies stay
+            // visible (see `split_drift_inner`).
             self.detach_daemon();
-            if let Ok(mut store) = self.profiles.lock() {
-                let _ = store.set_active(None);
-            }
+            self.disconnected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.set_split_warning(None, None);
             Ok(())
         }
     }
@@ -2634,6 +2666,69 @@ mod tests {
             domains: vec!["*.corp.example".into()],
             apps: vec!["/usr/bin/curl".into()],
         }
+    }
+
+    /// A desktop state on a mock yipd, connected to a profile with split
+    /// rules (pushed to yipd).
+    async fn connected_with_split_rules() -> (tempfile::TempDir, MockYipd, AppState, Profile) {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path).with_trust(test_trust()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        a.split_tunnel = Some(split(true, &["10.0.0.0/8"]));
+        state.save_profile_inner(a.clone()).unwrap();
+        state.connect_profile_inner(&a.id).await.unwrap();
+        (dir, mock, state, a)
+    }
+
+    /// Disconnect keeps the selected profile and drops what was about the
+    /// connection that ended: its split-push warning, and the comparison of
+    /// yipd's rules with the profile's.
+    #[tokio::test]
+    async fn disconnect_keeps_the_profile_and_drops_the_connections_warnings() {
+        let (_dir, _mock, state, a) = connected_with_split_rules().await;
+        state.set_split_warning(Some(a.id.clone()), Some("push failed".into()));
+        assert!(state.split_warning().is_some());
+        // yipd's rules no longer match the profile's: drift while connected.
+        state
+            .client
+            .set_split_tunnel(&SplitTunnelConfig::default())
+            .await
+            .unwrap();
+        assert!(state.split_drift_inner().await.unwrap().is_some());
+
+        state.disconnect_inner().await.unwrap();
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
+        assert!(state.is_active_profile(&a.id), "the profile stays selected");
+        assert_eq!(state.split_warning(), None);
+        assert_eq!(state.split_drift_inner().await.unwrap(), None);
+
+        // Connecting again brings the checks back.
+        state.connect_profile_inner(&a.id).await.unwrap();
+        assert!(!state.is_disconnected());
+    }
+
+    /// Split rules yipd still applies after Disconnect (yipd keeps
+    /// running) stay visible.
+    #[tokio::test]
+    async fn rules_yipd_still_applies_stay_visible_after_disconnect() {
+        let (_dir, _mock, state, a) = connected_with_split_rules().await;
+        assert_eq!(state.split_drift_inner().await.unwrap(), None, "in sync");
+        state.disconnect_inner().await.unwrap();
+        let left = state
+            .split_drift_inner()
+            .await
+            .unwrap()
+            .expect("yipd still applies split rules");
+        assert!(left.after_disconnect && left.yipd_enabled);
+        assert_eq!(left.yipd_cidrs, vec!["10.0.0.0/8".to_string()]);
+        assert_eq!(left.profile_id, a.id);
     }
 
     #[tokio::test]

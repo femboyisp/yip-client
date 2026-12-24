@@ -930,6 +930,8 @@ export interface SplitDrift {
   profile_enabled: boolean;
   profile_mode: string;
   profile_cidrs: string[];
+  /** Disconnected, and yipd (still running) still applies these rules. */
+  after_disconnect?: boolean;
 }
 
 /**
