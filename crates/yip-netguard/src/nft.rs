@@ -39,6 +39,20 @@
 //!   counted and dropped.
 //! * `forward` (`type filter`, policy drop): only forwards traffic to or from
 //!   the tunnel, so containers and VMs behind this host cannot leak either.
+//!
+//! Two settings open it up, both off by default:
+//! * `allow_lan`: this host may reach private and link-local addresses
+//!   ([`LAN_V4`], [`LAN_V6`]) outside the tunnel: printers, file shares,
+//!   and the replies to connections from the LAN (SSH into this host, for
+//!   example; there is no input chain, so those arrive, but their replies
+//!   are output). Only addresses the routing table reaches without the
+//!   default route actually leave on the LAN: a private address behind the
+//!   default gateway still hits the kill switch's `unreachable` route. DNS
+//!   and DNS over TLS (ports 53 and 853) to the LAN stay blocked, so the
+//!   router's resolver cannot see this host's lookups.
+//! * `allow_forward`: traffic this host forwards (containers, VMs) may go
+//!   to the same private and link-local addresses, again without DNS. Their
+//!   other traffic still only goes through the tunnel.
 
 use crate::{validate, NetguardError, Result};
 use serde::{Deserialize, Serialize};
@@ -60,6 +74,15 @@ pub const DEFAULT_RULE_PRIORITY: u32 = 31080;
 pub const DEFAULT_YIPD_CGROUP: &str = "system.slice/yipd.service";
 /// Where cgroup2 is mounted.
 pub const CGROUP2_ROOT: &str = "/sys/fs/cgroup";
+/// IPv4 destinations `allow_lan` / `allow_forward` open: private,
+/// link-local, multicast and the limited broadcast address.
+pub const LAN_V4: &str =
+    "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255";
+/// IPv6 destinations they open: unique local, link-local, and link-local
+/// multicast.
+pub const LAN_V6: &str = "fc00::/7, fe80::/10, ff02::/16";
+/// Ports that stay blocked to the LAN: DNS and DNS over TLS.
+pub const LAN_BLOCKED_PORTS: &str = "53, 853";
 
 fn default_true() -> bool {
     true
@@ -100,6 +123,14 @@ pub struct KillSwitchConfig {
     /// leases keep renewing (by rebinding).
     #[serde(default = "default_true")]
     pub allow_dhcp: bool,
+    /// Let this host reach private and link-local addresses outside the
+    /// tunnel (see the module docs). Off: the LAN is blocked too.
+    #[serde(default)]
+    pub allow_lan: bool,
+    /// Let forwarded traffic (containers, VMs) reach private and link-local
+    /// addresses. Off: only traffic to or from the tunnel is forwarded.
+    #[serde(default)]
+    pub allow_forward: bool,
     /// fwmark given to underlay packets.
     #[serde(default = "default_fwmark")]
     pub fwmark: u32,
@@ -121,6 +152,8 @@ impl KillSwitchConfig {
             yipd_ports: Vec::new(),
             exit_node: false,
             allow_dhcp: true,
+            allow_lan: false,
+            allow_forward: false,
             fwmark: DEFAULT_FWMARK,
             route_table: DEFAULT_ROUTE_TABLE,
             rule_priority: DEFAULT_RULE_PRIORITY,
@@ -299,6 +332,9 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
         s,
         "\t\tmeta l4proto {{ tcp, udp }} ip6 daddr . th dport @underlay6 accept"
     );
+    if cfg.allow_lan {
+        lan_rules(&mut s, "blocked_output");
+    }
     if cfg.allow_dhcp {
         // Broadcast/multicast server addresses only. A unicast renewal to
         // the lease server is dropped; the client then rebinds by broadcast.
@@ -331,10 +367,27 @@ pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
     );
     let _ = writeln!(s, "\t\toifname \"{tun}\" accept");
     let _ = writeln!(s, "\t\tiifname \"{tun}\" accept");
+    if cfg.allow_forward {
+        lan_rules(&mut s, "blocked_forward");
+    }
     let _ = writeln!(s, "\t\tcounter name blocked_forward drop");
     let _ = writeln!(s, "\t}}");
     let _ = writeln!(s, "}}");
     s
+}
+
+/// Accepts the LAN destinations, except DNS to them (counted in `counter`).
+fn lan_rules(s: &mut String, counter: &str) {
+    let _ = writeln!(
+        s,
+        "\t\tmeta l4proto {{ tcp, udp }} th dport {{ {LAN_BLOCKED_PORTS} }} ip daddr {{ {LAN_V4} }} counter name {counter} drop"
+    );
+    let _ = writeln!(
+        s,
+        "\t\tmeta l4proto {{ tcp, udp }} th dport {{ {LAN_BLOCKED_PORTS} }} ip6 daddr {{ {LAN_V6} }} counter name {counter} drop"
+    );
+    let _ = writeln!(s, "\t\tip daddr {{ {LAN_V4} }} accept");
+    let _ = writeln!(s, "\t\tip6 daddr {{ {LAN_V6} }} accept");
 }
 
 /// The `nft -f` script that removes the table, whether or not it exists.
@@ -360,6 +413,50 @@ mod tests {
         }
         .validated()
         .unwrap()
+    }
+
+    #[test]
+    fn lan_and_forward_are_blocked_unless_allowed() {
+        let off = arm_script(&cfg().validated().unwrap(), true);
+        assert!(!off.contains("192.168.0.0/16"), "{off}");
+        // Old state files without the fields read as off.
+        let old: KillSwitchConfig = serde_json::from_str(r#"{"tunnel_ifname":"yip0"}"#).unwrap();
+        assert!(!old.allow_lan && !old.allow_forward);
+
+        let lan = KillSwitchConfig {
+            allow_lan: true,
+            ..cfg()
+        };
+        let s = arm_script(&lan.validated().unwrap(), true);
+        let output = &s[s.find("chain output").unwrap()..s.find("chain forward").unwrap()];
+        let forward = &s[s.find("chain forward").unwrap()..];
+        assert!(
+            output.contains(&format!("ip daddr {{ {LAN_V4} }} accept")),
+            "{output}"
+        );
+        assert!(output.contains(&format!("ip6 daddr {{ {LAN_V6} }} accept")));
+        // DNS to the LAN is dropped first.
+        let dns = output.find("th dport { 53, 853 } ip daddr").unwrap();
+        assert!(
+            dns < output
+                .find(&format!("ip daddr {{ {LAN_V4} }} accept"))
+                .unwrap()
+        );
+        assert!(!forward.contains("192.168.0.0/16"), "{forward}");
+
+        let fwd = KillSwitchConfig {
+            allow_forward: true,
+            ..cfg()
+        };
+        let s = arm_script(&fwd.validated().unwrap(), true);
+        let output = &s[s.find("chain output").unwrap()..s.find("chain forward").unwrap()];
+        let forward = &s[s.find("chain forward").unwrap()..];
+        assert!(!output.contains("192.168.0.0/16"));
+        assert!(
+            forward.contains("counter name blocked_forward drop\n\t\tip daddr"),
+            "{forward}"
+        );
+        assert!(forward.contains(&format!("ip daddr {{ {LAN_V4} }} accept")));
     }
 
     #[test]

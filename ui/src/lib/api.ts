@@ -1239,6 +1239,106 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
   };
 }
 
+/** The Linux kill switch's settings as the helper saved them. */
+export interface KillSwitchSettings {
+  tunnel_ifname: string;
+  exit_node: boolean;
+  /** This host may reach private and link-local addresses outside the tunnel (not their DNS). */
+  allow_lan: boolean;
+  /** Forwarded traffic (containers, VMs) may reach them too. */
+  allow_forward: boolean;
+}
+
+/** `yip-netguard killswitch status`: what the kernel has, and any error. */
+export interface KillSwitchStatus {
+  armed: boolean;
+  status: {
+    nft_table: boolean;
+    ip_rules: boolean;
+    ip6_rules?: boolean | null;
+    exit_route?: boolean | null;
+    blocked_packets?: number | null;
+  };
+  saved: { config: KillSwitchSettings } | null;
+  /** Why the saved state cannot be trusted (an unreadable state file), if so. */
+  error?: string | null;
+}
+
+export interface KillSwitchArmOptions {
+  tunnel: string;
+  exitNode: boolean;
+  allowLan: boolean;
+  allowForward: boolean;
+  /** Run the admin helper, which asks for an administrator password. */
+  admin?: boolean;
+}
+
+/** Whether a helper refusal can be retried with the administrator password. */
+export function killSwitchNeedsAdmin(error: string): boolean {
+  return error.includes('needs administrator authentication');
+}
+
+/** Browser preview of the kill switch (no helper outside the desktop app). */
+const mockKillSwitch: { status: KillSwitchStatus } = {
+  status: {
+    armed: false,
+    status: { nft_table: false, ip_rules: false, ip6_rules: null, exit_route: null, blocked_packets: null },
+    saved: null,
+    error: null,
+  },
+};
+
+function mockKillSwitchError(): string | null {
+  const w = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : {};
+  return typeof w.__yipMockKillSwitchError === 'string' ? (w.__yipMockKillSwitchError as string) : null;
+}
+
+export async function getKillSwitchStatus(): Promise<KillSwitchStatus> {
+  if (isTauriEnvironment()) {
+    return await invoke<KillSwitchStatus>('netguard_killswitch_status');
+  }
+  return { ...mockKillSwitch.status, error: mockKillSwitchError() ?? mockKillSwitch.status.error };
+}
+
+export async function armKillSwitch(opts: KillSwitchArmOptions): Promise<{ warnings: string[] }> {
+  if (isTauriEnvironment()) {
+    return await invoke<{ warnings: string[] }>('netguard_killswitch_arm', {
+      tunnel: opts.tunnel,
+      exitNode: opts.exitNode,
+      allowLan: opts.allowLan,
+      allowForward: opts.allowForward,
+      admin: opts.admin ?? false,
+    });
+  }
+  mockKillSwitch.status = {
+    armed: true,
+    status: { nft_table: true, ip_rules: true, ip6_rules: true, exit_route: opts.exitNode ? true : null, blocked_packets: 0 },
+    saved: {
+      config: {
+        tunnel_ifname: opts.tunnel,
+        exit_node: opts.exitNode,
+        allow_lan: opts.allowLan,
+        allow_forward: opts.allowForward,
+      },
+    },
+    error: null,
+  };
+  return { warnings: [] };
+}
+
+export async function disarmKillSwitch(): Promise<{ warnings: string[] }> {
+  if (isTauriEnvironment()) {
+    return await invoke<{ warnings: string[] }>('netguard_killswitch_disarm');
+  }
+  mockKillSwitch.status = {
+    armed: false,
+    status: { nft_table: false, ip_rules: false, ip6_rules: null, exit_route: null, blocked_packets: null },
+    saved: null,
+    error: null,
+  };
+  return { warnings: [] };
+}
+
 export async function exportDiagnostics(): Promise<string> {
   if (isTauriEnvironment()) {
     return await invoke<string>('export_diagnostics');

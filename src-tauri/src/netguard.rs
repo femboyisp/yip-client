@@ -43,9 +43,16 @@ fn parse_addrs(raw: &[String], what: &str) -> Result<Vec<SocketAddr>, String> {
 /// Helper arguments that arm the kill switch. yipd's endpoints are not
 /// passed: the helper takes them from yipd's own config and matches yipd's
 /// tunnel sockets by cgroup and port.
-pub fn arm_args(tunnel: &str, exit_node: bool) -> Result<Vec<String>, String> {
+pub fn arm_args(
+    tunnel: &str,
+    exit_node: bool,
+    allow_lan: bool,
+    allow_forward: bool,
+) -> Result<Vec<String>, String> {
     let cfg = KillSwitchConfig {
         exit_node,
+        allow_lan,
+        allow_forward,
         ..KillSwitchConfig::new(tunnel)
     }
     .validated()
@@ -58,6 +65,12 @@ pub fn arm_args(tunnel: &str, exit_node: bool) -> Result<Vec<String>, String> {
     ];
     if cfg.exit_node {
         a.push("--exit-node".into());
+    }
+    if cfg.allow_lan {
+        a.push("--allow-lan".into());
+    }
+    if cfg.allow_forward {
+        a.push("--allow-forward".into());
     }
     Ok(a)
 }
@@ -175,12 +188,34 @@ pub async fn netguard_killswitch_status() -> Result<serde_json::Value, String> {
 /// Arms (or re-arms) the kill switch. Call it on every connect: yipd's
 /// restart drops the exit route with its tunnel (the watch service also
 /// restores it).
+///
+/// `allow_lan` lets this host reach private and link-local addresses
+/// outside the tunnel (not their DNS); `allow_forward` lets forwarded
+/// traffic (containers, VMs) do the same. Both are off by default.
+///
+/// Runs the restricted helper unless `admin` is set. The restricted helper
+/// only arms while yipd's tunnel is up: without it, arming would take the
+/// machine offline. Its refusal says so and [`needs_admin`] is true for
+/// it; the UI should explain that and only call again with `admin: true`
+/// if the user agrees.
 #[tauri::command]
 pub async fn netguard_killswitch_arm(
     tunnel: String,
     exit_node: bool,
+    allow_lan: Option<bool>,
+    allow_forward: Option<bool>,
+    admin: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    blocking(arm_args(&tunnel, exit_node)?, false).await
+    blocking(
+        arm_args(
+            &tunnel,
+            exit_node,
+            allow_lan.unwrap_or(false),
+            allow_forward.unwrap_or(false),
+        )?,
+        admin.unwrap_or(false),
+    )
+    .await
 }
 
 /// Disarms the kill switch.
@@ -231,14 +266,18 @@ mod tests {
     #[test]
     fn arm_args_are_validated() {
         assert_eq!(
-            arm_args("yip0", true).unwrap().join(" "),
+            arm_args("yip0", true, false, false).unwrap().join(" "),
             "killswitch arm --tunnel yip0 --exit-node"
         );
         assert_eq!(
-            arm_args("yip0", false).unwrap().join(" "),
+            arm_args("yip0", false, false, false).unwrap().join(" "),
             "killswitch arm --tunnel yip0"
         );
-        assert!(arm_args("yip0; reboot", false).is_err());
+        assert_eq!(
+            arm_args("yip0", false, true, true).unwrap().join(" "),
+            "killswitch arm --tunnel yip0 --allow-lan --allow-forward"
+        );
+        assert!(arm_args("yip0; reboot", false, false, false).is_err());
     }
 
     #[test]

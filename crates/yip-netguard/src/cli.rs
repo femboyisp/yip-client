@@ -14,7 +14,11 @@ use std::net::SocketAddr;
 pub const USAGE: &str = "\
 usage:
   yip-netguard killswitch arm --tunnel IF [--underlay IP:PORT]... [--exit-node]
+                              [--allow-lan] [--allow-forward]
                               [--no-dhcp] [--fwmark N] [--table N] [--priority N]
+      --allow-lan      this host may reach private and link-local addresses
+                       outside the tunnel (not their DNS); off by default
+      --allow-forward  forwarded traffic (containers, VMs) may too; off by default
   yip-netguard killswitch disarm | status | restore
   yip-netguard killswitch watch [--interval SECS]   (restore, then keep re-arming; for the service)
   yip-netguard killswitch print --tunnel IF [...]   (print the nft ruleset, change nothing)
@@ -95,6 +99,8 @@ fn killswitch_config(rest: &[String]) -> Result<KillSwitchConfig> {
                 );
             }
             "--exit-node" => cfg.exit_node = true,
+            "--allow-lan" => cfg.allow_lan = true,
+            "--allow-forward" => cfg.allow_forward = true,
             "--no-dhcp" => cfg.allow_dhcp = false,
             "--fwmark" => cfg.fwmark = number(flag, take(&mut it, flag)?)?,
             "--table" => cfg.route_table = number(flag, take(&mut it, flag)?)?,

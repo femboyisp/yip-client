@@ -319,6 +319,54 @@ Network profiles are persisted atomically to `~/.config/yip/profiles.json`.
 
 ---
 
+### 8.1 Linux Kill Switch
+
+On Linux the desktop app can arm a kill switch through the `yip-netguard`
+helper (installed by the yip-client system package). While it is armed,
+nothing leaves this computer outside the yip tunnel, even if `yipd` stops or
+restarts. Only yipd's own traffic to its peers, DHCP and IPv6 neighbour
+discovery still go out.
+
+- **Arm and disarm** it on the kill switch card. Members of the `yip` group
+  can arm it without a password, but only while yipd's tunnel is up. Without
+  the tunnel, arming would take the computer offline, so the card offers
+  **Arm with administrator password** instead. Disarming never needs a
+  password.
+- **It stays armed** across reboots and firewall reloads until you disarm
+  it. The `yip-netguard` service restores it at boot and re-arms it within
+  seconds if it disappears.
+- **Allow local network** (off by default): this computer may reach private
+  and link-local addresses outside the tunnel (`10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`,
+  `fe80::/10`, and local multicast), for printers, file shares and the
+  replies to connections from the LAN, such as SSH into this computer. DNS
+  and DNS over TLS to those addresses (ports 53 and 853) stay blocked, so
+  your router's resolver does not see your lookups. Only addresses the
+  routing table reaches without the default route actually leave on the
+  LAN: a private address behind your default gateway stays blocked. While
+  this is off, replies to incoming connections from the LAN are blocked
+  too.
+- **Allow forwarded traffic to the local network** (off by default):
+  containers and virtual machines on this computer may reach the same
+  addresses, again without DNS. Everything else they send still only goes
+  through the tunnel, or nowhere.
+
+**Status and errors.** The card shows what the kernel has installed. If the
+helper's saved state (`/var/lib/yip-netguard/killswitch.json`) cannot be
+read, the card says so as an error. The kill switch is then kept armed with
+yipd's default tunnel settings, because that file only exists while it is
+meant to be on. Arming or disarming moves the unreadable file aside
+(`killswitch.json.corrupt-...`) and says where.
+
+**Mesh DNS through resolv.conf** (systems without systemd-resolved or
+NetworkManager): the helper adds a marked block to `/etc/resolv.conf`. It
+removes the block whenever the tunnel is gone, including at boot, and puts it
+back when the tunnel returns. Your own nameservers are never removed.
+
+From a shell, the same is `yip-netguard killswitch arm --tunnel yip0
+[--exit-node] [--allow-lan] [--allow-forward]`, `yip-netguard killswitch
+disarm` and `yip-netguard killswitch status`.
+
 ## 9. Enrolling in Networks via yipmesh.tech
 
 ### One-Line Cloud Enrollment

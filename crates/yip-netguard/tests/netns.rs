@@ -434,7 +434,12 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
     assert!(o.ok, "arm failed: {}", o.stderr);
     let st = lab.status();
     assert_eq!(st["armed"], true);
-    assert_eq!(st["status"]["ip_rules"], true);
+    // Both rules, whole, for IPv4 and (where the namespace has it) IPv6:
+    // the watcher would re-arm every pass if the kernel's own printing of
+    // a rule did not match what the status expects.
+    assert_eq!(st["status"]["ip_rules"], true, "{st}");
+    assert_ne!(st["status"]["ip6_rules"], false, "{st}");
+    assert!(st["error"].is_null(), "{st}");
 
     // Armed, yipd running.
     assert!(lab
@@ -585,6 +590,113 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
         .probe("udp", "10.231.0.1", 8080, "restarted-leak")
         .starts_with("error"));
     assert!(!lab.received("restarted-leak"));
+
+    // Allow LAN: the on-link private network is reachable, DNS to it is
+    // not, and the "internet" still is not.
+    let lan_arm = [
+        "killswitch",
+        "arm",
+        "--tunnel",
+        "yip0",
+        "--exit-node",
+        "--allow-lan",
+    ];
+    let o = lab.helper(&lan_arm);
+    assert!(o.ok, "arm --allow-lan failed: {}", o.stderr);
+    assert_eq!(lab.probe("udp", "10.231.0.1", 8080, "lan-ok"), "sent");
+    assert!(
+        lab.received("lan-ok"),
+        "--allow-lan must let LAN traffic out"
+    );
+    assert!(lab
+        .probe("udp", "10.231.0.1", 53, "lan-dns")
+        .starts_with("error"));
+    assert!(lab.status()["error"].is_null());
+
+    // Forwarded traffic, from a "container" namespace behind the client.
+    let cont = format!("ygk-f{id}");
+    must("ip", &["netns", "add", &cont]);
+    cleanup.namespaces.push(cont.clone());
+    must(
+        "ip",
+        &[
+            "-n", &client, "link", "add", "veth-f", "type", "veth", "peer", "name", "veth-p",
+            "netns", &cont,
+        ],
+    );
+    must(
+        "ip",
+        &[
+            "-n",
+            &client,
+            "addr",
+            "add",
+            "10.233.0.1/24",
+            "dev",
+            "veth-f",
+        ],
+    );
+    must("ip", &["-n", &client, "link", "set", "veth-f", "up"]);
+    must(
+        "ip",
+        &["-n", &cont, "addr", "add", "10.233.0.2/24", "dev", "veth-p"],
+    );
+    must("ip", &["-n", &cont, "link", "set", "veth-p", "up"]);
+    must("ip", &["-n", &cont, "link", "set", "lo", "up"]);
+    must(
+        "ip",
+        &["-n", &cont, "route", "add", "default", "via", "10.233.0.1"],
+    );
+    must(
+        "ip",
+        &[
+            "-n",
+            &net,
+            "route",
+            "add",
+            "10.233.0.0/24",
+            "via",
+            "10.231.0.2",
+        ],
+    );
+    ns_must(&client, &["sysctl", "-qw", "net.ipv4.ip_forward=1"]);
+    let probe = dir.join("probe.py");
+    let from_container = |payload: &str, port: &str| {
+        ns_must(
+            &cont,
+            &[
+                "python3",
+                probe.to_str().unwrap(),
+                "udp",
+                "10.231.0.1",
+                port,
+                payload,
+            ],
+        )
+    };
+    from_container("fwd-blocked", "8080");
+    assert!(
+        !lab.received("fwd-blocked"),
+        "forwarding stays blocked without --allow-forward"
+    );
+    let mut fwd_arm = lan_arm.to_vec();
+    fwd_arm.push("--allow-forward");
+    let o = lab.helper(&fwd_arm);
+    assert!(o.ok, "arm --allow-forward failed: {}", o.stderr);
+    from_container("fwd-ok", "8080");
+    assert!(
+        lab.received("fwd-ok"),
+        "--allow-forward must forward to the LAN"
+    );
+
+    // Back to the defaults: the LAN is blocked again.
+    let o = lab.helper(&arm);
+    assert!(o.ok, "re-arm failed: {}", o.stderr);
+    assert!(lab
+        .probe("udp", "10.231.0.1", 8080, "lan-again")
+        .starts_with("error"));
+    from_container("fwd-again", "8080");
+    assert!(!lab.received("lan-again") && !lab.received("fwd-again"));
 
     // Disarm restores normal egress and removes everything.
     let o = lab.helper(&["killswitch", "disarm"]);
