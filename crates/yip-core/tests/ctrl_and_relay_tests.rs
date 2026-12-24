@@ -573,6 +573,9 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     let peers_after_snap = handle.stats().peers;
     assert_eq!(peers_after_snap.len(), 2);
+    // The controller's name is shown as unverified; no handshake yet, so
+    // the handshake age means nothing.
+    assert!(peers_after_snap.iter().all(|p| p.name_unverified && !p.handshake_seen));
 
     // Next full_snapshot keeps only peer1 -> peer2 must be pruned!
     handle.apply_netmap_delta(NetmapDelta {

@@ -477,7 +477,9 @@ class YipVpnService : VpnService() {
                         rttMs = p.optDouble("rtt_ms", 0.0),
                         handshakeSecsAgo = p.optLong("handshake_secs_ago", 0L),
                         pqKyberState = p.optString("pq_kyber_state", "unknown"),
-                        alias = p.optString("alias")
+                        alias = p.optString("alias"),
+                        nameUnverified = p.optBoolean("name_unverified", false),
+                        handshakeSeen = p.optBoolean("handshake_seen", false)
                     )
                 )
             }

@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.femboyisp.yip.data.PeerInfo
@@ -40,18 +41,27 @@ import com.femboyisp.yip.ui.theme.TextSecondary
 import com.femboyisp.yip.ui.theme.WarningYellow
 import java.util.Locale
 
+/** Shown beside a name nobody vouched for, as on the desktop. */
+const val UNVERIFIED_NAME_MARKER = "(unverified name)"
+
 @Composable
 fun PeerCard(
     peer: PeerInfo,
     modifier: Modifier = Modifier
 ) {
     val rttColor = when {
+        !peer.rttMeasured -> TextSecondary
         peer.rttMs < 30.0 -> ConnectedGreen
         peer.rttMs < 80.0 -> WarningYellow
         else -> NeonOrange
     }
 
-    val formattedRtt = String.format(Locale.US, "%.1f ms", peer.rttMs)
+    // No RTT yet: "not measured", not a green 0.0 ms.
+    val formattedRtt = if (peer.rttMeasured) {
+        String.format(Locale.US, "%.1f ms", peer.rttMs)
+    } else {
+        "not measured"
+    }
     val displayAlias = peer.alias ?: "peer-${peer.id.take(8)}"
     val displayFingerprint = if (peer.id.length > 16) {
         "${peer.id.take(8)}...${peer.id.takeLast(8)}"
@@ -76,13 +86,29 @@ fun PeerCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(
-                        text = displayAlias,
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                Column(modifier = Modifier.weight(1f, fill = false)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // A long name shortens; the marker beside it stays.
+                        Text(
+                            text = displayAlias,
+                            color = TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (peer.nameUnverified) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = UNVERIFIED_NAME_MARKER,
+                                color = NeonOrange,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = displayFingerprint,
@@ -150,7 +176,11 @@ fun PeerCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "${peer.pqKyberState} rekey ${peer.handshakeSecsAgo}s ago",
+                    text = if (peer.handshakeSeen) {
+                        "${peer.pqKyberState} rekey ${peer.handshakeSecsAgo}s ago"
+                    } else {
+                        "${peer.pqKyberState} (no handshake yet)"
+                    },
                     color = TextSecondary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp

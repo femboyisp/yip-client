@@ -109,6 +109,15 @@ pub struct MobilePeerSummary {
     pub handshake_secs_ago: u64,
     pub pq_kyber_state: String,
     pub alias: String,
+    /// `alias` is the name the controller gave the peer (`CtrlPeer.name`):
+    /// a suggestion nobody signed, shown with an "unverified name" marker.
+    /// False for the key-based fallback `peer-xxxxxx`.
+    #[serde(default)]
+    pub name_unverified: bool,
+    /// Whether a handshake with the peer has completed. Until then
+    /// `handshake_secs_ago` is 0 and means nothing.
+    #[serde(default)]
+    pub handshake_seen: bool,
 }
 
 /// Real-time mobile tunnel performance and security metrics.
@@ -2423,6 +2432,8 @@ impl MobileTunnelHandle {
                         }
                         let alias_len = 6.min(id_hex.len());
                         let rt = rt_guard.as_ref().and_then(|m| m.get(&p.peer_id));
+                        let handshake_seen =
+                            rt.and_then(|r| r.last_handshake_secs).is_some();
                         let handshake_secs_ago = rt
                             .and_then(|r| r.last_handshake_secs)
                             .map(|ts| now_secs.saturating_sub(ts))
@@ -2432,9 +2443,11 @@ impl MobileTunnelHandle {
                             .map(|r| r.pq_state.clone())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| PQ_STATE_UNKNOWN.to_string());
-                        let alias = rt
+                        let controller_name = rt
                             .and_then(|r| r.peer_name.clone())
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty());
+                        let name_unverified = controller_name.is_some();
+                        let alias = controller_name
                             .unwrap_or_else(|| format!("peer-{}", &id_hex[..alias_len]));
                         MobilePeerSummary {
                             id: id_hex.clone(),
@@ -2443,6 +2456,8 @@ impl MobileTunnelHandle {
                             handshake_secs_ago,
                             pq_kyber_state,
                             alias,
+                            name_unverified,
+                            handshake_seen,
                         }
                     })
                     .collect()

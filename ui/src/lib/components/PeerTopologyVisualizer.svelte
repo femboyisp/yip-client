@@ -122,6 +122,12 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  // No RTT measured (0) is its own category: neutral, never OPTIMAL.
+  function latencyCategory(rtt: number): LatencyCategory {
+    if (!(rtt > 0)) return 'Unmeasured';
+    return rtt < 15 ? 'Optimal' : rtt <= 50 ? 'Normal' : 'Elevated';
+  }
+
   function getLatencyColor(cat: LatencyCategory): string {
     switch (cat) {
       case 'Optimal':
@@ -130,6 +136,8 @@
         return '#ffcc00';
       case 'Elevated':
         return '#ff6600';
+      default:
+        return '#737373';
     }
   }
 
@@ -141,6 +149,8 @@
         return 'rgba(255, 204, 0, 0.4)';
       case 'Elevated':
         return 'rgba(255, 102, 0, 0.4)';
+      default:
+        return 'rgba(115, 115, 115, 0.3)';
     }
   }
 </script>
@@ -181,7 +191,7 @@
       </div>
       <div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-black border border-neonOrange/30 text-neonOrange">
         <span class="text-[10px]">AVG RTT:</span>
-        <span class="font-bold">{connected && topology && topology.avg_rtt_ms > 0 ? `${topology.avg_rtt_ms.toFixed(1)} ms` : 'NO DATA'}</span>
+        <span class="font-bold" data-testid="topology-avg-rtt">{connected && topology && topology.avg_rtt_ms > 0 ? `${topology.avg_rtt_ms.toFixed(1)} ms` : 'NO DATA'}</span>
       </div>
     </div>
   </div>
@@ -233,6 +243,10 @@
       <div class="flex items-center gap-1">
         <span class="w-2 h-2 rounded-full bg-neonOrange"></span>
         <span>&gt;50ms ELEVATED</span>
+      </div>
+      <div class="flex items-center gap-1">
+        <span class="w-2 h-2 rounded-full bg-neutral-500"></span>
+        <span>NOT MEASURED</span>
       </div>
     </div>
   </div>
@@ -362,13 +376,14 @@
         {#if p.visible}
           {@const isSelf = p.node.is_self}
           {@const isSelected = selectedNodeId === p.node.id}
-          {@const cat: LatencyCategory = p.node.rtt_ms < 15 ? 'Optimal' : p.node.rtt_ms <= 50 ? 'Normal' : 'Elevated'}
+          {@const cat: LatencyCategory = latencyCategory(p.node.rtt_ms)}
           {@const nodeColor = isSelf ? '#ff6600' : getLatencyColor(cat)}
 
           <g
             role="button"
             tabindex="0"
             aria-label="{p.node.label} node"
+            data-latency={isSelf ? 'Self' : cat}
             transform="translate({p.x}, {p.y})"
             class="cursor-pointer transition-transform focus:outline-none"
             onclick={() => (selectedNodeId = p.node.id)}
@@ -473,7 +488,7 @@
           class="flex items-center gap-2 min-w-0"
           title={selectedNode.name_unverified ? `${selectedNode.label} (unverified name)` : selectedNode.label}
         >
-          <span class="w-2 h-2 rounded-full shrink-0 {selectedNode.is_self ? 'bg-neonOrange glow-orange' : selectedNode.rtt_ms < 15 ? 'bg-optimalGreen glow-green' : 'bg-amber-400'}"></span>
+          <span class="w-2 h-2 rounded-full shrink-0 {selectedNode.is_self ? 'bg-neonOrange glow-orange' : !(selectedNode.rtt_ms > 0) ? 'bg-neutral-500' : selectedNode.rtt_ms < 15 ? 'bg-optimalGreen glow-green' : 'bg-amber-400'}"></span>
           <!-- A long name truncates; the marker beside it never shrinks. -->
           <span class="text-xs font-mono font-bold text-neutral-200 truncate min-w-0">
             NODE INSPECTOR: {selectedNode.label}
@@ -514,7 +529,7 @@
         <!-- Latency -->
         <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
           <div class="text-[10px] text-neutral-500 uppercase">RTT LATENCY</div>
-          <div class="font-semibold mt-1 {selectedNode.is_self ? 'text-neutral-400' : selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
+          <div class="font-semibold mt-1 {selectedNode.is_self ? 'text-neutral-400' : selectedNode.rtt_ms <= 0 ? 'text-neutral-500' : selectedNode.rtt_ms < 15 ? 'text-optimalGreen' : selectedNode.rtt_ms <= 50 ? 'text-amber-400' : 'text-neonOrange'}">
             {selectedNode.is_self ? 'LOCAL' : selectedNode.rtt_ms > 0 ? `${selectedNode.rtt_ms.toFixed(1)} ms` : 'NO DATA'}
           </div>
         </div>
@@ -543,11 +558,11 @@
           </div>
         </div>
 
-        <!-- Metric / Hop Cost -->
+        <!-- Route metric: only the one yipd reported for this peer. -->
         <div class="p-2.5 rounded bg-neutral-950 border border-cardBorder/80">
-          <div class="text-[10px] text-neutral-500 uppercase">HOP METRIC</div>
-          <div class="text-neutral-300 font-semibold mt-1">
-            {selectedLink ? selectedLink.metric : selectedNode.is_self ? 0 : 20}
+          <div class="text-[10px] text-neutral-500 uppercase">ROUTE METRIC</div>
+          <div class="font-semibold mt-1 {selectedLink?.metric != null ? 'text-neutral-300' : 'text-neutral-500'}" data-testid="topology-route-metric">
+            {selectedNode.is_self ? 'LOCAL' : selectedLink?.metric != null ? selectedLink.metric : 'NO ROUTE REPORTED'}
           </div>
         </div>
       </div>

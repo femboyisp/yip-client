@@ -87,4 +87,34 @@ class TelemetryStatsTest {
         )
         assertEquals(16.2, repo.computeAveragePeerRttMs(listOf(inactive, p1, p2)), 0.001)
     }
+
+    @Test
+    fun theNatProbeIsUnknownUntilTheEngineReportsOne() {
+        // Nothing measured: not "Open Internet" and 0.0 ms, and the card
+        // stays hidden.
+        val probe = NatProbeInfo()
+        org.junit.Assert.assertNull(probe.stunType)
+        org.junit.Assert.assertNull(probe.stunRttMs)
+        org.junit.Assert.assertNull(probe.holePunchStatus)
+        org.junit.Assert.assertFalse(probe.hasResult)
+        org.junit.Assert.assertFalse(VpnRepository().telemetry.value.natProbe.hasResult)
+        assertTrue(NatProbeInfo(stunType = StunNatType.SYMMETRIC).hasResult)
+    }
+
+    @Test
+    fun anUnmeasuredPeerAndAControllerNameAreMarked() {
+        val peer = PeerInfo(
+            id = "aabbccdd11223344",
+            endpoint = "0.0.0.0:0",
+            rttMs = 0.0,
+            handshakeSecsAgo = 0L,
+            pqKyberState = "unknown",
+            alias = "tokyo-1",
+            nameUnverified = true
+        )
+        org.junit.Assert.assertFalse(peer.rttMeasured)
+        assertTrue(peer.nameUnverified)
+        assertTrue(peer.copy(rttMs = 12.0).rttMeasured)
+        org.junit.Assert.assertFalse(peer.copy(alias = null, nameUnverified = false).nameUnverified)
+    }
 }

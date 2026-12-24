@@ -337,8 +337,9 @@
                   <span>{truncateHex(entry.peer_id, 8, 4)}</span>
                 {/if}
               </td>
-              <td class="py-2 px-2 whitespace-nowrap text-optimalGreen font-bold">
-                e:{entry.epoch}
+              <td class="py-2 px-2 whitespace-nowrap font-bold {entry.epoch != null ? 'text-optimalGreen' : 'text-neutral-500'}" data-testid="audit-epoch">
+                <!-- No epoch reported (a manual rekey): a dash, not e:0. -->
+                {entry.epoch != null ? `e:${entry.epoch}` : '-'}
               </td>
               <td class="py-2 px-3 text-neutral-300 max-w-xs truncate" title={entry.summary}>
                 {entry.summary}

@@ -74,6 +74,11 @@ pub struct PeerInfo {
     /// The label shown for the peer: the alias, else yipd's resolved name,
     /// else the controller's name, else a name from the public key.
     pub name: String,
+    /// A stable id for the peer: its public key (or node id) in hex, empty
+    /// when unknown. Keys lists and graphs, since `ip` can repeat (every
+    /// relayed mobile peer reads "relayed").
+    #[serde(default)]
+    pub id: String,
     pub ip: String,
     #[serde(default, deserialize_with = "deserialize_null_f64")]
     pub rtt_ms: f64,
@@ -123,6 +128,12 @@ pub struct PeerInfo {
 struct RawPeerInfo {
     #[serde(default)]
     name: Option<String>,
+    /// This app's own format.
+    #[serde(default)]
+    id: Option<String>,
+    /// yipd: 32 bytes as an array, or a string.
+    #[serde(default)]
+    public_key: Option<serde_json::Value>,
     #[serde(default)]
     alias: Option<String>,
     /// `Some(..)` when the key is present (this app's own format).
@@ -179,8 +190,12 @@ impl From<RawPeerInfo> for PeerInfo {
             Some(own) => (non_empty(own), non_empty(raw.name)),
             None => (non_empty(raw.name), None),
         };
+        let id = non_empty(raw.id)
+            .or_else(|| raw.public_key.as_ref().and_then(public_key_hex))
+            .unwrap_or_default();
         let mut peer = Self {
             name: own_label.unwrap_or_else(default_peer_name),
+            id,
             ip: non_empty(raw.ip)
                 .or_else(|| non_empty(raw.node_addr))
                 .unwrap_or_default(),
@@ -204,7 +219,33 @@ impl From<RawPeerInfo> for PeerInfo {
     }
 }
 
+/// A public key as yipd sends it (an array of bytes or a string), in hex.
+fn public_key_hex(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Array(items) => {
+            let bytes: Option<Vec<u8>> = items
+                .iter()
+                .map(|b| b.as_u64().and_then(|x| u8::try_from(x).ok()))
+                .collect();
+            bytes
+                .filter(|b| !b.is_empty())
+                .map(|b| crate::certificate::hex_encode(&b))
+        }
+        serde_json::Value::String(s) => non_empty(Some(s.clone())),
+        _ => None,
+    }
+}
+
 impl PeerInfo {
+    /// The key to tell peers apart: the id, else the address.
+    pub fn key(&self) -> &str {
+        if self.id.is_empty() {
+            &self.ip
+        } else {
+            &self.id
+        }
+    }
+
     /// Whether yipd reported any name for this peer.
     pub fn has_reported_name(&self) -> bool {
         self.alias.is_some() || self.resolved_name.is_some() || self.controller_name.is_some()
@@ -259,6 +300,7 @@ impl Default for PeerInfo {
     fn default() -> Self {
         Self {
             name: default_peer_name(),
+            id: String::new(),
             ip: String::new(),
             rtt_ms: 0.0,
             rx_bytes: 0,

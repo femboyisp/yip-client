@@ -155,7 +155,6 @@
   }
 
   async function refreshData() {
-    void refreshSplitWarning();
     try {
       const [newStatus, newPeers, newTelemetry, newCert] = await Promise.all([
         getStatus(),
@@ -204,6 +203,9 @@
       certInfo = null;
       setFecRateKnown(false);
       fecSamples = Array(30).fill(0);
+    } finally {
+      // After the new status, so the warnings match the state they sit beside.
+      void refreshSplitWarning();
     }
   }
 

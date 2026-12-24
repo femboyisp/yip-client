@@ -140,10 +140,11 @@ fun StatsScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 4. NAT Traversal Probe Card
-        NatProbeCard(natProbe = telemetry.natProbe)
-
-        Spacer(modifier = Modifier.height(24.dp))
+        // 4. NAT Traversal Probe Card: only with a real probe result.
+        if (telemetry.natProbe.hasResult) {
+            NatProbeCard(natProbe = telemetry.natProbe)
+            Spacer(modifier = Modifier.height(24.dp))
+        }
     }
 }
 
@@ -344,20 +345,30 @@ private fun RatePill(
     }
 }
 
+/** Min, average, max and jitter of the measured readings; null when there are too few. */
+internal data class LatencyStats(val min: Float?, val avg: Float?, val max: Float?, val jitter: Float?)
+
+internal fun latencyStats(history: List<Float>): LatencyStats {
+    val measured = history.filter { it > 0f }
+    return LatencyStats(
+        min = measured.minOrNull(),
+        avg = measured.takeIf { it.isNotEmpty() }?.average()?.toFloat(),
+        max = measured.maxOrNull(),
+        jitter = measured.takeIf { it.size > 1 }
+            ?.zipWithNext { a, b -> kotlin.math.abs(a - b) }?.average()?.toFloat()
+    )
+}
+
 @Composable
 private fun LatencyJitterCard(
     currentRtt: Double,
     latencyHistory: List<Float>
 ) {
-    val minRtt = latencyHistory.minOrNull() ?: currentRtt.toFloat()
-    val maxRtt = latencyHistory.maxOrNull() ?: currentRtt.toFloat()
-    val avgRtt = if (latencyHistory.isNotEmpty()) latencyHistory.average().toFloat() else currentRtt.toFloat()
-    val jitter = if (latencyHistory.size > 1) {
-        val diffs = latencyHistory.zipWithNext { a, b -> kotlin.math.abs(a - b) }
-        diffs.average().toFloat()
-    } else {
-        1.2f
-    }
+    // Only measured readings (0 means none yet); null is shown as
+    // "not measured", never as 0.0 ms or a made-up jitter.
+    val stats = latencyStats(latencyHistory)
+    fun ms(v: Float?, prefix: String = "") =
+        v?.let { String.format(Locale.US, "%s%.1f ms", prefix, it) } ?: "not measured"
 
     Card(
         modifier = Modifier
@@ -402,7 +413,7 @@ private fun LatencyJitterCard(
                             color = TextSecondary
                         )
                         Text(
-                            text = "ICMP / Transport RTT Jitter",
+                            text = "Transport RTT Jitter",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
                         )
@@ -410,11 +421,15 @@ private fun LatencyJitterCard(
                 }
 
                 Text(
-                    text = String.format(Locale.US, "%.1f ms", currentRtt),
+                    text = if (currentRtt > 0.0) String.format(Locale.US, "%.1f ms", currentRtt) else "not measured",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (currentRtt < 35.0) ConnectedGreen else WarningYellow
+                    color = when {
+                        currentRtt <= 0.0 -> TextSecondary
+                        currentRtt < 35.0 -> ConnectedGreen
+                        else -> WarningYellow
+                    }
                 )
             }
 
@@ -429,7 +444,7 @@ private fun LatencyJitterCard(
                     .border(1.dp, CardBorder, RoundedCornerShape(8.dp))
             ) {
                 SparklineChart(
-                    dataPoints = latencyHistory,
+                    dataPoints = latencyHistory.filter { it > 0f },
                     lineColor = WarningYellow,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -444,22 +459,22 @@ private fun LatencyJitterCard(
             ) {
                 LatencyStatItem(
                     label = "MIN",
-                    value = String.format(Locale.US, "%.1f ms", minRtt),
+                    value = ms(stats.min),
                     modifier = Modifier.weight(1f)
                 )
                 LatencyStatItem(
                     label = "AVG",
-                    value = String.format(Locale.US, "%.1f ms", avgRtt),
+                    value = ms(stats.avg),
                     modifier = Modifier.weight(1f)
                 )
                 LatencyStatItem(
                     label = "MAX",
-                    value = String.format(Locale.US, "%.1f ms", maxRtt),
+                    value = ms(stats.max),
                     modifier = Modifier.weight(1f)
                 )
                 LatencyStatItem(
                     label = "JITTER",
-                    value = String.format(Locale.US, "+/-%.1f ms", jitter),
+                    value = ms(stats.jitter, "+/-"),
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -663,7 +678,7 @@ private fun NatProbeCard(natProbe: com.femboyisp.yip.data.NatProbeInfo) {
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = natProbe.holePunchStatus,
+                        text = natProbe.holePunchStatus ?: "unknown",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -679,7 +694,7 @@ private fun NatProbeCard(natProbe: com.femboyisp.yip.data.NatProbeInfo) {
             ) {
                 NatPropertyRow(
                     label = "STUN NAT TYPE",
-                    value = natProbe.stunType.label,
+                    value = natProbe.stunType?.label ?: "unknown",
                     valueColor = TextPrimary
                 )
                 NatPropertyRow(
@@ -696,7 +711,7 @@ private fun NatProbeCard(natProbe: com.femboyisp.yip.data.NatProbeInfo) {
                 )
                 NatPropertyRow(
                     label = "STUN SERVER RTT",
-                    value = String.format(Locale.US, "%.1f ms", natProbe.stunRttMs),
+                    value = natProbe.stunRttMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "not measured",
                     valueColor = TextPrimary,
                     isMonospace = true
                 )

@@ -526,7 +526,12 @@ public final class VpnManager: ObservableObject {
                 let handshake = (p["handshake_secs_ago"] as? NSNumber)?.intValue ?? 0
                 let kyber = p["pq_kyber_state"] as? String ?? "unknown"
                 let alias = p["alias"] as? String ?? "peer-\(id.prefix(6))"
-                return PeerInfo(id: id, endpoint: endpoint, rttMs: rtt, handshakeSecsAgo: handshake, pqKyberState: kyber, alias: alias)
+                let unverified = (p["name_unverified"] as? Bool) ?? false
+                let seen = (p["handshake_seen"] as? Bool) ?? false
+                return PeerInfo(
+                    id: id, endpoint: endpoint, rttMs: rtt, handshakeSecsAgo: handshake,
+                    pqKyberState: kyber, alias: alias, nameUnverified: unverified, handshakeSeen: seen
+                )
             }
         } else {
             self.peers = []

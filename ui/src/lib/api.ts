@@ -13,6 +13,8 @@ export interface DaemonStatus {
 export interface PeerInfo {
   /** The label shown: the operator's alias, else yipd's resolved name, else the controller's name, else a key-based name. */
   name: string;
+  /** A stable id (public key in hex); empty when unknown. Addresses can repeat ("relayed"). */
+  id?: string;
   /** The alias the operator set (yipd `alias`). */
   alias?: string;
   /** yipd's resolved DNS name (yipd `name`, yip #508). */
@@ -133,7 +135,8 @@ export interface DaitaShapingResult {
   overhead_pct: number;
 }
 
-export type LatencyCategory = 'Optimal' | 'Normal' | 'Elevated';
+/** `Unmeasured`: no RTT yet (reported as 0). */
+export type LatencyCategory = 'Optimal' | 'Normal' | 'Elevated' | 'Unmeasured';
 
 export interface TopologyNode {
   id: string;
@@ -156,7 +159,8 @@ export interface TopologyLink {
   target: string;
   direct: boolean;
   rtt_ms: number;
-  metric: number;
+  /** The route metric yipd reported; null when there is no such route. */
+  metric: number | null;
   latency_category: LatencyCategory;
 }
 
@@ -495,6 +499,8 @@ export interface JitterHistogram {
   p90_ms: number;
   p99_ms: number;
   jitter_ms: number;
+  /** How many RTT samples the figures come from; 0 means no data. */
+  sample_count?: number;
 }
 
 export interface TelemetrySnapshot {
@@ -532,7 +538,8 @@ export interface AuditLogEntry {
   event_type: AuditEventType;
   peer_id: string;
   peer_name?: string | null;
-  epoch: number;
+  /** null when the event reported no epoch (shown as a dash). */
+  epoch: number | null;
   kem_algo: string;
   summary: string;
   details: any;
@@ -704,9 +711,34 @@ function previewPeers(): PeerInfo[] {
   const long =
     typeof window !== 'undefined' &&
     (window as unknown as { __YIP_PREVIEW_LONG_PEER_NAME__?: boolean }).__YIP_PREVIEW_LONG_PEER_NAME__ === true;
-  if (!long) return mockPeers;
+  const relayed =
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_RELAYED_PEERS__?: boolean }).__YIP_PREVIEW_RELAYED_PEERS__ === true;
+  const extra: PeerInfo[] = [];
+  if (relayed) {
+    // Two relayed mobile peers: same "relayed" address, told apart by id.
+    // One has no RTT yet.
+    for (const [id, rtt] of [
+      ['aa01aa01', 0],
+      ['bb02bb02', 40],
+    ] as const) {
+      extra.push({
+        name: `relayed-${id}`,
+        id,
+        ip: 'relayed',
+        rtt_ms: rtt,
+        rx_bytes: 0,
+        tx_bytes: 0,
+        direct: false,
+        kem_algo: 'unknown',
+        pqc_hybrid: false,
+      });
+    }
+  }
+  if (!long) return [...mockPeers, ...extra];
   return [
     ...mockPeers,
+    ...extra,
     {
       name: LONG_PEER_NAME,
       resolved_name: LONG_PEER_NAME,
@@ -1212,6 +1244,7 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
         p90_ms: 0.0,
         p99_ms: 0.0,
         jitter_ms: 0.0,
+        sample_count: 0,
       },
     };
   }
@@ -1239,19 +1272,22 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
       unrecoverable_burst_drops: 0,
     },
     routes: [...mockRoutes],
+    // Like the app: nothing records RTT samples yet (yipd reports a
+    // smoothed estimate per peer), so there are no percentiles to show.
     histogram: {
       buckets: [
-        ['< 5ms', 28],
-        ['5-10ms', 45],
-        ['10-25ms', 14],
-        ['25-50ms', 5],
-        ['50-100ms', 2],
+        ['< 5ms', 0],
+        ['5-10ms', 0],
+        ['10-25ms', 0],
+        ['25-50ms', 0],
+        ['50-100ms', 0],
         ['> 100ms', 0],
       ],
-      p50_ms: 5.8,
-      p90_ms: 11.4,
-      p99_ms: 18.2,
-      jitter_ms: 1.4,
+      p50_ms: 0.0,
+      p90_ms: 0.0,
+      p99_ms: 0.0,
+      jitter_ms: 0.0,
+      sample_count: 0,
     },
     active_kem: 'ML-KEM-768 (FIPS 203)',
     pqc_handshakes: 14,
@@ -1646,15 +1682,21 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
   let directPeers = 0;
   let relayPeers = 0;
   let totalRtt = 0;
+  let measured = 0;
 
   for (const peer of previewPeers()) {
-    const peerId = `node-${peer.ip.replace(/[:.]/g, '-')}`;
+    // By the peer's id, like the app: addresses can repeat ("relayed").
+    const peerId = `node-${(peer.id || peer.ip).replace(/[:.]/g, '-')}`;
     if (peer.direct) {
       directPeers++;
     } else {
       relayPeers++;
     }
-    totalRtt += peer.rtt_ms;
+    // An unmeasured peer (0) does not pull the average down.
+    if (peer.rtt_ms > 0) {
+      totalRtt += peer.rtt_ms;
+      measured++;
+    }
 
     nodes.push({
       id: peerId,
@@ -1671,9 +1713,14 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
     });
 
     const route = mockRoutes.find((r) => r.peer_name === peer.name || r.next_hop === peer.ip);
-    const metric = route ? route.metric : peer.direct ? 10 : 30;
-    const cat: LatencyCategory =
-      peer.rtt_ms < 15 ? 'Optimal' : peer.rtt_ms <= 50 ? 'Normal' : 'Elevated';
+    const metric = route ? route.metric : null;
+    const cat: LatencyCategory = !(peer.rtt_ms > 0)
+      ? 'Unmeasured'
+      : peer.rtt_ms < 15
+        ? 'Optimal'
+        : peer.rtt_ms <= 50
+          ? 'Normal'
+          : 'Elevated';
 
     links.push({
       source: 'node-self',
@@ -1685,7 +1732,7 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
     });
   }
 
-  const avgRtt = previewPeers().length > 0 ? +(totalRtt / previewPeers().length).toFixed(1) : 0;
+  const avgRtt = measured > 0 ? +(totalRtt / measured).toFixed(1) : 0;
 
   return {
     nodes,
@@ -2525,9 +2572,10 @@ export async function triggerPeerRekey(peerId: string): Promise<string> {
     event_type: 'EPOCH_ROTATION',
     peer_id: peerId,
     peer_name: peerId === '7a8b9c0d1e2f3a4b' ? 'core-relay-us-east' : null,
-    epoch: (peer?.current_epoch ?? 1),
-    kem_algo: 'ML-KEM-768 (FIPS 203)',
-    summary: `Manual forward-secrecy epoch rekey completed for peer ${peerId}`,
+    // Like the app: yipd's reply names no epoch or algorithm.
+    epoch: null,
+    kem_algo: 'unknown',
+    summary: `Initiated manual rekey for peer ${peerId}`,
     details: { result: 'Handshake completed' },
   };
   mockAuditLogs.unshift(logEntry);

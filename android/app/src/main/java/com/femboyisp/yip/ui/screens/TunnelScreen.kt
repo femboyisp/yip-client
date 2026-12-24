@@ -215,10 +215,15 @@ fun TunnelScreen(
             )
             ThroughputChip(
                 label = "RTT",
-                value = String.format(Locale.US, "%.1f", vpnState.rttMs),
+                // No measured RTT yet: a dash, not a green 0.0.
+                value = if (vpnState.rttMs > 0.0) String.format(Locale.US, "%.1f", vpnState.rttMs) else "-",
                 unit = "ms",
                 icon = Icons.Filled.Speed,
-                accentColor = if (vpnState.rttMs < 30.0) ConnectedGreen else NeonOrange,
+                accentColor = when {
+                    vpnState.rttMs <= 0.0 -> TextSecondary
+                    vpnState.rttMs < 30.0 -> ConnectedGreen
+                    else -> NeonOrange
+                },
                 modifier = Modifier.weight(1f)
             )
         }

@@ -35,6 +35,13 @@ pub struct JitterHistogram {
     pub p90_ms: f64,
     pub p99_ms: f64,
     pub jitter_ms: f64,
+    /// How many RTT samples the figures come from. 0 means nothing was
+    /// measured, and the figures must be shown as no data, not as 0 ms.
+    /// Nothing records samples yet: yipd reports a smoothed RTT estimate
+    /// per peer, not individual samples, and percentiles or jitter of an
+    /// estimate would not mean what they say.
+    #[serde(default)]
+    pub sample_count: usize,
 }
 
 impl JitterHistogram {
@@ -60,6 +67,7 @@ impl JitterHistogram {
                 p90_ms: 0.0,
                 p99_ms: 0.0,
                 jitter_ms: 0.0,
+                sample_count: 0,
             };
         }
 
@@ -118,6 +126,7 @@ impl JitterHistogram {
         ];
 
         Self {
+            sample_count: valid_samples.len(),
             buckets,
             p50_ms,
             p90_ms,
@@ -192,12 +201,14 @@ fn default_active_kem() -> String {
     "unknown".to_string()
 }
 
+/// No handshake counted yet: 0, not a made-up 1.
 fn default_pqc_handshakes() -> u64 {
-    1
+    0
 }
 
+/// No KEM reported, so no security margin either.
 fn default_hybrid_security_bits() -> u32 {
-    320
+    0
 }
 
 /// In-memory rolling telemetry engine maintaining throughput history, RTT jitter window, and routing diagnostics.
@@ -228,8 +239,8 @@ impl TelemetryEngine {
             fec_counters: None,
             routes: Vec::new(),
             active_kem: default_active_kem(),
-            pqc_handshakes: 1,
-            hybrid_security_bits: 320,
+            pqc_handshakes: default_pqc_handshakes(),
+            hybrid_security_bits: default_hybrid_security_bits(),
             bypass_stats: BypassStats::default(),
             daita_stats: DaitaStats::default(),
             crypto_workers: 0,
@@ -460,7 +471,9 @@ pub struct TopologyLink {
     pub target: String,
     pub direct: bool,
     pub rtt_ms: f64,
-    pub metric: u32,
+    /// The route metric yipd reported for this peer; `None` when there is
+    /// no such route (nothing is made up).
+    pub metric: Option<u32>,
     pub latency_category: LatencyCategory,
 }
 
@@ -470,11 +483,15 @@ pub enum LatencyCategory {
     Optimal, // < 15ms
     Normal,   // 15 - 50ms
     Elevated, // > 50ms
+    /// No RTT measured yet (yipd reports none, read as 0).
+    Unmeasured,
 }
 
 impl LatencyCategory {
     pub fn from_rtt(rtt_ms: f64) -> Self {
-        if rtt_ms < 15.0 {
+        if rtt_ms <= 0.0 || !rtt_ms.is_finite() {
+            Self::Unmeasured
+        } else if rtt_ms < 15.0 {
             Self::Optimal
         } else if rtt_ms <= 50.0 {
             Self::Normal
@@ -522,17 +539,29 @@ pub fn build_mesh_topology(
     let mut direct_peers = 0;
     let mut relay_peers = 0;
     let mut total_rtt = 0.0;
+    let mut measured = 0usize;
     let total_peers = peers.len();
+    let mut used_ids = std::collections::HashSet::new();
 
-    for peer in peers {
-        let peer_id = format!("node-{}", peer.ip.replace([':', '.'], "-"));
+    for (i, peer) in peers.iter().enumerate() {
+        // By the peer's id: addresses can repeat ("relayed"). Two peers
+        // without an id at the same address still get two nodes.
+        let mut peer_id = format!("node-{}", peer.key().replace([':', '.'], "-"));
+        if !used_ids.insert(peer_id.clone()) {
+            peer_id = format!("{peer_id}-{i}");
+            used_ids.insert(peer_id.clone());
+        }
         let is_relay = !peer.direct;
         if peer.direct {
             direct_peers += 1;
         } else {
             relay_peers += 1;
         }
-        total_rtt += peer.rtt_ms;
+        // An unmeasured peer (0) does not pull the average down.
+        if peer.rtt_ms > 0.0 {
+            total_rtt += peer.rtt_ms;
+            measured += 1;
+        }
 
         nodes.push(TopologyNode {
             id: peer_id.clone(),
@@ -551,8 +580,7 @@ pub fn build_mesh_topology(
         let metric = routes
             .iter()
             .find(|r| r.peer_name == peer.name || r.next_hop == peer.ip)
-            .map(|r| r.metric)
-            .unwrap_or(if peer.direct { 10 } else { 30 });
+            .map(|r| r.metric);
 
         links.push(TopologyLink {
             source: self_id.clone(),
@@ -564,8 +592,8 @@ pub fn build_mesh_topology(
         });
     }
 
-    let avg_rtt_ms = if total_peers > 0 {
-        total_rtt / total_peers as f64
+    let avg_rtt_ms = if measured > 0 {
+        total_rtt / measured as f64
     } else {
         0.0
     };

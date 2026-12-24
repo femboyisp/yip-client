@@ -53,7 +53,8 @@
             </td>
           </tr>
         {:else}
-          {#each peers as peer (peer.ip)}
+          <!-- Keyed by the peer's id: every relayed mobile peer reads "relayed". -->
+          {#each peers as peer, i (peer.id || `ip:${peer.ip}:${i}`)}
             <tr class="hover:bg-neutral-950/60 transition-colors">
               <!-- Device Name (address shown on hover per #64) -->
               <td

@@ -44,6 +44,21 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(peer.alias, "Desktop Gateway")
     }
 
+    func testUnmeasuredPeerAndControllerNameAreMarked() {
+        let peer = PeerInfo(
+            id: "aabbccdd11223344", endpoint: "0.0.0.0:0", rttMs: 0, handshakeSecsAgo: 0,
+            pqKyberState: "unknown", alias: "tokyo-1", nameUnverified: true, handshakeSeen: false
+        )
+        XCTAssertFalse(peer.rttMeasured)
+        XCTAssertTrue(peer.nameUnverified)
+        XCTAssertFalse(peer.handshakeSeen)
+        // Defaults keep the old meaning for callers that pass none.
+        let plain = PeerInfo(id: "x", endpoint: "e", rttMs: 9, handshakeSecsAgo: 1, pqKyberState: "s")
+        XCTAssertTrue(plain.rttMeasured)
+        XCTAssertFalse(plain.nameUnverified)
+        XCTAssertTrue(plain.handshakeSeen)
+    }
+
     func testDaitaModeProperties() {
         XCTAssertEqual(DaitaMode.allCases.count, 3)
         XCTAssertEqual(DaitaMode.off.rawValue, "Off")
@@ -59,12 +74,15 @@ final class ModelsTests: XCTestCase {
     }
 
     func testNatProbeInfoDefaultInitialization() {
+        // Nothing measured: unknown, not "Open Internet" and 0.0 ms.
         let probe = NatProbeInfo()
-        XCTAssertEqual(probe.stunType, .openInternet)
+        XCTAssertNil(probe.stunType)
+        XCTAssertFalse(probe.hasResult)
         XCTAssertEqual(probe.publicEndpoint, "")
         XCTAssertEqual(probe.localEndpoint, "")
-        XCTAssertEqual(probe.holePunchStatus, "Inactive")
-        XCTAssertEqual(probe.stunRttMs, 0.0)
+        XCTAssertNil(probe.holePunchStatus)
+        XCTAssertNil(probe.stunRttMs)
+        XCTAssertTrue(NatProbeInfo(stunType: .symmetric).hasResult)
     }
 
     func testTelemetrySnapshotDefaultInitialization() {
@@ -73,7 +91,8 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(snapshot.upHistory.count, 0)
         XCTAssertEqual(snapshot.latencyHistory.count, 0)
         XCTAssertEqual(snapshot.packetStats.rxPackets, 0)
-        XCTAssertEqual(snapshot.natProbe.stunRttMs, 0.0)
+        XCTAssertNil(snapshot.natProbe.stunRttMs)
+        XCTAssertFalse(snapshot.natProbe.hasResult)
     }
 
     func testFullTunnelIsHiddenAndFallsBackToMeshOnly() {

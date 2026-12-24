@@ -417,6 +417,12 @@ impl MobileVpnBridge {
             .map_err(|_| "Failed to lock mock controller".to_string())?;
         *ctrl_guard = None;
 
+        // The next tunnel's first reading must not be compared with this
+        // one's last.
+        if let Ok(mut last) = self.last_bytes.lock() {
+            *last = None;
+        }
+
         Ok(())
     }
 
@@ -519,13 +525,20 @@ impl MobileVpnBridge {
                         &id_hex
                     };
                     let summary = summaries.get(id_hex.as_str()).copied();
-                    let name = summary
-                        .map(|s| s.alias.as_str())
-                        .filter(|a| !a.is_empty() && !a.starts_with("peer-"))
-                        .map(ToString::to_string)
+                    // The controller's name for the peer is a suggestion
+                    // nobody signed: shown with the unverified marker.
+                    let controller_name = summary
+                        .filter(|s| s.name_unverified && !s.alias.is_empty())
+                        .map(|s| s.alias.clone());
+                    let name = controller_name
+                        .clone()
                         .unwrap_or_else(|| format!("mobile-peer-{}-{}", i + 1, display_id));
                     PeerInfo {
                         name,
+                        name_unverified: controller_name.is_some(),
+                        name_source: controller_name.as_ref().map(|_| "controller_name".to_string()),
+                        controller_name,
+                        id: id_hex.clone(),
                         ip: if is_direct_endpoint(&p.endpoint) {
                             p.endpoint.to_string()
                         } else {
@@ -573,6 +586,18 @@ mod tests {
         assert!(is_direct_endpoint(&"203.0.113.9:4444".parse().unwrap()));
         assert!(!is_direct_endpoint(&"[::]:0".parse().unwrap()));
         assert!(!is_direct_endpoint(&"127.0.0.1:0".parse().unwrap()));
+    }
+
+    #[test]
+    fn disconnect_forgets_the_last_throughput_reading() {
+        let bridge = MobileVpnBridge::with_platform(true, PlatformMobileTarget::GenericMock);
+        *bridge.last_bytes.lock().unwrap() = Some(ByteSample {
+            at: std::time::Instant::now(),
+            rx: 1,
+            tx: 1,
+        });
+        bridge.disconnect_mobile().unwrap();
+        assert!(bridge.last_bytes.lock().unwrap().is_none());
     }
 
     #[test]

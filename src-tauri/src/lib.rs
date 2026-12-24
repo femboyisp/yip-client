@@ -110,6 +110,7 @@ fn frame_peers(
                 && !p.transport.eq_ignore_ascii_case("relayed");
             let mut peer = yip_core::ipc::PeerInfo {
                 name: yip_core::ipc::key_peer_name(&p.public_key),
+                id: yip_core::certificate::hex_encode(&p.public_key),
                 ip: p.node_addr.to_string(),
                 rtt_ms: p.rtt_ms.unwrap_or(0) as f64,
                 rx_bytes: p.rx_bytes,

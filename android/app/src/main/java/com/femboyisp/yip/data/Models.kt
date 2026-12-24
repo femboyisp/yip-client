@@ -22,8 +22,15 @@ data class PeerInfo(
     val rttMs: Double,
     val handshakeSecsAgo: Long,
     val pqKyberState: String,
-    val alias: String? = null
-)
+    val alias: String? = null,
+    /** The alias is the controller's suggestion, signed by nobody. */
+    val nameUnverified: Boolean = false,
+    /** A handshake completed; until then [handshakeSecsAgo] means nothing. */
+    val handshakeSeen: Boolean = true
+) {
+    /** Whether an RTT was measured (the engine reports 0 until then). */
+    val rttMeasured: Boolean get() = rttMs > 0.0
+}
 
 enum class RouteMode(
     val wireValue: String,
@@ -123,13 +130,20 @@ enum class StunNatType(val label: String) {
     OPEN("Open Internet")
 }
 
+/**
+ * A NAT probe result. The mobile engine reports none yet, so every field
+ * starts unknown (null) and the card is hidden until there is a result.
+ */
 data class NatProbeInfo(
-    val stunType: StunNatType = StunNatType.OPEN,
+    val stunType: StunNatType? = null,
     val publicEndpoint: String = "",
     val localEndpoint: String = "",
-    val holePunchStatus: String = "Inactive",
-    val stunRttMs: Double = 0.0
-)
+    val holePunchStatus: String? = null,
+    val stunRttMs: Double? = null
+) {
+    /** Whether anything was measured: only then is the card shown. */
+    val hasResult: Boolean get() = stunType != null
+}
 
 data class TelemetrySnapshot(
     val downHistory: List<Float> = emptyList(),

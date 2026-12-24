@@ -314,10 +314,12 @@ fn test_telemetry_engine_edge_cases() {
 fn test_telemetry_snapshot_and_serde() {
     let mut engine = TelemetryEngine::new(10);
     assert_eq!(engine.active_kem(), "unknown");
-    assert_eq!(engine.pqc_handshakes(), 1);
+    assert_eq!(engine.pqc_handshakes(), 0, "nothing counted yet");
+    assert_eq!(engine.snapshot(0.0, 0.0, 0.0).hybrid_security_bits, 0);
 
     engine.set_active_kem("ML-KEM-512", 256);
     assert_eq!(engine.active_kem(), "ML-KEM-512");
+    engine.increment_pqc_handshakes();
     engine.increment_pqc_handshakes();
     assert_eq!(engine.pqc_handshakes(), 2);
 
@@ -365,6 +367,7 @@ fn test_jitter_histogram_and_diagnostics() {
     assert_eq!(empty_hist.jitter_ms, 0.0);
     assert_eq!(empty_hist.buckets.len(), 6);
     assert_eq!(empty_hist.buckets[0].1, 0);
+    assert_eq!(empty_hist.sample_count, 0, "shown as no data");
 
     // 2. Multi-sample computation with varied RTTs
     let samples = vec![3.2, 4.5, 6.1, 8.4, 12.5, 18.0, 32.0, 65.0, 120.0];
@@ -375,6 +378,7 @@ fn test_jitter_histogram_and_diagnostics() {
     assert!(hist.p90_ms >= 65.0);
     assert_eq!(hist.p99_ms, 120.0);
     assert!(hist.jitter_ms > 0.0);
+    assert_eq!(hist.sample_count, 9);
 
     // Buckets:
     // < 5ms: 3.2, 4.5 -> 2
@@ -587,6 +591,42 @@ fn test_jitter_histogram_and_diagnostics() {
     );
     assert_eq!(marked.nodes[1].name_source.as_deref(), Some("gossip_hint"));
     assert!(!marked.nodes[0].name_unverified, "the local node");
+
+    // Two relayed peers with the same address ("relayed", as on mobile)
+    // stay two nodes, keyed by their ids. Unmeasured RTT (0) is its own
+    // category and stays out of the average; no route, no metric.
+    let relayed = |id: &str, rtt: f64| PeerInfo {
+        id: id.to_string(),
+        name: format!("peer-{id}"),
+        ip: "relayed".to_string(),
+        rtt_ms: rtt,
+        direct: false,
+        ..Default::default()
+    };
+    let graph = build_mesh_topology(
+        None,
+        None,
+        &[relayed("aa01", 0.0), relayed("bb02", 40.0)],
+        &[],
+    );
+    assert_eq!(graph.nodes[1].id, "node-aa01");
+    assert_eq!(graph.nodes[2].id, "node-bb02");
+    assert_eq!(graph.links[0].latency_category, LatencyCategory::Unmeasured);
+    assert_eq!(graph.links[1].latency_category, LatencyCategory::Normal);
+    assert!((graph.avg_rtt_ms - 40.0).abs() < 0.01, "the unmeasured peer is left out");
+    assert_eq!(graph.links[0].metric, None, "no route reported, no metric");
+    assert_eq!(LatencyCategory::from_rtt(0.0), LatencyCategory::Unmeasured);
+    let routed = PeerInfo {
+        ip: "fd00:yip:4f9a::1".to_string(),
+        rtt_ms: 5.0,
+        ..Default::default()
+    };
+    let with_route = build_mesh_topology(None, None, &[routed], &routes);
+    assert_eq!(with_route.links[0].metric, Some(10), "the reported route's metric");
+    let no_ids = build_mesh_topology(None, None, &[relayed("", 5.0), relayed("", 6.0)], &[]);
+    assert_ne!(no_ids.nodes[1].id, no_ids.nodes[2].id, "no id, same address: still two nodes");
+    let unmeasured_only = build_mesh_topology(None, None, &[relayed("aa01", 0.0)], &[]);
+    assert_eq!(unmeasured_only.avg_rtt_ms, 0.0);
 
     // Empty peers edge case
     let empty_topology = build_mesh_topology(None, None, &[], &[]);

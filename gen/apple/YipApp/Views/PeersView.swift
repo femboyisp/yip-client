@@ -26,10 +26,11 @@ public struct PeersView: View {
         return states.count == 1 ? states[0] : "mixed"
     }
 
-    private var avgLatency: Double {
-        guard !vpn.peers.isEmpty else { return 0.0 }
-        let sum = vpn.peers.reduce(0.0) { $0 + $1.rttMs }
-        return sum / Double(vpn.peers.count)
+    /// Measured peers only; nil when none is measured (not 0.0 ms).
+    private var avgLatency: Double? {
+        let measured = vpn.peers.filter(\.rttMeasured)
+        guard !measured.isEmpty else { return nil }
+        return measured.reduce(0.0) { $0 + $1.rttMs } / Double(measured.count)
     }
 
     public var body: some View {
@@ -129,8 +130,8 @@ public struct PeersView: View {
         HStack(spacing: 10) {
             summaryTag(
                 label: "AVG LATENCY",
-                value: String(format: "%.1f ms", avgLatency),
-                color: avgLatency < 50.0 ? .connectedGreen : .neonOrange
+                value: avgLatency.map { String(format: "%.1f ms", $0) } ?? "not measured",
+                color: avgLatency.map { $0 < 50.0 ? Color.connectedGreen : Color.neonOrange } ?? .textSecondary
             )
 
             summaryTag(
@@ -187,7 +188,9 @@ public struct PeersView: View {
 
     private func peerCard(_ peer: PeerInfo) -> some View {
         let latencyColor: Color = {
-            if peer.rttMs < 30.0 {
+            if !peer.rttMeasured {
+                return Color.textSecondary
+            } else if peer.rttMs < 30.0 {
                 return Color.connectedGreen
             } else if peer.rttMs < 80.0 {
                 return Color.warningYellow
@@ -205,9 +208,21 @@ public struct PeersView: View {
             // Alias and Latency Pill
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(displayAlias)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.textPrimary)
+                    // A long name shortens; the marker beside it stays.
+                    HStack(spacing: 6) {
+                        Text(displayAlias)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if peer.nameUnverified {
+                            Text("(unverified name)")
+                                .font(.system(size: 11))
+                                .foregroundColor(.neonOrange)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
                     Text(displayFingerprint)
                         .font(.system(size: 12, weight: .regular, design: .monospaced))
                         .foregroundColor(.textSecondary)
@@ -218,7 +233,7 @@ public struct PeersView: View {
                     Circle()
                         .fill(latencyColor)
                         .frame(width: 6, height: 6)
-                    Text(String(format: "%.1f ms", peer.rttMs))
+                    Text(peer.rttMeasured ? String(format: "%.1f ms", peer.rttMs) : "not measured")
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(latencyColor)
                 }
@@ -246,7 +261,11 @@ public struct PeersView: View {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 12))
                     .foregroundColor(.connectedGreen)
-                Text("\(peer.pqKyberState) rekey \(peer.handshakeSecsAgo)s ago")
+                Text(
+                    peer.handshakeSeen
+                        ? "\(peer.pqKyberState) rekey \(peer.handshakeSecsAgo)s ago"
+                        : "\(peer.pqKyberState) (no handshake yet)"
+                )
                     .font(.system(size: 12, weight: .regular, design: .monospaced))
                     .foregroundColor(.textSecondary)
             }

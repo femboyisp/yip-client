@@ -271,6 +271,13 @@ public struct PeerInfo: Identifiable, Hashable {
     public var handshakeSecsAgo: Int
     public var pqKyberState: String
     public var alias: String?
+    /// The alias is the controller's suggestion, signed by nobody.
+    public var nameUnverified: Bool
+    /// A handshake completed; until then `handshakeSecsAgo` means nothing.
+    public var handshakeSeen: Bool
+
+    /// Whether an RTT was measured (the engine reports 0 until then).
+    public var rttMeasured: Bool { rttMs > 0 }
 
     public init(
         id: String,
@@ -278,7 +285,9 @@ public struct PeerInfo: Identifiable, Hashable {
         rttMs: Double,
         handshakeSecsAgo: Int,
         pqKyberState: String,
-        alias: String? = nil
+        alias: String? = nil,
+        nameUnverified: Bool = false,
+        handshakeSeen: Bool = true
     ) {
         self.id = id
         self.endpoint = endpoint
@@ -286,6 +295,8 @@ public struct PeerInfo: Identifiable, Hashable {
         self.handshakeSecsAgo = handshakeSecsAgo
         self.pqKyberState = pqKyberState
         self.alias = alias
+        self.nameUnverified = nameUnverified
+        self.handshakeSeen = handshakeSeen
     }
 }
 
@@ -331,19 +342,24 @@ public enum StunNatType: String, CaseIterable {
     public var label: String { rawValue }
 }
 
+/// A NAT probe result. The engine reports none yet, so every field starts
+/// unknown (nil) and the card is hidden until there is a result.
 public struct NatProbeInfo: Hashable {
-    public var stunType: StunNatType
+    public var stunType: StunNatType?
     public var publicEndpoint: String
     public var localEndpoint: String
-    public var holePunchStatus: String
-    public var stunRttMs: Double
+    public var holePunchStatus: String?
+    public var stunRttMs: Double?
+
+    /// Whether anything was measured: only then is the card shown.
+    public var hasResult: Bool { stunType != nil }
 
     public init(
-        stunType: StunNatType = .openInternet,
+        stunType: StunNatType? = nil,
         publicEndpoint: String = "",
         localEndpoint: String = "",
-        holePunchStatus: String = "Inactive",
-        stunRttMs: Double = 0.0
+        holePunchStatus: String? = nil,
+        stunRttMs: Double? = nil
     ) {
         self.stunType = stunType
         self.publicEndpoint = publicEndpoint

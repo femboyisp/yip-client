@@ -33,6 +33,32 @@
   conflict. The marker belongs to the name that matched (an aliased peer
   found by the name it chose itself is marked, found by its alias it is
   not), and a long name no longer hides it.
+- Desktop: the latency panel's p50/p90/p99 and jitter read NO DATA instead
+  of 0.0 ms. Nothing records individual RTT samples (yipd reports a smoothed
+  estimate per peer), so there are no percentiles to show.
+- Desktop: the topology view shows the route metric yipd reported for a
+  peer, or NO ROUTE REPORTED, instead of a made-up hop metric of 10, 20 or
+  30. A peer with no measured RTT is drawn grey (NOT MEASURED), not OPTIMAL,
+  and is left out of AVG RTT.
+- Desktop: two relayed mobile peers (both shown as "relayed") are two rows
+  and two topology nodes again: rows and nodes are keyed by the peer's key,
+  not its address.
+- Desktop: the DNS card no longer shows "TLS 1.3 / HTTP/2" or "443 (DoH) /
+  853 (DoT)" and is no longer titled an encrypted resolver; the app sends no
+  DNS over HTTPS or TLS. The DoH choice is shown as a saved setting.
+- Desktop: a manual rekey's audit entry shows its epoch as a dash, not
+  `e:0` (yipd's reply names none). The handshake count and security margin
+  start at 0, not 1 and 320 bits.
+- Desktop: the split-rule warning is read after the new status, and
+  disconnecting a mobile tunnel forgets its last throughput reading.
+- Android, iOS and macOS: the NAT card is hidden until the engine reports a
+  probe result, instead of always showing "Open Internet" and 0.0 ms.
+- Android, iOS, macOS and Tauri mobile: a name the controller gave a peer is
+  marked "(unverified name)". A peer with no measured RTT reads "not
+  measured" in grey and is left out of the average; the latency card counts
+  only measured readings and no longer shows a jitter of 1.2 ms with no
+  data. A peer with no handshake yet reads "no handshake yet", not "rekey 0s
+  ago".
 - iOS: a key backup file is read with a size limit and refused one byte
   past it, off the main thread, instead of being read whole first.
 - Mobile: the peer list shows the RTT and key exchange the tunnel engine

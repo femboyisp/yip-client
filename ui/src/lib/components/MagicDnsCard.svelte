@@ -159,7 +159,7 @@
   }
 
   const dohProviders: { id: DohProvider; label: string; desc: string }[] = [
-    { id: 'Cloudflare', label: 'CLOUDFLARE', desc: '1.1.1.1 / 1.0.0.1 (Fastest Anycast)' },
+    { id: 'Cloudflare', label: 'CLOUDFLARE', desc: '1.1.1.1 / 1.0.0.1' },
     { id: 'Quad9', label: 'QUAD9', desc: '9.9.9.9 (Malware Block + DNSSEC)' },
     { id: 'Mullvad', label: 'MULLVAD', desc: '194.242.2.3 (Ad & Tracker Block)' },
     { id: { Custom: 'https://custom.dns/query' }, label: 'CUSTOM', desc: 'Custom HTTPS Endpoint' },
@@ -183,7 +183,7 @@
       <div class="flex items-center gap-2">
         <span class="w-1.5 h-3 bg-neonOrange rounded-xs"></span>
         <h2 class="text-xs font-mono font-bold tracking-widest text-neutral-300 uppercase">
-          MAGICDNS OVERLAY SPLITTER & ENCRYPTED RESOLVER
+          MAGICDNS OVERLAY SPLITTER & RESOLVER
         </h2>
         <span
           class="text-[10px] font-mono px-2 py-0.5 rounded border {config.enabled
@@ -275,11 +275,14 @@
 
   <!-- Main Grid: Upstream DoH Providers & Search Domains -->
   <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
-    <!-- Left: Encrypted DoH Upstream Providers -->
+    <!-- Left: DoH provider preference. The app does no encrypted DNS yet:
+         no TLS version, HTTP version or port is claimed. -->
     <div class="p-3 bg-black border border-cardBorder rounded font-mono space-y-3">
       <div class="flex items-center justify-between text-xs text-neutral-400 font-semibold border-b border-cardBorder pb-2">
-        <span>ENCRYPTED DOH PROVIDER</span>
-        <span class="text-[10px] text-optimalGreen">TLS 1.3 / HTTP/2</span>
+        <span>DOH PROVIDER</span>
+      </div>
+      <div class="text-[10px] text-neutral-500" data-testid="dns-doh-not-used">
+        SAVED WITH THE PROFILE. THIS APP DOES NOT SEND DNS OVER HTTPS OR TLS YET.
       </div>
 
       <div class="grid grid-cols-2 gap-2">
@@ -301,10 +304,6 @@
         {/each}
       </div>
 
-      <div class="pt-2 border-t border-cardBorder flex items-center justify-between text-[11px] text-neutral-400">
-        <span class="text-neutral-500">FALLBACK PORT:</span>
-        <span class="text-neutral-300 font-semibold">443 (DoH) / 853 (DoT)</span>
-      </div>
     </div>
 
     <!-- Right: Search Domains & Static Mesh Records -->

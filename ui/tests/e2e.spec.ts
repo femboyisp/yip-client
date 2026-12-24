@@ -288,10 +288,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('p99 PEAK')).toBeVisible();
     await expect(page.getByText('JITTER', { exact: true })).toBeVisible();
 
-    await expect(page.getByText('5.8 ms')).toBeVisible();
-    await expect(page.getByText('11.4 ms')).toBeVisible();
-    await expect(page.getByText('18.2 ms')).toBeVisible();
-    await expect(page.getByText('±1.4 ms')).toBeVisible();
+    // No RTT samples are recorded: NO DATA, not 0.0 ms.
+    await expect(page.getByTestId('latency-p50')).toHaveText('NO DATA');
+    await expect(page.getByTestId('latency-jitter')).toHaveText('NO DATA');
 
     // Check Bucket Labels
     await expect(page.getByText('< 5ms')).toBeVisible();
@@ -644,7 +643,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('RTT LATENCY', { exact: true })).toBeVisible();
     await expect(page.getByText('RTT CATEGORY', { exact: true })).toBeVisible();
     await expect(page.getByText('PQC KEM ALGO', { exact: true })).toBeVisible();
-    await expect(page.getByText('HOP METRIC', { exact: true })).toBeVisible();
+    await expect(page.getByText('ROUTE METRIC', { exact: true })).toBeVisible();
+    await expect(page.getByText('HOP METRIC', { exact: true })).toHaveCount(0);
 
     // Click a peer node to inspect remote peer details
     const peerNode = page.locator('g[aria-label="core-relay-us-east node"]');
@@ -653,7 +653,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await expect(page.getByText('NODE INSPECTOR: core-relay-us-east')).toBeVisible();
       await expect(page.getByText('DERP RELAY').first()).toBeVisible();
       await expect(page.getByTestId('topology-name-unverified')).toHaveCount(0);
+      // The metric of the route yipd reported for it.
+      await expect(page.getByTestId('topology-route-metric')).toHaveText('10');
     }
+
+    // No route reported: no made-up metric.
+    await page.locator('g[aria-label="arch-workstation node"]').click();
+    await expect(page.getByTestId('topology-route-metric')).toHaveText('NO ROUTE REPORTED');
 
     // A name the peer chose itself carries the peer list's marker.
     await page.locator('g[aria-label="node-tokyo-edge node"]').click();
@@ -762,7 +768,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.goto('/');
 
     // 1. Verify Card Header & Badges
-    await expect(page.getByText('MAGICDNS OVERLAY SPLITTER & ENCRYPTED RESOLVER')).toBeVisible();
+    await expect(page.getByText('MAGICDNS OVERLAY SPLITTER & RESOLVER')).toBeVisible();
     await expect(page.getByText('YIP MESH NAME RESOLUTION (.YIP) AND DOH/DOT UPSTREAMS (SAVED SETTINGS)')).toBeVisible();
     await expect(page.getByRole('button', { name: 'MAGICDNS ON' })).toBeVisible();
     await expect(page.getByTestId('dns-apply-status')).toHaveText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET');
@@ -805,6 +811,10 @@ test.describe('YIP Client E2E Lifecycle', () => {
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();
     expect(emojiRegex.test(bodyContent!)).toBe(false);
+    // No encrypted DNS is done: no TLS/HTTP version or DoH/DoT port shown.
+    await expect(page.getByTestId('dns-doh-not-used')).toBeVisible();
+    await expect(page.getByText('TLS 1.3 / HTTP/2')).toHaveCount(0);
+    await expect(page.getByText('443 (DoH) / 853 (DoT)')).toHaveCount(0);
   });
 
   test('28. Key backup: phrase seals the keys into a file, verified with the phrase typed again, restored after a preview', async ({ page }) => {
@@ -1252,5 +1262,32 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     await page.locator(`g[aria-label="${long} node"]`).click();
     await unclipped(page.getByTestId('topology-name-unverified'));
+  });
+
+  test('40. Two relayed peers with the same address stay two rows and two nodes; an unmeasured one is neutral and left out of AVG RTT', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_RELAYED_PEERS__?: boolean }).__YIP_PREVIEW_RELAYED_PEERS__ = true;
+    });
+    await page.goto('/');
+
+    // Peer list: one row each, though both read "relayed".
+    await expect(page.getByTestId('peer-name').filter({ hasText: 'relayed-aa01aa01' })).toHaveCount(1);
+    await expect(page.getByTestId('peer-name').filter({ hasText: 'relayed-bb02bb02' })).toHaveCount(1);
+
+    // Topology: two nodes, the unmeasured one neutral, not OPTIMAL.
+    const unmeasured = page.locator('g[aria-label="relayed-aa01aa01 node"]');
+    const measured = page.locator('g[aria-label="relayed-bb02bb02 node"]');
+    await expect(unmeasured).toHaveCount(1);
+    await expect(measured).toHaveCount(1);
+    await expect(unmeasured).toHaveAttribute('data-latency', 'Unmeasured');
+    await expect(measured).toHaveAttribute('data-latency', 'Normal');
+    await expect(page.getByText('NOT MEASURED', { exact: true })).toBeVisible();
+
+    // AVG RTT over the measured peers only: (12.4 + 84.1 + 4.2 + 28.7 + 40) / 5.
+    await expect(page.getByTestId('topology-avg-rtt')).toHaveText('33.9 ms');
+
+    await unmeasured.click();
+    await expect(page.getByText('NODE INSPECTOR: relayed-aa01aa01')).toBeVisible();
+    await expect(page.getByTestId('topology-route-metric')).toHaveText('NO ROUTE REPORTED');
   });
 });
