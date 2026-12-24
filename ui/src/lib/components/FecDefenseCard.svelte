@@ -385,7 +385,7 @@
       <div class="p-2.5 rounded bg-black border border-cardBorder">
         <div class="text-[10px] text-neutral-500 uppercase">TRANSMITTED SYMBOLS</div>
         <div class="text-neutral-200 font-semibold mt-1">
-          {fecCounters ? fecCounters.transmitted_symbols.toLocaleString() : '104,820'}
+          {fecCounters ? fecCounters.transmitted_symbols.toLocaleString() : 'NO DATA'}
         </div>
       </div>
 
@@ -393,7 +393,7 @@
       <div class="p-2.5 rounded bg-black border border-cardBorder">
         <div class="text-[10px] text-neutral-500 uppercase">RECOVERED PACKETS</div>
         <div class="text-optimalGreen font-semibold mt-1">
-          {fecCounters ? fecCounters.recovered_packets.toLocaleString() : '142'}
+          {fecCounters ? fecCounters.recovered_packets.toLocaleString() : 'NO DATA'}
         </div>
       </div>
 
@@ -401,13 +401,13 @@
       <div class="p-2.5 rounded bg-black border border-cardBorder">
         <div class="text-[10px] text-neutral-500 uppercase">UNRECOVERABLE DROPS</div>
         <div class="text-neutral-300 font-semibold mt-1">
-          {fecCounters ? fecCounters.unrecoverable_burst_drops.toLocaleString() : '0'}
+          {fecCounters ? fecCounters.unrecoverable_burst_drops.toLocaleString() : 'NO DATA'}
         </div>
       </div>
 
       <!-- Redundancy Ratio -->
       <div class="p-2.5 rounded bg-black border border-cardBorder">
-        <div class="text-[10px] text-neutral-500 uppercase">PARITY RATIO</div>
+        <div class="text-[10px] text-neutral-500 uppercase">SAVED PARITY (NOT APPLIED)</div>
         <div class="text-neonOrange font-semibold mt-1">
           +{config.redundancy_pct}% OVERHEAD
         </div>

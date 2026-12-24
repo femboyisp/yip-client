@@ -52,11 +52,28 @@ where
 }
 
 /// Mesh peer routing and transfer information.
+///
+/// yipd reports a peer's names as separate fields, any of them absent:
+/// - `alias`: the operator's own alias for the peer (v0.2.1 sends it when
+///   set);
+/// - `name`: yipd's resolved DNS name for the peer (yip #508), unique on
+///   the node. For an aliased peer it is normally the alias as a DNS label;
+/// - `name_source`: where that resolved name came from (`local_alias`,
+///   `ca_pinned`, `controller_cert`, `gossip_hint`, `controller_name`,
+///   `fallback`);
+/// - `controller_name`: the name the network's controller gave the peer
+///   (yip #596).
+///
+/// They are read separately (see [`RawPeerInfo`]). `name` here is the
+/// label to show, worked out by [`PeerInfo::relabel`]. Unknown fields are
+/// ignored. yipd's `name_collision` flag is not read: any member can
+/// trigger it, so it says nothing about trust.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(from = "RawPeerInfo")]
 pub struct PeerInfo {
-    #[serde(alias = "alias", default = "default_peer_name")]
+    /// The label shown for the peer: the alias, else yipd's resolved name,
+    /// else the controller's name, else a name from the public key.
     pub name: String,
-    #[serde(alias = "node_addr", default)]
     pub ip: String,
     #[serde(default, deserialize_with = "deserialize_null_f64")]
     pub rtt_ms: f64,
@@ -74,6 +91,162 @@ pub struct PeerInfo {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
+    /// The alias the operator set for this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// yipd's resolved DNS name for this peer (yipd's `name`, yip #508).
+    /// Always written, even as `null`: that marks this app's own format,
+    /// whose `name` is the label, not yipd's resolved name.
+    #[serde(default)]
+    pub resolved_name: Option<String>,
+    /// Where yipd's resolved name came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_source: Option<String>,
+    /// The name the network's controller gave this peer (yip #596).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_name: Option<String>,
+    /// The shown name is a claim nobody vouched for: a gossip hint, a
+    /// controller's suggestion, or a resolved name of unknown origin.
+    /// Worked out by [`PeerInfo::relabel`].
+    #[serde(default)]
+    pub name_unverified: bool,
+    /// yipd's resolved name when it says more than the shown name, that is
+    /// when it is not just the alias in DNS-label form. Worked out by
+    /// [`PeerInfo::relabel`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_name_shown: Option<String>,
+}
+
+/// A peer as yipd (or this app's own serialisation) writes it: every name
+/// field on its own, so a peer with both `name` and `alias` parses.
+#[derive(Deserialize)]
+struct RawPeerInfo {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
+    /// `Some(..)` when the key is present (this app's own format).
+    #[serde(default, deserialize_with = "present")]
+    resolved_name: Option<Option<String>>,
+    #[serde(default)]
+    name_source: Option<String>,
+    #[serde(default)]
+    controller_name: Option<String>,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    node_addr: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_f64")]
+    rtt_ms: f64,
+    #[serde(default)]
+    rx_bytes: u64,
+    #[serde(default)]
+    tx_bytes: u64,
+    #[serde(default = "default_true")]
+    direct: bool,
+    #[serde(default = "default_kem_algo")]
+    kem_algo: String,
+    #[serde(default = "default_false")]
+    pqc_hybrid: bool,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// A field that may be `null`: `Some(None)` when present as `null`, and
+/// `None` (the default) when absent.
+fn present<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Name sources yipd only takes from something signed or from the
+/// operator: a name from any other source (or none given) is a claim.
+const VOUCHED_NAME_SOURCES: [&str; 3] = ["local_alias", "ca_pinned", "controller_cert"];
+
+impl From<RawPeerInfo> for PeerInfo {
+    fn from(raw: RawPeerInfo) -> Self {
+        // yipd's `name` is its resolved name. This app's own format writes
+        // `resolved_name` (maybe null), and its `name` is only the label.
+        let (resolved_name, own_label) = match raw.resolved_name {
+            Some(own) => (non_empty(own), non_empty(raw.name)),
+            None => (non_empty(raw.name), None),
+        };
+        let mut peer = Self {
+            name: own_label.unwrap_or_else(default_peer_name),
+            ip: non_empty(raw.ip)
+                .or_else(|| non_empty(raw.node_addr))
+                .unwrap_or_default(),
+            rtt_ms: raw.rtt_ms,
+            rx_bytes: raw.rx_bytes,
+            tx_bytes: raw.tx_bytes,
+            direct: raw.direct,
+            kem_algo: raw.kem_algo,
+            pqc_hybrid: raw.pqc_hybrid,
+            endpoint: raw.endpoint,
+            state: raw.state,
+            alias: non_empty(raw.alias),
+            resolved_name,
+            name_source: non_empty(raw.name_source),
+            controller_name: non_empty(raw.controller_name),
+            name_unverified: false,
+            resolved_name_shown: None,
+        };
+        peer.relabel();
+        peer
+    }
+}
+
+impl PeerInfo {
+    /// Whether yipd reported any name for this peer.
+    pub fn has_reported_name(&self) -> bool {
+        self.alias.is_some() || self.resolved_name.is_some() || self.controller_name.is_some()
+    }
+
+    /// Take the names (not the figures) from `other`, the same peer read
+    /// from `list_peers`, and work out the label again.
+    pub fn take_names_from(&mut self, other: &PeerInfo) {
+        self.alias = other.alias.clone();
+        self.resolved_name = other.resolved_name.clone();
+        self.name_source = other.name_source.clone();
+        self.controller_name = other.controller_name.clone();
+        if !self.has_reported_name() {
+            self.name = other.name.clone();
+        }
+        self.relabel();
+    }
+
+    /// Work out `name`, `name_unverified` and `resolved_name_shown` from
+    /// the name fields. With no name reported, `name` is left as it is (a
+    /// name from the public key).
+    pub fn relabel(&mut self) {
+        let resolved_vouched = self
+            .name_source
+            .as_deref()
+            .is_some_and(|s| VOUCHED_NAME_SOURCES.contains(&s));
+        let (name, unverified) = if let Some(alias) = &self.alias {
+            (alias.clone(), false)
+        } else if let Some(resolved) = &self.resolved_name {
+            (resolved.clone(), !resolved_vouched)
+        } else if let Some(ctrl) = &self.controller_name {
+            (ctrl.clone(), true)
+        } else {
+            (self.name.clone(), false)
+        };
+        self.resolved_name_shown = self
+            .resolved_name
+            .clone()
+            .filter(|r| !r.eq_ignore_ascii_case(&name));
+        self.name = name;
+        self.name_unverified = unverified;
+    }
 }
 
 impl Default for PeerInfo {
@@ -89,8 +262,22 @@ impl Default for PeerInfo {
             pqc_hybrid: false,
             endpoint: None,
             state: None,
+            alias: None,
+            resolved_name: None,
+            name_source: None,
+            controller_name: None,
+            name_unverified: false,
+            resolved_name_shown: None,
         }
     }
+}
+
+/// The name shown for a peer that reported no name: `peer-` and the first
+/// four bytes of its public key in hex. The same in the peer list and the
+/// telemetry stream, so the name does not change between them.
+pub fn key_peer_name(public_key: &[u8]) -> String {
+    let hex = crate::certificate::hex_encode(&public_key[..public_key.len().min(4)]);
+    format!("peer-{hex}")
 }
 
 fn default_peer_name() -> String {
@@ -211,10 +398,27 @@ impl std::fmt::Debug for TelemetrySubscription {
 impl TelemetrySubscription {
     /// Read the next [`TelemetryFrame`] pushed by `yipd`. Returns `Ok(None)` on EOF.
     pub async fn next_frame(&mut self) -> Result<Option<TelemetryFrame>, YipError> {
-        while let Some(line) = self
-            .lines
-            .next_line()
+        Ok(self
+            .next_frame_with_fec_rate()
+            .await?
+            .map(|(frame, _)| frame))
+    }
+
+    /// [`Self::next_frame`], with `recovery_rate_ratio` as yipd sent it:
+    /// `None` when it was `null` or missing (no FEC data), see
+    /// [`telemetry_frame_from_json`].
+    pub async fn next_frame_with_fec_rate(
+        &mut self,
+    ) -> Result<Option<(TelemetryFrame, Option<f64>)>, YipError> {
+        // A hung yipd sends nothing: the subscription then counts as ended.
+        while let Some(line) = tokio::time::timeout(FRAME_TIMEOUT, self.lines.next_line())
             .await
+            .map_err(|_| {
+                YipError::Ipc(format!(
+                    "yipd sent no telemetry frame for {} s",
+                    FRAME_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|e| YipError::Ipc(format!("Failed to read telemetry frame: {e}")))?
         {
             let val: serde_json::Value = serde_json::from_str(&line)
@@ -227,9 +431,7 @@ impl TelemetrySubscription {
                 return Err(YipError::Ipc(msg.to_string()));
             }
             if let Some(telem) = val.get("telemetry") {
-                let frame: TelemetryFrame = serde_json::from_value(telem.clone())
-                    .map_err(|e| YipError::Ipc(format!("Invalid telemetry frame: {e}")))?;
-                return Ok(Some(frame));
+                return telemetry_frame_from_json(telem.clone()).map(Some);
             }
         }
         Ok(None)
@@ -250,10 +452,120 @@ impl TelemetrySubscription {
     }
 }
 
+/// Parse a `telemetry` object from yipd's stream. `recovery_rate_ratio`
+/// may be a number, `null` or missing: newer yipd sends `null` when nothing
+/// was lost (yip #579), older yipd sends 1.0. The ratio is returned as sent,
+/// `None` for the last two; the frame holds 0.0 then.
+pub fn telemetry_frame_from_json(
+    mut telem: serde_json::Value,
+) -> Result<(TelemetryFrame, Option<f64>), YipError> {
+    let rate = telem
+        .pointer("/snapshot/fec/recovery_rate_ratio")
+        .and_then(|v| v.as_f64());
+    if rate.is_none() {
+        if let Some(fec) = telem
+            .pointer_mut("/snapshot/fec")
+            .and_then(|f| f.as_object_mut())
+        {
+            fec.insert("recovery_rate_ratio".into(), serde_json::json!(0.0));
+        }
+    }
+    let frame: TelemetryFrame = serde_json::from_value(telem)
+        .map_err(|e| YipError::Ipc(format!("Invalid telemetry frame: {e}")))?;
+    Ok((frame, rate))
+}
+
 /// Async IPC client for communicating with the `yipd` daemon over a UNIX domain socket.
 #[derive(Debug, Clone)]
 pub struct IpcClient {
     socket_path: PathBuf,
+    /// Limit for one request, from connecting to the reply, so a hung yipd
+    /// cannot block a caller (and a lock it holds) for ever.
+    timeout: std::time::Duration,
+}
+
+/// What is known about a failed IPC request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcOutcome {
+    /// yipd answered and refused (`ok: false`), with its error code if any.
+    Refused { code: Option<String> },
+    /// Nothing reached yipd: it could not be reached, or `hello` failed.
+    NotSent,
+    /// No answer within the time limit: yipd may or may not have acted.
+    TimedOut,
+    /// The request may have reached yipd, but no valid answer came back
+    /// (a dropped connection, an invalid reply): the outcome is not known.
+    Unknown,
+}
+
+/// A failed IPC request, with what is known about its outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcFailure {
+    pub outcome: IpcOutcome,
+    pub error: YipError,
+}
+
+impl IpcFailure {
+    fn unknown(msg: String) -> Self {
+        Self {
+            outcome: IpcOutcome::Unknown,
+            error: YipError::Ipc(msg),
+        }
+    }
+
+    fn not_sent(error: YipError) -> Self {
+        Self {
+            outcome: IpcOutcome::NotSent,
+            error,
+        }
+    }
+
+    fn refused(code: Option<String>, msg: String) -> Self {
+        Self {
+            outcome: IpcOutcome::Refused { code },
+            error: YipError::Ipc(msg),
+        }
+    }
+
+    /// yipd refused the request as a command it does not know: asking
+    /// again will not help.
+    pub fn is_unknown_command(&self) -> bool {
+        match &self.outcome {
+            IpcOutcome::Refused { code } => {
+                let msg = self.error.to_string().to_ascii_lowercase();
+                code.as_deref() == Some("unknown_command")
+                    || msg.contains("unknown command")
+                    || msg.contains("unknown variant")
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for IpcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+/// Default limit for one IPC request.
+pub const IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Limit for `cert_renew`, which waits for yipd to reach its CA.
+pub const CERT_RENEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// A subscription that sends no frame for this long is treated as ended.
+pub const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn within<T>(
+    limit: std::time::Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, YipError>>,
+) -> Result<T, YipError> {
+    tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+        Err(YipError::Ipc(format!(
+            "yipd did not answer {what} within {} ms",
+            limit.as_millis()
+        )))
+    })
 }
 
 impl Default for IpcClient {
@@ -295,7 +607,14 @@ impl IpcClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            timeout: IPC_TIMEOUT,
         }
+    }
+
+    /// The same client with another limit per request.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Returns the socket path this client connects to.
@@ -418,43 +737,66 @@ impl IpcClient {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        Self::write_and_read_one_detailed(lines, writer, cmd)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::write_and_read_one`], telling a refusal by yipd from a
+    /// transport failure whose outcome is not known.
+    async fn write_and_read_one_detailed<R, W>(
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
+        cmd: &serde_json::Value,
+    ) -> Result<serde_json::Value, IpcFailure>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         let payload = format!("{cmd}\n");
         writer
             .write_all(payload.as_bytes())
             .await
-            .map_err(|e| YipError::Ipc(format!("Failed to write query to yipd: {e}")))?;
+            .map_err(|e| IpcFailure::unknown(format!("Failed to write query to yipd: {e}")))?;
 
-        if let Some(line) = lines
+        let Some(line) = lines
             .next_line()
             .await
-            .map_err(|e| YipError::Ipc(format!("Failed to read response from yipd: {e}")))?
-        {
-            let res: serde_json::Value = serde_json::from_str(&line)
-                .map_err(|e| YipError::Ipc(format!("Invalid response JSON: {e}")))?;
-            if res.get("status").and_then(|s| s.as_str()) == Some("error") {
-                let msg = res
-                    .get("message")
-                    .or_else(|| res.get("error"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("unknown error");
-                return Err(YipError::Ipc(msg.to_string()));
-            }
-            if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-                let msg = res
-                    .get("error")
-                    .and_then(|m| m.as_str())
-                    .or_else(|| res.get("message").and_then(|m| m.as_str()))
-                    .unwrap_or("daemon error");
-                return Err(YipError::Ipc(msg.to_string()));
-            }
-            Ok(res)
-        } else {
-            Err(YipError::Ipc("Empty response from yipd".to_string()))
+            .map_err(|e| IpcFailure::unknown(format!("Failed to read response from yipd: {e}")))?
+        else {
+            return Err(IpcFailure::unknown("Empty response from yipd".to_string()));
+        };
+        let res: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|e| IpcFailure::unknown(format!("Invalid response JSON: {e}")))?;
+        let code = res
+            .get("code")
+            .and_then(|c| c.as_str())
+            .map(|c| c.to_string());
+        if res.get("status").and_then(|s| s.as_str()) == Some("error") {
+            let msg = res
+                .get("message")
+                .or_else(|| res.get("error"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown error");
+            return Err(IpcFailure::refused(code, msg.to_string()));
         }
+        if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+            let msg = res
+                .get("error")
+                .and_then(|m| m.as_str())
+                .or_else(|| res.get("message").and_then(|m| m.as_str()))
+                .unwrap_or("daemon error");
+            return Err(IpcFailure::refused(code, msg.to_string()));
+        }
+        Ok(res)
     }
 
     /// Negotiates protocol v1 with `yipd` (`hello`) and returns the agreed version.
     pub async fn hello(&self) -> Result<u32, YipError> {
+        within(self.timeout, "hello", self.hello_inner()).await
+    }
+
+    async fn hello_inner(&self) -> Result<u32, YipError> {
         let (reader, mut writer) = self.connect_io().await?;
         let mut lines = BufReader::new(reader).lines();
         match Self::negotiate_hello_io(&mut lines, &mut writer).await? {
@@ -470,16 +812,79 @@ impl IpcClient {
     /// Send a JSON command payload (after negotiating `hello` v1) and await the
     /// single-line JSON response.
     pub async fn send_query(&self, cmd: &serde_json::Value) -> Result<serde_json::Value, YipError> {
-        let (reader, mut writer) = self.connect_io().await?;
+        self.send_query_within(cmd, self.timeout).await
+    }
+
+    async fn send_query_within(
+        &self,
+        cmd: &serde_json::Value,
+        limit: std::time::Duration,
+    ) -> Result<serde_json::Value, YipError> {
+        self.send_query_detailed_within(cmd, limit)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::send_query`], saying what is known about the outcome when
+    /// it fails: refused by yipd, not sent, timed out, or unknown.
+    pub async fn send_query_detailed(
+        &self,
+        cmd: &serde_json::Value,
+    ) -> Result<serde_json::Value, IpcFailure> {
+        self.send_query_detailed_within(cmd, self.timeout).await
+    }
+
+    async fn send_query_detailed_within(
+        &self,
+        cmd: &serde_json::Value,
+        limit: std::time::Duration,
+    ) -> Result<serde_json::Value, IpcFailure> {
+        let what = cmd
+            .get("cmd")
+            .and_then(|c| c.as_str())
+            .unwrap_or("a request")
+            .to_string();
+        match tokio::time::timeout(limit, self.send_query_inner(cmd)).await {
+            Ok(result) => result,
+            Err(_) => Err(IpcFailure {
+                outcome: IpcOutcome::TimedOut,
+                error: YipError::Ipc(format!(
+                    "yipd did not answer {what} within {} ms",
+                    limit.as_millis()
+                )),
+            }),
+        }
+    }
+
+    async fn send_query_inner(
+        &self,
+        cmd: &serde_json::Value,
+    ) -> Result<serde_json::Value, IpcFailure> {
+        let (reader, mut writer) = self.connect_io().await.map_err(IpcFailure::not_sent)?;
         let mut lines = BufReader::new(reader).lines();
         if cmd.get("cmd").and_then(|c| c.as_str()) != Some("hello") {
-            let _ = Self::negotiate_hello_io(&mut lines, &mut writer).await?;
+            let _ = Self::negotiate_hello_io(&mut lines, &mut writer)
+                .await
+                .map_err(IpcFailure::not_sent)?;
         }
-        Self::write_and_read_one(&mut lines, &mut writer, cmd).await
+        Self::write_and_read_one_detailed(&mut lines, &mut writer, cmd).await
     }
 
     /// Open a persistent v1 telemetry subscription (`hello` + `subscribe`).
     pub async fn subscribe(
+        &self,
+        interval_ms: u64,
+        peers: bool,
+    ) -> Result<TelemetrySubscription, YipError> {
+        within(
+            self.timeout,
+            "subscribe",
+            self.subscribe_inner(interval_ms, peers),
+        )
+        .await
+    }
+
+    async fn subscribe_inner(
         &self,
         interval_ms: u64,
         peers: bool,
@@ -551,7 +956,10 @@ impl IpcClient {
     /// (e.g. the caller lacks the admin grant); the error says why.
     pub async fn cert_renew(&self) -> Result<DaemonCertRenew, YipError> {
         let res = self
-            .send_query(&serde_json::json!({ "cmd": "cert_renew" }))
+            .send_query_within(
+                &serde_json::json!({ "cmd": "cert_renew" }),
+                CERT_RENEW_TIMEOUT,
+            )
             .await?;
         serde_json::from_value(res)
             .map_err(|e| YipError::Ipc(format!("Invalid cert_renew response: {e}")))
@@ -559,21 +967,37 @@ impl IpcClient {
 
     /// Query the daemon's active split-tunnel policy and counters (`get_split_tunnel`).
     pub async fn get_split_tunnel(&self) -> Result<DaemonSplitTunnelStatus, YipError> {
+        self.get_split_tunnel_detailed().await.map_err(|f| f.error)
+    }
+
+    /// [`Self::get_split_tunnel`], saying why it failed.
+    pub async fn get_split_tunnel_detailed(&self) -> Result<DaemonSplitTunnelStatus, IpcFailure> {
         let res = self
-            .send_query(&serde_json::json!({ "cmd": "get_split_tunnel" }))
+            .send_query_detailed(&serde_json::json!({ "cmd": "get_split_tunnel" }))
             .await?;
         serde_json::from_value(res)
-            .map_err(|e| YipError::Ipc(format!("Invalid get_split_tunnel response: {e}")))
+            .map_err(|e| IpcFailure::unknown(format!("Invalid get_split_tunnel response: {e}")))
     }
 
     /// Apply a split-tunnel policy live on `yipd` (`set_split_tunnel`).
     pub async fn set_split_tunnel(&self, cfg: &SplitTunnelConfig) -> Result<(), YipError> {
+        self.set_split_tunnel_detailed(cfg)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::set_split_tunnel`], saying whether yipd refused the rules or
+    /// the outcome is not known (a timeout, a dropped connection).
+    pub async fn set_split_tunnel_detailed(
+        &self,
+        cfg: &SplitTunnelConfig,
+    ) -> Result<(), IpcFailure> {
         let mode = match cfg.mode {
             SplitMode::Exclude => "exclude",
             SplitMode::Include => "include",
         };
         let _ = self
-            .send_query(&serde_json::json!({
+            .send_query_detailed(&serde_json::json!({
                 "cmd": "set_split_tunnel",
                 "enabled": cfg.enabled,
                 "mode": mode,
@@ -615,18 +1039,18 @@ impl IpcClient {
             let mut peer: PeerInfo = serde_json::from_value(item.clone()).map_err(|e| {
                 YipError::Ipc(format!("Failed to parse peers from yipd response: {e}"))
             })?;
-            if peer.name == "peer" || peer.name.is_empty() {
+            if !peer.has_reported_name() {
                 if let Some(pk_arr) = item.get("public_key").and_then(|v| v.as_array()) {
                     let bytes: Vec<u8> = pk_arr
                         .iter()
                         .filter_map(|b| b.as_u64().map(|x| x as u8))
                         .collect();
                     if bytes.len() == 32 {
-                        peer.name =
-                            format!("peer-{}", &crate::certificate::hex_encode(&bytes)[..8]);
+                        peer.name = key_peer_name(&bytes);
                     }
                 } else if let Some(pk_str) = item.get("public_key").and_then(|v| v.as_str()) {
-                    peer.name = format!("peer-{}", &pk_str[..pk_str.len().min(8)]);
+                    let short: String = pk_str.chars().take(8).collect();
+                    peer.name = format!("peer-{short}");
                 }
             }
             if peer.endpoint.is_none() {

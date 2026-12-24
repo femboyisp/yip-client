@@ -2,11 +2,13 @@
   import { onMount } from 'svelte';
   import {
     getTrayPreferences,
+    previewTicketImport,
     setTrayPreferences,
     type Profile,
+    type TicketImportPreview,
     type TrayPreferences,
   } from '$lib/api';
-  import { decodeTicket, scanQrCode, type NetworkTicket } from '$lib/ticket';
+  import { scanQrCode } from '$lib/ticket';
   import QrShareModal from './QrShareModal.svelte';
 
   interface Props {
@@ -17,6 +19,8 @@
     avgRttMs?: number;
     onselect: (id: string) => void;
     onadd: (profile: Profile) => void;
+    /** Import a ticket, keeping its keys (#115): bound to the preview. */
+    onimport: (ticket: string, ticketHash: string, confirm: boolean) => Promise<void>;
     onedit?: (profile: Profile) => void;
   }
 
@@ -28,6 +32,7 @@
     avgRttMs = 0,
     onselect,
     onadd,
+    onimport,
     onedit,
   }: Props = $props();
 
@@ -83,7 +88,29 @@
 
   // Import Ticket State
   let rawTicketInput = $state('');
-  let decodedTicket = $state<NetworkTicket | null>(null);
+  // What the import would add, as the Rust side reads the ticket. Only
+  // this is shown: nothing counts as valid until it arrives.
+  let importPreview = $state<TicketImportPreview | null>(null);
+  let confirmImport = $state(false);
+  let importing = $state(false);
+
+  $effect(() => {
+    const raw = rawTicketInput;
+    importPreview = null;
+    confirmImport = false;
+    if (!raw.trim()) return;
+    let cancelled = false;
+    previewTicketImport(raw)
+      .then((p) => {
+        if (!cancelled) importPreview = p;
+      })
+      .catch((e) => {
+        if (!cancelled) ticketError = e instanceof Error ? e.message : String(e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
   let ticketError = $state<string | null>(null);
 
   // Camera Scanner State
@@ -155,7 +182,6 @@
             const imgData = ctx.getImageData(0, 0, w, h);
             const res = scanQrCode(imgData);
             if (res && res.ticket) {
-              decodedTicket = res.ticket;
               rawTicketInput = res.data;
               ticketError = null;
               stopCamera();
@@ -236,32 +262,24 @@
   function handleTicketInput(val: string) {
     rawTicketInput = val;
     ticketError = null;
-    decodedTicket = null;
-    if (!val.trim()) return;
-
-    try {
-      decodedTicket = decodeTicket(val);
-    } catch (err: unknown) {
-      ticketError = err instanceof Error ? err.message : String(err);
-    }
   }
 
-  function handleEnrollImported() {
-    if (!decodedTicket) return;
-
-    const newProfile: Profile = {
-      id: `prof-${Date.now()}`,
-      name: decodedTicket.name,
-      network_id: decodedTicket.network_id,
-      route_mode: decodedTicket.route_mode,
-      endpoint: decodedTicket.endpoint,
-    };
-
-    onadd(newProfile);
-    rawTicketInput = '';
-    decodedTicket = null;
-    ticketError = null;
-    showModal = false;
+  // The whole ticket goes to the Rust side, which keeps every credential
+  // it carries (keys, certificate, CA, PSK) in the owner-only profiles.json.
+  async function handleEnrollImported() {
+    if (!importPreview) return;
+    if (importPreview.needs_confirmation && !confirmImport) return;
+    importing = true;
+    try {
+      await onimport(rawTicketInput, importPreview.ticket_hash, confirmImport);
+      rawTicketInput = '';
+      ticketError = null;
+      showModal = false;
+    } catch (e) {
+      ticketError = e instanceof Error ? e.message : String(e);
+    } finally {
+      importing = false;
+    }
   }
 
   async function handleFileUpload(e: Event) {
@@ -298,7 +316,6 @@
         const imageData = ctx.getImageData(0, 0, img.width, img.height);
         const res = scanQrCode(imageData);
         if (res && res.ticket) {
-          decodedTicket = res.ticket;
           rawTicketInput = res.data;
           ticketError = null;
         } else if (res && res.error) {
@@ -700,15 +717,58 @@
             </label>
           </div>
 
-          {#if decodedTicket}
-            <div class="p-2.5 bg-optimalGreen/10 border border-optimalGreen/40 rounded space-y-1 text-[10px]">
+          {#if importPreview}
+            <div class="p-2.5 bg-optimalGreen/10 border border-optimalGreen/40 rounded space-y-1 text-[10px]" data-testid="ticket-preview">
               <div class="text-optimalGreen font-bold uppercase tracking-wider flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-optimalGreen"></span>
                 <span>Valid Invitation Decoded</span>
               </div>
-              <div class="text-neutral-300">Name: <span class="font-bold text-white">{decodedTicket.name}</span></div>
-              <div class="text-neutral-300 truncate">Network: <span class="text-neonOrange">{decodedTicket.network_id}</span></div>
-              <div class="text-neutral-300">Mode: <span class="uppercase font-semibold">{decodedTicket.route_mode}</span></div>
+              <div class="text-neutral-300">Name: <span class="font-bold text-white">{importPreview.profile_name}</span></div>
+              <div class="text-neutral-300 break-all">Network: <span class="text-neonOrange">{importPreview.network_id}</span></div>
+              <div class="text-neutral-300">Mode: <span class="uppercase font-semibold">{importPreview.route_mode}</span></div>
+              <div class="text-neutral-300" data-testid="ticket-keys">
+                {importPreview.has_keys
+                  ? 'KEYS: IN THE TICKET, KEPT IN PROFILES.JSON (OWNER-ONLY ON UNIX)'
+                  : 'KEYS: NONE IN THIS TICKET (THE PROFILE CANNOT BE BACKED UP)'}
+              </div>
+              {#if importPreview.settings.length > 0}
+                <table class="w-full" data-testid="ticket-settings">
+                  <tbody>
+                    {#each importPreview.settings as setting (setting.field)}
+                      <tr class="border-t border-neutral-900">
+                        <td class="pr-2 text-neutral-500 whitespace-nowrap align-top">{setting.field.replaceAll('_', ' ').toUpperCase()}</td>
+                        <td class="text-neutral-200 break-all whitespace-pre-wrap">{setting.value}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {/if}
+              <div class="text-amber-300">
+                YIPD DOES NOT GET THESE KEYS: IT RUNS THE NETWORK ITS OWN YIPD.CONF NAMES (FEMBOYISP/YIP#577).
+              </div>
+              {#if importPreview.unusual_settings.length > 0}
+                <div class="text-amber-400 font-bold" data-testid="ticket-unusual-warning">
+                  THIS TICKET SETS MORE THAN A NETWORK TICKET NORMALLY DOES:
+                  {importPreview.unusual_settings.map((f) => f.replaceAll('_', ' ').toUpperCase()).join(', ')}. CHECK THEM ABOVE.
+                </div>
+              {/if}
+              {#if importPreview.similar_profiles.length > 0}
+                <div class="text-amber-400 font-bold" data-testid="ticket-similar-warning">
+                  {#each importPreview.similar_profiles as similar, i (i)}
+                    <div>
+                      "{similar.profile_name}" ALREADY HAS THE SAME
+                      {similar.same_name && similar.same_network ? 'NAME AND NETWORK ID' : similar.same_name ? 'NAME' : 'NETWORK ID'}:
+                      IMPORTING ADDS A SEPARATE PROFILE AND LEAVES IT AS IT IS.
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              {#if importPreview.needs_confirmation}
+                <label class="flex items-center gap-2 text-amber-300">
+                  <input type="checkbox" bind:checked={confirmImport} data-testid="confirm-import" disabled={importing} />
+                  IMPORT IT ANYWAY
+                </label>
+              {/if}
             </div>
           {/if}
 
@@ -728,7 +788,7 @@
             </button>
             <button
               type="button"
-              disabled={!decodedTicket}
+              disabled={!importPreview || importing || (importPreview.needs_confirmation && !confirmImport)}
               onclick={handleEnrollImported}
               class="px-4 py-1.5 rounded bg-neonOrange disabled:bg-neutral-800 disabled:text-neutral-600 text-black font-bold text-xs uppercase glow-orange cursor-pointer disabled:cursor-not-allowed"
             >

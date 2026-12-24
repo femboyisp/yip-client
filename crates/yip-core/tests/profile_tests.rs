@@ -110,7 +110,13 @@ fn test_profile_update_existing() {
     // Add again with different endpoint
     let mut p1_updated = Profile::new("mesh-1".into(), "net1".into(), RouteMode::FullExitNode);
     p1_updated.endpoint = Some("5.6.7.8:443".into());
-    store.add(p1_updated).unwrap();
+    // Adding never replaces: the same id is refused and nothing changes.
+    assert!(store.add(p1_updated.clone()).is_err());
+    assert_eq!(
+        store.get(&id).unwrap().endpoint.as_deref(),
+        Some("1.2.3.4:443")
+    );
+    store.replace(p1_updated).unwrap();
 
     assert_eq!(store.list().len(), 1);
     let retrieved = store.get(&id).unwrap();
@@ -205,6 +211,7 @@ fn test_profile_and_route_mode_serde() {
         magic_dns: None,
         mnemonic_backup: None,
         crypto_workers: 4,
+        directory_node_id: None,
         created_at: "2026-10-27T20:00:00Z".into(),
     };
 
@@ -577,4 +584,52 @@ fn test_fec_presets_and_profile_store_update() {
     // Non-existent profile
     let res = store.update_fec_config("unknown-id", FecConfig::default());
     assert!(matches!(res, Err(YipError::Profile(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_profiles_json_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("profiles.json");
+
+    // Created 0600.
+    let mut store = ProfileStore::new(path.clone());
+    store
+        .add(Profile::new("a".into(), "net".into(), RouteMode::MeshOnly))
+        .unwrap();
+    store.save().unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+
+    // A file an older build left 0644 is tightened on load and on save.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let store = ProfileStore::load(path.clone()).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    store.save().unwrap();
+    assert_eq!(mode(&path), 0o600);
+
+    // No temp file is left behind.
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    // A leftover from an interrupted save is removed on load; a save still
+    // works next to it, and a symlink with a matching name is left alone.
+    let stale = dir.path().join(".profiles.json.1234.tmp");
+    std::fs::write(&stale, b"partial").unwrap();
+    let other = dir.path().join("unrelated.tmp");
+    std::fs::write(&other, b"keep").unwrap();
+    let link = dir.path().join(".profiles.json.link.tmp");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let store = ProfileStore::load(path.clone()).unwrap();
+    assert!(!stale.exists());
+    assert!(other.exists());
+    assert!(std::fs::symlink_metadata(&link).is_ok());
+    store.save().unwrap();
+    assert_eq!(mode(&path), 0o600);
 }

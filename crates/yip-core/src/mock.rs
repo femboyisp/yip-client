@@ -17,7 +17,20 @@ pub type MockYipdHandle = MockYipd;
 pub struct MockYipd {
     socket_path: PathBuf,
     is_connected: Arc<AtomicBool>,
+    split_refusal: Arc<std::sync::atomic::AtomicU8>,
     handle: JoinHandle<()>,
+}
+
+/// Which `set_split_tunnel` requests the mock refuses (see
+/// [`MockYipd::set_split_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitRefusal {
+    /// Accept everything yipd would accept.
+    None = 0,
+    /// Refuse configs with the split tunnel enabled; accept "disabled".
+    Enabled = 1,
+    /// Refuse every `set_split_tunnel`.
+    All = 2,
 }
 
 impl MockYipd {
@@ -42,6 +55,8 @@ impl MockYipd {
         let listener = UnixListener::bind(path)?;
         let is_connected = Arc::new(AtomicBool::new(true));
         let conn_flag = Arc::clone(&is_connected);
+        let split_refusal = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let refusal_flag = Arc::clone(&split_refusal);
         let split_state = Arc::new(Mutex::new((
             false,
             "exclude".to_string(),
@@ -54,6 +69,7 @@ impl MockYipd {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let conn = Arc::clone(&conn_flag);
                 let split_shared = Arc::clone(&split_state);
+                let refusal = Arc::clone(&refusal_flag);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.split();
                     let mut lines = BufReader::new(reader).lines();
@@ -156,6 +172,35 @@ impl MockYipd {
                                     "bypassed_bytes": 0u64,
                                     "overlay_packets": 0u64,
                                     "overlay_bytes": 0u64
+                                })
+                            }
+                            // Like yipd: an app given as a path names a file,
+                            // which only root and yipd's own user may do.
+                            "set_split_tunnel"
+                                if parsed["apps"].as_array().is_some_and(|a| {
+                                    a.iter().any(|v| {
+                                        v.as_str()
+                                            .is_some_and(|s| s.contains('/') || s.contains('\\'))
+                                    })
+                                }) =>
+                            {
+                                serde_json::json!({
+                                    "ok": false,
+                                    "code": "permission_denied",
+                                    "error": "split-tunnel `apps` are application names, not paths"
+                                })
+                            }
+                            "set_split_tunnel"
+                                if match refusal.load(Ordering::SeqCst) {
+                                    1 => parsed["enabled"].as_bool() != Some(false),
+                                    2 => true,
+                                    _ => false,
+                                } =>
+                            {
+                                serde_json::json!({
+                                    "ok": false,
+                                    "code": "internal",
+                                    "error": "mock yipd refused set_split_tunnel"
                                 })
                             }
                             "set_split_tunnel" => {
@@ -319,6 +364,7 @@ impl MockYipd {
         Ok(Self {
             socket_path: path.to_path_buf(),
             is_connected,
+            split_refusal,
             handle,
         })
     }
@@ -336,6 +382,11 @@ impl MockYipd {
     /// Manually mutate the mock's connection status.
     pub fn set_connected(&self, connected: bool) {
         self.is_connected.store(connected, Ordering::SeqCst);
+    }
+
+    /// Make `set_split_tunnel` fail, to test how a refused push is handled.
+    pub fn set_split_refusal(&self, refusal: SplitRefusal) {
+        self.split_refusal.store(refusal as u8, Ordering::SeqCst);
     }
 }
 

@@ -60,6 +60,15 @@
                 <div class="flex items-center gap-2">
                   <span class="w-1.5 h-1.5 rounded-full {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
                   <span>{peer.name}</span>
+                  {#if peer.name_unverified}
+                    <span class="text-neonOrange text-[10px]" data-testid="peer-name-unverified">(unverified name)</span>
+                  {/if}
+                  {#if peer.resolved_name_shown}
+                    <span class="text-neutral-500 text-[10px]" data-testid="peer-resolved-name">DNS: {peer.resolved_name_shown}</span>
+                  {/if}
+                  {#if peer.controller_name && peer.controller_name !== peer.name}
+                    <span class="text-neutral-500 text-[10px]" data-testid="peer-controller-name">controller: {peer.controller_name}</span>
+                  {/if}
                 </div>
               </td>
 
@@ -91,9 +100,14 @@
 
               <!-- Latency -->
               <td class="py-2.5 px-3 text-right whitespace-nowrap">
-                <span class="{peer.rtt_ms < 30 ? 'text-optimalGreen' : peer.rtt_ms < 80 ? 'text-neutral-300' : 'text-amber-400'} font-semibold">
-                  {peer.rtt_ms.toFixed(1)} ms
-                </span>
+                <!-- 0 means yipd has no RTT sample yet: not a perfect link. -->
+                {#if peer.rtt_ms > 0}
+                  <span class="{peer.rtt_ms < 30 ? 'text-optimalGreen' : peer.rtt_ms < 80 ? 'text-neutral-300' : 'text-amber-400'} font-semibold">
+                    {peer.rtt_ms.toFixed(1)} ms
+                  </span>
+                {:else}
+                  <span class="text-neutral-500 font-semibold">NO DATA</span>
+                {/if}
               </td>
 
               <!-- Transfer -->

@@ -369,7 +369,11 @@ impl FecConfig {
                 "Data shards (K) must be at least 1".to_string(),
             ));
         }
-        if self.data_shards + self.parity_shards > 256 {
+        if self
+            .data_shards
+            .checked_add(self.parity_shards)
+            .is_none_or(|total| total > 256)
+        {
             return Err(YipError::Profile(
                 "Total block shards (K+M) must be <= 256 for GF(2^8) Reed-Solomon".to_string(),
             ));
@@ -642,11 +646,87 @@ pub struct Profile {
     pub mnemonic_backup: Option<crate::mnemonic::MnemonicBackupStatus>,
     #[serde(default)]
     pub crypto_workers: usize,
+    /// yipmesh.tech peer-directory node ID (#111), set by the mobile apps.
+    /// Not secret, but sealed in key backups with the rest of the profile
+    /// (#114); the desktop app keeps it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_node_id: Option<String>,
     #[serde(default = "default_created_at")]
     pub created_at: String,
 }
 
+/// A fresh profile id: 16 random bytes from the OS, hex. For profiles that
+/// must not collide with an existing one, such as an imported ticket
+/// (`Profile::new` derives the id from the name and network ID).
+pub fn random_profile_id() -> Result<String, YipError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| YipError::Profile(format!("No randomness for a profile id: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 impl Profile {
+    /// Check the settings the app later applies or pushes to yipd (split
+    /// rules, DAITA, FEC, DNS). Used on profiles that did not come through
+    /// the editors, such as one restored from a backup.
+    pub fn validate_settings(&self) -> Result<(), YipError> {
+        if let Some(split) = &self.split_tunnel {
+            split.validate()?;
+        }
+        if let Some(daita) = &self.daita_config {
+            daita.validate()?;
+        }
+        if let Some(fec) = &self.fec_config {
+            fec.validate()?;
+        }
+        if let Some(dns) = &self.magic_dns {
+            dns.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Resets every settings section that fails [`Self::validate_settings`]
+    /// to its default, so a backup's keys can always be restored (#113).
+    /// Returns one display-safe message per reset section: the error is
+    /// escaped (and cut) before the reset note is added, so the note is
+    /// always shown.
+    pub fn reset_invalid_settings(&mut self) -> Vec<String> {
+        let mut reset = Vec::new();
+        if let Some(Err(e)) = self.split_tunnel.as_ref().map(SplitTunnelConfig::validate) {
+            reset.push(format!(
+                "split tunnel: {} (reset: split tunnel off)",
+                crate::key_backup::display_safe(&e.to_string())
+            ));
+            self.split_tunnel = None;
+        }
+        if let Some(Err(e)) = self.daita_config.as_ref().map(DaitaConfig::validate) {
+            reset.push(format!(
+                "DAITA: {} (reset: balanced)",
+                crate::key_backup::display_safe(&e.to_string())
+            ));
+            self.daita_config = Some(DaitaConfig::for_mode(DaitaMode::Balanced));
+        }
+        if let Some(Err(e)) = self.fec_config.as_ref().map(FecConfig::validate) {
+            reset.push(format!(
+                "FEC: {} (reset: adaptive)",
+                crate::key_backup::display_safe(&e.to_string())
+            ));
+            self.fec_config = Some(FecConfig::for_mode(FecMode::Adaptive));
+        }
+        if let Some(Err(e)) = self
+            .magic_dns
+            .as_ref()
+            .map(crate::dns::MagicDnsConfig::validate)
+        {
+            reset.push(format!(
+                "DNS: {} (reset: defaults)",
+                crate::key_backup::display_safe(&e.to_string())
+            ));
+            self.magic_dns = Some(crate::dns::MagicDnsConfig::default());
+        }
+        reset
+    }
+
     pub fn new(name: String, network_id: String, route_mode: RouteMode) -> Self {
         Self {
             id: blake3::hash(format!("{}:{}", name, network_id).as_bytes())
@@ -684,7 +764,8 @@ impl Profile {
             mdns_enabled: false,
             mnemonic_backup: None,
             crypto_workers: 0,
-            created_at: "2026-10-27T20:00:00Z".to_string(),
+            directory_node_id: None,
+            created_at: crate::clock::now_rfc3339(),
         }
     }
 
@@ -706,6 +787,73 @@ pub struct ProfileStore {
     data: ProfileData,
 }
 
+/// Create `path`, which must not exist yet, owner-only (0600 on Unix).
+/// `create_new` refuses an existing file or a planted symlink.
+fn owner_only_file(path: &Path) -> Result<fs::File, YipError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    // The umask can only remove bits, but be explicit.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Prefix and suffix of the temporary files `save` writes next to `path`.
+fn temp_affixes(path: &Path) -> (String, &'static str) {
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("profile");
+    (format!(".{stem}."), ".tmp")
+}
+
+/// Remove temporary files an interrupted `save` left next to `path`.
+/// Best effort; symlinks and directories are left alone.
+fn remove_stale_temp_files(path: &Path) {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let (prefix, suffix) = temp_affixes(path);
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(&prefix)
+            && name.ends_with(suffix)
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Remove group and other access from an existing file (Unix only).
+fn restrict_to_owner(path: &Path) -> Result<(), YipError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 impl ProfileStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
@@ -722,6 +870,11 @@ impl ProfileStore {
         if !path.exists() {
             return Ok(Self::new(path));
         }
+        // profiles.json holds private keys: tighten a file an older build
+        // left group- or world-readable.
+        // Best effort: a file we cannot chmod (another owner) still loads.
+        let _ = restrict_to_owner(&path);
+        remove_stale_temp_files(&path);
         let content = fs::read_to_string(&path)?;
         let data: ProfileData = serde_json::from_str(&content)
             .map_err(|e| YipError::Profile(format!("JSON parse error: {e}")))?;
@@ -733,28 +886,70 @@ impl ProfileStore {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(&self.data)
-            .map_err(|e| YipError::Profile(format!("Serialization error: {e}")))?;
+        // The text holds private keys: wiped when this returns.
+        let json = zeroize::Zeroizing::new(
+            serde_json::to_string_pretty(&self.data)
+                .map_err(|e| YipError::Profile(format!("Serialization error: {e}")))?,
+        );
 
-        let file_stem = self
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("profile");
+        // An unpredictable name, created with create_new: nobody can plant
+        // a file or symlink there in advance.
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| YipError::Profile(format!("No randomness for a temp file: {e}")))?;
+        let (prefix, suffix) = temp_affixes(&self.path);
+        let name = format!(
+            "{prefix}{}{suffix}",
+            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         let tmp_path = if parent.as_os_str().is_empty() {
-            PathBuf::from(format!(".{file_stem}.{}.tmp", std::process::id()))
+            PathBuf::from(name)
         } else {
-            parent.join(format!(".{file_stem}.{}.tmp", std::process::id()))
+            parent.join(name)
         };
 
-        fs::write(&tmp_path, json.as_bytes())?;
-        fs::rename(&tmp_path, &self.path)?;
+        // Created owner-only (0600 on Unix) from the first byte, written in
+        // full, then renamed over the old file, so readers never see a
+        // partial or world-readable profiles.json.
+        let write = || -> Result<(), YipError> {
+            let mut file = owner_only_file(&tmp_path)?;
+            std::io::Write::write_all(&mut file, json.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 
+    /// Add a new profile. An id that already exists is refused: adding
+    /// never replaces a profile (and its keys). Use [`Self::replace`] for an
+    /// edit or a confirmed restore.
     pub fn add(&mut self, profile: Profile) -> Result<(), YipError> {
-        self.data.profiles.retain(|p| p.id != profile.id);
+        if self.get(&profile.id).is_some() {
+            return Err(YipError::Profile(format!(
+                "A profile with id {} already exists",
+                profile.id
+            )));
+        }
         self.data.profiles.push(profile);
+        Ok(())
+    }
+
+    /// Store `profile`, replacing the one with the same id if there is one
+    /// (in place), or adding it. Only for explicit edits and confirmed
+    /// restores.
+    pub fn replace(&mut self, profile: Profile) -> Result<(), YipError> {
+        match self.data.profiles.iter_mut().find(|p| p.id == profile.id) {
+            Some(slot) => *slot = profile,
+            None => self.data.profiles.push(profile),
+        }
         Ok(())
     }
 
