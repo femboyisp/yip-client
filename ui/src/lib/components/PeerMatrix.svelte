@@ -60,6 +60,9 @@
                 <div class="flex items-center gap-2">
                   <span class="w-1.5 h-1.5 rounded-full {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
                   <span>{peer.name}</span>
+                  {#if peer.device_name && peer.device_name !== peer.name}
+                    <span class="text-neutral-500 text-[10px]" data-testid="peer-device-name">{peer.device_name}</span>
+                  {/if}
                 </div>
               </td>
 

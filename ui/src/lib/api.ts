@@ -10,7 +10,14 @@ export interface DaemonStatus {
 }
 
 export interface PeerInfo {
+  /** The label shown: the operator's alias, else the device name, else the controller's name. */
   name: string;
+  /** The alias the operator set (yipd `alias`). */
+  alias?: string;
+  /** The device name yipd resolved (yipd `name`, yip #508). */
+  device_name?: string;
+  /** The name the network's controller gave the peer (yip #596). */
+  controller_name?: string;
   ip: string;
   rtt_ms: number;
   rx_bytes: number;

@@ -813,6 +813,65 @@ async fn test_ipc_client_yipd_list_peers_schema() {
 }
 
 #[tokio::test]
+async fn test_list_peers_reads_alias_name_and_controller_name_separately() {
+    // yipd after #508/#596: a peer may carry alias, name and
+    // controller_name together, plus fields this version does not know.
+    // One peer with all three, one with only an alias, one in v0.2.1 form.
+    let dir = tempdir().unwrap();
+    let sock_path = dir.path().join("yipd_named_peers.sock");
+    serve_once(
+        &sock_path,
+        br#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"Mum's laptop","name":"laptop-7.home","controller_name":"node-17","name_source":"ca_pinned","name_collision":false,"node_addr":"fd00:yip:4f9a::7","endpoint":"198.51.100.7:443","state":"Established","transport":"udp","rtt_ms":9,"future_field":{"x":1}},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"nas","node_addr":"fd00:yip:4f9a::8","endpoint":null,"state":"Idle","transport":"relay","rtt_ms":null},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"node_addr":"fd00:yip:4f9a::9","endpoint":"203.0.113.9:443","state":"Established","last_activity_ms":5,"tx_bytes":1,"rx_bytes":2,"tx_packets":1,"rx_packets":1,"fec_recovered":0,"transport":"udp","rtt_ms":12,"fec_ratio_pct":0}]}"#,
+    );
+
+    let peers = IpcClient::new(&sock_path).list_peers().await.unwrap();
+    assert_eq!(peers.len(), 3, "one peer must not take the list down");
+
+    // The operator's alias is shown first; the other names are kept.
+    assert_eq!(peers[0].name, "Mum's laptop");
+    assert_eq!(peers[0].alias.as_deref(), Some("Mum's laptop"));
+    assert_eq!(peers[0].device_name.as_deref(), Some("laptop-7.home"));
+    assert_eq!(peers[0].controller_name.as_deref(), Some("node-17"));
+    assert_eq!(peers[0].ip, "fd00:yip:4f9a::7");
+
+    assert_eq!(peers[1].name, "nas");
+    assert_eq!(peers[1].device_name, None);
+    assert!(!peers[1].direct);
+
+    // v0.2.1: no names at all, the key is used.
+    assert_eq!(peers[2].name, "peer-03030303");
+    assert_eq!(peers[2].alias, None);
+    assert_eq!(peers[2].device_name, None);
+    assert_eq!(peers[2].ip, "fd00:yip:4f9a::9");
+}
+
+#[test]
+fn test_peer_names_fall_back_in_order_and_survive_a_round_trip() {
+    let parse = |v: serde_json::Value| serde_json::from_value::<PeerInfo>(v).unwrap();
+    // Without an alias, the device name; without that, the controller's.
+    assert_eq!(
+        parse(serde_json::json!({"name": "laptop", "controller_name": "node-1"})).name,
+        "laptop"
+    );
+    let only_controller = parse(serde_json::json!({"controller_name": "node-1"}));
+    assert_eq!(only_controller.name, "node-1");
+    assert_eq!(only_controller.device_name, None);
+    // Both `ip` and `node_addr`: the first wins, no duplicate-field error.
+    assert_eq!(
+        parse(serde_json::json!({"ip": "fd00::1", "node_addr": "fd00::2"})).ip,
+        "fd00::1"
+    );
+    // The app's own serialisation reads back the same.
+    let full = parse(serde_json::json!({
+        "alias": "Mum's laptop", "name": "laptop-7.home", "controller_name": "node-17"
+    }));
+    let back = parse(serde_json::to_value(&full).unwrap());
+    assert_eq!(back, full);
+    let back = parse(serde_json::to_value(&only_controller).unwrap());
+    assert_eq!(back, only_controller);
+}
+
+#[tokio::test]
 async fn test_ipc_client_extended_coverage() {
     let dir = tempdir().unwrap();
     let sock_path = dir.path().join("yipd_extended.sock");

@@ -52,11 +52,17 @@ where
 }
 
 /// Mesh peer routing and transfer information.
+///
+/// yipd reports a peer's operator-set `alias`, its resolved device `name`
+/// (since yip #508) and a `controller_name` (yip #596) as separate fields,
+/// any of them absent; v0.2.1 sends none. They are read separately (see
+/// [`RawPeerInfo`]) and `name` is the label to show: the alias first, then
+/// the device name, then the controller's name. Unknown fields are ignored.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(from = "RawPeerInfo")]
 pub struct PeerInfo {
-    #[serde(alias = "alias", default = "default_peer_name")]
+    /// The label shown for the peer.
     pub name: String,
-    #[serde(alias = "node_addr", default)]
     pub ip: String,
     #[serde(default, deserialize_with = "deserialize_null_f64")]
     pub rtt_ms: f64,
@@ -74,6 +80,102 @@ pub struct PeerInfo {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
+    /// The alias the operator set for this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// The device name yipd resolved for this peer (yip #508). Always
+    /// written, even as `null`: that marks this app's own format, whose
+    /// `name` is the label, not yipd's device name.
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// The name the network's controller gave this peer (yip #596).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_name: Option<String>,
+}
+
+/// A peer as yipd (or this app's own serialisation) writes it: every name
+/// field on its own, so a peer with both `name` and `alias` parses.
+#[derive(Deserialize)]
+struct RawPeerInfo {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
+    /// `Some(..)` when the key is present (this app's own format).
+    #[serde(default, deserialize_with = "present")]
+    device_name: Option<Option<String>>,
+    #[serde(default)]
+    controller_name: Option<String>,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    node_addr: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_f64")]
+    rtt_ms: f64,
+    #[serde(default)]
+    rx_bytes: u64,
+    #[serde(default)]
+    tx_bytes: u64,
+    #[serde(default = "default_true")]
+    direct: bool,
+    #[serde(default = "default_kem_algo")]
+    kem_algo: String,
+    #[serde(default = "default_false")]
+    pqc_hybrid: bool,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// A field that may be `null`: `Some(None)` when present as `null`, and
+/// `None` (the default) when absent.
+fn present<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+impl From<RawPeerInfo> for PeerInfo {
+    fn from(raw: RawPeerInfo) -> Self {
+        let alias = non_empty(raw.alias);
+        let controller_name = non_empty(raw.controller_name);
+        // yipd's `name` is the device name. This app's own format writes
+        // `device_name` (maybe null), and its `name` is only the label.
+        let device_name = match raw.device_name {
+            Some(own) => non_empty(own),
+            None => non_empty(raw.name.clone()),
+        };
+        let own_label = non_empty(raw.name);
+        let name = alias
+            .clone()
+            .or_else(|| device_name.clone())
+            .or_else(|| controller_name.clone())
+            .or(own_label)
+            .unwrap_or_else(default_peer_name);
+        Self {
+            name,
+            ip: non_empty(raw.ip)
+                .or_else(|| non_empty(raw.node_addr))
+                .unwrap_or_default(),
+            rtt_ms: raw.rtt_ms,
+            rx_bytes: raw.rx_bytes,
+            tx_bytes: raw.tx_bytes,
+            direct: raw.direct,
+            kem_algo: raw.kem_algo,
+            pqc_hybrid: raw.pqc_hybrid,
+            endpoint: raw.endpoint,
+            state: raw.state,
+            alias,
+            device_name,
+            controller_name,
+        }
+    }
 }
 
 impl Default for PeerInfo {
@@ -89,6 +191,9 @@ impl Default for PeerInfo {
             pqc_hybrid: false,
             endpoint: None,
             state: None,
+            alias: None,
+            device_name: None,
+            controller_name: None,
         }
     }
 }
@@ -659,7 +764,8 @@ impl IpcClient {
                             format!("peer-{}", &crate::certificate::hex_encode(&bytes)[..8]);
                     }
                 } else if let Some(pk_str) = item.get("public_key").and_then(|v| v.as_str()) {
-                    peer.name = format!("peer-{}", &pk_str[..pk_str.len().min(8)]);
+                    let short: String = pk_str.chars().take(8).collect();
+                    peer.name = format!("peer-{short}");
                 }
             }
             if peer.endpoint.is_none() {

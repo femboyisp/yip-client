@@ -406,13 +406,20 @@ impl MagicDnsConfig {
 
             if let Some(target_label) = candidate_label {
                 for peer in peers {
-                    let raw_name = peer.name.trim();
-                    if raw_name.is_empty() {
-                        continue;
-                    }
-                    let peer_name = raw_name.to_lowercase();
-                    let peer_label = sanitize_dns_label(raw_name);
-                    if target_label == peer_name || target_label == peer_label {
+                    // The label shown, and the device and controller names
+                    // yipd reports alongside an alias.
+                    let names = [
+                        Some(peer.name.as_str()),
+                        peer.device_name.as_deref(),
+                        peer.controller_name.as_deref(),
+                    ];
+                    let matches = names.into_iter().flatten().any(|raw| {
+                        let raw_name = raw.trim();
+                        !raw_name.is_empty()
+                            && (target_label == raw_name.to_lowercase()
+                                || target_label == sanitize_dns_label(raw_name))
+                    });
+                    if matches {
                         return DnsResolutionResult {
                             query: query.to_string(),
                             resolved_ips: vec![peer.ip.clone()],
@@ -533,6 +540,17 @@ mod tests {
         let res = cfg.resolve_query("zoa-laptop.home-mesh.yip", &peers);
         assert_eq!(res.resolved_ips, vec!["fd00::42"]);
         assert_eq!(res.resolver_type, "MagicDNS Peer Direct");
+
+        // A peer shown by its alias still resolves by its device name.
+        let named = vec![PeerInfo {
+            name: "Mum's laptop".to_string(),
+            alias: Some("Mum's laptop".to_string()),
+            device_name: Some("laptop-7".to_string()),
+            ip: "fd00::77".to_string(),
+            ..PeerInfo::default()
+        }];
+        let res = cfg.resolve_query("laptop-7.home-mesh.yip", &named);
+        assert_eq!(res.resolved_ips, vec!["fd00::77"]);
 
         // External FQDNs and over-deep `.yip` names must NOT hijack to mesh peers!
         let ext = cfg.resolve_query("zoa-laptop.example.com", &peers);

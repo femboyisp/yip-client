@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- Desktop: the peer list loads again with yipd 0.3.0. A peer that has both
+  an operator alias and a device name (yip #508) made the whole list fail
+  with "duplicate field `name`". The alias is shown first, then the device
+  name; the controller's name (yip #596) is used when neither is set, and
+  fields the app does not know are ignored. MagicDNS also finds a peer by
+  its device name or controller's name.
+
 ### Changed
 
 - Desktop: connecting to a profile, or editing its split rules, pushes that
