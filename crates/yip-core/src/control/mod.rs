@@ -65,7 +65,9 @@ mod winpipe;
 #[cfg(windows)]
 pub use winpipe::PIPE_CLIENT_ACCESS;
 
-pub use link::{DaemonLink, LinkOptions, LinkUpdate, PERMISSION_GRACE_ATTEMPTS};
+pub use link::{
+    DaemonLink, LinkOptions, LinkUpdate, FIRST_PERMISSION_GRACE_ATTEMPTS, PERMISSION_GRACE_ATTEMPTS,
+};
 pub use trust::{
     DaemonTrust, PipeServer, ADMINISTRATORS_SID, DAEMON_SID_ENV, DAEMON_UID_ENV, LOCAL_SYSTEM_SID,
     YIPD_SERVICE_SID,
