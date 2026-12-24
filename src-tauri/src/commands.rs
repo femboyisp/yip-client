@@ -1813,7 +1813,8 @@ impl AppState {
                 peer_id,
                 None,
                 0,
-                "ML-KEM-768",
+                // yipd's reply names no algorithm or epoch: not filled in.
+                "unknown",
                 format!("Initiated manual rekey for peer {peer_id}"),
                 serde_json::json!({ "result": res }),
             );
