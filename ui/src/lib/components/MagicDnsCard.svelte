@@ -434,10 +434,14 @@
           </div>
           <div>
             <span class="text-neutral-500">AUTHORITY:</span>
-            <div class="mt-0.5 text-neutral-300 truncate" title={queryResult.authority}>
-              {queryResult.authority}
+            <!-- A long name truncates; the marker beside it never shrinks. -->
+            <div
+              class="mt-0.5 flex items-center gap-1 min-w-0"
+              title={queryResult.name_unverified ? `${queryResult.authority} (unverified name)` : queryResult.authority}
+            >
+              <span class="text-neutral-300 truncate min-w-0" data-testid="dns-authority">{queryResult.authority}</span>
               {#if queryResult.name_unverified}
-                <span class="text-neonOrange text-[10px]" data-testid="dns-name-unverified">(unverified name)</span>
+                <span class="text-neonOrange text-[10px] shrink-0 whitespace-nowrap" data-testid="dns-name-unverified">(unverified name)</span>
               {/if}
             </div>
           </div>

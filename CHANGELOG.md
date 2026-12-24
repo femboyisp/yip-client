@@ -30,7 +30,9 @@
   "(unverified name)" as the peer list does. When other peers also answer
   to the queried name (say a name a peer chose for itself that is another
   peer's alias), the tester shows the peer yipd uses and says there is a
-  conflict.
+  conflict. The marker belongs to the name that matched (an aliased peer
+  found by the name it chose itself is marked, found by its alias it is
+  not), and a long name no longer hides it.
 - iOS: a key backup file is read with a size limit and refused one byte
   past it, off the main thread, instead of being read whole first.
 - Mobile: the peer list shows the RTT and key exchange the tunnel engine

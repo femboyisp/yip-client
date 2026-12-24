@@ -376,11 +376,54 @@ fn only_match<'a>(
     }
 }
 
-/// The peer a MagicDNS label names, and whether other peers answer to the
-/// same label too.
+/// Which of a peer's names a MagicDNS label matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchedName {
+    /// yipd's resolved name.
+    Resolved,
+    /// The operator's alias.
+    Alias,
+    /// The controller's suggested name.
+    Controller,
+    /// The name made from the public key (no name reported).
+    KeyBased,
+}
+
+/// The peer a MagicDNS label names, which of its names matched, and
+/// whether other peers answer to the same label too.
 struct PeerMatch<'a> {
     peer: &'a PeerInfo,
+    matched: MatchedName,
     conflict: bool,
+}
+
+impl PeerMatch<'_> {
+    /// The name that matched, as the peer reports it.
+    fn name(&self) -> &str {
+        let p = self.peer;
+        match self.matched {
+            MatchedName::Resolved => p.resolved_name.as_deref().unwrap_or(&p.name),
+            MatchedName::Alias => p.alias.as_deref().unwrap_or(&p.name),
+            MatchedName::Controller => p.controller_name.as_deref().unwrap_or(&p.name),
+            MatchedName::KeyBased => &p.name,
+        }
+    }
+
+    /// Where the matched name comes from, and whether it is unverified, as
+    /// the peer list judges it: yipd's resolved name by its source, the
+    /// alias as the operator's own (verified), the controller's suggestion
+    /// as unverified, a key-based name as verified.
+    fn source_and_unverified(&self) -> (Option<String>, bool) {
+        match self.matched {
+            MatchedName::Resolved => (
+                self.peer.name_source.clone(),
+                !self.peer.resolved_name_vouched(),
+            ),
+            MatchedName::Alias => (Some("local_alias".to_string()), false),
+            MatchedName::Controller => (Some("controller_name".to_string()), true),
+            MatchedName::KeyBased => (None, false),
+        }
+    }
 }
 
 /// The peer a MagicDNS label names: the one yipd uses.
@@ -411,17 +454,28 @@ fn find_peer_by_label<'a>(label: &str, peers: &'a [PeerInfo]) -> Option<PeerMatc
     };
     let conflict = peers.iter().filter(|p| names_it(p)).count() > 1;
 
-    let peer = peers
+    let (peer, matched) = peers
         .iter()
         .find(|p| resolved_is(p))
-        .or_else(|| only_match(label, peers, |p| p.alias.as_deref()))
-        .or_else(|| only_match(label, peers, |p| p.controller_name.as_deref()))
+        .map(|p| (p, MatchedName::Resolved))
+        .or_else(|| {
+            only_match(label, peers, |p| p.alias.as_deref()).map(|p| (p, MatchedName::Alias))
+        })
+        .or_else(|| {
+            only_match(label, peers, |p| p.controller_name.as_deref())
+                .map(|p| (p, MatchedName::Controller))
+        })
         .or_else(|| {
             only_match(label, peers, |p| {
                 (!p.has_reported_name()).then_some(p.name.as_str())
             })
+            .map(|p| (p, MatchedName::KeyBased))
         })?;
-    Some(PeerMatch { peer, conflict })
+    Some(PeerMatch {
+        peer,
+        matched,
+        conflict,
+    })
 }
 
 impl MagicDnsConfig {
@@ -512,18 +566,21 @@ impl MagicDnsConfig {
             };
 
             if let Some(target_label) = candidate_label {
-                if let Some(PeerMatch { peer, conflict }) = find_peer_by_label(target_label, peers)
-                {
+                if let Some(m) = find_peer_by_label(target_label, peers) {
+                    let peer = m.peer;
+                    let (name_source, name_unverified) = m.source_and_unverified();
                     return DnsResolutionResult {
                         query: query.to_string(),
                         resolved_ips: vec![peer.ip.clone()],
                         resolver_type: "MagicDNS Peer Direct".to_string(),
                         latency_ms: (peer.rtt_ms > 0.0).then_some(peer.rtt_ms),
                         dnssec_authenticated: false,
-                        authority: format!("mesh-node:{}", peer.name),
-                        name_source: peer.name_source.clone(),
-                        name_unverified: peer.name_unverified,
-                        name_conflict: conflict,
+                        // The name that matched, so name and marker
+                        // belong together.
+                        authority: format!("mesh-node:{}", m.name()),
+                        name_source,
+                        name_unverified,
+                        name_conflict: m.conflict,
                     };
                 }
             }
@@ -739,16 +796,68 @@ mod tests {
         let res = cfg.resolve_query("laptop", &[ctrl.clone(), y.clone()]);
         assert_eq!(res.resolved_ips, vec!["fd00::c"]);
         assert!(!res.name_unverified);
+        assert_eq!(res.name_source.as_deref(), Some("local_alias"));
+        assert_eq!(res.authority, "mesh-node:Laptop");
         assert!(res.name_conflict);
         let res = cfg.resolve_query("laptop", &[ctrl]);
         assert_eq!(res.resolved_ips, vec!["fd00::d"]);
         assert!(res.name_unverified, "the controller only suggested it");
         assert!(!res.name_conflict);
 
-        // A vouched name with no other claimant: no marker, no conflict.
+        // An alias with no other claimant: no marker, no conflict.
         let res = cfg.resolve_query("laptop", &[y]);
         assert!(!res.name_unverified);
         assert!(!res.name_conflict);
+        assert_eq!(res.name_source.as_deref(), Some("local_alias"));
+    }
+
+    #[test]
+    fn the_marker_belongs_to_the_name_that_matched() {
+        let cfg = MagicDnsConfig::default();
+        // An aliased peer queried by the name it chose itself: yipd's
+        // resolved name is the claim (unverified), though the peer list
+        // shows the alias (verified).
+        let aliased = peer("fd00::a", |p| {
+            p.alias = Some("Mum's laptop".into());
+            p.resolved_name = Some("zoas-laptop".into());
+            p.name_source = Some("gossip_hint".into());
+        });
+        assert!(!aliased.name_unverified, "the peer list shows the alias");
+        let res = cfg.resolve_query("zoas-laptop", std::slice::from_ref(&aliased));
+        assert_eq!(res.resolved_ips, vec!["fd00::a"]);
+        assert_eq!(res.authority, "mesh-node:zoas-laptop");
+        assert_eq!(res.name_source.as_deref(), Some("gossip_hint"));
+        assert!(res.name_unverified);
+        // By its alias: verified, and the alias is shown.
+        let res = cfg.resolve_query("mum-s-laptop", std::slice::from_ref(&aliased));
+        assert_eq!(res.authority, "mesh-node:Mum's laptop");
+        assert_eq!(res.name_source.as_deref(), Some("local_alias"));
+        assert!(!res.name_unverified);
+
+        // A CA-pinned peer queried by the controller's name: the controller
+        // only suggested that one.
+        let pinned = peer("fd00::b", |p| {
+            p.resolved_name = Some("nas".into());
+            p.name_source = Some("ca_pinned".into());
+            p.controller_name = Some("storage-1".into());
+        });
+        assert!(
+            !pinned.name_unverified,
+            "the peer list shows the pinned name"
+        );
+        let res = cfg.resolve_query("storage-1", std::slice::from_ref(&pinned));
+        assert_eq!(res.authority, "mesh-node:storage-1");
+        assert_eq!(res.name_source.as_deref(), Some("controller_name"));
+        assert!(res.name_unverified);
+        let res = cfg.resolve_query("nas", std::slice::from_ref(&pinned));
+        assert_eq!(res.authority, "mesh-node:nas");
+        assert_eq!(res.name_source.as_deref(), Some("ca_pinned"));
+        assert!(!res.name_unverified);
+
+        // A key-based name (nothing reported): verified, no source.
+        let keyed = peer("fd00::c", |p| p.name = "peer-01020304".into());
+        let res = cfg.resolve_query("peer-01020304", std::slice::from_ref(&keyed));
         assert_eq!(res.name_source, None);
+        assert!(!res.name_unverified);
     }
 }

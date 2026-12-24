@@ -694,6 +694,35 @@ let mockPeers: PeerInfo[] = [
   },
 ];
 
+/**
+ * Browser preview only: set `window.__YIP_PREVIEW_LONG_PEER_NAME__ = true`
+ * to add a peer with a 63-character self-chosen name (used by the E2E
+ * suite to check that the unverified marker stays visible).
+ */
+const LONG_PEER_NAME = 'a'.repeat(30) + '-' + 'b'.repeat(32);
+function previewPeers(): PeerInfo[] {
+  const long =
+    typeof window !== 'undefined' &&
+    (window as unknown as { __YIP_PREVIEW_LONG_PEER_NAME__?: boolean }).__YIP_PREVIEW_LONG_PEER_NAME__ === true;
+  if (!long) return mockPeers;
+  return [
+    ...mockPeers,
+    {
+      name: LONG_PEER_NAME,
+      resolved_name: LONG_PEER_NAME,
+      name_source: 'gossip_hint',
+      name_unverified: true,
+      ip: 'fd00:yip:4f9a::77',
+      rtt_ms: 9.5,
+      rx_bytes: 1000,
+      tx_bytes: 1000,
+      direct: true,
+      kem_algo: 'ML-KEM-768',
+      pqc_hybrid: true,
+    },
+  ];
+}
+
 const mockSparklines: number[] = [
   18, 24, 32, 28, 45, 52, 60, 58, 64, 72, 85, 78, 65, 70, 80,
   88, 92, 85, 76, 79, 84, 91, 95, 88, 82, 86, 90, 94, 92, 89
@@ -1118,7 +1147,7 @@ export async function listPeers(): Promise<PeerInfo[]> {
     return await invoke<PeerInfo[]>('list_peers');
   }
   assertPreviewYipdOnline();
-  return mockConnected ? [...mockPeers] : [];
+  return mockConnected ? [...previewPeers()] : [];
 }
 
 const mockRoutes: RouteEntry[] = [
@@ -1618,7 +1647,7 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
   let relayPeers = 0;
   let totalRtt = 0;
 
-  for (const peer of mockPeers) {
+  for (const peer of previewPeers()) {
     const peerId = `node-${peer.ip.replace(/[:.]/g, '-')}`;
     if (peer.direct) {
       directPeers++;
@@ -1656,12 +1685,12 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
     });
   }
 
-  const avgRtt = mockPeers.length > 0 ? +(totalRtt / mockPeers.length).toFixed(1) : 0;
+  const avgRtt = previewPeers().length > 0 ? +(totalRtt / previewPeers().length).toFixed(1) : 0;
 
   return {
     nodes,
     links,
-    total_peers: mockPeers.length,
+    total_peers: previewPeers().length,
     direct_peers: directPeers,
     relay_peers: relayPeers,
     avg_rtt_ms: avgRtt,
@@ -1903,24 +1932,40 @@ export async function resolveDnsQuery(
     // then the alias, the controller's name and the shown name.
     const label = clean.endsWith('.yip') ? clean.slice(0, -4).split('.')[0] : clean;
     const is = (n?: string | null) => !!n && n.toLowerCase() === label;
-    const answering = mockPeers.filter(
+    const answering = previewPeers().filter(
       (p) => is(p.resolved_name) || is(p.alias) || is(p.controller_name) || is(p.name)
     );
-    const peer =
-      mockPeers.find((p) => is(p.resolved_name)) ??
-      answering.find((p) => is(p.alias)) ??
-      answering.find((p) => is(p.controller_name)) ??
-      answering.find((p) => is(p.name));
-    if (peer && (clean === label || clean.endsWith('.yip'))) {
+    // Which name matched decides the shown name and its marker.
+    const VOUCHED = ['local_alias', 'ca_pinned', 'controller_cert'];
+    type Hit = { peer: PeerInfo; name: string; source: string | null; unverified: boolean };
+    const byResolved = previewPeers().find((p) => is(p.resolved_name));
+    const byAlias = answering.find((p) => is(p.alias));
+    const byController = answering.find((p) => is(p.controller_name));
+    const byName = answering.find((p) => is(p.name));
+    const hit: Hit | undefined = byResolved
+      ? {
+          peer: byResolved,
+          name: byResolved.resolved_name!,
+          source: byResolved.name_source ?? null,
+          unverified: !VOUCHED.includes(byResolved.name_source ?? ''),
+        }
+      : byAlias
+        ? { peer: byAlias, name: byAlias.alias!, source: 'local_alias', unverified: false }
+        : byController
+          ? { peer: byController, name: byController.controller_name!, source: 'controller_name', unverified: true }
+          : byName
+            ? { peer: byName, name: byName.name, source: null, unverified: false }
+            : undefined;
+    if (hit && (clean === label || clean.endsWith('.yip'))) {
       return {
         query,
-        resolved_ips: [peer.ip],
+        resolved_ips: [hit.peer.ip],
         resolver_type: 'MagicDNS Peer Direct',
-        latency_ms: peer.rtt_ms > 0 ? peer.rtt_ms : null,
+        latency_ms: hit.peer.rtt_ms > 0 ? hit.peer.rtt_ms : null,
         dnssec_authenticated: false,
-        authority: `mesh-node:${peer.name}`,
-        name_source: peer.name_source ?? null,
-        name_unverified: peer.name_unverified ?? false,
+        authority: `mesh-node:${hit.name}`,
+        name_source: hit.source,
+        name_unverified: hit.unverified,
         name_conflict: answering.length > 1,
       };
     }

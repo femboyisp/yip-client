@@ -1210,4 +1210,47 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(arch.getByTestId('peer-resolved-name')).toHaveCount(0);
     await expect(arch.getByTestId('peer-controller-name')).toHaveCount(0);
   });
+
+  test('39. A 63-character unverified name keeps its marker visible in the peer list, DNS tester and topology', async ({ page }) => {
+    const long = 'a'.repeat(30) + '-' + 'b'.repeat(32);
+    expect(long.length).toBe(63);
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_LONG_PEER_NAME__?: boolean }).__YIP_PREVIEW_LONG_PEER_NAME__ = true;
+    });
+    await page.goto('/');
+
+    // The marker is on screen and not covered or clipped: the point at its
+    // centre belongs to it.
+    const unclipped = async (marker: import('@playwright/test').Locator) => {
+      await marker.scrollIntoViewIfNeeded();
+      await expect(marker).toBeVisible();
+      const hit = await marker.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        let clip = el.parentElement;
+        while (clip) {
+          const c = clip.getBoundingClientRect();
+          const style = getComputedStyle(clip);
+          if (style.overflow !== 'visible' || style.overflowX !== 'visible') {
+            if (r.right > c.right + 0.5 || r.left < c.left - 0.5) return false;
+          }
+          clip = clip.parentElement;
+        }
+        return at === el || el.contains(at);
+      });
+      expect(hit).toBe(true);
+    };
+
+    const row = page.locator('tr').filter({ hasText: long.slice(0, 20) });
+    await unclipped(row.getByTestId('peer-name-unverified'));
+
+    await page.getByPlaceholder('a peer name, e.g. laptop.yip').fill(`${long}.yip`);
+    await page.getByRole('button', { name: /RESOLVE DOMAIN/i }).click();
+    await expect(page.getByTestId('dns-authority')).toHaveText(`mesh-node:${long}`);
+    await unclipped(page.getByTestId('dns-name-unverified'));
+
+    await page.locator(`g[aria-label="${long} node"]`).click();
+    await unclipped(page.getByTestId('topology-name-unverified'));
+  });
 });

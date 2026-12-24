@@ -469,13 +469,17 @@
   {#if selectedNode}
     <div class="mt-4 p-4 rounded bg-black border border-cardBorder">
       <div class="flex flex-col md:flex-row md:items-center justify-between pb-3 border-b border-cardBorder/60 gap-3">
-        <div class="flex items-center gap-2">
-          <span class="w-2 h-2 rounded-full {selectedNode.is_self ? 'bg-neonOrange glow-orange' : selectedNode.rtt_ms < 15 ? 'bg-optimalGreen glow-green' : 'bg-amber-400'}"></span>
-          <span class="text-xs font-mono font-bold text-neutral-200">
+        <div
+          class="flex items-center gap-2 min-w-0"
+          title={selectedNode.name_unverified ? `${selectedNode.label} (unverified name)` : selectedNode.label}
+        >
+          <span class="w-2 h-2 rounded-full shrink-0 {selectedNode.is_self ? 'bg-neonOrange glow-orange' : selectedNode.rtt_ms < 15 ? 'bg-optimalGreen glow-green' : 'bg-amber-400'}"></span>
+          <!-- A long name truncates; the marker beside it never shrinks. -->
+          <span class="text-xs font-mono font-bold text-neutral-200 truncate min-w-0">
             NODE INSPECTOR: {selectedNode.label}
           </span>
           {#if selectedNode.name_unverified}
-            <span class="text-neonOrange text-[10px] font-mono" data-testid="topology-name-unverified">(unverified name)</span>
+            <span class="text-neonOrange text-[10px] font-mono shrink-0 whitespace-nowrap" data-testid="topology-name-unverified">(unverified name)</span>
           {/if}
           {#if selectedNode.is_self}
             <span class="text-[10px] font-mono px-2 py-0.5 rounded border border-neonOrange/40 bg-neonOrange/10 text-neonOrange">

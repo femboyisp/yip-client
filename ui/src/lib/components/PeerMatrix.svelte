@@ -56,12 +56,16 @@
           {#each peers as peer (peer.ip)}
             <tr class="hover:bg-neutral-950/60 transition-colors">
               <!-- Device Name (address shown on hover per #64) -->
-              <td class="py-2.5 px-3 text-neutral-200 font-medium whitespace-nowrap" title={peer.ip}>
-                <div class="flex items-center gap-2">
-                  <span class="w-1.5 h-1.5 rounded-full {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
-                  <span>{peer.name}</span>
+              <td
+                class="py-2.5 px-3 text-neutral-200 font-medium whitespace-nowrap"
+                title={peer.name_unverified ? `${peer.name} (unverified name) ${peer.ip}` : peer.ip}
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="w-1.5 h-1.5 rounded-full shrink-0 {peer.direct ? 'bg-optimalGreen glow-green' : 'bg-neonOrange'}"></span>
+                  <!-- A long name truncates; the marker beside it never shrinks. -->
+                  <span class="truncate min-w-0 max-w-[28ch]" data-testid="peer-name">{peer.name}</span>
                   {#if peer.name_unverified}
-                    <span class="text-neonOrange text-[10px]" data-testid="peer-name-unverified">(unverified name)</span>
+                    <span class="text-neonOrange text-[10px] shrink-0" data-testid="peer-name-unverified">(unverified name)</span>
                   {/if}
                   {#if peer.resolved_name_shown}
                     <span class="text-neutral-500 text-[10px]" data-testid="peer-resolved-name">DNS: {peer.resolved_name_shown}</span>
