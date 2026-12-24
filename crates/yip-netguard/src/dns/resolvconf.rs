@@ -21,6 +21,7 @@
 
 use super::{Backend, SplitDnsConfig};
 use crate::Result;
+use std::net::IpAddr;
 use std::path::Path;
 
 /// Default resolv.conf path.
@@ -37,12 +38,25 @@ fn keyword(line: &str) -> &str {
 }
 
 /// Removes the managed block and re-enables the lines it disabled.
+/// Without knowing the mesh servers, a block whose end marker was lost
+/// loses only its marker; see [`strip_with`].
 pub fn strip(content: &str) -> String {
+    strip_with(content, &[])
+}
+
+/// [`strip`], knowing the mesh servers the block was written with. A block
+/// whose end marker was lost ends at the first line the block itself could
+/// not have written: a `nameserver` line for one of `ours`, then one
+/// `search` line. The user's own `nameserver` lines, which follow the block,
+/// are never taken for part of it.
+pub fn strip_with(content: &str, ours: &[IpAddr]) -> String {
     let mut out = String::with_capacity(content.len());
     let mut in_block = false;
+    let mut seen_search = false;
     for line in content.lines() {
         if line == BEGIN_MARK {
             in_block = true;
+            seen_search = false;
             continue;
         }
         if in_block {
@@ -50,9 +64,19 @@ pub fn strip(content: &str) -> String {
                 in_block = false;
                 continue;
             }
-            // A block whose end marker was lost ends at the first line that
-            // the block itself could not have written.
-            if matches!(keyword(line), "nameserver" | "search") {
+            let mut words = line.split_whitespace();
+            let ours_line = match words.next() {
+                Some("nameserver") if !seen_search => words
+                    .next()
+                    .and_then(|a| a.parse::<IpAddr>().ok())
+                    .is_some_and(|a| ours.contains(&a)),
+                Some("search") if !seen_search && !ours.is_empty() => {
+                    seen_search = true;
+                    true
+                }
+                _ => false,
+            };
+            if ours_line {
                 continue;
             }
             in_block = false;
@@ -67,7 +91,8 @@ pub fn strip(content: &str) -> String {
 /// come from [`SplitDnsConfig::validated`] and use port 53.
 pub fn apply(content: &str, cfg: &SplitDnsConfig) -> Result<String> {
     cfg.require_port_53(Backend::ResolvConf)?;
-    let base = strip(content);
+    let ours: Vec<IpAddr> = cfg.servers.iter().map(|s| s.ip()).collect();
+    let base = strip_with(content, &ours);
 
     let mut search: Vec<String> = cfg.domains.clone();
     for line in base.lines() {
@@ -138,12 +163,19 @@ pub fn apply_file(path: &Path, cfg: &SplitDnsConfig) -> Result<()> {
 
 /// Removes the managed block from the file at `path`, if present.
 pub fn revert_file(path: &Path) -> Result<()> {
+    revert_file_with(path, &[]).map(|_| ())
+}
+
+/// [`revert_file`] knowing the mesh servers (see [`strip_with`]). Returns
+/// whether the file changed.
+pub fn revert_file_with(path: &Path, ours: &[IpAddr]) -> Result<bool> {
     let current = std::fs::read_to_string(path)?;
-    let next = strip(&current);
+    let next = strip_with(&current, ours);
     if next != current {
         write_file(path, &next)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -196,10 +228,39 @@ mod tests {
     fn strip_survives_lost_end_marker_and_later_edits() {
         let applied = apply(ORIG, &cfg(false)).unwrap();
         let broken = applied.replace(&format!("{END_MARK}\n"), "");
-        assert_eq!(strip(&broken), ORIG);
+        let ours = ["fd00:7969::53".parse::<IpAddr>().unwrap()];
+        assert_eq!(strip_with(&broken, &ours), ORIG);
         // Something appended a line while the block was there.
         let edited = format!("{applied}nameserver 9.9.9.9\n");
         assert_eq!(strip(&edited), format!("{ORIG}nameserver 9.9.9.9\n"));
+    }
+
+    #[test]
+    fn a_lost_end_marker_never_takes_the_users_nameservers() {
+        let orig = "nameserver 192.168.1.1\nnameserver 2001:db8::1\noptions edns0\n";
+        let ours = ["fd00:7969::53".parse::<IpAddr>().unwrap()];
+        for route_all in [false, true] {
+            let applied = apply(orig, &cfg(route_all)).unwrap();
+            let broken = applied.replace(&format!("{END_MARK}\n"), "");
+            assert_eq!(strip_with(&broken, &ours), orig, "route_all {route_all}");
+            // Not knowing the servers, only the marker goes: nothing of the
+            // user's is lost (a stale mesh line may stay).
+            let kept = strip(&broken);
+            assert!(kept.contains("nameserver 192.168.1.1\nnameserver 2001:db8::1\n"));
+            // Applying again over the broken block is clean too.
+            assert_eq!(
+                strip_with(&apply(&broken, &cfg(route_all)).unwrap(), &ours),
+                orig
+            );
+        }
+        // The user's own server equal to the mesh one, after the block's
+        // search line, is kept.
+        let applied = apply("nameserver 192.168.1.1\n", &cfg(false)).unwrap();
+        let broken = applied.replace(&format!("{END_MARK}\n"), "nameserver fd00:7969::53\n");
+        assert_eq!(
+            strip_with(&broken, &ours),
+            "nameserver fd00:7969::53\nnameserver 192.168.1.1\n"
+        );
     }
 
     #[test]
