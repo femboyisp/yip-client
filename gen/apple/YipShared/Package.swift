@@ -23,6 +23,7 @@ let package = Package(
             ],
             sources: [
                 "KeychainVault.swift",
+                "KeyBackupJson.swift",
                 "Models.swift",
                 "QrParser.swift",
             ]

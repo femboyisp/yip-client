@@ -499,6 +499,7 @@ fn setting_values(profile: &Profile) -> Vec<(&'static str, serde_json::Value)> {
         control_url,
         control_mesh_id,
         control_node_id,
+        directory_node_id,
         relays,
         exit_gateway_endpoint,
         exit_gateway_public_key,
@@ -582,6 +583,7 @@ fn setting_values(profile: &Profile) -> Vec<(&'static str, serde_json::Value)> {
         ("control_url", json!(control_url)),
         ("control_mesh_id", json!(control_mesh_id)),
         ("control_node_id", json!(control_node_id)),
+        ("directory_node_id", json!(directory_node_id)),
         ("ca_server", json!(ca_server)),
         ("ca_root_pubkey", json!(ca_root_pubkey)),
         ("roots", json!(roots_hex)),
@@ -740,6 +742,28 @@ pub fn profile_differences(
         });
     }
     diffs
+}
+
+/// How restoring `backup` would change `existing`, the profile that already
+/// has its id: whether the keys match, every differing setting, and whether
+/// the user must confirm (any difference at all). Shared by the desktop app
+/// and the native apps (#114).
+pub fn existing_profile_info(
+    existing: &Profile,
+    backup: &Profile,
+    backup_fp: &str,
+) -> crate::mnemonic::ExistingProfileInfo {
+    let fingerprint = key_fingerprint(existing).unwrap_or_default();
+    let same_keys = fingerprint == backup_fp;
+    crate::mnemonic::ExistingProfileInfo {
+        profile_name: display_safe(&existing.name),
+        // The whole profile is compared, not only the listed settings.
+        needs_confirmation: !same_keys || !profiles_match(existing, backup),
+        same_keys,
+        differences: profile_differences(existing, backup),
+        profile_hash: profile_hash(existing),
+        fingerprint,
+    }
 }
 
 /// The backup status to show for `profile`. A stored status counts only if
@@ -951,6 +975,7 @@ mod tests {
             "auto_connect",
             "device_name",
             "crypto_workers",
+            "directory_node_id",
         ] {
             assert!(fields.iter().any(|x| x == f), "{f}");
         }
@@ -1256,5 +1281,37 @@ mod tests {
             err.contains("\\u{202e}") && !err.contains('\u{202e}'),
             "{err}"
         );
+    }
+
+    #[test]
+    fn directory_node_id_is_sealed_and_kept() {
+        let phrase = crate::mnemonic::generate_mnemonic_phrase()
+            .unwrap()
+            .to_string();
+        let mut p = Profile::new(
+            "phone".into(),
+            "net".into(),
+            crate::profile::RouteMode::MeshOnly,
+        );
+        p.local_private_hex = Some("11".repeat(32));
+        p.member_sign_private_hex = Some("22".repeat(32));
+        p.directory_node_id = Some("node-7".into());
+        let text = seal_profile_keys(&p, &phrase, "")
+            .unwrap()
+            .to_text()
+            .unwrap();
+        assert!(!text.contains("node-7"), "sealed with the rest");
+        let opened =
+            open_key_backup(&SealedKeyBackup::from_text(&text).unwrap(), &phrase, "").unwrap();
+        assert_eq!(opened.directory_node_id.as_deref(), Some("node-7"));
+        // Through the desktop's JSON (profiles.json, the UI) unchanged.
+        let json = serde_json::to_string(&opened).unwrap();
+        let back: Profile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.directory_node_id.as_deref(), Some("node-7"));
+        // Older profiles without it still load.
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v.as_object_mut().unwrap().remove("directory_node_id");
+        let old: Profile = serde_json::from_value(v).unwrap();
+        assert_eq!(old.directory_node_id, None);
     }
 }

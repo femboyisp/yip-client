@@ -324,6 +324,8 @@ export interface Profile {
   certificate?: MeshCertificate;
   ca_server?: string;
   ca_root_pubkey?: string;
+  /** Peer-directory node ID set by the mobile apps (#114); kept unchanged. */
+  directory_node_id?: string | null;
   created_at?: string;
   updated_at?: string;
   mnemonic_backup?: MnemonicBackupStatus | null;

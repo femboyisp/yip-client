@@ -13,8 +13,8 @@ use yip_core::ipc::{
 };
 use yip_core::key_backup::{
     backup_text_hash, current_backup_status, display_safe, extra_secrets, key_fingerprint,
-    open_key_backup, open_key_backup_detailed, profile_differences, profile_hash, profiles_match,
-    seal_profile_keys, similar_profiles, trust_settings, SealedKeyBackup,
+    open_key_backup, open_key_backup_detailed, profile_hash, seal_profile_keys, similar_profiles,
+    trust_settings, SealedKeyBackup,
 };
 use yip_core::mnemonic::{
     create_backup_quiz, generate_node_mnemonic_full, validate_mnemonic_phrase, verify_quiz_answers,
@@ -105,18 +105,7 @@ fn keep_stored_secrets(incoming: &mut Profile, stored: Option<&Profile>) {
 
 /// How a restore would change the profile that already has the backup's id.
 fn existing_info(existing: &Profile, backup: &Profile, backup_fp: &str) -> ExistingProfileInfo {
-    let fingerprint = key_fingerprint(existing).unwrap_or_default();
-    let same_keys = fingerprint == backup_fp;
-    let differences = profile_differences(existing, backup);
-    ExistingProfileInfo {
-        profile_name: display_safe(&existing.name),
-        // The whole profile is compared, not only the listed settings.
-        needs_confirmation: !same_keys || !profiles_match(existing, backup),
-        same_keys,
-        differences,
-        profile_hash: profile_hash(existing),
-        fingerprint,
-    }
+    yip_core::key_backup::existing_profile_info(existing, backup, backup_fp)
 }
 
 /// What importing a network ticket would add, shown before anything is
