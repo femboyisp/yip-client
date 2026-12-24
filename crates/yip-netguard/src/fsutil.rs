@@ -51,20 +51,22 @@ fn open_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode).custom_flags(libc_nofollow());
+        opts.mode(mode).custom_flags(nofollow_flag());
     }
     #[cfg(not(unix))]
     let _ = mode;
     opts.open(path)
 }
 
+/// `O_NOFOLLOW` for [`std::os::unix::fs::OpenOptionsExt::custom_flags`].
 #[cfg(target_os = "linux")]
-fn libc_nofollow() -> i32 {
+pub fn nofollow_flag() -> i32 {
     libc::O_NOFOLLOW
 }
 
+/// `O_NOFOLLOW` is only used on Linux.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn libc_nofollow() -> i32 {
+pub fn nofollow_flag() -> i32 {
     0
 }
 
@@ -102,7 +104,7 @@ pub fn rewrite_in_place(path: &Path, data: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc_nofollow());
+        opts.custom_flags(nofollow_flag());
     }
     let mut f = opts.open(path)?;
     f.write_all(data)?;

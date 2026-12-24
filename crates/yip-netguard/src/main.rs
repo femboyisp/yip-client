@@ -44,11 +44,12 @@ mod linux {
     use yip_netguard::cli::{parse, Command};
     use yip_netguard::discovery::{self, DnsStatus, Resolution};
     use yip_netguard::dns::{self, resolvconf, resolved, Backend, DnsState, SplitDnsConfig};
-    use yip_netguard::killswitch::{self, ipv6_available, KillSwitch, Roots};
+    use yip_netguard::killswitch::{ipv6_available, KillSwitch, Roots};
     use yip_netguard::nft::{self, KillSwitchConfig};
+    use yip_netguard::ops::{Ops, Watcher};
     use yip_netguard::policy;
     use yip_netguard::runner::SystemRunner;
-    use yip_netguard::state::{StateStore, DEFAULT_STATE_DIR};
+    use yip_netguard::state::{Saved, StateStore, DEFAULT_STATE_DIR};
     use yip_netguard::{NetguardError, Result};
 
     /// Test-only path overrides. `pkexec` clears the environment, so a
@@ -147,69 +148,128 @@ mod linux {
         cfg
     }
 
-    fn arm_and_save<R: yip_netguard::runner::CommandRunner + ?Sized>(
-        ks: &KillSwitch<'_, R>,
-        store: &StateStore,
-        cfg: &KillSwitchConfig,
-    ) -> Result<yip_netguard::killswitch::ArmReport> {
-        let report = ks.arm(cfg)?;
-        if let Some(st) = &report.state {
-            store.save_killswitch(st)?;
-        }
-        for w in &report.warnings {
-            eprintln!("yip-netguard: warning: {w}");
-        }
-        Ok(report)
+    /// The kill switch to fall back on when nothing valid is saved: yipd's
+    /// own tunnel with default settings.
+    fn fallback_config() -> KillSwitchConfig {
+        KillSwitchConfig::new(yipd_facts().device)
     }
 
-    /// Restores an armed kill switch, then keeps it in force: re-arms when a
-    /// firewall reload removed it, when yipd's tunnel came back without the
-    /// exit route, or when yipd restarted into a new cgroup. Also re-applies
-    /// saved per-link split DNS (resolved, NetworkManager) whenever the
-    /// tunnel appears with a new ifindex, since that setting dies with it.
+    fn warn_all(warnings: &[String]) {
+        for w in warnings {
+            eprintln!("yip-netguard: warning: {w}");
+        }
+    }
+
+    /// Keeps the kill switch in force (see [`Watcher`]) and the saved split
+    /// DNS in step with the tunnel. Each pass takes the kill-switch lock and
+    /// then the DNS lock, never across the sleep.
     fn watch<R: yip_netguard::runner::CommandRunner + ?Sized>(
-        ks: &KillSwitch<'_, R>,
+        ops: &Ops<'_, R>,
         store: &StateStore,
         interval: std::time::Duration,
     ) -> ! {
         eprintln!("yip-netguard: watching the kill switch every {interval:?}");
+        let mut watcher = Watcher::default();
         // The tunnel ifindex the saved DNS was last applied to. `None` at
         // start, so a tunnel that is already up is re-applied once.
         let mut dns_ifindex: Option<i32> = None;
         loop {
-            dns_ifindex = watch_dns(store, dns_ifindex);
-            match store.killswitch() {
-                Ok(Some(armed)) => match ks.observe(&armed) {
-                    Ok(now) => {
-                        if let Some(why) = killswitch::rearm_reason(&armed, &now) {
-                            eprintln!("yip-netguard: re-arming the kill switch: {why}");
-                            let cfg = with_yipd_underlay(armed.config.clone());
-                            if let Err(e) = arm_and_save(ks, store, &cfg) {
-                                eprintln!("yip-netguard: ALERT: re-arming failed: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => eprintln!("yip-netguard: ALERT: cannot read kill-switch state: {e}"),
-                },
-                Ok(None) => {}
-                Err(e) => eprintln!("yip-netguard: ALERT: cannot read saved state: {e}"),
+            for line in watcher.pass(ops) {
+                eprintln!("yip-netguard: {line}");
             }
+            dns_ifindex = watch_dns(store, dns_ifindex);
             std::thread::sleep(interval);
         }
     }
 
-    /// One watcher pass over the saved DNS; returns the ifindex it is now
-    /// applied to.
-    fn watch_dns(store: &StateStore, applied: Option<i32>) -> Option<i32> {
-        let st = match store.dns() {
-            Ok(Some(st)) => st,
-            Ok(None) => return None,
+    /// The mesh servers of a saved DNS state, for [`resolvconf::strip_with`].
+    fn mesh_servers(st: &DnsState) -> Vec<std::net::IpAddr> {
+        st.config
+            .as_ref()
+            .map(|c| c.servers.iter().map(|s| s.ip()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Takes mesh DNS out of resolv.conf while there is no tunnel to answer
+    /// it, so the user's own nameservers work again. The saved state stays,
+    /// so it is put back when the tunnel returns. A corrupt DNS state still
+    /// gets the managed block removed from the default resolv.conf (the
+    /// markers are enough). Call with the DNS lock held.
+    fn tidy_dns_locked(store: &StateStore) -> Option<DnsState> {
+        let log = |m: String| eprintln!("yip-netguard: {m}");
+        match store.dns_saved() {
+            Ok(Saved::Valid(st)) => {
+                if st.backend == Backend::ResolvConf && dns::ifindex(&st.link).is_err() {
+                    let path = st.resolv_conf.clone().unwrap_or_else(resolv_conf);
+                    match resolvconf::revert_file_with(&path, &mesh_servers(&st)) {
+                        Ok(true) => log(format!(
+                            "{} is gone: removed mesh DNS from {} until it is back",
+                            st.link,
+                            path.display()
+                        )),
+                        Ok(false) => {}
+                        Err(e) => log(format!(
+                            "ALERT: cannot remove mesh DNS from {}: {e}",
+                            path.display()
+                        )),
+                    }
+                }
+                Some(st)
+            }
+            Ok(Saved::None) => None,
+            Ok(Saved::Corrupt(why)) => {
+                let path = resolv_conf();
+                match resolvconf::revert_file_with(&path, &[]) {
+                    Ok(changed) => log(format!(
+                        "ALERT: the saved DNS state is unreadable ({why}){}; run `dns revert` \
+                         to reset it",
+                        if changed {
+                            format!("; removed the yip-netguard block from {}", path.display())
+                        } else {
+                            String::new()
+                        }
+                    )),
+                    Err(e) => log(format!(
+                        "ALERT: the saved DNS state is unreadable ({why}) and {} cannot be \
+                         cleaned: {e}",
+                        path.display()
+                    )),
+                }
+                None
+            }
             Err(e) => {
-                eprintln!("yip-netguard: ALERT: cannot read saved DNS state: {e}");
+                log(format!("ALERT: cannot read the saved DNS state: {e}"));
+                None
+            }
+        }
+    }
+
+    /// [`tidy_dns_locked`] under the DNS lock (boot).
+    fn tidy_dns(store: &StateStore) {
+        match store.lock_dns() {
+            Ok(_lock) => {
+                tidy_dns_locked(store);
+            }
+            Err(e) => eprintln!("yip-netguard: ALERT: cannot take the DNS lock: {e}"),
+        }
+    }
+
+    /// One watcher pass over the saved DNS; returns the ifindex it is now
+    /// applied to. Per-link settings (resolved, NetworkManager) die with the
+    /// tunnel, and resolv.conf is cleaned while it is gone, so all three are
+    /// re-applied when the tunnel appears with a new ifindex.
+    fn watch_dns(store: &StateStore, applied: Option<i32>) -> Option<i32> {
+        let _lock = match store.lock_dns() {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("yip-netguard: ALERT: cannot take the DNS lock: {e}");
                 return applied;
             }
         };
-        if st.config.is_none() || st.backend == Backend::ResolvConf {
+        let Some(st) = tidy_dns_locked(store) else {
+            return None;
+        };
+        if st.config.is_none() {
             return applied;
         }
         let now = dns::ifindex(&st.link).ok();
@@ -217,7 +277,7 @@ mod linux {
             return now;
         }
         eprintln!("yip-netguard: re-applying split DNS on {}", st.link);
-        match restore_dns(&SystemRunner, store) {
+        match restore_dns_locked(&SystemRunner, store) {
             Ok(_) => now,
             Err(e) => {
                 // Retry on the next pass.
@@ -235,50 +295,38 @@ mod linux {
         let store = store();
         let cmd = parse(argv)?;
         let restricted = enforce_policy(&cmd)?;
+        let augment = with_yipd_underlay;
+        let ops = Ops::new(&ks, &store, &augment, fallback_config());
         match cmd {
             Command::Print(cfg) => Ok(nft::arm_script(&cfg, true)),
-            Command::Arm(cfg) => json(&arm_and_save(&ks, &store, &with_yipd_underlay(cfg))?),
+            Command::Arm(cfg) => {
+                let report = ops.arm(cfg)?;
+                warn_all(&report.warnings);
+                json(&report)
+            }
             Command::Disarm => {
-                let saved = store.killswitch()?;
-                let cfg = saved
-                    .as_ref()
-                    .map(|st| st.config.clone())
-                    .unwrap_or_else(|| KillSwitchConfig::new(policy::YIPD_DEFAULT_DEVICE));
-                // Forget the state first, so the watcher does not re-arm
-                // what is being taken down; put it back if disarming fails.
-                store.clear_killswitch()?;
-                if let Err(e) = ks.disarm(&cfg) {
-                    if let Some(st) = &saved {
-                        let _ = store.save_killswitch(st);
-                    }
-                    return Err(e);
-                }
-                Ok(String::new())
+                let report = ops.disarm()?;
+                warn_all(&report.warnings);
+                json(&report)
             }
-            Command::Status => {
-                let saved = store.killswitch()?;
-                let cfg = saved
-                    .as_ref()
-                    .map(|st| st.config.clone())
-                    .unwrap_or_else(|| KillSwitchConfig::new(policy::YIPD_DEFAULT_DEVICE));
-                let st = ks.status(&cfg)?;
-                json(&serde_json::json!({
-                    "armed": st.armed(),
-                    "status": st,
-                    "saved": saved,
-                }))
-            }
+            Command::Status => json(&ops.status()?),
             // Boot, the watcher, and yipd upgrades (yip-client #60) call this:
-            // re-apply the saved kill switch with yipd's current endpoints.
-            Command::Restore => match store.killswitch()? {
-                Some(st) => json(&arm_and_save(&ks, &store, &with_yipd_underlay(st.config))?),
-                None => Ok(String::new()),
-            },
-            Command::Watch { interval_secs } => {
-                if let Some(st) = store.killswitch()? {
-                    arm_and_save(&ks, &store, &with_yipd_underlay(st.config))?;
+            // re-apply the saved kill switch with yipd's current endpoints,
+            // and take mesh DNS out of resolv.conf while there is no tunnel.
+            Command::Restore => {
+                tidy_dns(&store);
+                match ops.restore()? {
+                    Some(report) => {
+                        warn_all(&report.warnings);
+                        json(&report)
+                    }
+                    None => Ok(String::new()),
                 }
-                watch(&ks, &store, std::time::Duration::from_secs(interval_secs))
+            }
+            Command::Watch { interval_secs } => {
+                // Never exit over the state: the service would restart in a
+                // loop without the watcher. Each pass logs what is wrong.
+                watch(&ops, &store, std::time::Duration::from_secs(interval_secs))
             }
             Command::DnsDetect => Ok(detect_backend()?.as_str().to_string()),
             Command::DnsApply {
@@ -319,9 +367,28 @@ mod linux {
                 if restricted {
                     policy::check_restricted_backend(backend)?;
                 }
+                let _lock = store.lock_dns()?;
                 // Undo a previous apply first, possibly on another backend.
-                revert_dns(&store)?;
-                let (st, warnings) = apply_dns(&runner, cfg, backend, restricted, resolv_conf())?;
+                warn_all(&revert_dns_locked(&store)?);
+                // Save what is about to change before changing it, so a
+                // crash in between leaves a state that says how to undo it.
+                let path = resolv_conf();
+                store.save_dns(&DnsState {
+                    backend,
+                    link: cfg.link.clone(),
+                    resolv_conf: (backend == Backend::ResolvConf).then(|| path.clone()),
+                    config: Some(cfg.clone()),
+                    strict: restricted,
+                })?;
+                let (st, warnings) = match apply_dns(&runner, cfg, backend, restricted, path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Err(undo) = revert_dns_locked(&store) {
+                            eprintln!("yip-netguard: warning: undoing the failed apply: {undo}");
+                        }
+                        return Err(e);
+                    }
+                };
                 store.save_dns(&st)?;
                 for w in &warnings {
                     eprintln!("yip-netguard: warning: {w}");
@@ -335,16 +402,21 @@ mod linux {
             // yipd restarts and upgrades (yip-client #60) call this: the
             // per-link resolved / NetworkManager settings die with the TUN.
             // Nothing saved is success; the exit status says "restored".
-            Command::DnsRestore => match restore_dns(&runner, &store)? {
-                Some(st) => json(&serde_json::json!({
-                    "backend": st.backend,
-                    "config": st.config,
-                })),
-                None => Ok(String::new()),
-            },
+            Command::DnsRestore => {
+                let _lock = store.lock_dns()?;
+                match restore_dns_locked(&runner, &store)? {
+                    Some(st) => json(&serde_json::json!({
+                        "backend": st.backend,
+                        "config": st.config,
+                    })),
+                    None => Ok(String::new()),
+                }
+            }
             Command::DnsRevert => {
-                revert_dns(&store)?;
-                Ok(String::new())
+                let _lock = store.lock_dns()?;
+                let warnings = revert_dns_locked(&store)?;
+                warn_all(&warnings);
+                json(&serde_json::json!({ "warnings": warnings }))
             }
         }
     }
@@ -385,8 +457,8 @@ mod linux {
     }
 
     /// Re-applies the saved split DNS on its saved backend. `Ok(None)` when
-    /// nothing is saved.
-    fn restore_dns(runner: &SystemRunner, store: &StateStore) -> Result<Option<DnsState>> {
+    /// nothing is saved. Call with the DNS lock held.
+    fn restore_dns_locked(runner: &SystemRunner, store: &StateStore) -> Result<Option<DnsState>> {
         let Some(saved) = store.dns()? else {
             return Ok(None);
         };
@@ -398,6 +470,15 @@ mod linux {
             ));
         };
         let cfg = cfg.validated()?;
+        // Mesh DNS without the tunnel would leave every lookup waiting on a
+        // server that is not there.
+        if dns::ifindex(&saved.link).is_err() {
+            tidy_dns_locked(store);
+            return Err(NetguardError::State(format!(
+                "{} does not exist; split DNS is re-applied when it is back",
+                saved.link
+            )));
+        }
         // resolv.conf: the file that was changed, not today's default.
         let path = saved.resolv_conf.clone().unwrap_or_else(resolv_conf);
         let (st, warnings) = apply_dns(runner, cfg, saved.backend, saved.strict, path)?;
@@ -408,9 +489,25 @@ mod linux {
         Ok(Some(st))
     }
 
-    fn revert_dns(store: &StateStore) -> Result<()> {
-        let Some(st) = store.dns()? else {
-            return Ok(());
+    /// Undoes the saved split DNS and forgets it; returns warnings. A
+    /// corrupt state is moved aside and the managed block is removed from
+    /// the default resolv.conf anyway. Call with the DNS lock held.
+    fn revert_dns_locked(store: &StateStore) -> Result<Vec<String>> {
+        let st = match store.dns_saved()? {
+            Saved::None => return Ok(Vec::new()),
+            Saved::Valid(st) => st,
+            Saved::Corrupt(why) => {
+                let to = store.quarantine_dns()?;
+                let path = resolv_conf();
+                resolvconf::revert_file(&path)?;
+                return Ok(vec![format!(
+                    "the saved DNS state was unreadable ({why}); moved it to {} and removed any \
+                     yip-netguard block from {}. Per-link settings on systemd-resolved or \
+                     NetworkManager go away with the tunnel",
+                    to.display(),
+                    path.display()
+                )]);
+            }
         };
         match st.backend {
             Backend::Resolved => {
@@ -429,9 +526,10 @@ mod linux {
             }
             Backend::ResolvConf => {
                 let path = st.resolv_conf.clone().unwrap_or_else(resolv_conf);
-                resolvconf::revert_file(&path)?;
+                resolvconf::revert_file_with(&path, &mesh_servers(&st))?;
             }
         }
-        store.clear_dns()
+        store.clear_dns()?;
+        Ok(Vec::new())
     }
 }

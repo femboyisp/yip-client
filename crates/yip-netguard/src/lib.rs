@@ -25,6 +25,7 @@ pub mod errors;
 pub mod fsutil;
 pub mod killswitch;
 pub mod nft;
+pub mod ops;
 pub mod policy;
 pub mod routing;
 pub mod runner;
