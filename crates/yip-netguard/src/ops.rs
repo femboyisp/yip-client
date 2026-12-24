@@ -101,8 +101,14 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     pub fn arm(&self, cfg: KillSwitchConfig) -> Result<ArmReport> {
         let _lock = self.store.lock_killswitch()?;
         let mut notes = Vec::new();
+        let mut previous = Vec::new();
+        let mut previous_tunnel = None;
         let was_armed = match self.store.killswitch_saved()? {
-            Saved::Valid(_) => true,
+            Saved::Valid(st) => {
+                previous = st.mesh;
+                previous_tunnel = Some(st.config.tunnel_ifname);
+                true
+            }
             Saved::None => false,
             Saved::Corrupt(why) => {
                 let to = self.store.quarantine_killswitch()?;
@@ -114,15 +120,19 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
             }
         };
         let cfg = (self.augment)(cfg).validated()?;
+        // The mesh prefixes saved for another tunnel do not carry over.
+        if previous_tunnel.as_deref() != Some(cfg.tunnel_ifname.as_str()) {
+            previous.clear();
+        }
         // Pending until the kernel has it: status says so, and the watcher
         // retries while it is.
         self.store.save_killswitch(&ArmedState {
             config: cfg.clone(),
             cgroup_id: None,
-            mesh: Vec::new(),
+            mesh: previous.clone(),
             pending: true,
         })?;
-        match self.ks.arm(&cfg) {
+        match self.ks.arm_keeping(&cfg, &previous) {
             Ok(mut report) => {
                 if let Some(st) = &report.state {
                     self.store.save_killswitch(st)?;
@@ -245,20 +255,33 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
         let lock = self.store.lock_killswitch()?;
         match self.store.killswitch_saved()? {
             Saved::None => Ok(None),
-            Saved::Valid(st) => self.rearm(&lock, &st.config, true).map(Some),
+            Saved::Valid(st) => self.rearm(&lock, &st, true).map(Some),
             Saved::Corrupt(why) => {
-                let mut report = self.rearm(&lock, &self.fallback, false)?;
+                let fallback = ArmedState {
+                    config: self.fallback.clone(),
+                    cgroup_id: None,
+                    mesh: Vec::new(),
+                    pending: false,
+                };
+                let mut report = self.rearm(&lock, &fallback, false)?;
                 report.warnings.insert(0, corrupt_notice(&why));
                 Ok(Some(report))
             }
         }
     }
 
-    /// Arms `cfg` (with yipd's current endpoints) for a kill switch that is
-    /// already meant to be on, and saves the result if `save`. A failure
-    /// keeps whatever is installed and saved.
-    fn rearm(&self, _proof: &StateLock, cfg: &KillSwitchConfig, save: bool) -> Result<ArmReport> {
-        let report = self.ks.arm(&(self.augment)(cfg.clone()))?;
+    /// Arms `armed`'s settings (with yipd's current endpoints) for a kill
+    /// switch that is already meant to be on, keeping its mesh prefixes if
+    /// the tunnel's routes cannot be read, and saves the result if `save`.
+    /// A failure keeps whatever is installed and saved.
+    fn rearm(&self, _proof: &StateLock, armed: &ArmedState, save: bool) -> Result<ArmReport> {
+        let cfg = (self.augment)(armed.config.clone());
+        let keep: &[crate::nft::MeshPrefix] = if cfg.tunnel_ifname == armed.config.tunnel_ifname {
+            &armed.mesh
+        } else {
+            &[]
+        };
+        let report = self.ks.arm_keeping(&cfg, keep)?;
         if save {
             if let Some(st) = &report.state {
                 self.store.save_killswitch(st)?;
@@ -329,7 +352,7 @@ impl Watcher {
         });
         if let Some(why) = why {
             log.push(format!("re-arming the kill switch: {why}"));
-            match ops.rearm(&lock, &armed.config, save) {
+            match ops.rearm(&lock, &armed, save) {
                 Ok(report) => {
                     if !save {
                         self.fallback = report.state.clone();
@@ -361,6 +384,8 @@ mod tests {
         calls: Mutex<Vec<Invocation>>,
         table: Mutex<bool>,
         fail_ip: std::sync::atomic::AtomicBool,
+        /// What `ip -4 route show dev yip0` prints; `None`: it fails.
+        routes: Mutex<Option<String>>,
         hook: Option<Hook>,
     }
 
@@ -416,6 +441,11 @@ mod tests {
                      31081:\tnot from all fwmark 0x7969 lookup 31081\n\
                      32766:\tfrom all lookup main\n",
                 )
+            } else if line == "ip -4 route show dev yip0" {
+                match &*self.routes.lock().unwrap() {
+                    Some(r) => Output::ok(r),
+                    None => Output::fail(1, "Cannot find device \"yip0\""),
+                }
             } else if line.contains(" rule add ")
                 && self.fail_ip.load(std::sync::atomic::Ordering::SeqCst)
             {
@@ -550,6 +580,55 @@ mod tests {
         let st = ops.status().unwrap();
         assert!(!st.pending, "{st:?}");
         assert!(st.saved.unwrap().config.exit_node);
+    }
+
+    #[test]
+    fn a_tunnel_that_goes_down_keeps_its_prefixes_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(StateStore::new(dir.path().join("state")));
+        let link = dir.path().join("net").join("yip0");
+        std::fs::create_dir_all(&link).unwrap();
+        let fake = Fake {
+            routes: Mutex::new(Some(
+                "10.42.0.0/16 proto kernel scope link src 10.42.0.7\n".into(),
+            )),
+            ..Fake::default()
+        };
+        let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
+        let ops = Ops::new(&ks, &store, &same, fallback());
+        let cfg = KillSwitchConfig {
+            allow_lan: true,
+            ..fallback()
+        };
+        ops.arm(cfg.clone()).unwrap();
+        let prefix: crate::nft::MeshPrefix = "10.42.0.0/16".parse().unwrap();
+        let saved = store.killswitch_saved().unwrap().valid().unwrap();
+        assert_eq!(saved.mesh, vec![prefix]);
+        let blocked = |script: &str| script.contains("elements = { 10.42.0.0/16 }");
+        assert!(blocked(fake.nft_scripts().last().unwrap()));
+
+        // The tunnel goes away, then a firewall reload drops the table: the
+        // watcher re-arms with the prefixes it saved.
+        std::fs::remove_dir(&link).unwrap();
+        *fake.routes.lock().unwrap() = None;
+        *fake.table.lock().unwrap() = false;
+        let log = Watcher::default().pass(&ops);
+        assert!(log.iter().any(|l| l.contains("re-arming")), "{log:?}");
+        assert!(blocked(fake.nft_scripts().last().unwrap()), "{log:?}");
+        assert_eq!(
+            store.killswitch_saved().unwrap().valid().unwrap().mesh,
+            vec![prefix]
+        );
+
+        // The tunnel is back but its routes cannot be read: still kept.
+        std::fs::create_dir_all(&link).unwrap();
+        ops.arm(cfg.clone()).unwrap();
+        assert!(blocked(fake.nft_scripts().last().unwrap()));
+
+        // An explicit arm for another tunnel does not carry them over.
+        let other = KillSwitchConfig::new("yip1");
+        ops.arm(other).unwrap();
+        assert!(!blocked(fake.nft_scripts().last().unwrap()));
     }
 
     #[test]

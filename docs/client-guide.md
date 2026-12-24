@@ -341,14 +341,17 @@ discovery still go out.
   `fe80::/10`), for printers, file shares and the replies to connections
   from the LAN, such as SSH into this computer. Still blocked: DNS and DNS
   over TLS (ports 53 and 853), so your router's resolver does not see your
-  lookups; mDNS, LLMNR and NetBIOS name lookups (5353, 5355, 137, 138),
-  which would announce this computer's name; and multicast. DHCP and IPv6
+  lookups; mDNS, LLMNR and NetBIOS names (ports 5353, 5355, 137 and 138,
+  both lookups to them and answers from them), which would announce this
+  computer's name; and multicast. A DNS server running on this computer
+  can still answer the LAN. DHCP and IPv6
   neighbour discovery work either way. While this is off, replies to
   incoming connections from the LAN are blocked too.
 - **Mesh addresses never leave outside the tunnel**, whatever the
   settings: yip's own `fd00::/8` space and every prefix routed into the
   tunnel when the kill switch was armed (the watch service re-arms when
-  those routes change). A LAN that numbers itself in `fd00::/8` (many home
+  those routes change; while the tunnel is down or its routes cannot be
+  read, the last prefixes stay blocked). A LAN that numbers itself in `fd00::/8` (many home
   routers' ULA prefixes do) is therefore not reachable through this
   exception; use its IPv4 or link-local addresses.
 - **What counts as the LAN** is decided by address, not by interface: the
@@ -360,6 +363,22 @@ discovery still go out.
   containers and virtual machines on this computer may reach the same
   addresses, again without DNS. Everything else they send still only goes
   through the tunnel, or nowhere.
+
+**What the kill switch can't let through yet.** The helper recognises
+yipd's own traffic by yipd's service cgroup and its listen ports, or by the
+peer addresses written in yipd's configuration. Until a yip release marks
+yipd's connections itself, this means that with the kill switch on:
+
+- a peer reached over TLS that has no fixed address in the configuration
+  (one learned through NAT traversal or roaming) can't be reached;
+- a relay given by name can't be reached;
+- a controller given by name can't be reached.
+
+Give relays, the controller and TLS peers as IP addresses to keep them
+working. Even after that release, a relay or controller given by name works
+with the kill switch on and the tunnel down only if yipd has looked it up
+before: name lookups are not let out around the tunnel. An IP address
+always works.
 
 **Status and errors.** The card shows what the kernel has installed. If
 arming new settings fails, the kill switch keeps its previous rules, the

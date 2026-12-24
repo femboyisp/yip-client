@@ -90,6 +90,12 @@ pub const LAN_V6: &str = "fc00::/7, fe80::/10";
 /// name discovery that would tell the LAN this host's name and lookups:
 /// mDNS (5353), LLMNR (5355), NetBIOS name and datagram (137, 138).
 pub const LAN_BLOCKED_PORTS: &str = "53, 137, 138, 853, 5353, 5355";
+/// Source ports that stay blocked to the LAN: the name services' own ports,
+/// so their replies (to a querier's ephemeral port) and announcements do
+/// not leave either. Not 53: a DNS server on this host (dnsmasq for
+/// containers or VMs, for one) answers from it, and no lookup of ours
+/// leaves from it.
+pub const LAN_BLOCKED_SOURCE_PORTS: &str = "137, 138, 5353, 5355";
 /// The mesh's own address space (yipd's self-certifying addresses): never
 /// sent anywhere but the tunnel.
 pub const MESH_V6: &str = "fd00::/8";
@@ -479,6 +485,14 @@ fn lan_rules(s: &mut String, counter: &str) {
         s,
         "\t\tmeta l4proto {{ tcp, udp }} th dport {{ {LAN_BLOCKED_PORTS} }} ip6 daddr {{ {LAN_V6} }} counter name {counter} drop"
     );
+    let _ = writeln!(
+        s,
+        "\t\tmeta l4proto {{ tcp, udp }} th sport {{ {LAN_BLOCKED_SOURCE_PORTS} }} ip daddr {{ {LAN_V4} }} counter name {counter} drop"
+    );
+    let _ = writeln!(
+        s,
+        "\t\tmeta l4proto {{ tcp, udp }} th sport {{ {LAN_BLOCKED_SOURCE_PORTS} }} ip6 daddr {{ {LAN_V6} }} counter name {counter} drop"
+    );
     let _ = writeln!(s, "\t\tip daddr {{ {LAN_V4} }} accept");
     let _ = writeln!(s, "\t\tip6 daddr {{ {LAN_V6} }} accept");
 }
@@ -530,11 +544,37 @@ mod tests {
             let c = &c[..c.find(end).unwrap_or(c.len())];
             let tun = c.find("accept").unwrap();
             let drop4 = c.find("ip daddr @mesh4").unwrap();
-            let lan = c.find("ip daddr { 10.0.0.0/8").unwrap();
+            let lan = c
+                .find(&format!("\t\tip daddr {{ {LAN_V4} }} accept"))
+                .unwrap();
             assert!(tun < drop4 && drop4 < lan, "{chain}: {c}");
         }
-        // Name discovery and DNS stay blocked to the LAN; no multicast.
+        // Name discovery and DNS stay blocked to the LAN, and so do the
+        // name services' replies (from their port to an ephemeral one), on
+        // both families and in both chains, before the LAN accepts; no
+        // multicast.
         assert!(s.contains("th dport { 53, 137, 138, 853, 5353, 5355 }"));
+        for (chain, end) in [
+            ("chain output", "chain forward"),
+            ("chain forward", "\n}\n"),
+        ] {
+            let c = &s[s.find(chain).unwrap()..];
+            let c = &c[..c.find(end).unwrap_or(c.len())];
+            let accept4 = c
+                .find(&format!("\t\tip daddr {{ {LAN_V4} }} accept"))
+                .unwrap();
+            let accept6 = c
+                .find(&format!("\t\tip6 daddr {{ {LAN_V6} }} accept"))
+                .unwrap();
+            for fam in ["ip daddr { 10.0.0.0/8", "ip6 daddr { fc00::/7"] {
+                let rule = format!("th sport {{ 137, 138, 5353, 5355 }} {fam}");
+                let at = c
+                    .find(&rule)
+                    .unwrap_or_else(|| panic!("{chain}: {rule}: {c}"));
+                assert!(at < accept4 && at < accept6, "{chain}: {c}");
+            }
+            assert!(!c.contains("th sport { 53"), "{chain}");
+        }
         assert!(!s.contains("224.0.0.0/4") && !s.contains("ff02::/16 }"));
         // DHCP and neighbour discovery keep their own rules.
         assert!(s.contains("udp sport 68 udp dport 67 accept"));

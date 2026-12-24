@@ -134,8 +134,9 @@ pub struct Observed {
     pub tunnel_up: bool,
     /// yipd's cgroup id now.
     pub cgroup_id: Option<u64>,
-    /// The prefixes routed into the tunnel now (empty while it is down).
-    pub mesh: Vec<crate::nft::MeshPrefix>,
+    /// The prefixes routed into the tunnel now; `None` when that cannot be
+    /// read (tunnel gone, `ip route` failed, or no routes): not "none".
+    pub mesh: Option<Vec<crate::nft::MeshPrefix>>,
 }
 
 /// Why the armed kill switch must be re-applied, or `None` when the kernel
@@ -159,8 +160,8 @@ pub fn rearm_reason(armed: &ArmedState, now: &Observed) -> Option<String> {
     if armed.config.yipd_cgroup.is_some() && now.cgroup_id != armed.cgroup_id {
         return Some("yipd's cgroup changed (yipd started or restarted)".into());
     }
-    // While the tunnel is down its routes are gone; the last ones stay.
-    if now.tunnel_up && !now.mesh.is_empty() && now.mesh != armed.mesh {
+    // While the routes cannot be read, the last ones stay.
+    if now.mesh.as_ref().is_some_and(|m| *m != armed.mesh) {
         return Some(format!(
             "the routes into {} changed",
             armed.config.tunnel_ifname
@@ -202,10 +203,23 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
 
     /// Installs or replaces the kill switch.
     pub fn arm(&self, cfg: &KillSwitchConfig) -> Result<ArmReport> {
+        self.arm_keeping(cfg, &[])
+    }
+
+    /// [`Self::arm`], keeping `previous` (the mesh prefixes saved for the
+    /// same tunnel) in the tunnel when its routes cannot be read now: a
+    /// tunnel that is down must not open the mesh to the LAN exception.
+    pub fn arm_keeping(
+        &self,
+        cfg: &KillSwitchConfig,
+        previous: &[crate::nft::MeshPrefix],
+    ) -> Result<ArmReport> {
         let cfg = cfg.validated()?;
         let cgroup_id = self.roots.cgroup_id(cfg.yipd_cgroup.as_deref());
         let cgroup_matched = cgroup_id.is_some() && !cfg.yipd_ports.is_empty();
-        let mesh = self.mesh_prefixes(&cfg)?;
+        let mesh = self
+            .mesh_prefixes(&cfg)?
+            .unwrap_or_else(|| previous.to_vec());
         self.runner.run_checked(
             "nft",
             &args(&["-f", "-"]),
@@ -252,23 +266,33 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         })
     }
 
-    /// The prefixes routed into the tunnel now (none while it is down).
-    pub fn mesh_prefixes(&self, cfg: &KillSwitchConfig) -> Result<Vec<crate::nft::MeshPrefix>> {
-        let mut out = Vec::new();
+    /// The prefixes routed into the tunnel now. `None` when they cannot be
+    /// known: the tunnel is gone, an `ip route` query failed, or it has no
+    /// routes (it is coming up or going down). A failed query is never
+    /// taken for an empty list.
+    pub fn mesh_prefixes(
+        &self,
+        cfg: &KillSwitchConfig,
+    ) -> Result<Option<Vec<crate::nft::MeshPrefix>>> {
         if !self.roots.link_exists(&cfg.tunnel_ifname) {
-            return Ok(out);
+            return Ok(None);
         }
+        let mut out = Vec::new();
         for fam in self.families() {
             let r =
                 self.runner
                     .run("ip", &routing::tunnel_routes(fam, &cfg.tunnel_ifname), None)?;
-            if r.success() {
-                out.extend(routing::parse_tunnel_prefixes(&r.stdout));
+            if !r.success() {
+                return Ok(None);
             }
+            out.extend(routing::parse_tunnel_prefixes(&r.stdout));
+        }
+        if out.is_empty() {
+            return Ok(None);
         }
         out.sort();
         out.dedup();
-        Ok(out)
+        Ok(Some(out))
     }
 
     fn delete_rules(&self, cfg: &KillSwitchConfig, fam: Family) -> Result<()> {
@@ -642,7 +666,7 @@ mod tests {
             },
             tunnel_up: true,
             cgroup_id: Some(7),
-            mesh: Vec::new(),
+            mesh: None,
         }
     }
 
