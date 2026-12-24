@@ -44,6 +44,8 @@ impl ReplyGate {
         self.open.send_replace(true);
     }
 
+    // Only the Unix-socket server (`bind`) holds replies.
+    #[cfg(unix)]
     async fn wait(&self) {
         self.arrived.notify_one();
         let mut rx = self.open.subscribe();
