@@ -470,7 +470,11 @@ impl MobileVpnBridge {
                 rx: stats.rx_bytes,
                 tx: stats.tx_bytes,
             };
-            let prev = self.last_bytes.lock().ok().and_then(|mut last| last.replace(now));
+            let prev = self
+                .last_bytes
+                .lock()
+                .ok()
+                .and_then(|mut last| last.replace(now));
             let (down_mbps, up_mbps) = mbps_between(prev, now);
             Ok(telem.snapshot(down_mbps, up_mbps, 0.0))
         } else {
@@ -490,8 +494,10 @@ impl MobileVpnBridge {
 
         if let Some(ref handle) = *handle_guard {
             let stats = handle.stats();
-            let summaries: std::collections::HashMap<&str, &yip_core::mobile::engine::MobilePeerSummary> =
-                stats.peers.iter().map(|s| (s.id.as_str(), s)).collect();
+            let summaries: std::collections::HashMap<
+                &str,
+                &yip_core::mobile::engine::MobilePeerSummary,
+            > = stats.peers.iter().map(|s| (s.id.as_str(), s)).collect();
             // Byte counts are kept for the whole tunnel, not per peer: they
             // are a peer's own only when it is the one peer.
             let peers = handle.peers();
@@ -554,7 +560,11 @@ mod tests {
     #[test]
     fn mobile_throughput_is_a_rate_between_readings_not_the_byte_total() {
         let t0 = std::time::Instant::now();
-        let first = ByteSample { at: t0, rx: 50_000_000, tx: 10_000_000 };
+        let first = ByteSample {
+            at: t0,
+            rx: 50_000_000,
+            tx: 10_000_000,
+        };
         // The first reading has nothing to compare with.
         assert_eq!(mbps_between(None, first), (0.0, 0.0));
         // 2 s later: 1 MB down and 0.5 MB up, so 4 and 2 Mbit/s.
@@ -565,7 +575,11 @@ mod tests {
         };
         assert_eq!(mbps_between(Some(first), second), (4.0, 2.0));
         // A counter reset (a new tunnel) or no time passed reads as zero.
-        let reset = ByteSample { at: second.at + std::time::Duration::from_secs(1), rx: 10, tx: 10 };
+        let reset = ByteSample {
+            at: second.at + std::time::Duration::from_secs(1),
+            rx: 10,
+            tx: 10,
+        };
         assert_eq!(mbps_between(Some(second), reset), (0.0, 0.0));
         assert_eq!(mbps_between(Some(second), second), (0.0, 0.0));
     }

@@ -4178,13 +4178,13 @@ mod tests {
         assert!(dns_cfg.enabled);
         assert_eq!(dns_cfg.magic_domain, "yip");
 
-        // Resolve static record
+        // No sample static records: gateway.yip is not a mesh name.
+        assert!(dns_cfg.records.is_empty());
         let res_static = state
             .resolve_dns_query_inner("gateway.yip", Some(&prof2_id))
             .await
             .unwrap();
-        assert_eq!(res_static.resolved_ips, vec!["fd00:yip:4f9a::1"]);
-        assert_eq!(res_static.resolver_type, "MagicDNS Static Record");
+        assert!(res_static.resolved_ips.is_empty());
 
         // Resolve mesh peer by endpoint
         let res_peer = state
@@ -4208,8 +4208,10 @@ mod tests {
             .resolve_dns_query_inner("quad9.net", Some(&prof2_id))
             .await
             .unwrap();
-        assert_eq!(res_ext.resolver_type, "Quad9 9.9.9.9 (DoH / DNSSEC)");
-        assert_eq!(res_ext.resolved_ips, vec!["216.21.3.9"]);
+        // Outside the mesh: no made-up upstream address or timing.
+        assert_eq!(res_ext.resolver_type, yip_core::dns::NOT_IN_MESH);
+        assert!(res_ext.resolved_ips.is_empty());
+        assert_eq!(res_ext.latency_ms, None);
 
         // 16. BIP-39 Mnemonic Generation, Quiz Verification & Node Recovery
         let gen_res = state.generate_node_mnemonic_inner(None).unwrap();

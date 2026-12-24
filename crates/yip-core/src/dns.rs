@@ -279,21 +279,10 @@ fn default_upstreams() -> Vec<UpstreamDns> {
     ]
 }
 
+/// No static records until the user adds some (the old sample records
+/// named hosts that do not exist, with addresses that do not parse).
 fn default_records() -> Vec<DnsRecord> {
-    vec![
-        DnsRecord {
-            name: "gateway.yip".to_string(),
-            record_type: "AAAA".to_string(),
-            value: "fd00:yip:4f9a::1".to_string(),
-            ttl_secs: 300,
-        },
-        DnsRecord {
-            name: "derp.yip".to_string(),
-            record_type: "AAAA".to_string(),
-            value: "fd00:yip:4f9a::ff".to_string(),
-            ttl_secs: 300,
-        },
-    ]
+    Vec::new()
 }
 
 impl Default for MagicDnsConfig {
@@ -311,12 +300,18 @@ impl Default for MagicDnsConfig {
     }
 }
 
+/// `resolver_type` for a name outside the mesh, which the system's DNS
+/// answers.
+pub const NOT_IN_MESH: &str = "Not in the mesh: answered by the system's DNS";
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DnsResolutionResult {
     pub query: String,
     pub resolved_ips: Vec<String>,
     pub resolver_type: String,
-    pub latency_ms: f64,
+    /// The peer's measured tunnel RTT for a mesh peer answer; `None`
+    /// otherwise. No DNS query is sent or timed here.
+    pub latency_ms: Option<f64>,
     /// Whether the answer was DNSSEC-validated. Nothing here validates
     /// DNSSEC, so it is always false.
     pub dnssec_authenticated: bool,
@@ -416,7 +411,7 @@ impl MagicDnsConfig {
                         query: query.to_string(),
                         resolved_ips: vec![rec.value.clone()],
                         resolver_type: "MagicDNS Static Record".to_string(),
-                        latency_ms: 0.2,
+                        latency_ms: None,
                         dnssec_authenticated: false,
                         authority: format!("local-authority:{}", self.magic_domain),
                     };
@@ -456,7 +451,7 @@ impl MagicDnsConfig {
                         query: query.to_string(),
                         resolved_ips: vec![peer.ip.clone()],
                         resolver_type: "MagicDNS Peer Direct".to_string(),
-                        latency_ms: peer.rtt_ms.max(0.4),
+                        latency_ms: (peer.rtt_ms > 0.0).then_some(peer.rtt_ms),
                         dnssec_authenticated: false,
                         authority: format!("mesh-node:{}", peer.name),
                     };
@@ -464,31 +459,15 @@ impl MagicDnsConfig {
             }
         }
 
-        // 3. Upstream fallback using DoH/DoT
-        let (resolver, latency) = match self.doh_provider {
-            DohProvider::Cloudflare => ("Cloudflare 1.1.1.1 (DoH)", 12.4),
-            DohProvider::Quad9 => ("Quad9 9.9.9.9 (DoH / DNSSEC)", 15.1),
-            DohProvider::Mullvad => ("Mullvad AdBlock (DoH)", 18.2),
-            DohProvider::Custom(_) => ("Custom DoH Resolver", 14.0),
-        };
-
-        let synthetic_ip = if clean == "example.com" {
-            "93.184.216.34".to_string()
-        } else if clean == "quad9.net" {
-            "216.21.3.9".to_string()
-        } else if clean.contains("v6") || clean.contains("ipv6") {
-            "2606:4700:4700::1111".to_string()
-        } else {
-            "104.21.48.91".to_string()
-        };
-
+        // 3. Not a mesh name: the system's DNS answers it. Nothing is
+        //    looked up here, so there is no address and no timing to show.
         DnsResolutionResult {
             query: query.to_string(),
-            resolved_ips: vec![synthetic_ip],
-            resolver_type: resolver.to_string(),
-            latency_ms: latency,
+            resolved_ips: Vec::new(),
+            resolver_type: NOT_IN_MESH.to_string(),
+            latency_ms: None,
             dnssec_authenticated: false,
-            authority: format!("encrypted-upstream:{}", self.doh_provider.endpoint_url()),
+            authority: "system-dns".to_string(),
         }
     }
 }

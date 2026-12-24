@@ -424,7 +424,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText("SIMULATED SESSION FINGERPRINT (LOCAL TEST, NOT YIPD'S SESSION):")).toBeVisible();
     await expect(page.getByText('● QUANTUM RESISTANT')).toHaveCount(0);
 
-    // 6. Strict Zero-Emoji Rule check
+    // 7. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();
@@ -768,22 +768,25 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(quad9Btn).toBeVisible();
     await quad9Btn.click();
 
-    // 4. Test Interactive Query for gateway.yip (MagicDNS Static Record)
+    // 4. No made-up sample records.
+    await expect(page.getByTestId('dns-no-records')).toBeVisible();
+
+    // 5. A mesh peer name: its address and its measured RTT.
+    await page.getByPlaceholder('a peer name, e.g. laptop.yip').fill('core-relay-us-east.yip');
     const resolveBtn = page.getByRole('button', { name: /RESOLVE DOMAIN/i });
     await expect(resolveBtn).toBeVisible();
     await resolveBtn.click();
+    await expect(page.getByText('MAGICDNS PEER DIRECT')).toBeVisible();
+    await expect(page.getByTestId('dns-peer-rtt')).toBeVisible();
+    await expect(page.getByText('ANSWERED FROM THE SAVED RECORDS AND PEER LIST — NO DNS QUERY WAS SENT')).toBeVisible();
 
-    await expect(page.getByText('MAGICDNS STATIC RECORD')).toBeVisible();
-    await expect(page.locator('div').filter({ hasText: /^fd00:yip:4f9a::1$/ })).toBeVisible();
-    await expect(page.getByText('SIMULATED FROM THE SAVED CONFIG — NO DNS QUERY WAS SENT')).toBeVisible();
-
-    // 5. Test Interactive Query for quad9.net (Upstream DoH Fallback)
-    const quad9Chip = page.getByRole('button', { name: 'quad9.net' });
-    await expect(quad9Chip).toBeVisible();
-    await quad9Chip.click();
-
-    await expect(page.getByText('QUAD9 9.9.9.9 (DOH / DNSSEC)')).toBeVisible();
-    await expect(page.getByText('216.21.3.9')).toBeVisible();
+    // 6. A name outside the mesh: no invented upstream address or timing,
+    //    whatever DoH provider is saved.
+    await page.getByRole('button', { name: 'example.com' }).click();
+    await expect(page.getByTestId('dns-not-in-mesh')).toBeVisible();
+    await expect(page.getByTestId('dns-peer-rtt')).toHaveCount(0);
+    await expect(page.getByText('216.21.3.9')).toHaveCount(0);
+    await expect(page.getByText('QUAD9 9.9.9.9 (DOH / DNSSEC)')).toHaveCount(0);
 
     // 6. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -1176,6 +1179,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
     const body = (await page.textContent('body'))!;
     expect(body).not.toContain('yipd currently BLOCKS');
     expect(body).not.toContain('BLOCKS LISTED CIDRS');
+  });
+
   test('38. Peer names: an unverified name says so in text, the controller\'s different name and a suffixed DNS name are shown', async ({ page }) => {
     await page.goto('/');
     await expect(page.getByText('ACTIVE MESH PEERS')).toBeVisible();

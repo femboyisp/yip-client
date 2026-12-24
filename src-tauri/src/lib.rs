@@ -244,8 +244,8 @@ pub fn run() {
                                     // A peer appeared or was renamed: read
                                     // the names again (at most every few
                                     // seconds) and name this frame's peers.
-                                    let stale = frame_peers(&frame, &names)
-                                        .is_some_and(|(_, stale)| stale);
+                                    let stale =
+                                        frame_peers(&frame, &names).is_some_and(|(_, stale)| stale);
                                     if stale
                                         && last_names_read.is_none_or(|at: std::time::Instant| {
                                             at.elapsed() >= std::time::Duration::from_secs(3)

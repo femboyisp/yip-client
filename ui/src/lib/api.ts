@@ -291,7 +291,8 @@ export interface DnsResolutionResult {
   query: string;
   resolved_ips: string[];
   resolver_type: string;
-  latency_ms: number;
+  /** The peer's measured tunnel RTT for a mesh peer answer, else null. */
+  latency_ms: number | null;
   dnssec_authenticated: boolean;
   authority: string;
 }
@@ -1800,10 +1801,7 @@ let mockDnsConfig: MagicDnsConfig = {
   ],
   doh_provider: 'Cloudflare',
   route_all_dns: true,
-  records: [
-    { name: 'gateway.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::1', ttl_secs: 300 },
-    { name: 'derp.yip', record_type: 'AAAA', value: 'fd00:yip:4f9a::ff', ttl_secs: 300 },
-  ],
+  records: [],
 };
 
 export async function getDnsConfig(profileId?: string): Promise<MagicDnsConfig> {
@@ -1880,7 +1878,7 @@ export async function resolveDnsQuery(
           query,
           resolved_ips: [rec.value],
           resolver_type: 'MagicDNS Static Record',
-          latency_ms: 0.2,
+          latency_ms: null,
           dnssec_authenticated: false,
           authority: `local-authority:${mockDnsConfig.magic_domain}`,
         };
@@ -1899,27 +1897,14 @@ export async function resolveDnsQuery(
     }
   }
 
-  const providerName =
-    typeof mockDnsConfig.doh_provider === 'string'
-      ? mockDnsConfig.doh_provider
-      : 'Custom';
-
-  const providerMap: Record<string, { label: string; ip: string; rtt: number }> = {
-    Cloudflare: { label: 'Cloudflare 1.1.1.1 (DoH)', ip: '104.21.48.91', rtt: 12.4 },
-    Quad9: { label: 'Quad9 9.9.9.9 (DoH / DNSSEC)', ip: '216.21.3.9', rtt: 15.1 },
-    Mullvad: { label: 'Mullvad AdBlock (DoH)', ip: '194.242.2.3', rtt: 18.2 },
-    Custom: { label: 'Custom DoH Resolver', ip: '198.51.100.1', rtt: 14.0 },
-  };
-
-  const choice = providerMap[providerName] ?? providerMap.Cloudflare;
-
+  // Not a mesh name: the system's DNS answers it (as in yip-core).
   return {
     query,
-    resolved_ips: [choice.ip],
-    resolver_type: choice.label,
-    latency_ms: choice.rtt,
+    resolved_ips: [],
+    resolver_type: "Not in the mesh: answered by the system's DNS",
+    latency_ms: null,
     dnssec_authenticated: false,
-    authority: `encrypted-upstream:${providerName.toLowerCase()}-doh`,
+    authority: 'system-dns',
   };
 }
 

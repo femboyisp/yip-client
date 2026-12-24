@@ -19,6 +19,17 @@
   name conflict the list order no longer picks the peer. A controller's name
   only resolves when exactly one peer has it. Answers no longer claim to be
   DNSSEC-authenticated, because nothing validates DNSSEC.
+- Desktop: the MagicDNS lookup tester no longer makes up an answer for a
+  name outside the mesh (a fixed address and latency per DoH provider). It
+  says the name is not a mesh name and that the system's DNS answers it. It
+  shows a latency only for a mesh peer, and then it is that peer's measured
+  RTT. New profiles no longer come with two sample DNS records whose
+  addresses were not valid.
+- Mobile: the peer list shows the RTT and key exchange the tunnel engine
+  measured (0 and "unknown" until it has) instead of a fixed 12 ms and
+  ML-KEM-768, and tunnel byte totals only when there is one peer. Throughput
+  is a rate between readings, not the total since connecting. A manual
+  rekey's audit entry no longer names an algorithm yipd did not report.
 
 ### Changed
 
