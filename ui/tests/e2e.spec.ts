@@ -361,6 +361,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     const exportBtn = page.getByRole('button', { name: 'Export Diagnostics' });
     await expect(exportBtn).toBeVisible();
+    // Said before anything is copied: what the export holds.
+    await expect(page.getByTestId('diagnostics-privacy-note')).toContainText("peers' names");
+    await expect(page.getByTestId('diagnostics-privacy-note')).toContainText('Read it before you share it');
     await exportBtn.click();
 
     // Check visual copied confirmation

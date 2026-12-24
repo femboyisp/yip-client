@@ -114,6 +114,9 @@
       {/if}
     </button>
   </div>
+  <p data-testid="diagnostics-privacy-note" class="text-[10px] font-mono text-neutral-400">
+    The export holds your peers' names, their mesh and endpoint addresses and this node's address. Read it before you share it.
+  </p>
 
   <!-- Primary Diagnostics Grid: RTT Jitter Histogram & FEC Recovery Counters -->
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
