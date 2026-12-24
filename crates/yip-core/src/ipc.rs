@@ -226,11 +226,17 @@ impl PeerInfo {
     /// Work out `name`, `name_unverified` and `resolved_name_shown` from
     /// the name fields. With no name reported, `name` is left as it is (a
     /// name from the public key).
-    pub fn relabel(&mut self) {
-        let resolved_vouched = self
-            .name_source
+    /// Whether yipd's resolved name comes from a source that vouches for it
+    /// (the operator's alias, a CA-pinned name or the controller's
+    /// certificate), not a name the peer chose itself.
+    pub fn resolved_name_vouched(&self) -> bool {
+        self.name_source
             .as_deref()
-            .is_some_and(|s| VOUCHED_NAME_SOURCES.contains(&s));
+            .is_some_and(|s| VOUCHED_NAME_SOURCES.contains(&s))
+    }
+
+    pub fn relabel(&mut self) {
+        let resolved_vouched = self.resolved_name_vouched();
         let (name, unverified) = if let Some(alias) = &self.alias {
             (alias.clone(), false)
         } else if let Some(resolved) = &self.resolved_name {

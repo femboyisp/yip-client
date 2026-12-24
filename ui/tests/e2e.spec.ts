@@ -424,7 +424,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText("SIMULATED SESSION FINGERPRINT (LOCAL TEST, NOT YIPD'S SESSION):")).toBeVisible();
     await expect(page.getByText('● QUANTUM RESISTANT')).toHaveCount(0);
 
-    // 7. Strict Zero-Emoji Rule check
+    // 7. A name the peer chose itself: the same marker as the peer list.
+    await page.getByPlaceholder('a peer name, e.g. laptop.yip').fill('node-tokyo-edge.yip');
+    await page.getByRole('button', { name: /RESOLVE DOMAIN/i }).click();
+    await expect(page.getByTestId('dns-name-unverified')).toHaveText('(unverified name)');
+    await expect(page.getByTestId('dns-name-conflict')).toHaveCount(0);
+
+    // 8. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();
@@ -646,7 +652,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await peerNode.click();
       await expect(page.getByText('NODE INSPECTOR: core-relay-us-east')).toBeVisible();
       await expect(page.getByText('DERP RELAY').first()).toBeVisible();
+      await expect(page.getByTestId('topology-name-unverified')).toHaveCount(0);
     }
+
+    // A name the peer chose itself carries the peer list's marker.
+    await page.locator('g[aria-label="node-tokyo-edge node"]').click();
+    await expect(page.getByText('NODE INSPECTOR: node-tokyo-edge')).toBeVisible();
+    await expect(page.getByTestId('topology-name-unverified')).toHaveText('(unverified name)');
 
     // 9. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');

@@ -436,9 +436,17 @@
             <span class="text-neutral-500">AUTHORITY:</span>
             <div class="mt-0.5 text-neutral-300 truncate" title={queryResult.authority}>
               {queryResult.authority}
+              {#if queryResult.name_unverified}
+                <span class="text-neonOrange text-[10px]" data-testid="dns-name-unverified">(unverified name)</span>
+              {/if}
             </div>
           </div>
         </div>
+        {#if queryResult.name_conflict}
+          <div class="text-[11px] text-neonOrange" data-testid="dns-name-conflict">
+            NAME CONFLICT: OTHER PEERS ALSO ANSWER TO THIS NAME. THIS IS THE PEER YIPD USES FOR IT.
+          </div>
+        {/if}
         {/if}
 
         <div class="pt-1 flex items-center gap-2 text-[10px] text-neutral-500">

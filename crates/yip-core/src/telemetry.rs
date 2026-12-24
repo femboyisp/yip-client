@@ -445,6 +445,12 @@ pub struct TopologyNode {
     pub kem_algo: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    /// Where yipd's name for the peer comes from, and whether the label is
+    /// unverified (as in the peer list).
+    #[serde(default)]
+    pub name_source: Option<String>,
+    #[serde(default)]
+    pub name_unverified: bool,
 }
 
 /// Link/edge between nodes in the topology graph.
@@ -507,6 +513,8 @@ pub fn build_mesh_topology(
         kem_algo: "unknown".to_string(),
         rx_bytes: 0,
         tx_bytes: 0,
+        name_source: None,
+        name_unverified: false,
     };
 
     let mut nodes = vec![self_node];
@@ -536,6 +544,8 @@ pub fn build_mesh_topology(
             kem_algo: peer.kem_algo.clone(),
             rx_bytes: peer.rx_bytes,
             tx_bytes: peer.tx_bytes,
+            name_source: peer.name_source.clone(),
+            name_unverified: peer.name_unverified,
         });
 
         let metric = routes

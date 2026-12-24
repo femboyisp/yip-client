@@ -573,6 +573,21 @@ fn test_jitter_histogram_and_diagnostics() {
     assert_eq!(topology.relay_peers, 1);
     assert!((topology.avg_rtt_ms - 44.45).abs() < 0.01);
 
+    // The topology carries the peer list's name markers.
+    assert!(!topology.nodes[1].name_unverified);
+    let mut claimed = sample_peers[0].clone();
+    claimed.resolved_name = Some("db".to_string());
+    claimed.name_source = Some("gossip_hint".to_string());
+    claimed.relabel();
+    let marked = build_mesh_topology(None, None, &[claimed], &[]);
+    assert_eq!(marked.nodes[1].label, "db");
+    assert!(
+        marked.nodes[1].name_unverified,
+        "a name the peer chose itself"
+    );
+    assert_eq!(marked.nodes[1].name_source.as_deref(), Some("gossip_hint"));
+    assert!(!marked.nodes[0].name_unverified, "the local node");
+
     // Empty peers edge case
     let empty_topology = build_mesh_topology(None, None, &[], &[]);
     assert_eq!(empty_topology.nodes.len(), 1);

@@ -342,6 +342,16 @@ pub struct DnsResolutionResult {
     /// DNSSEC, so it is always false.
     pub dnssec_authenticated: bool,
     pub authority: String,
+    /// For a mesh peer answer: where yipd's name for the peer comes from
+    /// (`name_source`), whether the name shown for it is unverified (one
+    /// the peer chose itself or the controller only suggested), and
+    /// whether other peers also answer to the queried name.
+    #[serde(default)]
+    pub name_source: Option<String>,
+    #[serde(default)]
+    pub name_unverified: bool,
+    #[serde(default)]
+    pub name_conflict: bool,
 }
 
 /// Whether `raw` names `label`: equal ignoring case, or equal in DNS-label
@@ -366,26 +376,52 @@ fn only_match<'a>(
     }
 }
 
-/// The peer a MagicDNS label names. yipd's resolved name is unique on the
-/// node, so it is tried first across all peers; then the operator's alias,
-/// the controller's name and, for a peer with no reported name, its
-/// key-based name, each only when exactly one peer has it. The order of
-/// the peer list never decides.
-fn find_peer_by_label<'a>(label: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
-    peers
-        .iter()
-        .find(|p| {
-            p.resolved_name
+/// The peer a MagicDNS label names, and whether other peers answer to the
+/// same label too.
+struct PeerMatch<'a> {
+    peer: &'a PeerInfo,
+    conflict: bool,
+}
+
+/// The peer a MagicDNS label names: the one yipd uses.
+///
+/// yipd's resolved name is unique on the node and already follows yipd's
+/// ranking (alias, CA-pinned name, controller certificate, the peer's own
+/// claim, the controller's suggestion), so it is tried first across all
+/// peers. Without one (an older yipd): the operator's alias, the
+/// controller's name and, for a peer with no reported name, its key-based
+/// name, each only when exactly one peer has it. The order of the peer
+/// list never decides. When other peers also answer to the label (say a
+/// name a peer chose for itself that is another peer's alias), the match
+/// says so, so the tester can show the conflict.
+fn find_peer_by_label<'a>(label: &str, peers: &'a [PeerInfo]) -> Option<PeerMatch<'a>> {
+    let resolved_is = |p: &PeerInfo| {
+        p.resolved_name
+            .as_deref()
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(label))
+    };
+    let key_name = |p: &PeerInfo| (!p.has_reported_name()).then(|| p.name.clone());
+    let names_it = |p: &PeerInfo| {
+        resolved_is(p)
+            || p.alias.as_deref().is_some_and(|n| label_matches(label, n))
+            || p.controller_name
                 .as_deref()
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case(label))
-        })
+                .is_some_and(|n| label_matches(label, n))
+            || key_name(p).is_some_and(|n| label_matches(label, &n))
+    };
+    let conflict = peers.iter().filter(|p| names_it(p)).count() > 1;
+
+    let peer = peers
+        .iter()
+        .find(|p| resolved_is(p))
         .or_else(|| only_match(label, peers, |p| p.alias.as_deref()))
         .or_else(|| only_match(label, peers, |p| p.controller_name.as_deref()))
         .or_else(|| {
             only_match(label, peers, |p| {
                 (!p.has_reported_name()).then_some(p.name.as_str())
             })
-        })
+        })?;
+    Some(PeerMatch { peer, conflict })
 }
 
 impl MagicDnsConfig {
@@ -441,6 +477,9 @@ impl MagicDnsConfig {
                         latency_ms: None,
                         dnssec_authenticated: false,
                         authority: format!("local-authority:{}", self.magic_domain),
+                        name_source: None,
+                        name_unverified: false,
+                        name_conflict: false,
                     };
                 }
             }
@@ -473,7 +512,8 @@ impl MagicDnsConfig {
             };
 
             if let Some(target_label) = candidate_label {
-                if let Some(peer) = find_peer_by_label(target_label, peers) {
+                if let Some(PeerMatch { peer, conflict }) = find_peer_by_label(target_label, peers)
+                {
                     return DnsResolutionResult {
                         query: query.to_string(),
                         resolved_ips: vec![peer.ip.clone()],
@@ -481,6 +521,9 @@ impl MagicDnsConfig {
                         latency_ms: (peer.rtt_ms > 0.0).then_some(peer.rtt_ms),
                         dnssec_authenticated: false,
                         authority: format!("mesh-node:{}", peer.name),
+                        name_source: peer.name_source.clone(),
+                        name_unverified: peer.name_unverified,
+                        name_conflict: conflict,
                     };
                 }
             }
@@ -495,6 +538,9 @@ impl MagicDnsConfig {
             latency_ms: None,
             dnssec_authenticated: false,
             authority: "system-dns".to_string(),
+            name_source: None,
+            name_unverified: false,
+            name_conflict: false,
         }
     }
 }
@@ -670,5 +716,39 @@ mod tests {
         // Hyphen-boundary truncation at 63 chars strips trailing hyphen cleanly
         let boundary = format!("{} b", "a".repeat(62));
         assert_eq!(sanitize_dns_label(&boundary), "a".repeat(62));
+    }
+
+    #[test]
+    fn a_self_chosen_name_answers_with_the_unverified_marker_and_the_conflict() {
+        let cfg = MagicDnsConfig::default();
+        // X claims `laptop` itself (yipd gives it that name); Y's alias is
+        // `Laptop`, but an older yipd reports no resolved name for Y.
+        let x = peer("fd00::b", |p| {
+            p.resolved_name = Some("laptop".into());
+            p.name_source = Some("gossip_hint".into());
+        });
+        let y = peer("fd00::c", |p| p.alias = Some("Laptop".into()));
+        let res = cfg.resolve_query("laptop", &[y.clone(), x.clone()]);
+        assert_eq!(res.resolved_ips, vec!["fd00::b"], "the name yipd uses");
+        assert!(res.name_unverified, "a name the peer chose itself");
+        assert_eq!(res.name_source.as_deref(), Some("gossip_hint"));
+        assert!(res.name_conflict, "Y answers to it too");
+
+        // Without yipd's names: the alias, then the controller's name.
+        let ctrl = peer("fd00::d", |p| p.controller_name = Some("laptop".into()));
+        let res = cfg.resolve_query("laptop", &[ctrl.clone(), y.clone()]);
+        assert_eq!(res.resolved_ips, vec!["fd00::c"]);
+        assert!(!res.name_unverified);
+        assert!(res.name_conflict);
+        let res = cfg.resolve_query("laptop", &[ctrl]);
+        assert_eq!(res.resolved_ips, vec!["fd00::d"]);
+        assert!(res.name_unverified, "the controller only suggested it");
+        assert!(!res.name_conflict);
+
+        // A vouched name with no other claimant: no marker, no conflict.
+        let res = cfg.resolve_query("laptop", &[y]);
+        assert!(!res.name_unverified);
+        assert!(!res.name_conflict);
+        assert_eq!(res.name_source, None);
     }
 }

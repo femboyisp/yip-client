@@ -26,6 +26,13 @@
   RTT. Profiles no longer come with two sample DNS records whose addresses
   were not valid; saved profiles drop them when read (a record of your own
   with the same name and another address is kept).
+- Desktop: the MagicDNS tester and the topology view mark a peer's name
+  "(unverified name)" as the peer list does. When other peers also answer
+  to the queried name (say a name a peer chose for itself that is another
+  peer's alias), the tester shows the peer yipd uses and says there is a
+  conflict.
+- iOS: a key backup file is read with a size limit and refused one byte
+  past it, off the main thread, instead of being read whole first.
 - Mobile: the peer list shows the RTT and key exchange the tunnel engine
   measured (0 and "unknown" until it has) instead of a fixed 12 ms and
   ML-KEM-768, a relayed peer as relayed rather than direct, and tunnel byte

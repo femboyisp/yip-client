@@ -21,12 +21,18 @@ struct BackupDocument: FileDocument {
 /// Largest backup file read (matches yip-core's MAX_BACKUP_BYTES).
 private let maxBackupBytes = 256 * 1024
 
+/// Reads at most `maxBackupBytes`: an oversized file is refused after one
+/// byte past the limit, not after reading all of it. Call it off the main
+/// thread.
 private func readBackup(_ url: URL) throws -> String {
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    let data = try Data(contentsOf: url)
-    guard data.count <= maxBackupBytes else { throw KeyBackupError("The file is too large to be a key backup") }
-    return String(decoding: data, as: UTF8.self)
+    do {
+        let data = try BoundedRead.read(contentsOf: url, limit: maxBackupBytes)
+        return String(decoding: data, as: UTF8.self)
+    } catch is BoundedRead.TooLarge {
+        throw KeyBackupError("The file is too large to be a key backup")
+    }
 }
 
 /// A text field for the phrase or passphrase: no autocorrect, predictive
@@ -136,11 +142,21 @@ struct KeyBackupSheet: View {
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             switch result {
             case .success(let url):
-                do {
-                    backupText = try readBackup(url)
-                    step = .restoreOpen
-                } catch {
-                    self.error = error.localizedDescription
+                // Read off the main thread; the state changes on it.
+                busy = true
+                error = nil
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = Result { try readBackup(url) }
+                    DispatchQueue.main.async {
+                        busy = false
+                        switch result {
+                        case .success(let text):
+                            backupText = text
+                            step = .restoreOpen
+                        case .failure(let failure):
+                            self.error = failure.localizedDescription
+                        }
+                    }
                 }
             case .failure(let e):
                 error = e.localizedDescription

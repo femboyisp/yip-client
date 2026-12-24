@@ -474,6 +474,9 @@
           <span class="text-xs font-mono font-bold text-neutral-200">
             NODE INSPECTOR: {selectedNode.label}
           </span>
+          {#if selectedNode.name_unverified}
+            <span class="text-neonOrange text-[10px] font-mono" data-testid="topology-name-unverified">(unverified name)</span>
+          {/if}
           {#if selectedNode.is_self}
             <span class="text-[10px] font-mono px-2 py-0.5 rounded border border-neonOrange/40 bg-neonOrange/10 text-neonOrange">
               LOCAL HOST

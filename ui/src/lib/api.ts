@@ -145,6 +145,10 @@ export interface TopologyNode {
   kem_algo: string;
   rx_bytes: number;
   tx_bytes: number;
+  /** Where yipd's name for the peer comes from. */
+  name_source?: string | null;
+  /** The label is a name the peer chose itself or the controller only suggested. */
+  name_unverified?: boolean;
 }
 
 export interface TopologyLink {
@@ -295,6 +299,12 @@ export interface DnsResolutionResult {
   latency_ms: number | null;
   dnssec_authenticated: boolean;
   authority: string;
+  /** For a mesh peer answer: where yipd's name for it comes from. */
+  name_source?: string | null;
+  /** The peer's shown name is unverified (as in the peer list). */
+  name_unverified?: boolean;
+  /** Other peers answer to the queried name too. */
+  name_conflict?: boolean;
 }
 
 /** Which secrets a profile holds; their values never reach the web view. */
@@ -1627,6 +1637,8 @@ export async function getMeshTopology(): Promise<MeshTopologyGraph> {
       kem_algo: peer.kem_algo ?? 'ML-KEM-768',
       rx_bytes: peer.rx_bytes,
       tx_bytes: peer.tx_bytes,
+      name_source: peer.name_source ?? null,
+      name_unverified: peer.name_unverified ?? false,
     });
 
     const route = mockRoutes.find((r) => r.peer_name === peer.name || r.next_hop === peer.ip);
@@ -1887,14 +1899,29 @@ export async function resolveDnsQuery(
       }
     }
 
-    if (clean === 'core-relay-us-east.yip' || clean === 'core-relay-us-east') {
+    // Mesh peers, as yip-core matches them: yipd's resolved name first,
+    // then the alias, the controller's name and the shown name.
+    const label = clean.endsWith('.yip') ? clean.slice(0, -4).split('.')[0] : clean;
+    const is = (n?: string | null) => !!n && n.toLowerCase() === label;
+    const answering = mockPeers.filter(
+      (p) => is(p.resolved_name) || is(p.alias) || is(p.controller_name) || is(p.name)
+    );
+    const peer =
+      mockPeers.find((p) => is(p.resolved_name)) ??
+      answering.find((p) => is(p.alias)) ??
+      answering.find((p) => is(p.controller_name)) ??
+      answering.find((p) => is(p.name));
+    if (peer && (clean === label || clean.endsWith('.yip'))) {
       return {
         query,
-        resolved_ips: ['fd00:yip:4f9a::2'],
+        resolved_ips: [peer.ip],
         resolver_type: 'MagicDNS Peer Direct',
-        latency_ms: 6.2,
+        latency_ms: peer.rtt_ms > 0 ? peer.rtt_ms : null,
         dnssec_authenticated: false,
-        authority: 'mesh-node:core-relay-us-east',
+        authority: `mesh-node:${peer.name}`,
+        name_source: peer.name_source ?? null,
+        name_unverified: peer.name_unverified ?? false,
+        name_conflict: answering.length > 1,
       };
     }
   }
