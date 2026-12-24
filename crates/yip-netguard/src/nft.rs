@@ -332,6 +332,7 @@ pub fn arm_script_with(
     }
 
     // Mesh destinations: only ever through the tunnel.
+    let mesh = without_covered(mesh);
     let mesh4: Vec<String> = mesh
         .iter()
         .filter(|p| p.addr.is_ipv4())
@@ -459,6 +460,33 @@ pub struct MeshPrefix {
     pub len: u8,
 }
 
+impl MeshPrefix {
+    /// `other` lies inside this prefix (and is not the same one).
+    pub fn covers(&self, other: &Self) -> bool {
+        if self == other || other.len < self.len {
+            return false;
+        }
+        let (a, b, bits) = match (self.addr, other.addr) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                (u128::from(u32::from(a)), u128::from(u32::from(b)), 32)
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b), 128),
+            _ => return false,
+        };
+        let shift = bits - u32::from(self.len);
+        (a >> shift) == (b >> shift)
+    }
+}
+
+/// `mesh` without the prefixes another one in it covers, so an nft
+/// interval set gets no overlapping elements.
+pub fn without_covered(mesh: &[MeshPrefix]) -> Vec<MeshPrefix> {
+    mesh.iter()
+        .filter(|p| !mesh.iter().any(|q| q.covers(p)))
+        .copied()
+        .collect()
+}
+
 impl std::fmt::Display for MeshPrefix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}", self.addr, self.len)
@@ -486,6 +514,17 @@ impl std::str::FromStr for MeshPrefix {
         if len == 0 || len > max || addr.is_unspecified() || addr.is_multicast() || link_local {
             return Err(bad());
         }
+        // The network address: host bits cleared, as nft wants it.
+        let addr = match addr {
+            IpAddr::V4(v) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+                IpAddr::V4((u32::from(v) & mask).into())
+            }
+            IpAddr::V6(v) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+                IpAddr::V6((u128::from(v) & mask).into())
+            }
+        };
         Ok(Self { addr, len })
     }
 }
@@ -619,12 +658,32 @@ mod tests {
     }
 
     #[test]
+    fn covered_prefixes_are_left_out_of_the_sets() {
+        let p = |s: &str| s.parse::<MeshPrefix>().unwrap();
+        assert!(p("10.42.0.0/16").covers(&p("10.42.0.7")));
+        assert!(!p("10.42.0.0/16").covers(&p("10.43.0.1")));
+        assert!(!p("10.42.0.0/16").covers(&p("10.42.0.0/16")));
+        assert!(p("2001:db8::/32").covers(&p("2001:db8:1::/48")));
+        assert!(!p("2001:db8::/32").covers(&p("10.42.0.1")));
+        let kept = without_covered(&[p("10.42.0.0/16"), p("10.42.0.7"), p("10.43.0.0/16")]);
+        assert_eq!(kept, vec![p("10.42.0.0/16"), p("10.43.0.0/16")]);
+    }
+
+    #[test]
     fn mesh_prefixes_parse_strictly() {
         assert_eq!(
             "10.42.0.0/16".parse::<MeshPrefix>().unwrap().to_string(),
             "10.42.0.0/16"
         );
         assert_eq!("fd7a::1".parse::<MeshPrefix>().unwrap().len, 128);
+        assert_eq!(
+            "10.42.0.7/16".parse::<MeshPrefix>().unwrap().to_string(),
+            "10.42.0.0/16"
+        );
+        assert_eq!(
+            "fd7a::1/64".parse::<MeshPrefix>().unwrap().to_string(),
+            "fd7a::/64"
+        );
         for bad in [
             "default",
             "0.0.0.0/0",

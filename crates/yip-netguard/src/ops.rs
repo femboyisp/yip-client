@@ -104,14 +104,8 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     pub fn arm(&self, cfg: KillSwitchConfig) -> Result<ArmReport> {
         let _lock = self.store.lock_killswitch()?;
         let mut notes = Vec::new();
-        let mut previous = Vec::new();
-        let mut previous_tunnel = None;
         let was_armed = match self.store.killswitch_saved()? {
-            Saved::Valid(st) => {
-                previous = st.mesh;
-                previous_tunnel = Some(st.config.tunnel_ifname);
-                true
-            }
+            Saved::Valid(_) => true,
             Saved::None => false,
             Saved::Corrupt(why) => {
                 let to = self.store.quarantine_killswitch()?;
@@ -123,21 +117,18 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
             }
         };
         let cfg = (self.augment)(cfg).validated()?;
-        // The mesh prefixes saved for another tunnel do not carry over.
-        if previous_tunnel.as_deref() != Some(cfg.tunnel_ifname.as_str()) {
-            previous.clear();
-        }
+        // An explicit arm starts the mesh set afresh from the tunnel's
+        // routes, with the LAN exceptions held back until they are seen.
         // Pending until the kernel has it: status says so, and the watcher
         // retries while it is.
         self.store.save_killswitch(&ArmedState {
             config: cfg.clone(),
             cgroup_id: None,
-            mesh: previous.clone(),
-            mesh4_unknown: false,
-            mesh6_unknown: false,
+            mesh: Vec::new(),
+            mesh_known: false,
             pending: true,
         })?;
-        match self.ks.arm_keeping(&cfg, &previous) {
+        match self.ks.arm(&cfg) {
             Ok(mut report) => {
                 if let Some(st) = &report.state {
                     self.store.save_killswitch(st)?;
@@ -247,9 +238,7 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
         let status = self.ks.status(&cfg)?;
         let warnings = saved
             .as_ref()
-            .and_then(|st| {
-                killswitch::lan_hold_warning(&st.config, st.mesh4_unknown, st.mesh6_unknown)
-            })
+            .and_then(|st| killswitch::lan_hold_warning(&st.config, st.mesh_known))
             .into_iter()
             .collect();
         Ok(StatusReport {
@@ -274,8 +263,7 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
                     config: self.fallback.clone(),
                     cgroup_id: None,
                     mesh: Vec::new(),
-                    mesh4_unknown: false,
-                    mesh6_unknown: false,
+                    mesh_known: false,
                     pending: false,
                 };
                 let mut report = self.rearm(&lock, &fallback, false)?;
@@ -286,17 +274,12 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     }
 
     /// Arms `armed`'s settings (with yipd's current endpoints) for a kill
-    /// switch that is already meant to be on, keeping its mesh prefixes if
-    /// the tunnel's routes cannot be read, and saves the result if `save`.
-    /// A failure keeps whatever is installed and saved.
+    /// switch that is already meant to be on: its mesh set only grows and
+    /// stays known (see [`KillSwitch::arm_keeping`]). Saves the result if
+    /// `save`. A failure keeps whatever is installed and saved.
     fn rearm(&self, _proof: &StateLock, armed: &ArmedState, save: bool) -> Result<ArmReport> {
         let cfg = (self.augment)(armed.config.clone());
-        let keep: &[crate::nft::MeshPrefix] = if cfg.tunnel_ifname == armed.config.tunnel_ifname {
-            &armed.mesh
-        } else {
-            &[]
-        };
-        let report = self.ks.arm_keeping(&cfg, keep)?;
+        let report = self.ks.arm_keeping(&cfg, &armed.mesh, armed.mesh_known)?;
         if save {
             if let Some(st) = &report.state {
                 self.store.save_killswitch(st)?;
@@ -345,8 +328,7 @@ impl Watcher {
                     config: ops.fallback.clone(),
                     cgroup_id: None,
                     mesh: Vec::new(),
-                    mesh4_unknown: false,
-                    mesh6_unknown: false,
+                    mesh_known: false,
                     pending: false,
                 });
                 (st, false)
@@ -508,8 +490,7 @@ mod tests {
                 config: fallback(),
                 cgroup_id: None,
                 mesh: Vec::new(),
-                mesh4_unknown: false,
-                mesh6_unknown: false,
+                mesh_known: false,
                 pending: false,
             })
             .unwrap();
@@ -570,8 +551,7 @@ mod tests {
             config: fallback(),
             cgroup_id: None,
             mesh: Vec::new(),
-            mesh4_unknown: false,
-            mesh6_unknown: false,
+            mesh_known: false,
             pending: false,
         };
         store.save_killswitch(&old).unwrap();
@@ -610,144 +590,234 @@ mod tests {
         assert!(st.saved.unwrap().config.exit_node);
     }
 
-    #[test]
-    fn a_tunnel_that_goes_down_keeps_its_prefixes_blocked() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(StateStore::new(dir.path().join("state")));
-        let link = dir.path().join("net").join("yip0");
-        std::fs::create_dir_all(&link).unwrap();
-        let fake = Fake {
-            routes: Mutex::new(Some(
-                "10.42.0.0/16 proto kernel scope link src 10.42.0.7\n".into(),
-            )),
-            ..Fake::default()
-        };
-        let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
-        let ops = Ops::new(&ks, &store, &same, fallback());
-        let cfg = KillSwitchConfig {
-            allow_lan: true,
-            ..fallback()
-        };
-        ops.arm(cfg.clone()).unwrap();
-        let prefix: crate::nft::MeshPrefix = "10.42.0.0/16".parse().unwrap();
-        let saved = store.killswitch_saved().unwrap().valid().unwrap();
-        assert_eq!(saved.mesh, vec![prefix]);
-        let blocked = |script: &str| script.contains("elements = { 10.42.0.0/16 }");
-        assert!(blocked(fake.nft_scripts().last().unwrap()));
-
-        // The tunnel goes away, then a firewall reload drops the table: the
-        // watcher re-arms with the prefixes it saved.
-        std::fs::remove_dir(&link).unwrap();
-        *fake.routes.lock().unwrap() = None;
-        *fake.table.lock().unwrap() = false;
-        let log = Watcher::default().pass(&ops);
-        assert!(log.iter().any(|l| l.contains("re-arming")), "{log:?}");
-        assert!(blocked(fake.nft_scripts().last().unwrap()), "{log:?}");
-        assert_eq!(
-            store.killswitch_saved().unwrap().valid().unwrap().mesh,
-            vec![prefix]
-        );
-
-        // The tunnel is back but its routes cannot be read: still kept.
-        std::fs::create_dir_all(&link).unwrap();
-        ops.arm(cfg.clone()).unwrap();
-        assert!(blocked(fake.nft_scripts().last().unwrap()));
-
-        // An explicit arm for another tunnel does not carry them over.
-        let other = KillSwitchConfig::new("yip1");
-        ops.arm(other).unwrap();
-        assert!(!blocked(fake.nft_scripts().last().unwrap()));
-    }
-
     fn set(slot: &Mutex<Option<String>>, v: Option<&str>) {
         *slot.lock().unwrap() = v.map(str::to_string);
     }
 
-    #[test]
-    fn each_family_keeps_its_prefixes_while_only_it_cannot_be_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(StateStore::new(dir.path().join("state")));
-        std::fs::create_dir_all(dir.path().join("net").join("yip0")).unwrap();
-        let v4 = "10.42.0.0/16 proto kernel scope link\n";
-        let v6 = "2001:db8:1::/48 proto kernel metric 256\n";
-        let fake = Fake::default();
-        set(&fake.routes, Some(v4));
-        set(&fake.routes6, Some(v6));
-        let ks = KillSwitch::with_roots(&fake, true, roots(dir.path()));
-        let ops = Ops::new(&ks, &store, &same, fallback());
-        let cfg = KillSwitchConfig {
-            allow_lan: true,
-            ..fallback()
-        };
-        ops.arm(cfg).unwrap();
-        let both = |script: &str| {
-            script.contains("elements = { 10.42.0.0/16 }")
-                && script.contains("2001:db8:1::/48")
-                && script.contains("ip daddr { 10.0.0.0/8")
-        };
-        assert!(both(fake.nft_scripts().last().unwrap()));
-
-        // One family empty or failing while the other reads: re-armed (a
-        // firewall reload dropped the table), both families stay blocked.
-        for (r4, r6) in [
-            (Some(""), Some(v6)),
-            (Some(v4), Some("")),
-            (None, Some(v6)),
-            (Some(v4), None),
-        ] {
-            set(&fake.routes, r4);
-            set(&fake.routes6, r6);
-            *fake.table.lock().unwrap() = false;
-            let log = Watcher::default().pass(&ops);
-            assert!(log.iter().any(|l| l.contains("re-arming")), "{log:?}");
-            assert!(both(fake.nft_scripts().last().unwrap()), "{r4:?} {r6:?}");
-            let st = ops.status().unwrap();
-            assert!(st.warnings.is_empty(), "{st:?}");
+    /// The mesh prefixes in an arm script's `mesh4`/`mesh6` sets, without
+    /// the fixed `fd00::/8`.
+    fn mesh_in(script: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for set in ["\tset mesh4 {", "\tset mesh6 {"] {
+            let block = &script[script.find(set).unwrap()..];
+            let block = &block[..block.find("\n\t}").unwrap()];
+            if let Some(at) = block.find("elements = { ") {
+                let list = &block[at + 13..];
+                let list = &list[..list.find(" }").unwrap()];
+                out.extend(
+                    list.split(", ")
+                        .filter(|e| *e != crate::nft::MESH_V6)
+                        .map(str::to_string),
+                );
+            }
         }
+        out
+    }
+
+    /// One step of a mesh-set scenario.
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// The tunnel link exists, and what `ip -4` / `ip -6 route show`
+        /// print (`None`: the query fails).
+        Routes(bool, Option<&'static str>, Option<&'static str>),
+        /// An explicit `arm --allow-lan`.
+        Arm,
+        /// A watcher pass after a firewall reload dropped the table.
+        Reload,
+        /// A watcher pass with the table in place.
+        Pass,
+        /// The state file becomes unreadable.
+        Corrupt,
     }
 
     #[test]
-    fn unknown_prefixes_hold_back_the_lan_exception_until_they_are_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(StateStore::new(dir.path().join("state")));
-        let fake = Fake::default();
-        let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
-        let ops = Ops::new(&ks, &store, &same, fallback());
+    fn the_mesh_set_only_grows_and_the_lan_opens_once_the_routes_are_seen() {
+        use Step::{Arm, Corrupt, Pass, Reload, Routes};
+        const V4: &str = "10.42.0.0/16 proto kernel scope link src 10.42.0.7\n";
+        const V4B: &str = "10.42.0.0/16 proto kernel scope link\n10.43.0.0/16 proto static\n";
+        const V6: &str = "2001:db8:1::/48 proto static metric 1024\n";
+        const LOCAL: &str = "local 10.42.0.7 table local proto kernel scope host\n\
+                             broadcast 10.42.255.255 table local proto kernel\n";
+        const NET: &str = "10.42.0.0/16";
+        const NET_B: &str = "10.43.0.0/16";
+        // (case, steps, expected set, LAN open)
+        let cases: &[(&str, &[Step], &[&str], bool)] = &[
+            ("tunnel down", &[Routes(false, None, None), Arm], &[], false),
+            (
+                "link goes down after the routes were seen",
+                &[
+                    Routes(true, Some(V4), Some("")),
+                    Arm,
+                    Routes(false, None, None),
+                    Reload,
+                ],
+                &[NET],
+                true,
+            ),
+            (
+                "one family fails",
+                &[Routes(true, Some(V4), None), Arm],
+                &[NET],
+                false,
+            ),
+            (
+                "one family fails, then both read",
+                &[
+                    Routes(true, Some(V4), None),
+                    Arm,
+                    Routes(true, Some(V4), Some("")),
+                    Pass,
+                ],
+                &[NET],
+                true,
+            ),
+            (
+                "empty reads",
+                &[Routes(true, Some(""), Some("")), Arm],
+                &[],
+                false,
+            ),
+            (
+                "only local and broadcast routes",
+                &[Routes(true, Some(LOCAL), Some("")), Arm],
+                &["10.42.0.7/32", "10.42.255.255/32"],
+                false,
+            ),
+            (
+                "the own address does not replace a saved prefix",
+                &[
+                    Routes(true, Some(V4), Some("")),
+                    Arm,
+                    Routes(true, Some(LOCAL), Some("")),
+                    Reload,
+                ],
+                &[NET, "10.42.0.7/32", "10.42.255.255/32"],
+                true,
+            ),
+            (
+                // The fallback settings have no LAN exception.
+                "corrupt state",
+                &[Routes(true, Some(V4), Some("")), Arm, Corrupt, Reload],
+                &[NET],
+                false,
+            ),
+            (
+                "prefix added",
+                &[
+                    Routes(true, Some(V4), Some("")),
+                    Arm,
+                    Routes(true, Some(V4B), Some(V6)),
+                    Pass,
+                ],
+                &[NET, NET_B, "2001:db8:1::/48"],
+                true,
+            ),
+            (
+                "prefix removed",
+                &[
+                    Routes(true, Some(V4B), Some("")),
+                    Arm,
+                    Routes(true, Some(V4), Some("")),
+                    Reload,
+                ],
+                &[NET, NET_B],
+                true,
+            ),
+            (
+                "an explicit arm starts afresh",
+                &[
+                    Routes(true, Some(V4B), Some("")),
+                    Arm,
+                    Routes(true, Some(V4), Some("")),
+                    Arm,
+                ],
+                &[NET],
+                true,
+            ),
+            (
+                "armed with the tunnel down, then it comes up",
+                &[
+                    Routes(false, None, None),
+                    Arm,
+                    Routes(true, Some(V4), Some("")),
+                    Pass,
+                ],
+                &[NET],
+                true,
+            ),
+        ];
         let lan = format!("ip daddr {{ {} }} accept", crate::nft::LAN_V4);
-        // No tunnel and nothing saved (a fresh arm, or after a corrupt
-        // state): the LAN exception is held back, and both say so.
-        let report = ops
-            .arm(KillSwitchConfig {
-                allow_lan: true,
-                ..fallback()
-            })
-            .unwrap();
-        assert!(
-            report.warnings.iter().any(|w| w.contains("held back")),
-            "{report:?}"
-        );
-        assert!(!fake.nft_scripts().last().unwrap().contains(&lan));
-        let st = ops.status().unwrap();
-        assert!(
-            st.warnings.iter().any(|w| w.contains("held back")),
-            "{st:?}"
-        );
-
-        // The tunnel comes up with its routes: the watcher re-arms with the
-        // exception and the prefixes.
-        std::fs::create_dir_all(dir.path().join("net").join("yip0")).unwrap();
-        set(&fake.routes, Some("10.42.0.0/16 proto kernel scope link\n"));
-        let log = Watcher::default().pass(&ops);
-        assert!(
-            log.iter().any(|l| l.contains("can be read again")),
-            "{log:?}"
-        );
-        let last = fake.nft_scripts().last().unwrap().clone();
-        assert!(
-            last.contains(&lan) && last.contains("10.42.0.0/16"),
-            "{last}"
-        );
-        assert!(ops.status().unwrap().warnings.is_empty());
+        let lan6 = format!("ip6 daddr {{ {} }} accept", crate::nft::LAN_V6);
+        for (case, steps, want, open) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(StateStore::new(dir.path().join("state")));
+            let link = dir.path().join("net").join("yip0");
+            let fake = Fake::default();
+            let ks = KillSwitch::with_roots(&fake, true, roots(dir.path()));
+            let ops = Ops::new(&ks, &store, &same, fallback());
+            let mut watcher = Watcher::default();
+            let mut corrupt = false;
+            for step in *steps {
+                match *step {
+                    Routes(up, r4, r6) => {
+                        if up {
+                            std::fs::create_dir_all(&link).unwrap();
+                        } else if link.exists() {
+                            std::fs::remove_dir(&link).unwrap();
+                        }
+                        set(&fake.routes, r4);
+                        set(&fake.routes6, r6);
+                    }
+                    Arm => {
+                        ops.arm(KillSwitchConfig {
+                            allow_lan: true,
+                            ..fallback()
+                        })
+                        .unwrap();
+                    }
+                    Reload | Pass => {
+                        if matches!(step, Reload) {
+                            *fake.table.lock().unwrap() = false;
+                        }
+                        let log = watcher.pass(&ops);
+                        assert!(
+                            log.iter().any(|l| l.contains("re-arming")),
+                            "{case}: {log:?}"
+                        );
+                    }
+                    Corrupt => {
+                        std::fs::write(store.dir().join("killswitch.json"), "{not json").unwrap();
+                        corrupt = true;
+                    }
+                }
+            }
+            let script = fake.nft_scripts().last().unwrap().clone();
+            let in_sets: Vec<String> = crate::nft::without_covered(
+                &want.iter().map(|w| w.parse().unwrap()).collect::<Vec<_>>(),
+            )
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+            assert_eq!(mesh_in(&script), in_sets, "{case}: {script}");
+            assert_eq!(script.contains(&lan), *open, "{case}: {script}");
+            assert_eq!(script.contains(&lan6), *open, "{case}: {script}");
+            if !corrupt {
+                let st = ops.status().unwrap();
+                let saved: Vec<String> = st
+                    .saved
+                    .as_ref()
+                    .unwrap()
+                    .mesh
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                assert_eq!(saved, *want, "{case}");
+                assert_eq!(st.warnings.is_empty(), *open, "{case}: {st:?}");
+            }
+            // Nothing changed since: the watcher has nothing to do (no loop).
+            let log = watcher.pass(&ops);
+            assert!(log.is_empty(), "{case}: {log:?}");
+        }
     }
 
     #[test]

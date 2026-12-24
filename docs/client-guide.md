@@ -349,15 +349,17 @@ discovery still go out.
   incoming connections from the LAN are blocked too.
 - **Mesh addresses never leave outside the tunnel**, whatever the
   settings: yip's own `fd00::/8` space and every prefix routed into the
-  tunnel when the kill switch was armed (the watch service re-arms when
-  those routes change; while the tunnel is down or its routes cannot be
-  read, the last prefixes stay blocked; a prefix the tunnel no longer
-  routes stays blocked until you disarm). If the routes can't be read and
-  none are saved, for example when you arm while the tunnel is down, the
-  local-network exceptions are held back until they can be read, and the
-  card says so. A LAN that numbers itself in `fd00::/8` (many home
-  routers' ULA prefixes do) is therefore not reachable through this
+  tunnel. The list of blocked prefixes only grows while the kill switch
+  stays armed: a prefix the tunnel starts routing is added within seconds,
+  and one it stops routing stays blocked until you arm again or disarm.
+  A LAN that numbers itself in `fd00::/8` (many home routers' ULA
+  prefixes do) is therefore not reachable through the local-network
   exception; use its IPv4 or link-local addresses.
+- **The local-network exceptions wait for the tunnel.** After you arm,
+  they open only once the helper has seen yipd's mesh routes on the
+  tunnel. If you arm while the tunnel is down, the LAN stays blocked and
+  the card says so until the tunnel comes up with its routes; then it
+  opens by itself and stays open until you arm again or disarm.
 - **What counts as the LAN** is decided by address, not by interface: the
   exception does not check that a private address is on a directly
   connected network. In practice only addresses the routing table reaches

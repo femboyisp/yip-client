@@ -208,24 +208,36 @@ const ROUTE_TYPES: &[&str] = &[
 /// The prefixes in `ip route show table all dev TUN` output (the first
 /// word of each line, or the second after a route type), skipping the
 /// default route, link-local and multicast, and anything that does not
-/// parse.
-pub fn parse_tunnel_prefixes(show_output: &str) -> Vec<crate::nft::MeshPrefix> {
-    let mut out: Vec<crate::nft::MeshPrefix> = show_output
+/// parse. Each comes with whether it was a typed route (`local`,
+/// `broadcast`, `anycast`, ...; `unicast` counts as plain), which is never
+/// proof that the mesh routes are there.
+pub fn parse_tunnel_routes(show_output: &str) -> Vec<(crate::nft::MeshPrefix, bool)> {
+    let mut out: Vec<(crate::nft::MeshPrefix, bool)> = show_output
         .lines()
         .filter_map(|l| {
             let mut words = l.split_whitespace();
             let first = words.next()?;
             // A typed route (`local 10.42.0.7 ...`) has its prefix second;
             // skipping it would let that prefix out of the tunnel.
-            if ROUTE_TYPES.contains(&first) {
-                words.next()
+            let (word, typed) = if ROUTE_TYPES.contains(&first) {
+                (words.next()?, first != "unicast")
             } else {
-                Some(first)
-            }
+                (first, false)
+            };
+            Some((word.parse().ok()?, typed))
         })
-        .filter_map(|w| w.parse().ok())
         .collect();
     out.sort();
+    out.dedup();
+    out
+}
+
+/// [`parse_tunnel_routes`] without the type.
+pub fn parse_tunnel_prefixes(show_output: &str) -> Vec<crate::nft::MeshPrefix> {
+    let mut out: Vec<_> = parse_tunnel_routes(show_output)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
     out.dedup();
     out
 }
