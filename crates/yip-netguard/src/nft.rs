@@ -267,13 +267,29 @@ fn elements<'a>(eps: impl Iterator<Item = &'a SocketAddr>) -> Option<String> {
 /// says whether `cfg.yipd_cgroup` exists right now; nft refuses to load a
 /// cgroup match for a path that does not.
 pub fn arm_script(cfg: &KillSwitchConfig, cgroup_live: bool) -> String {
-    arm_script_with(cfg, cgroup_live, &[])
+    arm_script_with(cfg, cgroup_live, &[], LanHold::default())
+}
+
+/// Families whose LAN exception is held back because the mesh prefixes of
+/// that family are not known (an exception without them could let mesh
+/// traffic out on the LAN).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LanHold {
+    /// Leave out the IPv4 LAN accepts.
+    pub v4: bool,
+    /// Leave out the IPv6 LAN accepts.
+    pub v6: bool,
 }
 
 /// [`arm_script`], also keeping `mesh` (the prefixes routed into the
 /// tunnel, from [`crate::routing::parse_tunnel_prefixes`]) in the tunnel
-/// besides [`MESH_V6`].
-pub fn arm_script_with(cfg: &KillSwitchConfig, cgroup_live: bool, mesh: &[MeshPrefix]) -> String {
+/// besides [`MESH_V6`], and leaving out the LAN accepts `hold` names.
+pub fn arm_script_with(
+    cfg: &KillSwitchConfig,
+    cgroup_live: bool,
+    mesh: &[MeshPrefix],
+    hold: LanHold,
+) -> String {
     let tun = &cfg.tunnel_ifname;
     let mark = cfg.fwmark;
     let v4 = elements(cfg.underlay.iter().filter(|e| e.is_ipv4()));
@@ -383,7 +399,7 @@ pub fn arm_script_with(cfg: &KillSwitchConfig, cgroup_live: bool, mesh: &[MeshPr
         "\t\tmeta l4proto {{ tcp, udp }} ip6 daddr . th dport @underlay6 accept"
     );
     if cfg.allow_lan {
-        lan_rules(&mut s, "blocked_output");
+        lan_rules(&mut s, "blocked_output", hold);
     }
     if cfg.allow_dhcp {
         // Broadcast/multicast server addresses only. A unicast renewal to
@@ -419,7 +435,7 @@ pub fn arm_script_with(cfg: &KillSwitchConfig, cgroup_live: bool, mesh: &[MeshPr
     let _ = writeln!(s, "\t\tiifname \"{tun}\" accept");
     mesh_drops(&mut s, "blocked_forward");
     if cfg.allow_forward {
-        lan_rules(&mut s, "blocked_forward");
+        lan_rules(&mut s, "blocked_forward", hold);
     }
     let _ = writeln!(s, "\t\tcounter name blocked_forward drop");
     let _ = writeln!(s, "\t}}");
@@ -475,8 +491,8 @@ impl std::str::FromStr for MeshPrefix {
 }
 
 /// Accepts the LAN destinations, except DNS and name discovery to them
-/// (counted in `counter`).
-fn lan_rules(s: &mut String, counter: &str) {
+/// (counted in `counter`), and except the families `hold` names.
+fn lan_rules(s: &mut String, counter: &str, hold: LanHold) {
     let _ = writeln!(
         s,
         "\t\tmeta l4proto {{ tcp, udp }} th dport {{ {LAN_BLOCKED_PORTS} }} ip daddr {{ {LAN_V4} }} counter name {counter} drop"
@@ -493,8 +509,12 @@ fn lan_rules(s: &mut String, counter: &str) {
         s,
         "\t\tmeta l4proto {{ tcp, udp }} th sport {{ {LAN_BLOCKED_SOURCE_PORTS} }} ip6 daddr {{ {LAN_V6} }} counter name {counter} drop"
     );
-    let _ = writeln!(s, "\t\tip daddr {{ {LAN_V4} }} accept");
-    let _ = writeln!(s, "\t\tip6 daddr {{ {LAN_V6} }} accept");
+    if !hold.v4 {
+        let _ = writeln!(s, "\t\tip daddr {{ {LAN_V4} }} accept");
+    }
+    if !hold.v6 {
+        let _ = writeln!(s, "\t\tip6 daddr {{ {LAN_V6} }} accept");
+    }
 }
 
 /// The `nft -f` script that removes the table, whether or not it exists.
@@ -533,7 +553,24 @@ mod tests {
             allow_forward: true,
             ..cfg()
         };
-        let s = arm_script_with(&cfg.validated().unwrap(), true, &mesh);
+        let s = arm_script_with(&cfg.validated().unwrap(), true, &mesh, LanHold::default());
+        let held = arm_script_with(
+            &cfg.clone().validated().unwrap(),
+            true,
+            &mesh,
+            LanHold {
+                v4: true,
+                v6: false,
+            },
+        );
+        assert!(
+            !held.contains(&format!("ip daddr {{ {LAN_V4} }} accept")),
+            "{held}"
+        );
+        assert!(
+            held.contains(&format!("ip6 daddr {{ {LAN_V6} }} accept")),
+            "{held}"
+        );
         assert!(s.contains("elements = { 10.42.0.0/16 }"), "{s}");
         assert!(s.contains("elements = { fd00::/8, fd7a::/48 }"), "{s}");
         for (chain, end) in [

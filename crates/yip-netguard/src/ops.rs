@@ -52,6 +52,9 @@ pub struct StatusReport {
     pub pending: bool,
     /// Why the saved state cannot be trusted, if it cannot.
     pub error: Option<String>,
+    /// What the kill switch holds back for now (a local-network exception
+    /// waiting for the tunnel's routes).
+    pub warnings: Vec<String>,
 }
 
 /// The kill-switch commands for one helper run.
@@ -130,6 +133,8 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
             config: cfg.clone(),
             cgroup_id: None,
             mesh: previous.clone(),
+            mesh4_unknown: false,
+            mesh6_unknown: false,
             pending: true,
         })?;
         match self.ks.arm_keeping(&cfg, &previous) {
@@ -240,7 +245,15 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
             .map(|st| st.config.clone())
             .unwrap_or_else(|| self.fallback.clone());
         let status = self.ks.status(&cfg)?;
+        let warnings = saved
+            .as_ref()
+            .and_then(|st| {
+                killswitch::lan_hold_warning(&st.config, st.mesh4_unknown, st.mesh6_unknown)
+            })
+            .into_iter()
+            .collect();
         Ok(StatusReport {
+            warnings,
             armed: status.armed(),
             pending: saved.as_ref().is_some_and(|st| st.pending),
             status,
@@ -261,6 +274,8 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
                     config: self.fallback.clone(),
                     cgroup_id: None,
                     mesh: Vec::new(),
+                    mesh4_unknown: false,
+                    mesh6_unknown: false,
                     pending: false,
                 };
                 let mut report = self.rearm(&lock, &fallback, false)?;
@@ -330,6 +345,8 @@ impl Watcher {
                     config: ops.fallback.clone(),
                     cgroup_id: None,
                     mesh: Vec::new(),
+                    mesh4_unknown: false,
+                    mesh6_unknown: false,
                     pending: false,
                 });
                 (st, false)
@@ -384,8 +401,10 @@ mod tests {
         calls: Mutex<Vec<Invocation>>,
         table: Mutex<bool>,
         fail_ip: std::sync::atomic::AtomicBool,
-        /// What `ip -4 route show dev yip0` prints; `None`: it fails.
+        /// What `ip -4 route show table all dev yip0` prints; `None`: it fails.
         routes: Mutex<Option<String>>,
+        /// What `ip -6 route show table all dev yip0` prints; `None`: it fails.
+        routes6: Mutex<Option<String>>,
         hook: Option<Hook>,
     }
 
@@ -441,7 +460,12 @@ mod tests {
                      31081:\tnot from all fwmark 0x7969 lookup 31081\n\
                      32766:\tfrom all lookup main\n",
                 )
-            } else if line == "ip -4 route show dev yip0" {
+            } else if line == "ip -6 route show table all dev yip0" {
+                match &*self.routes6.lock().unwrap() {
+                    Some(r) => Output::ok(r),
+                    None => Output::fail(1, "Cannot find device \"yip0\""),
+                }
+            } else if line == "ip -4 route show table all dev yip0" {
                 match &*self.routes.lock().unwrap() {
                     Some(r) => Output::ok(r),
                     None => Output::fail(1, "Cannot find device \"yip0\""),
@@ -484,6 +508,8 @@ mod tests {
                 config: fallback(),
                 cgroup_id: None,
                 mesh: Vec::new(),
+                mesh4_unknown: false,
+                mesh6_unknown: false,
                 pending: false,
             })
             .unwrap();
@@ -544,6 +570,8 @@ mod tests {
             config: fallback(),
             cgroup_id: None,
             mesh: Vec::new(),
+            mesh4_unknown: false,
+            mesh6_unknown: false,
             pending: false,
         };
         store.save_killswitch(&old).unwrap();
@@ -629,6 +657,97 @@ mod tests {
         let other = KillSwitchConfig::new("yip1");
         ops.arm(other).unwrap();
         assert!(!blocked(fake.nft_scripts().last().unwrap()));
+    }
+
+    fn set(slot: &Mutex<Option<String>>, v: Option<&str>) {
+        *slot.lock().unwrap() = v.map(str::to_string);
+    }
+
+    #[test]
+    fn each_family_keeps_its_prefixes_while_only_it_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(StateStore::new(dir.path().join("state")));
+        std::fs::create_dir_all(dir.path().join("net").join("yip0")).unwrap();
+        let v4 = "10.42.0.0/16 proto kernel scope link\n";
+        let v6 = "2001:db8:1::/48 proto kernel metric 256\n";
+        let fake = Fake::default();
+        set(&fake.routes, Some(v4));
+        set(&fake.routes6, Some(v6));
+        let ks = KillSwitch::with_roots(&fake, true, roots(dir.path()));
+        let ops = Ops::new(&ks, &store, &same, fallback());
+        let cfg = KillSwitchConfig {
+            allow_lan: true,
+            ..fallback()
+        };
+        ops.arm(cfg).unwrap();
+        let both = |script: &str| {
+            script.contains("elements = { 10.42.0.0/16 }")
+                && script.contains("2001:db8:1::/48")
+                && script.contains("ip daddr { 10.0.0.0/8")
+        };
+        assert!(both(fake.nft_scripts().last().unwrap()));
+
+        // One family empty or failing while the other reads: re-armed (a
+        // firewall reload dropped the table), both families stay blocked.
+        for (r4, r6) in [
+            (Some(""), Some(v6)),
+            (Some(v4), Some("")),
+            (None, Some(v6)),
+            (Some(v4), None),
+        ] {
+            set(&fake.routes, r4);
+            set(&fake.routes6, r6);
+            *fake.table.lock().unwrap() = false;
+            let log = Watcher::default().pass(&ops);
+            assert!(log.iter().any(|l| l.contains("re-arming")), "{log:?}");
+            assert!(both(fake.nft_scripts().last().unwrap()), "{r4:?} {r6:?}");
+            let st = ops.status().unwrap();
+            assert!(st.warnings.is_empty(), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_prefixes_hold_back_the_lan_exception_until_they_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(StateStore::new(dir.path().join("state")));
+        let fake = Fake::default();
+        let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
+        let ops = Ops::new(&ks, &store, &same, fallback());
+        let lan = format!("ip daddr {{ {} }} accept", crate::nft::LAN_V4);
+        // No tunnel and nothing saved (a fresh arm, or after a corrupt
+        // state): the LAN exception is held back, and both say so.
+        let report = ops
+            .arm(KillSwitchConfig {
+                allow_lan: true,
+                ..fallback()
+            })
+            .unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("held back")),
+            "{report:?}"
+        );
+        assert!(!fake.nft_scripts().last().unwrap().contains(&lan));
+        let st = ops.status().unwrap();
+        assert!(
+            st.warnings.iter().any(|w| w.contains("held back")),
+            "{st:?}"
+        );
+
+        // The tunnel comes up with its routes: the watcher re-arms with the
+        // exception and the prefixes.
+        std::fs::create_dir_all(dir.path().join("net").join("yip0")).unwrap();
+        set(&fake.routes, Some("10.42.0.0/16 proto kernel scope link\n"));
+        let log = Watcher::default().pass(&ops);
+        assert!(
+            log.iter().any(|l| l.contains("can be read again")),
+            "{log:?}"
+        );
+        let last = fake.nft_scripts().last().unwrap().clone();
+        assert!(
+            last.contains(&lan) && last.contains("10.42.0.0/16"),
+            "{last}"
+        );
+        assert!(ops.status().unwrap().warnings.is_empty());
     }
 
     #[test]

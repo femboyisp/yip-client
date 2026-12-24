@@ -70,6 +70,57 @@ impl Roots {
     }
 }
 
+/// The prefixes routed into the tunnel, per family; `None`: that family
+/// could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeshRead {
+    /// IPv4 prefixes.
+    pub v4: Option<Vec<crate::nft::MeshPrefix>>,
+    /// IPv6 prefixes.
+    pub v6: Option<Vec<crate::nft::MeshPrefix>>,
+}
+
+/// One family's prefixes to keep in the tunnel: what was read, or the
+/// saved ones when nothing could be read or the read came back empty (a
+/// tunnel coming up or going down). Unknown or empty never drops a saved
+/// prefix. The flag says the family is unknown: not read, none saved.
+fn keep_known(
+    read: Option<Vec<crate::nft::MeshPrefix>>,
+    previous: &[crate::nft::MeshPrefix],
+    v4: bool,
+) -> (Vec<crate::nft::MeshPrefix>, bool) {
+    let saved: Vec<_> = previous
+        .iter()
+        .filter(|p| p.addr.is_ipv4() == v4)
+        .copied()
+        .collect();
+    match read {
+        Some(r) if !r.is_empty() => (r, false),
+        Some(_) => (saved, false),
+        None => {
+            let unknown = saved.is_empty();
+            (saved, unknown)
+        }
+    }
+}
+
+/// The warning for a LAN exception held back, if one is.
+pub fn lan_hold_warning(cfg: &KillSwitchConfig, v4: bool, v6: bool) -> Option<String> {
+    if !(cfg.allow_lan || cfg.allow_forward) || !(v4 || v6) {
+        return None;
+    }
+    let fams = match (v4, v6) {
+        (true, true) => "IPv4 and IPv6",
+        (true, false) => "IPv4",
+        _ => "IPv6",
+    };
+    Some(format!(
+        "the routes into {} cannot be read and none are saved, so the {fams} local-network \
+         exception is held back until they can be; the watch service re-arms then",
+        cfg.tunnel_ifname
+    ))
+}
+
 /// What is persisted for an armed kill switch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArmedState {
@@ -82,6 +133,13 @@ pub struct ArmedState {
     /// are kept from leaving through any other interface.
     #[serde(default)]
     pub mesh: Vec<crate::nft::MeshPrefix>,
+    /// The IPv4 routes into the tunnel could not be read and none were
+    /// saved: the IPv4 LAN exception is held back until they can be.
+    #[serde(default)]
+    pub mesh4_unknown: bool,
+    /// The same for IPv6.
+    #[serde(default)]
+    pub mesh6_unknown: bool,
     /// Saved before arming and not applied yet (arming failed): the kernel
     /// may still have the previous settings. The watcher retries.
     #[serde(default)]
@@ -134,9 +192,8 @@ pub struct Observed {
     pub tunnel_up: bool,
     /// yipd's cgroup id now.
     pub cgroup_id: Option<u64>,
-    /// The prefixes routed into the tunnel now; `None` when that cannot be
-    /// read (tunnel gone, `ip route` failed, or no routes): not "none".
-    pub mesh: Option<Vec<crate::nft::MeshPrefix>>,
+    /// The prefixes routed into the tunnel now, per family.
+    pub mesh: MeshRead,
 }
 
 /// Why the armed kill switch must be re-applied, or `None` when the kernel
@@ -160,12 +217,32 @@ pub fn rearm_reason(armed: &ArmedState, now: &Observed) -> Option<String> {
     if armed.config.yipd_cgroup.is_some() && now.cgroup_id != armed.cgroup_id {
         return Some("yipd's cgroup changed (yipd started or restarted)".into());
     }
-    // While the routes cannot be read, the last ones stay.
-    if now.mesh.as_ref().is_some_and(|m| *m != armed.mesh) {
-        return Some(format!(
-            "the routes into {} changed",
-            armed.config.tunnel_ifname
-        ));
+    // Only a family that was really read is compared; while one cannot be
+    // read, its last prefixes stay.
+    for (read, unknown, v4) in [
+        (&now.mesh.v4, armed.mesh4_unknown, true),
+        (&now.mesh.v6, armed.mesh6_unknown, false),
+    ] {
+        let Some(read) = read else { continue };
+        let fam = if v4 { "IPv4" } else { "IPv6" };
+        if unknown {
+            return Some(format!(
+                "the {fam} routes into {} can be read again",
+                armed.config.tunnel_ifname
+            ));
+        }
+        let saved: Vec<_> = armed
+            .mesh
+            .iter()
+            .filter(|p| p.addr.is_ipv4() == v4)
+            .copied()
+            .collect();
+        if !read.is_empty() && *read != saved {
+            return Some(format!(
+                "the {fam} routes into {} changed",
+                armed.config.tunnel_ifname
+            ));
+        }
     }
     None
 }
@@ -217,15 +294,29 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         let cfg = cfg.validated()?;
         let cgroup_id = self.roots.cgroup_id(cfg.yipd_cgroup.as_deref());
         let cgroup_matched = cgroup_id.is_some() && !cfg.yipd_ports.is_empty();
-        let mesh = self
-            .mesh_prefixes(&cfg)?
-            .unwrap_or_else(|| previous.to_vec());
+        let read = self.mesh_prefixes(&cfg)?;
+        let (mesh4, mesh4_unknown) = keep_known(read.v4, previous, true);
+        let (mesh6, mesh6_unknown) = keep_known(read.v6, previous, false);
+        let mut mesh = mesh4;
+        mesh.extend(mesh6);
+        let hold = nft::LanHold {
+            v4: mesh4_unknown,
+            v6: mesh6_unknown,
+        };
         self.runner.run_checked(
             "nft",
             &args(&["-f", "-"]),
-            Some(&nft::arm_script_with(&cfg, cgroup_id.is_some(), &mesh)),
+            Some(&nft::arm_script_with(
+                &cfg,
+                cgroup_id.is_some(),
+                &mesh,
+                hold,
+            )),
         )?;
         let mut warnings = Vec::new();
+        if let Some(w) = lan_hold_warning(&cfg, mesh4_unknown, mesh6_unknown) {
+            warnings.push(w);
+        }
         if !cgroup_matched && cfg.underlay.is_empty() {
             warnings.push(
                 "yipd's cgroup is not there and no underlay endpoints are known: yipd cannot reach its peers until the kill switch is re-armed".into(),
@@ -259,6 +350,8 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
                 config: cfg,
                 cgroup_id,
                 mesh,
+                mesh4_unknown,
+                mesh6_unknown,
                 pending: false,
             }),
             cgroup_matched,
@@ -266,33 +359,35 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         })
     }
 
-    /// The prefixes routed into the tunnel now. `None` when they cannot be
-    /// known: the tunnel is gone, an `ip route` query failed, or it has no
-    /// routes (it is coming up or going down). A failed query is never
-    /// taken for an empty list.
-    pub fn mesh_prefixes(
-        &self,
-        cfg: &KillSwitchConfig,
-    ) -> Result<Option<Vec<crate::nft::MeshPrefix>>> {
+    /// The prefixes routed into the tunnel now, per family. A family is
+    /// `None` when it cannot be read: the tunnel is gone or its `ip route`
+    /// query failed. A failed query is never taken for an empty list. A
+    /// family this kill switch does not manage (IPv6 when it is off) reads
+    /// as empty.
+    pub fn mesh_prefixes(&self, cfg: &KillSwitchConfig) -> Result<MeshRead> {
         if !self.roots.link_exists(&cfg.tunnel_ifname) {
-            return Ok(None);
+            return Ok(MeshRead::default());
         }
-        let mut out = Vec::new();
+        let mut read = MeshRead {
+            v4: None,
+            v6: Some(Vec::new()),
+        };
         for fam in self.families() {
             let r =
                 self.runner
                     .run("ip", &routing::tunnel_routes(fam, &cfg.tunnel_ifname), None)?;
-            if !r.success() {
-                return Ok(None);
+            let got = r.success().then(|| {
+                routing::parse_tunnel_prefixes(&r.stdout)
+                    .into_iter()
+                    .filter(|p| p.addr.is_ipv4() == matches!(fam, Family::V4))
+                    .collect::<Vec<_>>()
+            });
+            match fam {
+                Family::V4 => read.v4 = got,
+                Family::V6 => read.v6 = got,
             }
-            out.extend(routing::parse_tunnel_prefixes(&r.stdout));
         }
-        if out.is_empty() {
-            return Ok(None);
-        }
-        out.sort();
-        out.dedup();
-        Ok(Some(out))
+        Ok(read)
     }
 
     fn delete_rules(&self, cfg: &KillSwitchConfig, fam: Family) -> Result<()> {
@@ -666,7 +761,7 @@ mod tests {
             },
             tunnel_up: true,
             cgroup_id: Some(7),
-            mesh: None,
+            mesh: MeshRead::default(),
         }
     }
 
@@ -680,6 +775,8 @@ mod tests {
             },
             cgroup_id: Some(7),
             mesh: Vec::new(),
+            mesh4_unknown: false,
+            mesh6_unknown: false,
             pending: false,
         };
         assert_eq!(rearm_reason(&armed, &healthy()), None);
@@ -712,6 +809,8 @@ mod tests {
             config: cfg(),
             cgroup_id: None,
             mesh: Vec::new(),
+            mesh4_unknown: false,
+            mesh6_unknown: false,
             pending: false,
         };
         let mut o = healthy();
@@ -731,6 +830,8 @@ mod tests {
             },
             cgroup_id: None,
             mesh: Vec::new(),
+            mesh4_unknown: false,
+            mesh6_unknown: false,
             pending: false,
         };
         let o = KillSwitch::with_roots(&r, false, roots.clone())

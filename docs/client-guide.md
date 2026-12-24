@@ -351,7 +351,11 @@ discovery still go out.
   settings: yip's own `fd00::/8` space and every prefix routed into the
   tunnel when the kill switch was armed (the watch service re-arms when
   those routes change; while the tunnel is down or its routes cannot be
-  read, the last prefixes stay blocked). A LAN that numbers itself in `fd00::/8` (many home
+  read, the last prefixes stay blocked; a prefix the tunnel no longer
+  routes stays blocked until you disarm). If the routes can't be read and
+  none are saved, for example when you arm while the tunnel is down, the
+  local-network exceptions are held back until they can be read, and the
+  card says so. A LAN that numbers itself in `fd00::/8` (many home
   routers' ULA prefixes do) is therefore not reachable through this
   exception; use its IPv4 or link-local addresses.
 - **What counts as the LAN** is decided by address, not by interface: the

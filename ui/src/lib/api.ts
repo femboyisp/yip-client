@@ -1262,6 +1262,8 @@ export interface KillSwitchStatus {
   saved: { config: KillSwitchSettings } | null;
   /** The saved settings are not applied yet (arming failed; the watch service retries). */
   pending?: boolean;
+  /** What the kill switch holds back for now (a local-network exception waiting for the tunnel's routes). */
+  warnings?: string[];
   /** Why the saved state cannot be trusted (an unreadable state file), if so. */
   error?: string | null;
 }

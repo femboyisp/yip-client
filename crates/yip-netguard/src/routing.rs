@@ -185,18 +185,44 @@ pub fn has_exit_route(show_output: &str, tunnel: &str) -> bool {
     })
 }
 
-/// Lists the routes through the tunnel for one family.
+/// Lists the routes through the tunnel for one family, in every table
+/// (yipd or a policy-routing setup may not use `main`).
 pub fn tunnel_routes(fam: Family, tunnel: &str) -> Vec<String> {
-    v(&[fam.flag(), "route", "show", "dev", tunnel])
+    v(&[fam.flag(), "route", "show", "table", "all", "dev", tunnel])
 }
 
-/// The prefixes in `ip route show dev TUN` output (the first word of each
-/// line), skipping the default route, link-local and multicast, and
-/// anything that does not parse.
+/// Route types `ip route` prints before the prefix.
+const ROUTE_TYPES: &[&str] = &[
+    "unicast",
+    "local",
+    "broadcast",
+    "anycast",
+    "multicast",
+    "unreachable",
+    "blackhole",
+    "prohibit",
+    "throw",
+    "nat",
+];
+
+/// The prefixes in `ip route show table all dev TUN` output (the first
+/// word of each line, or the second after a route type), skipping the
+/// default route, link-local and multicast, and anything that does not
+/// parse.
 pub fn parse_tunnel_prefixes(show_output: &str) -> Vec<crate::nft::MeshPrefix> {
     let mut out: Vec<crate::nft::MeshPrefix> = show_output
         .lines()
-        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let first = words.next()?;
+            // A typed route (`local 10.42.0.7 ...`) has its prefix second;
+            // skipping it would let that prefix out of the tunnel.
+            if ROUTE_TYPES.contains(&first) {
+                words.next()
+            } else {
+                Some(first)
+            }
+        })
         .filter_map(|w| w.parse().ok())
         .collect();
     out.sort();
@@ -344,12 +370,21 @@ mod tests {
 
     #[test]
     fn tunnel_prefixes_from_ip_route_show() {
-        let out = "default dev yip0 scope link\n10.42.0.0/16 proto kernel scope link src 10.42.0.7\nfe80::/64 proto kernel metric 256\nfd7a::/48 proto kernel metric 256\nmulticast ff00::/8 table local\n10.42.0.0/16 metric 5\n";
+        let out = "default dev yip0 scope link\n10.42.0.0/16 proto kernel scope link src 10.42.0.7\nfe80::/64 proto kernel metric 256\nfd7a::/48 proto kernel metric 256\nmulticast ff00::/8 table local\n10.42.0.0/16 metric 5\nunicast 10.43.0.0/16 table 7\nlocal 10.42.0.7 table local proto kernel scope host src 10.42.0.7\nbroadcast 10.42.255.255 table local\n";
         let got: Vec<String> = parse_tunnel_prefixes(out)
             .iter()
             .map(|p| p.to_string())
             .collect();
-        assert_eq!(got, vec!["10.42.0.0/16", "fd7a::/48"]);
+        assert_eq!(
+            got,
+            vec![
+                "10.42.0.0/16",
+                "10.42.0.7/32",
+                "10.42.255.255/32",
+                "10.43.0.0/16",
+                "fd7a::/48"
+            ]
+        );
     }
 
     #[test]

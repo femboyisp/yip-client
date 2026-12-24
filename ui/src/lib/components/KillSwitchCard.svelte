@@ -105,6 +105,10 @@
     </p>
   {/if}
 
+  {#each status?.warnings ?? [] as w}
+    <p data-testid="killswitch-warning" class="text-[11px] font-mono text-yellow-400">{w}</p>
+  {/each}
+
   {#if status?.pending}
     <p data-testid="killswitch-pending" class="text-[11px] font-mono text-yellow-400">
       The last settings are not applied yet: the kill switch still has its previous rules, and the watch

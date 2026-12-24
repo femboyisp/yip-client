@@ -289,6 +289,8 @@ mod tests {
             config: crate::nft::KillSwitchConfig::new("yip0"),
             cgroup_id: Some(42),
             mesh: Vec::new(),
+            mesh4_unknown: false,
+            mesh6_unknown: false,
             pending: false,
         };
         store.save_killswitch(&armed).unwrap();
