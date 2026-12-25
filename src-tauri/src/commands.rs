@@ -5,7 +5,7 @@ use tauri::State;
 use yip_core::audit::{
     AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, WiresharkDissectorExporter,
 };
-use yip_core::control::{DaemonLink, LinkOptions, LinkUpdate};
+use yip_core::control::{DaemonLink, LinkOptions, LinkUpdate, FIRST_PERMISSION_GRACE_ATTEMPTS};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonSplitTunnelStatus, DaemonStatus, IpcClient,
@@ -1083,7 +1083,18 @@ impl AppState {
             // tunnel state. The status check below returns the reason at once
             // and decides about the profile and its split rules.
             let connection = self.attach_daemon();
-            let status = match self.client.status().await {
+            // A socket yipd has just bound is still `0600`: asked again
+            // briefly, as the background link does on its first connection.
+            let opts = LinkOptions::default();
+            let first = self
+                .client
+                .status_with_permission_grace(
+                    FIRST_PERMISSION_GRACE_ATTEMPTS,
+                    opts.initial_backoff,
+                    opts.max_backoff,
+                )
+                .await;
+            let status = match first {
                 Ok(status) => status,
                 Err(_) => {
                     // The tray marks the profile active before connecting: if
@@ -1121,11 +1132,16 @@ impl AppState {
                 }
             };
             // A Disconnect while yipd was answering: the Disconnect wins,
-            // and this Connect neither switches nor pushes.
-            if !self.is_current_connection(connection) {
-                return Ok(());
-            }
+            // and this Connect neither switches nor pushes. Checked under
+            // the link lock, which `detach_daemon` takes to end the
+            // connection, and kept while the profile is switched, so a
+            // Disconnect lands wholly before (no switch) or after it. Lock
+            // order: link, then profiles.
             let (switched, save_error) = {
+                let _link = self.link.lock().map_err(|e| e.to_string())?;
+                if !self.is_current_connection(connection) {
+                    return Ok(());
+                }
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
                 match store.set_active(Some(profile_id.to_string())) {
                     // Saved, so the window and the tray start on it next time.
@@ -2783,6 +2799,50 @@ mod tests {
         state.save_profile_inner(a.clone()).unwrap();
         state.connect_profile_inner(&a.id).await.unwrap();
         (dir, mock, state, a)
+    }
+
+    /// Connect pressed just as yipd binds its socket (still `0600`): asked
+    /// again briefly, the profile is switched once the group and mode
+    /// arrive, with no error. A socket that stays refused still fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_waits_briefly_for_a_socket_yipd_has_just_bound() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempdir().unwrap();
+        // root opens a `0000` socket anyway: nothing to check there.
+        if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+            return;
+        }
+        let socket_path = dir.path().join("yipd.sock");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path.clone()).with_trust(test_trust()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        state.save_profile_inner(a.clone()).unwrap();
+        let mode = |m| std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let opener = {
+            let socket_path = socket_path.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660))
+                    .unwrap();
+            })
+        };
+        state.connect_profile_inner(&a.id).await.unwrap();
+        opener.await.unwrap();
+        assert!(state.is_active_profile(&a.id));
+
+        // One that stays refused is an error after the short grace.
+        state.disconnect_inner().await.unwrap();
+        mode(0o000).unwrap();
+        let err = state.connect_profile_inner(&a.id).await.unwrap_err();
+        mode(0o660).unwrap();
+        assert!(err.to_lowercase().contains("permission denied"), "{err}");
     }
 
     /// Disconnect keeps the selected profile and drops what was about the

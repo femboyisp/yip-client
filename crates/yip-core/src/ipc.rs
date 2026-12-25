@@ -979,6 +979,42 @@ impl IpcClient {
         Ok(TelemetrySubscription { lines, writer })
     }
 
+    /// [`Self::status`], but a refused socket is asked again up to
+    /// `attempts` times first, `backoff` apart (doubling, at most
+    /// `max_backoff`): yipd binds its socket `0600` and only then sets its
+    /// group and mode, so a Connect pressed as yipd starts would otherwise
+    /// report "permission denied" a moment before the background link
+    /// connects. Only a failed request opens one more connection, to tell a
+    /// refused socket apart from other failures.
+    pub async fn status_with_permission_grace(
+        &self,
+        attempts: u32,
+        mut backoff: std::time::Duration,
+        max_backoff: std::time::Duration,
+    ) -> Result<DaemonStatus, YipError> {
+        let mut denied = 0;
+        loop {
+            let err = match self.status().await {
+                Ok(status) => return Ok(status),
+                Err(e) => e,
+            };
+            if denied >= attempts || !self.refuses_access().await {
+                return Err(err);
+            }
+            denied += 1;
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(max_backoff);
+        }
+    }
+
+    /// Whether opening yipd's socket is refused for lack of rights.
+    async fn refuses_access(&self) -> bool {
+        matches!(
+            crate::control::open(&self.socket_path, &self.trust).await,
+            Err(ControlError::PermissionDenied { .. })
+        )
+    }
+
     /// Query the current status of the daemon.
     pub async fn status(&self) -> Result<DaemonStatus, YipError> {
         let res = self
