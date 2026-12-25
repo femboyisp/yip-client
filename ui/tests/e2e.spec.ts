@@ -664,8 +664,14 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await expect(page.getByTestId('topology-name-unverified')).toHaveCount(0);
     }
 
-    // A name the peer chose itself carries the peer list's marker.
-    await page.locator('g[aria-label="node-tokyo-edge node"]').click();
+    // A name the peer chose itself carries the peer list's marker, on the
+    // graph itself (before any node is selected) and in the inspector.
+    const tokyoNode = page.locator('g[aria-label="node-tokyo-edge (unverified name) node"]');
+    await expect(tokyoNode.getByTestId('topology-node-unverified')).toHaveText('(unverified name)');
+    await expect(
+      page.locator('g[aria-label="core-relay-us-east node"]').getByTestId('topology-node-unverified')
+    ).toHaveCount(0);
+    await tokyoNode.click();
     await expect(page.getByText('NODE INSPECTOR: node-tokyo-edge')).toBeVisible();
     await expect(page.getByTestId('topology-name-unverified')).toHaveText('(unverified name)');
 
@@ -1269,7 +1275,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('dns-authority')).toHaveText(`mesh-node:${long}`);
     await unclipped(page.getByTestId('dns-name-unverified'));
 
-    await page.locator(`g[aria-label="${long} node"]`).click();
+    await page.locator(`g[aria-label="${long} (unverified name) node"]`).click();
     await unclipped(page.getByTestId('topology-name-unverified'));
   });
 

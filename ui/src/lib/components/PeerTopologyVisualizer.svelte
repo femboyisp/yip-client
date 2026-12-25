@@ -383,7 +383,7 @@
           <g
             role="button"
             tabindex="0"
-            aria-label="{p.node.label} node"
+            aria-label="{p.node.label}{p.node.name_unverified ? ' (unverified name)' : ''} node"
             data-latency={isSelf ? 'Self' : cat}
             transform="translate({p.x}, {p.y})"
             class="cursor-pointer transition-transform focus:outline-none"
@@ -448,6 +448,22 @@
                 {p.node.label.length > 12 ? p.node.label.slice(0, 11) + '..' : p.node.label}
               </text>
             </g>
+
+            <!-- A name the peer chose itself: marked on the graph too, not
+                 only in the inspector. -->
+            {#if p.node.name_unverified}
+              <text
+                x="0"
+                y="30"
+                text-anchor="middle"
+                fill="#ff6600"
+                font-family="monospace"
+                font-size="7"
+                data-testid="topology-node-unverified"
+              >
+                (unverified name)
+              </text>
+            {/if}
 
             <!-- Node Type Pill for Peers -->
             {#if !isSelf}
