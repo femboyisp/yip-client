@@ -585,10 +585,6 @@ mod tests {
     #[cfg(unix)]
     fn unsavable_pending_store(dir: &std::path::Path) -> Option<StateStore> {
         use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("SKIPPED (root): a read-only directory does not stop root");
-            return None;
-        }
         let store = StateStore::new(dir.join("state"));
         store
             .save_killswitch(&ArmedState {
@@ -603,6 +599,13 @@ mod tests {
         // The lock file exists before the directory turns read-only.
         drop(store.lock_killswitch().unwrap());
         std::fs::set_permissions(store.dir(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = store.dir().join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            writable_again(&store);
+            eprintln!("SKIPPED (root): a read-only directory does not stop root");
+            return None;
+        }
         Some(store)
     }
 
@@ -649,7 +652,9 @@ mod tests {
         *fake.table.lock().unwrap() = false;
         let flushed = w.pass(&ops);
         assert!(
-            flushed.iter().any(|l| l.contains("table is gone")),
+            flushed
+                .iter()
+                .any(|l| l.contains("re-arming the kill switch")),
             "{flushed:?}"
         );
         assert_eq!(arms(), 2);
