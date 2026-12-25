@@ -365,7 +365,7 @@ below_03() { # VERSION-LINE: true below 0.3
     local v
     v=$(printf '%s' "$1" | sed -n 's/[^0-9]*\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
     set -- $v
-    [ "$1" -eq 0 ] && [ "$2" -lt 3 ]
+    [ $# -ge 2 ] && [ "$1" -eq 0 ] && [ "$2" -lt 3 ]
 }
 mixed_upgrade() { # name binary args...
     local name=$1 bin=$2; shift 2

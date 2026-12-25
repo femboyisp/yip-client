@@ -79,9 +79,11 @@ pub const RECENT_ACTIVITY: Duration = Duration::from_secs(60);
 /// handshake anti-replay changes).
 pub const WIRE_BREAKS: &[(u64, u64)] = &[(0, 3)];
 
-/// `0.3.0`, `0.3.0-1`, `v0.3.0-r1` as (major, minor, patch).
+/// `0.3.0`, `0.3.0-1`, `v0.3.0-r1`, `1:0.2.1-1` as (major, minor, patch).
 pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
-    let v = v.trim().trim_start_matches('v');
+    let v = v.trim();
+    let v = v.rsplit_once(':').map_or(v, |(_, rest)| rest);
+    let v = v.trim_start_matches('v');
     let mut it = v.split(|c: char| !c.is_ascii_digit()).take(3);
     let major = it.next()?.parse().ok()?;
     let minor = it.next()?.parse().ok()?;
@@ -532,16 +534,38 @@ impl DaemonProbe for IpcClient {
         // from most hosts; an echo request covers the others. Either reply
         // is a packet yipd decrypts from the peer.
         self.nudge(peers).await;
-        for addr in peers.iter().filter_map(|p| p.node_addr.clone()) {
-            if let Ok(mut child) = std::process::Command::new("ping")
-                .args(["-c", "1", "-W", "1", &addr])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                std::thread::spawn(move || child.wait());
-            }
+        // Parse as an IP address before invoking `ping` (no DNS lookups, no
+        // option injection) and bound concurrent subprocesses on large meshes.
+        let ips: Vec<std::net::IpAddr> = peers
+            .iter()
+            .filter_map(|p| {
+                p.node_addr
+                    .as_deref()
+                    .and_then(|a| a.parse::<std::net::IpAddr>().ok())
+            })
+            .collect();
+        if ips.is_empty() {
+            return;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+        for ip in ips {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
+            let addr = ip.to_string();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Ok(mut child) = tokio::process::Command::new("ping")
+                    .args(["-n", "-c", "1", "-W", "1", "--", &addr])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                }
+            });
         }
     }
 }
@@ -1120,34 +1144,31 @@ pub struct Dialable {
 
 impl Dialable {
     pub fn from_config(text: &str) -> Self {
-        let mut d = Dialable::default();
-        let mut peer: Option<(Option<String>, bool)> = None;
-        let finish = |peer: &mut Option<(Option<String>, bool)>, d: &mut Dialable| {
-            if let Some((Some(key), false)) = peer.take() {
-                d.dial_in.insert(key);
+        let conf = crate::yipd_conf::YipdConf::parse(text);
+        let lookup = conf
+            .value(&["rendezvous", "rendezvous_secondary"])
+            .is_some();
+        let mut dial_in = BTreeSet::new();
+        for block in &conf.blocks {
+            if block.name != "peer" {
+                continue;
             }
-        };
-        for line in text.lines().map(str::trim) {
-            if line.starts_with('[') {
-                finish(&mut peer, &mut d);
-                if line == "[peer]" {
-                    peer = Some((None, false));
+            let mut key: Option<String> = None;
+            let mut has_endpoint = false;
+            for (k, v) in &block.entries {
+                match k.as_str() {
+                    "public_key" if !v.is_empty() => key = Some(v.to_ascii_lowercase()),
+                    "endpoint" | "peer_endpoint" if !v.is_empty() => has_endpoint = true,
+                    _ => {}
                 }
-                continue;
             }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let (k, v) = (k.trim(), v.trim());
-            match (&mut peer, k) {
-                (Some(p), "public_key") => p.0 = Some(v.to_ascii_lowercase()),
-                (Some(p), "endpoint") if !v.is_empty() => p.1 = true,
-                (None, "rendezvous" | "rendezvous_secondary") if !v.is_empty() => d.lookup = true,
-                _ => {}
+            if let Some(k) = key {
+                if !has_endpoint {
+                    dial_in.insert(k);
+                }
             }
         }
-        finish(&mut peer, &mut d);
-        d
+        Self { dial_in, lookup }
     }
 }
 
@@ -1618,7 +1639,14 @@ async fn settle(
     if let Some(c) = clock.as_deref_mut() {
         c.mark("health");
     }
-    let (guards, errors) = run_guards(plan, &before.snapshots, guard_deadline(deadline));
+    // When the daemon never came up, run guards immediately without waiting
+    // 2 s for a link a crashed daemon will never create.
+    let g_deadline = if daemon.is_ok() {
+        guard_deadline(deadline)
+    } else {
+        Instant::now()
+    };
+    let (guards, errors) = run_guards(plan, &before.snapshots, g_deadline);
     if let Some(c) = clock.as_deref_mut() {
         c.mark("guards");
     }
@@ -1736,13 +1764,16 @@ pub async fn run_upgrade(
             }
         }
         (from, to) => {
+            let which = match (from.is_none(), to.is_none()) {
+                (true, true) => "running or new",
+                (true, false) => "running",
+                (false, _) => "new",
+            };
             let w = format!(
-                "could not read the {} version, so a wire-protocol break (0.2.x <-> 0.3) was \
+                "could not read the {which} version, so a wire-protocol break (0.2.x <-> 0.3) was \
                  not checked; if it is one, the whole mesh has to be upgraded together",
-                if from.is_none() { "running" } else { "new" }
             );
             notice(&w);
-            let _ = to;
             warnings.push(w);
         }
     }
@@ -3551,5 +3582,38 @@ mod tests {
     fn netns_detection_does_not_panic() {
         // The test runs in some netns; the answer is a bool either way.
         let _ = in_init_netns();
+    }
+
+    #[test]
+    fn dialable_handles_quotes_peer_endpoint_and_other_sections() {
+        let cfg = r#"
+[other]
+rendezvous = "198.51.100.1:443"
+
+[ PEER ]
+public_key = "AA11"
+endpoint = ""
+
+[peer]
+public_key = 'BB22'
+peer_endpoint = "203.0.113.2:51820"
+"#;
+        let d = Dialable::from_config(cfg);
+        assert!(
+            !d.lookup,
+            "rendezvous inside [other] must not count as global"
+        );
+        assert!(d.dial_in.contains("aa11"), "quoted key + empty endpoint");
+        assert!(
+            !d.dial_in.contains("bb22"),
+            "peer_endpoint marks peer dialable"
+        );
+    }
+
+    #[test]
+    fn parse_semver_strips_debian_epoch() {
+        assert_eq!(parse_semver("1:0.2.1-1"), Some((0, 2, 1)));
+        assert_eq!(parse_semver("2:0.3.0-1"), Some((0, 3, 0)));
+        assert_eq!(wire_break("1:0.2.1-1", "1:0.3.0-1"), Some("0.3".into()));
     }
 }
