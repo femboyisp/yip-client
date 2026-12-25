@@ -52,6 +52,7 @@ mod linux {
     use yip_netguard::public;
     use yip_netguard::runner::{CommandRunner, SystemRunner};
     use yip_netguard::state::{Saved, StateStore, DEFAULT_STATE_DIR};
+    use yip_netguard::watchloop;
     use yip_netguard::{NetguardError, Result};
 
     /// Test-only path overrides. `pkexec` clears the environment, so a
@@ -207,58 +208,44 @@ mod linux {
         eprintln!(
             "yip-netguard: watching the kill switch on nftables events, and every {interval:?}"
         );
-        // Subscribe before the first check, so a flush in between is seen
-        // (wait for `nft monitor` to start, at most a second).
-        let (tx, rx) = std::sync::mpsc::channel();
-        nftwatch::spawn("nft", tx);
-        if let Ok(nftwatch::Event::SourceEnded(why)) =
-            rx.recv_timeout(std::time::Duration::from_secs(1))
-        {
-            eprintln!("yip-netguard: {why}; polling every {interval:?} and retrying");
-        }
-        std::thread::scope(|scope| {
-            // DNS upkeep on its own thread: a hung D-Bus or nmcli call there
-            // must never delay a re-arm.
-            scope.spawn(|| {
-                // The tunnel ifindex the saved DNS was last applied to.
-                // `None` at start, so a tunnel that is already up is
-                // re-applied once.
-                let mut dns_ifindex: Option<i32> = None;
-                loop {
-                    dns_ifindex = watch_dns(store, dns_ifindex);
-                    std::thread::sleep(interval);
-                }
-            });
-            let mut watcher = Watcher::default();
-            loop {
+        let dns_store = store.clone();
+        let dns_ifindex = std::sync::Mutex::new(None::<i32>);
+        let mut watcher = Watcher::default();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            watchloop::run(watchloop::Loop {
+                interval,
                 // Each pass compares with the kernel and re-arms only when
                 // the table is gone or outdated, so the events our own arm
                 // causes end in one quiet pass.
-                for line in watcher.pass(ops) {
-                    eprintln!("yip-netguard: {line}");
-                }
-                publish(ops);
-                match rx.recv_timeout(interval) {
-                    Ok(first) => {
-                        for ev in std::iter::once(first).chain(rx.try_iter()) {
-                            match ev {
-                                nftwatch::Event::SourceEnded(why) => eprintln!(
-                                    "yip-netguard: {why}; checking now, starting it again in {:?}, polling meanwhile",
-                                    nftwatch::RESTART_DELAY
-                                ),
-                                nftwatch::Event::Started | nftwatch::Event::Changed => {}
-                            }
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    // The monitor thread keeps its sender while it runs.
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        std::thread::sleep(interval)
-                    }
-                }
-            }
-        });
-        unreachable!("the watch loop never ends")
+                kill_pass: || {
+                    let lines = watcher.pass(ops);
+                    publish(ops);
+                    lines
+                },
+                // The tunnel ifindex the saved DNS was last applied to.
+                // `None` at start, so a tunnel that is already up is
+                // re-applied once.
+                dns_pass: std::sync::Arc::new(move || {
+                    let mut idx = dns_ifindex.lock().unwrap_or_else(|e| e.into_inner());
+                    *idx = watch_dns(&dns_store, *idx);
+                }),
+                spawn_events: |tx| nftwatch::spawn("nft", tx),
+                log: |line: &str| eprintln!("yip-netguard: {line}"),
+                stop: || false,
+            })
+        }));
+        // Only a panic ends the loop. Exit with an error, so the service
+        // manager starts the watcher again, instead of running without it.
+        let why = match result {
+            Err(p) => p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic".into()),
+            Ok(()) => "the loop ended".into(),
+        };
+        eprintln!("yip-netguard: ALERT: the kill-switch watcher failed ({why}); exiting so the service restarts it");
+        std::process::exit(1)
     }
 
     /// The mesh servers of a saved DNS state, for [`resolvconf::strip_with`].

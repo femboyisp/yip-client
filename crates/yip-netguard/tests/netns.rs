@@ -1396,6 +1396,24 @@ fn routed_lab(rp: &str) {
     let watcher = lab.spawn_watcher_every("600");
     let watcher_pid = watcher.id().to_string();
     cleanup.children.push(watcher);
+    // A flush right after the watcher (and its `nft monitor`) started,
+    // possibly before the monitor subscribed: the passes it does shortly
+    // after each start catch it, well before the 600 s poll.
+    std::thread::sleep(Duration::from_millis(100));
+    let t0 = Instant::now();
+    ns_must(&client, &["nft", "flush", "ruleset"]);
+    wait_for(
+        "a re-arm after a flush right at the watcher's start",
+        || {
+            ns_run(&client, &["nft", "list", "tables"], &[])
+                .stdout
+                .contains("yip_killswitch")
+        },
+    );
+    eprintln!(
+        "flush at start (rp_filter={rp}): re-armed after {:?}",
+        t0.elapsed()
+    );
     std::thread::sleep(Duration::from_millis(1500));
     let mut generator = ns_spawn(
         &client,

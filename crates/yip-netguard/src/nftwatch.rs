@@ -28,11 +28,13 @@ pub enum Event {
     SourceEnded(String),
 }
 
-/// Whether an `nft monitor` line reports a change worth a pass: anything
-/// but blank lines and comments.
+/// Whether an `nft monitor` line is worth a pass: anything but a blank
+/// line and the harmless `# new generation ...` comment. Any other comment
+/// counts, notably `# ERROR: We lost some netlink events!`, after which the
+/// kernel must be checked.
 pub fn is_change(line: &str) -> bool {
     let l = line.trim();
-    !l.is_empty() && !l.starts_with('#')
+    !l.is_empty() && !l.starts_with("# new generation")
 }
 
 /// Runs `nft monitor` in a background thread for as long as the process
@@ -94,6 +96,8 @@ mod tests {
         assert!(!is_change(""));
         assert!(!is_change("   "));
         assert!(!is_change("# new generation 7 by process 12 (nft)"));
+        assert!(is_change("# ERROR: We lost some netlink events!"));
+        assert!(is_change("# something else"));
     }
 
     #[cfg(unix)]

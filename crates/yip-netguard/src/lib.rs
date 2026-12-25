@@ -36,6 +36,7 @@ pub mod routing;
 pub mod runner;
 pub mod state;
 pub mod validate;
+pub mod watchloop;
 
 pub use errors::NetguardError;
 
