@@ -59,15 +59,9 @@ fn open_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
 }
 
 /// `O_NOFOLLOW` for [`std::os::unix::fs::OpenOptionsExt::custom_flags`].
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn nofollow_flag() -> i32 {
     libc::O_NOFOLLOW
-}
-
-/// `O_NOFOLLOW` is only used on Linux.
-#[cfg(all(unix, not(target_os = "linux")))]
-pub fn nofollow_flag() -> i32 {
-    0
 }
 
 /// Atomically replaces `dir/name` with `data`, readable per `mode`.

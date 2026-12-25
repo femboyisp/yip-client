@@ -1480,6 +1480,32 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await expect(card.getByTestId('killswitch-error')).toContainText('100 s old');
     });
 
+    test('45c. Kill switch: after a first UNKNOWN read, the form is filled from the first saved state', async ({ page }) => {
+      await page.clock.install();
+      await page.addInitScript(() => {
+        (window as unknown as Record<string, unknown>).__yipMockKillSwitchUnknown =
+          "the kill switch's state is unknown: /run/yip-netguard/status.json is missing";
+      });
+      await page.goto('/');
+      const card = page.getByTestId('killswitch-card');
+      await expect(card.getByTestId('killswitch-state')).toHaveText('UNKNOWN');
+      // The watch service comes up; the kill switch is armed with the LAN allowed.
+      await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        delete w.__yipMockKillSwitchUnknown;
+        w.__yipMockKillSwitchArmedWith = {
+          tunnel_ifname: 'yip0',
+          exit_node: false,
+          allow_lan: true,
+          allow_forward: false,
+        };
+      });
+      await page.clock.runFor(6000);
+      await expect(card.getByTestId('killswitch-state')).toHaveText('ARMED');
+      await expect(card.getByTestId('killswitch-allow-lan')).toBeChecked();
+      await expect(card.getByTestId('killswitch-allow-forward')).not.toBeChecked();
+    });
+
     test('45. Kill switch: an unreadable state file is shown as an error, not as off', async ({ page }) => {
       await page.addInitScript(() => {
         (window as unknown as Record<string, unknown>).__yipMockKillSwitchError =
@@ -1489,6 +1515,8 @@ test.describe('YIP Client E2E Lifecycle', () => {
       const card = page.getByTestId('killswitch-card');
       await expect(card.getByTestId('killswitch-error')).toContainText('unreadable');
       await expect(card.getByTestId('killswitch-error')).toContainText('meant to be on');
+      // Not OFF beside an error saying it is meant to be on.
+      await expect(card.getByTestId('killswitch-state')).toHaveText('NOT IN FORCE');
       // Disarm stays possible, to reset it.
       await expect(card.getByRole('button', { name: 'Disarm' })).toBeEnabled();
     });

@@ -28,9 +28,13 @@
   /** The user changed a setting since the form was last filled: refreshes
    * leave the form alone, so Arm sends what is shown. */
   let formChanged = $state(false);
+  /** The form has been filled from a saved state once. Until then every
+   * refresh may fill it: the first read can be UNKNOWN (no saved state). */
+  let formFilled = false;
 
   /** Updates the status; fills the form from the saved settings only when
-   * `fillForm` (first load, after arming) and the user has changed nothing. */
+   * `fillForm` (after arming) or it was never filled, and the user has
+   * changed nothing. */
   async function refresh(fillForm = false) {
     try {
       status = await getKillSwitchStatus();
@@ -39,9 +43,10 @@
       status = unknownKillSwitchStatus(e instanceof Error ? e.message : String(e));
     }
     const saved = status.saved?.config;
-    if (fillForm && !formChanged && saved) {
+    if ((fillForm || !formFilled) && !formChanged && saved) {
       allowLan = saved.allow_lan;
       allowForward = saved.allow_forward;
+      formFilled = true;
     }
   }
 
@@ -52,7 +57,7 @@
         ? { text: 'UNKNOWN', cls: 'border-yellow-700 text-yellow-400' }
         : status.armed
           ? { text: 'ARMED', cls: 'border-green-700 text-green-400' }
-          : status.saved
+          : status.saved || status.error
             ? { text: 'NOT IN FORCE', cls: 'border-red-800 text-red-400' }
             : { text: 'OFF', cls: 'border-neutral-700 text-neutral-400' },
   );
@@ -63,7 +68,7 @@
   const REFRESH_MS = 5000;
 
   onMount(() => {
-    refresh(true);
+    refresh();
     const t = setInterval(() => {
       if (!busy) refresh();
     }, REFRESH_MS);

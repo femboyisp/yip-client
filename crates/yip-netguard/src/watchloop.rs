@@ -27,7 +27,7 @@ pub const RECHECKS_AFTER_START: [Duration; 2] =
 
 /// When a pass that raised an alert (a lock it could not take, a failed
 /// re-arm) is tried again.
-pub const RETRY_AFTER_ALERT: Duration = Duration::from_secs(1);
+pub const RETRY_AFTER_ALERT: Duration = crate::ops::RETRY_AFTER_FAILED_REARM;
 
 /// How often the same "event source ended" message is logged again.
 pub const ENDED_LOG_EVERY: Duration = Duration::from_secs(60);

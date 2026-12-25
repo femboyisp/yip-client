@@ -360,7 +360,17 @@ pub struct Watcher {
     fallback: Option<ArmedState>,
     /// The saved state was for an exit node: said once, not on every pass.
     exit_node_alerted: bool,
+    /// When the last re-arm failed. Until [`RETRY_AFTER_FAILED_REARM`] has
+    /// passed, only a missing table is re-armed at once: the failed try's
+    /// own `nft` run wakes the watcher again, and the reason it gave (say,
+    /// a state that could not be saved) usually still holds.
+    rearm_failed_at: Option<std::time::Instant>,
 }
+
+/// How long after a failed re-arm the watcher waits before trying again,
+/// unless the table is missing. The watch loop retries a pass that raised
+/// an alert after the same time.
+pub const RETRY_AFTER_FAILED_REARM: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Watcher {
     /// One pass: re-arms the kill switch if the kernel no longer matches
@@ -425,15 +435,26 @@ impl Watcher {
             })
             .or_else(|| was_exit.then(|| "the saved state was for an exit node".into()));
         if let Some(why) = why {
+            let recently_failed = self
+                .rearm_failed_at
+                .is_some_and(|t| t.elapsed() < RETRY_AFTER_FAILED_REARM);
+            if recently_failed && now.status.nft_table {
+                // The table is in force; the retry after the failure comes.
+                return log;
+            }
             log.push(format!("re-arming the kill switch: {why}"));
             match ops.rearm(&lock, &armed, save) {
                 Ok(report) => {
+                    self.rearm_failed_at = None;
                     if !save {
                         self.fallback = report.state.clone();
                     }
                     log.extend(report.warnings.into_iter().map(|w| format!("warning: {w}")));
                 }
-                Err(e) => log.push(format!("ALERT: re-arming failed: {e}")),
+                Err(e) => {
+                    self.rearm_failed_at = Some(std::time::Instant::now());
+                    log.push(format!("ALERT: re-arming failed: {e}"));
+                }
             }
         }
         log
@@ -556,6 +577,157 @@ mod tests {
 
     fn fallback() -> KillSwitchConfig {
         KillSwitchConfig::new("yip0")
+    }
+
+    /// A store whose state says "re-arm" (pending) and whose directory
+    /// then turns read-only, so every save fails. `None` as root, where the
+    /// mode does not stop writes.
+    #[cfg(unix)]
+    fn unsavable_pending_store(dir: &std::path::Path) -> Option<StateStore> {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIPPED (root): a read-only directory does not stop root");
+            return None;
+        }
+        let store = StateStore::new(dir.join("state"));
+        store
+            .save_killswitch(&ArmedState {
+                config: fallback(),
+                cgroup_id: None,
+                mesh: Vec::new(),
+                mesh4_known: false,
+                mesh6_known: false,
+                pending: true,
+            })
+            .unwrap();
+        // The lock file exists before the directory turns read-only.
+        drop(store.lock_killswitch().unwrap());
+        std::fs::set_permissions(store.dir(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        Some(store)
+    }
+
+    #[cfg(unix)]
+    fn writable_again(store: &StateStore) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(store.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A re-arm whose state cannot be saved is tried again after a second,
+    /// not on the next pass; a missing table is re-armed at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rearm_waits_for_the_retry_unless_the_table_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(store) = unsavable_pending_store(dir.path()) else {
+            return;
+        };
+        let fake = Fake::default();
+        let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
+        let ops = Ops::new(&ks, &store, &same, fallback());
+        let arms = || {
+            fake.nft_scripts()
+                .iter()
+                .filter(|s| s.contains("chain output"))
+                .count()
+        };
+        let mut w = Watcher::default();
+
+        // nft succeeds, the save fails: an alert, and the table is in force.
+        let first = w.pass(&ops);
+        assert!(
+            first.iter().any(|l| l.contains("ALERT: re-arming failed")),
+            "{first:?}"
+        );
+        assert!(*fake.table.lock().unwrap());
+        assert_eq!(arms(), 1);
+
+        // The next pass (woken by that nft run) leaves it alone.
+        assert!(w.pass(&ops).is_empty());
+        assert_eq!(arms(), 1);
+
+        // A flush is re-armed at once, even within the second.
+        *fake.table.lock().unwrap() = false;
+        let flushed = w.pass(&ops);
+        assert!(
+            flushed.iter().any(|l| l.contains("table is gone")),
+            "{flushed:?}"
+        );
+        assert_eq!(arms(), 2);
+        assert!(*fake.table.lock().unwrap());
+
+        // After the retry time, it is tried again.
+        std::thread::sleep(RETRY_AFTER_FAILED_REARM + std::time::Duration::from_millis(50));
+        let retry = w.pass(&ops);
+        assert!(
+            retry
+                .iter()
+                .any(|l| l.contains("re-arming the kill switch")),
+            "{retry:?}"
+        );
+        assert_eq!(arms(), 3);
+
+        // Once it can be saved, the next try succeeds and the passes go quiet.
+        writable_again(&store);
+        std::thread::sleep(RETRY_AFTER_FAILED_REARM + std::time::Duration::from_millis(50));
+        let ok = w.pass(&ops);
+        assert!(ok.iter().all(|l| !l.contains("ALERT")), "{ok:?}");
+        assert!(w.pass(&ops).is_empty());
+        assert_eq!(arms(), 4);
+    }
+
+    /// The same in the watch loop, with an event source that reports a
+    /// change after every `nft -f`, as `nft monitor` does: about one try a
+    /// second, not a pass per event.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_save_does_not_spin_the_watch_loop() {
+        use crate::nftwatch::Event;
+        use std::sync::mpsc::Sender;
+        let dir = tempfile::tempdir().unwrap();
+        let Some(store) = unsavable_pending_store(dir.path()) else {
+            return;
+        };
+        let source: Arc<Mutex<Option<Sender<Event>>>> = Arc::default();
+        let hook_source = source.clone();
+        let fake = Fake {
+            hook: Some(Box::new(move |inv: &Invocation| {
+                if inv.line() == "nft -f -" {
+                    if let Some(tx) = hook_source.lock().unwrap().as_ref() {
+                        let _ = tx.send(Event::Changed);
+                    }
+                }
+            })),
+            ..Fake::default()
+        };
+        let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
+        let ops = Ops::new(&ks, &store, &same, fallback());
+        let mut w = Watcher::default();
+        let passes = std::cell::Cell::new(0usize);
+        let t0 = std::time::Instant::now();
+        let run_for = std::time::Duration::from_millis(2500);
+        crate::watchloop::run(crate::watchloop::Loop {
+            interval: std::time::Duration::from_secs(60),
+            kill_pass: || {
+                passes.set(passes.get() + 1);
+                w.pass(&ops)
+            },
+            dns_pass: Arc::new(|| {}),
+            spawn_events: |tx: Sender<Event>| {
+                *source.lock().unwrap() = Some(tx);
+            },
+            log: |_: &str| {},
+            stop: || t0.elapsed() >= run_for || passes.get() > 200,
+        });
+        writable_again(&store);
+        let arms = fake
+            .nft_scripts()
+            .iter()
+            .filter(|s| s.contains("chain output"))
+            .count();
+        // Tries at about 0, 1 and 2 s (plus timing slack); without the
+        // limit it re-arms on every event, hundreds of times.
+        assert!((2..=5).contains(&arms), "{arms} arms in 2.5 s");
+        assert!(passes.get() < 20, "{} passes in 2.5 s", passes.get());
     }
 
     #[test]

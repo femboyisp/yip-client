@@ -1458,6 +1458,16 @@ export async function getKillSwitchStatus(): Promise<KillSwitchStatus> {
   if (typeof w.__yipMockKillSwitchUnknown === 'string') {
     return unknownKillSwitchStatus(w.__yipMockKillSwitchUnknown as string);
   }
+  // Tests: armed elsewhere (by the helper or another window) with these settings.
+  const armedElsewhere = w.__yipMockKillSwitchArmedWith as KillSwitchSettings | undefined;
+  if (armedElsewhere && typeof armedElsewhere === 'object') {
+    return {
+      armed: true,
+      status: { nft_table: true, blocked_packets: 0 },
+      saved: { config: armedElsewhere },
+      error: null,
+    };
+  }
   return { ...mockKillSwitch.status, error: mockKillSwitchError() ?? mockKillSwitch.status.error };
 }
 
