@@ -116,12 +116,29 @@ jobs:
         run: cargo build -p yip-ops --release --locked
 
       - name: Build yipd at YIP_MIXED_REV (for the mixed-mesh step)
+        # Twice: as it is (it still calls itself 0.2.1, so the upgrade only
+        # sees the break by the missing peer), and labelled 0.3.0, as the
+        # release will be, so the refusal before any change runs too.
         run: |
+          # BoringSSL needs cmake and libclang (yip's own CI installs these).
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
           git clone --filter=blob:none https://github.com/femboyisp/yip "$RUNNER_TEMP/yip-src"
           git -C "$RUNNER_TEMP/yip-src" checkout --detach "$YIP_MIXED_REV"
           cd "$RUNNER_TEMP/yip-src"
           cargo build --release --locked -p yipd
-          ./target/release/yipd --version
+          cp target/release/yipd "$RUNNER_TEMP/yipd-mixed-as-is"
+          sed -i 's/^version.workspace = true$/version = "0.3.0"/' bin/yipd/Cargo.toml
+          python3 - <<'PY'
+          s = open("Cargo.lock").read()
+          old = 'name = "yipd"\nversion = "0.2.1"\n'
+          assert s.count(old) == 1, "yipd's lock entry changed"
+          open("Cargo.lock", "w").write(s.replace(old, 'name = "yipd"\nversion = "0.3.0"\n'))
+          PY
+          cargo build --release --locked -p yipd
+          cp target/release/yipd "$RUNNER_TEMP/yipd-mixed-030"
+          "$RUNNER_TEMP/yipd-mixed-as-is" --version
+          "$RUNNER_TEMP/yipd-mixed-030" --version
 
       - name: Install test tools
         run: |
@@ -138,7 +155,7 @@ jobs:
       - name: Run Linux E2E (systemd, node A in a netns)
         run: |
           sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD"/yip-pkg/yip_*_amd64.deb)" \
-            YIPD_MIXED_NEW="$RUNNER_TEMP/yip-src/target/release/yipd" \
+            YIPD_MIXED_NEW="$RUNNER_TEMP/yipd-mixed-030 $RUNNER_TEMP/yipd-mixed-as-is" \
             BACKEND=systemd WORK="$RUNNER_TEMP/yip-e2e-netns" GITHUB_ACTIONS=true \
             GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
             bash scripts/e2e/linux-e2e.sh </dev/null

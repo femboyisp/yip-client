@@ -146,6 +146,51 @@ mod imp {
             })
         }
 
+        /// A path that runs exactly the file `name` in this (checked)
+        /// directory, valid while the returned [`ExecPath`] lives. `name`
+        /// must be a regular file (not a symlink) owned by `owner` and not
+        /// group- or world-writable. On Linux the path goes through this
+        /// descriptor (`/proc/self/fd/N/name`), so a directory swapped or
+        /// renamed after the check cannot change what runs.
+        pub fn checked_exec(&self, name: &str, owner: u32) -> Result<ExecPath, YipError> {
+            check_name(name)?;
+            let shown = self.path.join(name);
+            let st = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| io_err(format!("refusing to run {}", shown.display()), e))?;
+            if (st.st_mode as u32) & 0o170000 != 0o100000 {
+                return Err(YipError::Io(format!(
+                    "refusing to run {}: not a regular file",
+                    shown.display()
+                )));
+            }
+            if st.st_uid != owner || (st.st_mode as u32) & 0o022 != 0 {
+                return Err(YipError::Io(format!(
+                    "refusing to run {}: owned by uid {} with mode {:o} (want uid {owner}, \
+                     not group- or world-writable)",
+                    shown.display(),
+                    st.st_uid,
+                    (st.st_mode as u32) & 0o7777
+                )));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                // A duplicate without close-on-exec, so a script's
+                // interpreter can open the path too.
+                let fd = rustix::io::dup(&self.fd).map_err(|e| io_err("dup", e))?;
+                let path = PathBuf::from(format!("/proc/self/fd/{}/{name}", fd.as_raw_fd()));
+                Ok(ExecPath {
+                    _fd: Some(fd),
+                    path,
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            Ok(ExecPath {
+                _fd: None,
+                path: shown,
+            })
+        }
+
         /// Read the regular file `name` (not through a symlink).
         pub fn read(&self, name: &str) -> Result<Vec<u8>, YipError> {
             check_name(name)?;
@@ -221,6 +266,14 @@ mod imp {
     }
 }
 
+/// See `TrustedDir::checked_exec`.
+#[derive(Debug)]
+pub struct ExecPath {
+    #[cfg(unix)]
+    _fd: Option<std::os::fd::OwnedFd>,
+    pub path: PathBuf,
+}
+
 #[cfg(not(unix))]
 mod imp {
     use super::*;
@@ -269,6 +322,13 @@ mod imp {
         pub fn read(&self, name: &str) -> Result<Vec<u8>, YipError> {
             check_name(name)?;
             Ok(std::fs::read(self.path.join(name))?)
+        }
+
+        pub fn checked_exec(&self, name: &str, _owner: u32) -> Result<ExecPath, YipError> {
+            check_name(name)?;
+            Ok(ExecPath {
+                path: self.path.join(name),
+            })
         }
 
         pub fn replace(&self, name: &str, data: &[u8], _meta: FileMeta) -> Result<(), YipError> {

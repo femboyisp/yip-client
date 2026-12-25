@@ -42,7 +42,10 @@ options:
                       4 s, or 15 s when peers that carried traffic must come back)
   --accept-peer-loss  upgrade although peers may not come back: needed across a
                       wire-protocol break (0.2.x <-> 0.3), where the whole mesh has
-                      to be upgraded together; the check then skips the peers";
+                      to be upgraded together; the check then skips the peers
+exit codes (upgrade): 0 upgraded or installed, 2 rolled back, 3 rollback failed,
+  4 refused before any change (a wire-protocol break without --accept-peer-loss),
+  1 could not start (nothing changed)";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -250,18 +253,14 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
     }
     plan.nudge = !a.no_nudge;
     plan.accept_peer_loss = a.accept_peer_loss;
-    // Said before anything changes. Without --accept-peer-loss the run
-    // refuses with the same text.
-    if let (Some(from), Some(to)) = upgrade::version_step(&plan, runner.as_ref()) {
-        if let Some(at) = upgrade::wire_break(&from, &to) {
-            if a.accept_peer_loss {
-                eprintln!(
-                    "yipc: WARNING: {}\nyipc: going ahead (--accept-peer-loss).",
-                    upgrade::wire_break_notice(&from, &to, &at)
-                );
-            }
-        }
-    }
+    // run_upgrade says it (a wire-protocol break, an unreadable version)
+    // before anything changes, after it checked and locked the binary.
+    plan.on_notice = Some(Box::new(|msg: &str| eprintln!("yipc: WARNING: {msg}")));
+    // A peer listed without endpoint= dials in: after the restart this node
+    // cannot reach it, it comes back on its own schedule.
+    plan.dialable = std::fs::read_to_string(&config)
+        .ok()
+        .map(|t| upgrade::Dialable::from_config(&t));
     plan.guards.push(Box::new(FileGuard::new(config.clone())));
     for p in a.profiles.iter().chain(&a.guard_files) {
         plan.guards.push(Box::new(FileGuard::new(p.clone())));
@@ -308,6 +307,7 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
                 reason,
                 rollback_error,
             } => format!("ROLLBACK FAILED ({reason}; rollback: {rollback_error})"),
+            UpgradeOutcome::Refused { reason } => format!("REFUSED, nothing changed ({reason})"),
         };
         println!(
             "{outcome} via {}: {} -> {} in {} ms (downtime {} ms)",
@@ -328,6 +328,7 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
         UpgradeOutcome::Upgraded | UpgradeOutcome::InstalledNotStarted => 0,
         UpgradeOutcome::RolledBack { .. } => 2,
         UpgradeOutcome::RollbackFailed { .. } => 3,
+        UpgradeOutcome::Refused { .. } => 4,
     })
 }
 

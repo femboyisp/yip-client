@@ -384,8 +384,13 @@ pub struct PeerHealth {
     pub node_addr: Option<String>,
     pub established: bool,
     /// How long ago yipd last saw traffic with it, when known (from
-    /// `last_activity_ms` and the daemon's uptime).
+    /// `last_activity_ms` and the daemon's uptime). Sent traffic counts
+    /// too, so this alone does not show the peer is there.
     pub idle_ms: Option<u64>,
+    /// Its public key in hex, when reported.
+    pub id: Option<String>,
+    /// Packets yipd decrypted from it (`rx_packets`), when reported.
+    pub rx_packets: Option<u64>,
 }
 
 impl PeerHealth {
@@ -442,6 +447,13 @@ pub trait DaemonProbe: Send + Sync {
     /// Prompt yipd to handshake with `peers` (builds that handshake lazily,
     /// on the first packet). The default does nothing.
     async fn nudge(&self, _peers: &[PeerHealth]) {}
+
+    /// Send `peers` something they answer (an echo request, a datagram to
+    /// a closed port), to see their `rx_packets` move. Defaults to
+    /// [`DaemonProbe::nudge`].
+    async fn ping(&self, peers: &[PeerHealth]) {
+        self.nudge(peers).await
+    }
 }
 
 #[async_trait]
@@ -486,6 +498,8 @@ impl DaemonProbe for IpcClient {
                 node_addr,
                 established: p.state.as_deref() == Some("established"),
                 idle_ms,
+                id: (!p.id.is_empty()).then(|| p.id.to_ascii_lowercase()),
+                rx_packets: item.get("rx_packets").and_then(|v| v.as_u64()),
             });
         }
         Ok(HealthSnapshot {
@@ -509,6 +523,24 @@ impl DaemonProbe for IpcClient {
                 .and_then(|a| a.parse::<std::net::IpAddr>().ok())
             {
                 let _ = sock.send_to(&[], std::net::SocketAddr::new(addr, 9));
+            }
+        }
+    }
+
+    async fn ping(&self, peers: &[PeerHealth]) {
+        // The datagram to the discard port draws an ICMP "port unreachable"
+        // from most hosts; an echo request covers the others. Either reply
+        // is a packet yipd decrypts from the peer.
+        self.nudge(peers).await;
+        for addr in peers.iter().filter_map(|p| p.node_addr.clone()) {
+            if let Ok(mut child) = std::process::Command::new("ping")
+                .args(["-c", "1", "-W", "1", &addr])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                std::thread::spawn(move || child.wait());
             }
         }
     }
@@ -593,6 +625,8 @@ pub enum GuardAction {
     /// user's profiles, saved by the app meanwhile): nothing the upgrade
     /// wrote, so it is kept, not restored.
     ChangedKept,
+    /// Could not be checked or restored (see the report's error).
+    Failed,
 }
 
 /// State that must survive the upgrade unchanged.
@@ -788,37 +822,103 @@ impl StateGuard for ResolvedLinkGuard {
     fn ensure(&self, snapshot: &[u8], deadline: Instant) -> Result<GuardAction, YipError> {
         let want: ResolvedLinkState =
             serde_json::from_slice(snapshot).map_err(|e| YipError::Io(e.to_string()))?;
-        // The restarted daemon recreates the link; wait for it.
-        let current = loop {
-            match self.read() {
-                Ok(s) => break s,
-                Err(e) if Instant::now() >= deadline => {
-                    return Err(YipError::Io(format!(
-                        "link {} did not come back: {e}",
-                        self.link
-                    )))
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        };
+        let current = self.read_stable(deadline)?;
         if current == want {
             return Ok(GuardAction::Unchanged);
         }
-        // The new yipd configured the link's DNS itself (its own `dns=`
-        // settings): it owns that now. Overwriting it would fight the
-        // daemon, and failing would roll back a good upgrade.
-        if !current.dns.is_empty() || !current.domains.is_empty() {
+        // The new yipd may set the link's DNS itself (its own `dns=`
+        // settings). Keep that when it protects at least as much as before:
+        // overwriting it would fight the daemon, and failing would roll back
+        // a good upgrade. What it lost is put back.
+        if current.protects(&want) {
             return Ok(GuardAction::SetByDaemon);
         }
-        self.apply(&want)?;
-        let after = self.read()?;
-        if after.dns != want.dns || after.domains != want.domains {
+        let fixed = current.restore_missing(&want);
+        self.apply(&fixed)?;
+        let after = self.read_stable(deadline)?;
+        if !after.protects(&want) {
             return Err(YipError::Io(format!(
-                "re-applied DNS on {} but resolved reports {:?} / {:?}",
-                self.link, after.dns, after.domains
+                "re-applied DNS on {} but resolved reports {:?} / {:?} (default route {:?}), \
+                 short of {:?} / {:?} (default route {:?})",
+                self.link,
+                after.dns,
+                after.domains,
+                after.default_route,
+                want.dns,
+                want.domains,
+                want.default_route
             )));
         }
         Ok(GuardAction::Restored)
+    }
+}
+
+impl ResolvedLinkState {
+    /// Still as protective as `want`: DNS servers on the link when it had
+    /// some, every routing domain it had (a domain missing here would be
+    /// resolved outside the tunnel), and `default-route` still on when it
+    /// was on.
+    fn protects(&self, want: &ResolvedLinkState) -> bool {
+        (want.dns.is_empty() || !self.dns.is_empty())
+            && want.domains.iter().all(|d| self.domains.contains(d))
+            && (want.default_route != Some(true) || self.default_route == Some(true))
+    }
+
+    /// `self` with what it lost from `want` put back: the old servers when
+    /// it has none, the missing domains added, `default-route` back on. A
+    /// link that came back blank (the daemon set nothing) gets `want`.
+    fn restore_missing(&self, want: &ResolvedLinkState) -> ResolvedLinkState {
+        if self.dns.is_empty() && self.domains.is_empty() {
+            return want.clone();
+        }
+        let mut domains = self.domains.clone();
+        for d in &want.domains {
+            if !domains.contains(d) {
+                domains.push(d.clone());
+            }
+        }
+        ResolvedLinkState {
+            dns: if self.dns.is_empty() {
+                want.dns.clone()
+            } else {
+                self.dns.clone()
+            },
+            domains,
+            default_route: match (want.default_route, self.default_route) {
+                (Some(true), _) => Some(true),
+                (_, now) => now,
+            },
+        }
+    }
+}
+
+impl ResolvedLinkGuard {
+    /// The link's state once two reads 100 ms apart agree: the restarted
+    /// daemon recreates the link and may still be configuring it. Waits for
+    /// the link until `deadline`.
+    fn read_stable(&self, deadline: Instant) -> Result<ResolvedLinkState, YipError> {
+        let mut last: Option<ResolvedLinkState> = None;
+        loop {
+            match self.read() {
+                Ok(s) => {
+                    if last.as_ref() == Some(&s) || Instant::now() >= deadline {
+                        return Ok(s);
+                    }
+                    last = Some(s);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) if Instant::now() >= deadline => {
+                    return match last {
+                        Some(s) => Ok(s),
+                        None => Err(YipError::Io(format!(
+                            "link {} did not come back: {e}",
+                            self.link
+                        ))),
+                    };
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
     }
 }
 
@@ -998,6 +1098,57 @@ pub struct UpgradePlan {
     pub guards: Vec<Box<dyn StateGuard>>,
     /// Who must own the daemon binary's directory ([`TRUSTED_DIR_OWNER`]).
     pub trusted_owner: u32,
+    /// Which peers this node can reach again by itself, from yipd's config
+    /// ([`Dialable::from_config`]). `None`: all of them.
+    pub dialable: Option<Dialable>,
+    /// Told what the run is about to do when it matters before anything
+    /// changes (a wire-protocol break, a version it could not read).
+    pub on_notice: Option<Notice>,
+}
+
+/// See [`UpgradePlan::on_notice`].
+pub type Notice = Box<dyn Fn(&str) + Send + Sync>;
+
+/// From yipd's config: the peers it lists without an `endpoint=` (they
+/// dial in), and whether it can look peers up (`rendezvous=`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dialable {
+    /// Public keys in lowercase hex.
+    pub dial_in: BTreeSet<String>,
+    pub lookup: bool,
+}
+
+impl Dialable {
+    pub fn from_config(text: &str) -> Self {
+        let mut d = Dialable::default();
+        let mut peer: Option<(Option<String>, bool)> = None;
+        let finish = |peer: &mut Option<(Option<String>, bool)>, d: &mut Dialable| {
+            if let Some((Some(key), false)) = peer.take() {
+                d.dial_in.insert(key);
+            }
+        };
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                finish(&mut peer, &mut d);
+                if line == "[peer]" {
+                    peer = Some((None, false));
+                }
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            match (&mut peer, k) {
+                (Some(p), "public_key") => p.0 = Some(v.to_ascii_lowercase()),
+                (Some(p), "endpoint") if !v.is_empty() => p.1 = true,
+                (None, "rendezvous" | "rendezvous_secondary") if !v.is_empty() => d.lookup = true,
+                _ => {}
+            }
+        }
+        finish(&mut peer, &mut d);
+        d
+    }
 }
 
 impl UpgradePlan {
@@ -1012,6 +1163,8 @@ impl UpgradePlan {
             nudge: true,
             guards: Vec::new(),
             trusted_owner: TRUSTED_DIR_OWNER,
+            dialable: None,
+            on_notice: None,
         }
     }
 }
@@ -1030,6 +1183,11 @@ pub enum UpgradeOutcome {
         reason: String,
         rollback_error: String,
     },
+    /// Refused before anything changed (a wire-protocol break without
+    /// [`UpgradePlan::accept_peer_loss`]).
+    Refused {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1042,6 +1200,8 @@ pub struct PhaseTiming {
 pub struct GuardReport {
     pub guard: String,
     pub action: GuardAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What happened, and how long it took.
@@ -1164,19 +1324,6 @@ pub fn package_version(runner: &dyn CommandRunner, pkg: &Path) -> Option<String>
     (!v.is_empty()).then_some(v)
 }
 
-/// The version the service runs now and the one `plan` installs, as far as
-/// they can be read without changing anything.
-pub fn version_step(
-    plan: &UpgradePlan,
-    runner: &dyn CommandRunner,
-) -> (Option<String>, Option<String>) {
-    let to = match &plan.source {
-        UpgradeSource::Binary(new) => binary_version(runner, new),
-        UpgradeSource::Package { path, .. } => package_version(runner, path),
-    };
-    (binary_version(runner, &plan.target), to)
-}
-
 fn binary_version(runner: &dyn CommandRunner, bin: &Path) -> Option<String> {
     runner
         .run(&bin.to_string_lossy(), &["--version"])
@@ -1211,20 +1358,109 @@ impl Clock {
     }
 }
 
-/// The daemon is the new process, healthy, and back to the baseline's
-/// required peers (`baseline` is `None` when peers are not checked).
-#[allow(clippy::too_many_arguments)]
-async fn wait_healthy(
+/// `--version` of the daemon binary `name` in the checked directory: run
+/// only after the directory and the file passed the trust check, and
+/// through the checked descriptor ([`TrustedDir::checked_exec`]).
+fn checked_version(
+    runner: &dyn CommandRunner,
+    dir: &TrustedDir,
+    name: &str,
+    owner: u32,
+) -> Result<Option<String>, YipError> {
+    let exec = dir.checked_exec(name, owner)?;
+    Ok(binary_version(runner, &exec.path))
+}
+
+/// How long the liveness probe waits for replies before anything changes.
+pub const LIVENESS_WINDOW: Duration = Duration::from_secs(2);
+
+/// Whether this node can reach `p` again by itself after a restart: it has
+/// an endpoint for it, or a rendezvous server to look it up. A peer that
+/// only dials in comes back when it re-handshakes, which yipd does on its
+/// rekey timer (`REKEY_INTERVAL_MS`, 120 s): measured with v0.2.1, an idle
+/// dial-in peer was back after 68 s, and one sending traffic not within
+/// 150 s.
+fn dialable(plan: &UpgradePlan, p: &PeerHealth) -> bool {
+    plan.dialable
+        .as_ref()
+        .is_none_or(|d| d.lookup || p.id.as_ref().is_none_or(|id| !d.dial_in.contains(id)))
+}
+
+/// Which of the baseline's peers must come back, and why the others are
+/// not checked. A peer is required when it is established, carried traffic
+/// recently ([`RECENT_ACTIVITY`]), this node can reach it again by itself
+/// ([`dialable`]), and it answered now: `last_activity_ms` also moves with
+/// what this node sends, so each candidate gets a probe (an ICMPv6 echo
+/// and a datagram) and must show received packets (`rx_packets`, counted
+/// only for packets yipd decrypted from that peer) within
+/// [`LIVENESS_WINDOW`]. A peer without the counter stays required.
+async fn required_peers(
+    plan: &UpgradePlan,
+    probe: &dyn DaemonProbe,
+    base: &HealthSnapshot,
+) -> (BTreeSet<String>, Vec<String>) {
+    let mut required = BTreeSet::new();
+    let mut not_checked = Vec::new();
+    let mut candidates = Vec::new();
+    for p in base.peers.iter().filter(|p| p.established) {
+        if !p.recently_active() {
+            not_checked.push(format!(
+                "{} (no traffic in the last {} s)",
+                p.key,
+                RECENT_ACTIVITY.as_secs()
+            ));
+        } else if !dialable(plan, p) {
+            not_checked.push(format!(
+                "{} (dials in: this node has no endpoint for it)",
+                p.key
+            ));
+        } else if p.rx_packets.is_none() {
+            required.insert(p.key.clone());
+        } else {
+            candidates.push(p.clone());
+        }
+    }
+    if !candidates.is_empty() {
+        probe.ping(&candidates).await;
+        let deadline = Instant::now() + LIVENESS_WINDOW;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Ok(now) = probe.snapshot().await {
+                candidates.retain(|c| {
+                    let moved = now.peers.iter().any(|p| {
+                        p.key == c.key && p.rx_packets.unwrap_or(0) > c.rx_packets.unwrap_or(0)
+                    });
+                    if moved {
+                        required.insert(c.key.clone());
+                    }
+                    !moved
+                });
+            }
+            if candidates.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+        }
+        for c in candidates {
+            not_checked.push(format!(
+                "{} (no reply to a probe within {:?})",
+                c.key, LIVENESS_WINDOW
+            ));
+        }
+    }
+    (required, not_checked)
+}
+
+/// The restarted daemon is the new process, healthy and at the expected
+/// version (peers aside).
+async fn wait_daemon(
     plan: &UpgradePlan,
     runner: &dyn CommandRunner,
     probe: &dyn DaemonProbe,
-    baseline: Option<&HealthSnapshot>,
     expect_version: Option<&str>,
     restarted_at: Instant,
     before_pid: Option<u32>,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<HealthSnapshot, String> {
-    let deadline = restarted_at + timeout;
     loop {
         let err = match probe.snapshot().await {
             Ok(snap) => {
@@ -1232,61 +1468,101 @@ async fn wait_healthy(
                     before_pid.and_then(|b| plan.backend.main_pid(runner).map(|now| now != b));
                 match health_ok(
                     &snap,
-                    baseline,
+                    None,
                     expect_version,
                     restarted_at.elapsed(),
                     pid_changed,
                 ) {
                     Ok(()) => return Ok(snap),
-                    Err(e) => {
-                        if plan.nudge {
-                            if let Some(base) = baseline {
-                                let have = snap.established();
-                                let missing: Vec<_> = base
-                                    .peers
-                                    .iter()
-                                    .filter(|p| {
-                                        p.established
-                                            && p.recently_active()
-                                            && !have.contains(&p.key)
-                                    })
-                                    .cloned()
-                                    .collect();
-                                probe.nudge(&missing).await;
-                            }
-                        }
-                        e
-                    }
+                    Err(e) => e,
                 }
             }
             Err(e) => e.to_string(),
         };
         if Instant::now() >= deadline {
-            return Err(format!("not healthy within {timeout:?}: {err}"));
+            return Err(format!(
+                "not healthy within {:?}: {err}",
+                deadline.saturating_duration_since(restarted_at)
+            ));
         }
         tokio::time::sleep(plan.poll_interval).await;
     }
 }
 
+/// Every required peer is established again.
+async fn wait_peers(
+    plan: &UpgradePlan,
+    probe: &dyn DaemonProbe,
+    base: Option<&HealthSnapshot>,
+    required: &BTreeSet<String>,
+    restarted_at: Instant,
+    deadline: Instant,
+) -> Result<HealthSnapshot, String> {
+    loop {
+        let err = match probe.snapshot().await {
+            Ok(snap) => {
+                let have = snap.established();
+                let missing: Vec<_> = required.difference(&have).cloned().collect();
+                if missing.is_empty() {
+                    return Ok(snap);
+                }
+                if plan.nudge {
+                    if let Some(base) = base {
+                        let peers: Vec<_> = base
+                            .peers
+                            .iter()
+                            .filter(|p| missing.contains(&p.key))
+                            .cloned()
+                            .collect();
+                        probe.nudge(&peers).await;
+                    }
+                }
+                format!("peers not re-established: {}", missing.join(", "))
+            }
+            Err(e) => e.to_string(),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "not healthy within {:?}: {err}",
+                deadline.saturating_duration_since(restarted_at)
+            ));
+        }
+        tokio::time::sleep(plan.poll_interval).await;
+    }
+}
+
+/// Runs every guard that captured something, also after one failed.
 fn run_guards(
     plan: &UpgradePlan,
     snapshots: &[(usize, Vec<u8>)],
     deadline: Instant,
-) -> Result<Vec<GuardReport>, String> {
+) -> (Vec<GuardReport>, Vec<String>) {
     let mut reports = Vec::new();
+    let mut errors = Vec::new();
     for (i, g) in plan.guards.iter().enumerate() {
-        let action = match snapshots.iter().find(|(j, _)| *j == i) {
-            None => GuardAction::Skipped,
-            Some((_, snap)) => g
-                .ensure(snap, deadline)
-                .map_err(|e| format!("{}: {e}", g.name()))?,
+        let (action, error) = match snapshots.iter().find(|(j, _)| *j == i) {
+            None => (GuardAction::Skipped, None),
+            Some((_, snap)) => match g.ensure(snap, deadline) {
+                Ok(a) => (a, None),
+                Err(e) => {
+                    errors.push(format!("{}: {e}", g.name()));
+                    (GuardAction::Failed, Some(e.to_string()))
+                }
+            },
         };
         reports.push(GuardReport {
             guard: g.name(),
             action,
+            error,
         });
     }
-    Ok(reports)
+    (reports, errors)
+}
+
+/// The state guards' deadline: the health deadline, but at least a moment
+/// from now, so they still run when the health check already failed.
+fn guard_deadline(deadline: Instant) -> Instant {
+    deadline.max(Instant::now() + Duration::from_secs(2))
 }
 
 /// What the run knows before it changes anything.
@@ -1294,6 +1570,7 @@ struct Before<'a> {
     dir: &'a TrustedDir,
     name: &'a str,
     baseline: Option<HealthSnapshot>,
+    required: BTreeSet<String>,
     from_version: Option<String>,
     snapshots: Vec<(usize, Vec<u8>)>,
     was_active: bool,
@@ -1302,26 +1579,94 @@ struct Before<'a> {
 }
 
 impl Before<'_> {
-    /// The baseline whose peers must come back, unless peer loss is accepted.
-    fn peers<'b>(&'b self, plan: &UpgradePlan) -> Option<&'b HealthSnapshot> {
-        self.baseline.as_ref().filter(|_| !plan.accept_peer_loss)
+    /// The peers that must come back, unless peer loss is accepted.
+    fn required(&self, plan: &UpgradePlan) -> BTreeSet<String> {
+        if plan.accept_peer_loss {
+            BTreeSet::new()
+        } else {
+            self.required.clone()
+        }
     }
 }
 
+/// After a restart: the daemon healthy, then the state guards (as soon as
+/// it runs: DNS and the kill switch must not wait for the peers), then the
+/// peers. The guards run even when the daemon is not healthy.
+#[allow(clippy::too_many_arguments)]
+async fn settle(
+    plan: &UpgradePlan,
+    runner: &dyn CommandRunner,
+    probe: &dyn DaemonProbe,
+    before: &Before<'_>,
+    expect_version: Option<&str>,
+    restarted_at: Instant,
+    before_pid: Option<u32>,
+    clock: Option<&mut Clock>,
+) -> (Vec<GuardReport>, Result<HealthSnapshot, String>) {
+    let deadline = restarted_at + before.timeout;
+    let mut clock = clock;
+    let daemon = wait_daemon(
+        plan,
+        runner,
+        probe,
+        expect_version,
+        restarted_at,
+        before_pid,
+        deadline,
+    )
+    .await;
+    if let Some(c) = clock.as_deref_mut() {
+        c.mark("health");
+    }
+    let (guards, errors) = run_guards(plan, &before.snapshots, guard_deadline(deadline));
+    if let Some(c) = clock.as_deref_mut() {
+        c.mark("guards");
+    }
+    if let Err(e) = daemon {
+        return (guards, Err(e));
+    }
+    if !errors.is_empty() {
+        return (
+            guards,
+            Err(format!("state not preserved: {}", errors.join("; "))),
+        );
+    }
+    let peers = wait_peers(
+        plan,
+        probe,
+        before.baseline.as_ref(),
+        &before.required(plan),
+        restarted_at,
+        deadline,
+    )
+    .await;
+    if let Some(c) = clock {
+        c.mark("peers");
+    }
+    (guards, peers)
+}
+
 /// Run an upgrade: stage, swap, restart, health-check, and roll back on
-/// failure. `Err` means the upgrade was refused before anything changed; a
-/// failed upgrade that was rolled back is an `Ok` report with a
-/// non-[`UpgradeOutcome::Upgraded`] outcome. A service the user had
-/// stopped is upgraded on disk and left stopped.
+/// failure. `Err` means the upgrade could not start (nothing changed); a
+/// refused upgrade (a wire-protocol break without
+/// [`UpgradePlan::accept_peer_loss`]) is an `Ok` report with
+/// [`UpgradeOutcome::Refused`], and a failed upgrade that was rolled back
+/// one with a non-[`UpgradeOutcome::Upgraded`] outcome. A service the user
+/// had stopped is upgraded on disk and left stopped.
 pub async fn run_upgrade(
     plan: &UpgradePlan,
     runner: &dyn CommandRunner,
     probe: &dyn DaemonProbe,
 ) -> Result<UpgradeReport, YipError> {
     let mut clock = Clock::new();
+    let notice = |msg: &str| {
+        if let Some(f) = &plan.on_notice {
+            f(msg);
+        }
+    };
     let (dir_path, name) = crate::securefs::split(&plan.target)?;
     // One descriptor for the binary's directory: checked once, then every
-    // read, write and rename is relative to it.
+    // read, write, rename and run is relative to it.
     let dir = TrustedDir::open(&dir_path, plan.trusted_owner)?;
     if dir.meta(&name).is_none() {
         return Err(YipError::Io(format!(
@@ -1330,6 +1675,9 @@ pub async fn run_upgrade(
         )));
     }
     let _lock = dir.lock(&lock_name(&name))?;
+    // Nothing of the target runs before the directory, the lock and the
+    // file itself are checked.
+    let from_version = checked_version(runner, &dir, &name, plan.trusted_owner)?;
 
     // Preflight: the new daemon must at least run.
     let new_version = match &plan.source {
@@ -1348,23 +1696,54 @@ pub async fn run_upgrade(
             package_version(runner, path)
         }
     };
-    let from_version = binary_version(runner, &plan.target);
     let was_active = plan.backend.is_active(runner);
     let mut warnings = Vec::new();
+    let mut report = UpgradeReport {
+        outcome: UpgradeOutcome::Upgraded,
+        backend: plan.backend.name(),
+        target: plan.target.clone(),
+        from_version: from_version.clone(),
+        to_version: new_version.clone(),
+        total_ms: 0,
+        downtime_ms: 0,
+        phases: Vec::new(),
+        guards: Vec::new(),
+        peers_required: Vec::new(),
+        peers_not_checked: Vec::new(),
+        peers_missing: Vec::new(),
+        warnings: Vec::new(),
+    };
 
     // A wire-protocol break cuts this node off from every peer that is not
     // upgraded too: say so before anything changes, and go on only if the
     // caller accepts it.
-    if let (Some(from), Some(to)) = (&from_version, &new_version) {
-        if let Some(at) = wire_break(from, to) {
-            let notice = wire_break_notice(from, to, &at);
-            if !plan.accept_peer_loss {
-                return Err(YipError::Io(format!(
-                    "{notice} Nothing was changed. To upgrade this node anyway, accept that \
-                     its peers drop out (yipc: --accept-peer-loss)."
-                )));
+    match (&from_version, &new_version) {
+        (Some(from), Some(to)) => {
+            if let Some(at) = wire_break(from, to) {
+                let text = wire_break_notice(from, to, &at);
+                if !plan.accept_peer_loss {
+                    let reason = format!(
+                        "{text} Nothing was changed. To upgrade this node anyway, accept that \
+                         its peers drop out (yipc: --accept-peer-loss)."
+                    );
+                    notice(&reason);
+                    report.outcome = UpgradeOutcome::Refused { reason };
+                    report.total_ms = clock.start.elapsed().as_millis();
+                    return Ok(report);
+                }
+                notice(&format!("{text} Going ahead: peer loss accepted."));
+                warnings.push(text);
             }
-            warnings.push(notice);
+        }
+        (from, to) => {
+            let w = format!(
+                "could not read the {} version, so a wire-protocol break (0.2.x <-> 0.3) was \
+                 not checked; if it is one, the whole mesh has to be upgraded together",
+                if from.is_none() { "running" } else { "new" }
+            );
+            notice(&w);
+            let _ = to;
+            warnings.push(w);
         }
     }
 
@@ -1385,20 +1764,13 @@ pub async fn run_upgrade(
         }
         _ => None,
     };
-    let required = baseline
-        .as_ref()
-        .map(HealthSnapshot::required)
-        .unwrap_or_default();
-    let quiet = baseline
-        .as_ref()
-        .map(HealthSnapshot::quiet)
-        .unwrap_or_default();
-    if !quiet.is_empty() {
-        warnings.push(format!(
-            "not checked (no traffic in the {} s before the upgrade, so possibly offline): {}",
-            RECENT_ACTIVITY.as_secs(),
-            quiet.iter().cloned().collect::<Vec<_>>().join(", ")
-        ));
+    let (required, not_checked) = match (&baseline, plan.accept_peer_loss) {
+        (Some(b), false) => required_peers(plan, probe, b).await,
+        (Some(b), true) => (b.required(), Vec::new()),
+        (None, _) => (BTreeSet::new(), Vec::new()),
+    };
+    if !not_checked.is_empty() {
+        warnings.push(format!("peers not checked: {}", not_checked.join(", ")));
     }
     let timeout = plan
         .health_timeout
@@ -1434,7 +1806,9 @@ pub async fn run_upgrade(
         UpgradeSource::Package { path, .. } => package_install(runner, path, false),
     };
     let to_version = match &plan.source {
-        UpgradeSource::Package { .. } => binary_version(runner, &plan.target),
+        UpgradeSource::Package { .. } => {
+            checked_version(runner, &dir, &name, plan.trusted_owner).unwrap_or(None)
+        }
         UpgradeSource::Binary(_) => new_version,
     };
     clock.mark("install");
@@ -1443,26 +1817,16 @@ pub async fn run_upgrade(
         dir: &dir,
         name: &name,
         baseline,
+        required,
         from_version,
         snapshots,
         was_active,
         timeout,
     };
-    let mut report = UpgradeReport {
-        outcome: UpgradeOutcome::Upgraded,
-        backend: plan.backend.name(),
-        target: plan.target.clone(),
-        from_version: before.from_version.clone(),
-        to_version: to_version.clone(),
-        total_ms: 0,
-        downtime_ms: 0,
-        phases: Vec::new(),
-        guards: Vec::new(),
-        peers_required: required.iter().cloned().collect(),
-        peers_not_checked: quiet.into_iter().collect(),
-        peers_missing: Vec::new(),
-        warnings,
-    };
+    report.to_version = to_version.clone();
+    report.peers_required = before.required.iter().cloned().collect();
+    report.peers_not_checked = not_checked;
+    report.warnings = warnings;
 
     let restarted_at = Instant::now();
     let failure = match install {
@@ -1477,24 +1841,27 @@ pub async fn run_upgrade(
                 Err(e) => Some(e.to_string()),
                 Ok(()) => {
                     clock.mark("restart");
-                    match wait_healthy(
+                    let (guards, result) = settle(
                         plan,
                         runner,
                         probe,
-                        before.peers(plan),
+                        &before,
                         to_version.as_deref(),
                         restarted_at,
                         before_pid,
-                        before.timeout,
+                        Some(&mut clock),
                     )
-                    .await
-                    {
+                    .await;
+                    report.guards = guards;
+                    match result {
                         Err(e) => Some(e),
                         Ok(now) => {
-                            clock.mark("health");
                             if plan.accept_peer_loss {
-                                report.peers_missing =
-                                    required.difference(&now.established()).cloned().collect();
+                                report.peers_missing = before
+                                    .required
+                                    .difference(&now.established())
+                                    .cloned()
+                                    .collect();
                                 if !report.peers_missing.is_empty() {
                                     report.warnings.push(format!(
                                         "peers not back (accepted): {}",
@@ -1502,14 +1869,7 @@ pub async fn run_upgrade(
                                     ));
                                 }
                             }
-                            match run_guards(plan, &before.snapshots, restarted_at + before.timeout)
-                            {
-                                Ok(g) => {
-                                    report.guards = g;
-                                    None
-                                }
-                                Err(e) => Some(format!("state not preserved: {e}")),
-                            }
+                            None
                         }
                     }
                 }
@@ -1519,19 +1879,18 @@ pub async fn run_upgrade(
 
     if let Some(reason) = failure {
         clock.mark("failed");
-        report.outcome = match rollback(plan, runner, probe, &before, &backup_name).await {
-            Ok(guards) => {
-                report.guards = guards;
-                UpgradeOutcome::RolledBack { reason }
-            }
+        let (guards, result) = rollback(plan, runner, probe, &before, &backup_name).await;
+        if !guards.is_empty() {
+            report.guards = guards;
+        }
+        report.outcome = match result {
+            Ok(()) => UpgradeOutcome::RolledBack { reason },
             Err(rollback_error) => UpgradeOutcome::RollbackFailed {
                 reason,
                 rollback_error,
             },
         };
         clock.mark("rollback");
-    } else if was_active {
-        clock.mark("guards");
     }
     report.downtime_ms = if was_active {
         restarted_at.elapsed().as_millis()
@@ -1543,40 +1902,54 @@ pub async fn run_upgrade(
     Ok(report)
 }
 
+/// Puts the previous daemon back and restarts it. The state guards always
+/// run once it was restarted, also when it does not become healthy.
 async fn rollback(
     plan: &UpgradePlan,
     runner: &dyn CommandRunner,
     probe: &dyn DaemonProbe,
     before: &Before<'_>,
     backup_name: &str,
-) -> Result<Vec<GuardReport>, String> {
-    match &plan.source {
+) -> (Vec<GuardReport>, Result<(), String>) {
+    let reinstall = match &plan.source {
         UpgradeSource::Package { rollback, .. } => {
-            package_install(runner, rollback, true).map_err(|e| e.to_string())?
+            package_install(runner, rollback, true).map_err(|e| e.to_string())
         }
-        UpgradeSource::Binary(_) => {
-            let data = before.dir.read(backup_name).map_err(|e| e.to_string())?;
-            install_bytes(before.dir, before.name, &data).map_err(|e| e.to_string())?
-        }
+        UpgradeSource::Binary(_) => before
+            .dir
+            .read(backup_name)
+            .and_then(|data| install_bytes(before.dir, before.name, &data))
+            .map_err(|e| e.to_string()),
+    };
+    if let Err(e) = reinstall {
+        return (Vec::new(), Err(e));
     }
     if !before.was_active {
-        return Ok(Vec::new());
+        return (Vec::new(), Ok(()));
     }
     let before_pid = plan.backend.main_pid(runner);
     let restarted_at = Instant::now();
-    plan.backend.restart(runner).map_err(|e| e.to_string())?;
-    wait_healthy(
+    if let Err(e) = plan.backend.restart(runner) {
+        // Not restarted: the guards still put DNS and the kill switch back.
+        let (guards, errors) = run_guards(plan, &before.snapshots, guard_deadline(restarted_at));
+        let mut msg = e.to_string();
+        if !errors.is_empty() {
+            msg = format!("{msg}; state not preserved: {}", errors.join("; "));
+        }
+        return (guards, Err(msg));
+    }
+    let (guards, result) = settle(
         plan,
         runner,
         probe,
-        before.peers(plan),
+        before,
         before.from_version.as_deref(),
         restarted_at,
         before_pid,
-        before.timeout,
+        None,
     )
-    .await?;
-    run_guards(plan, &before.snapshots, restarted_at + before.timeout)
+    .await;
+    (guards, result.map(|_| ()))
 }
 
 #[cfg(all(test, unix))]
@@ -1594,6 +1967,9 @@ mod tests {
         after: Vec<Option<HealthSnapshot>>,
         before: Option<HealthSnapshot>,
         nudged: Mutex<Vec<String>>,
+        /// Peers whose `rx_packets` move after a ping.
+        answers: Vec<String>,
+        pinged: AtomicUsize,
     }
 
     impl FakeProbe {
@@ -1607,6 +1983,8 @@ mod tests {
                 before,
                 after,
                 nudged: Mutex::new(vec![]),
+                answers: vec![],
+                pinged: AtomicUsize::new(0),
             }
         }
     }
@@ -1616,7 +1994,15 @@ mod tests {
         async fn snapshot(&self) -> Result<HealthSnapshot, YipError> {
             let n = self.restarts.load(Ordering::SeqCst);
             let s = if n == 0 {
-                self.before.clone()
+                let pinged = self.pinged.load(Ordering::SeqCst) as u64;
+                self.before.clone().map(|mut s| {
+                    for p in &mut s.peers {
+                        if self.answers.contains(&p.key) {
+                            p.rx_packets = p.rx_packets.map(|r| r + pinged);
+                        }
+                    }
+                    s
+                })
             } else {
                 self.after[(n - 1).min(self.after.len() - 1)].clone()
             };
@@ -1628,6 +2014,28 @@ mod tests {
                 .lock()
                 .unwrap()
                 .extend(peers.iter().map(|p| p.key.clone()));
+        }
+
+        async fn ping(&self, _peers: &[PeerHealth]) {
+            self.pinged.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Records when it was checked; the state is always unchanged.
+    struct RecordingGuard {
+        hits: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl StateGuard for RecordingGuard {
+        fn name(&self) -> String {
+            "recording".into()
+        }
+        fn capture(&self) -> Result<Option<Vec<u8>>, YipError> {
+            Ok(Some(vec![1]))
+        }
+        fn ensure(&self, _: &[u8], _: Instant) -> Result<GuardAction, YipError> {
+            self.hits.lock().unwrap().push(Instant::now());
+            Ok(GuardAction::Unchanged)
         }
     }
 
@@ -1643,6 +2051,8 @@ mod tests {
                     node_addr: Some(k.to_string()),
                     established: *e,
                     idle_ms: None,
+                    id: None,
+                    rx_packets: None,
                 })
                 .collect(),
         }
@@ -1740,7 +2150,14 @@ mod tests {
         let phases: Vec<_> = report.phases.iter().map(|p| p.phase.as_str()).collect();
         assert_eq!(
             phases,
-            ["preflight", "install", "restart", "health", "guards"]
+            [
+                "preflight",
+                "install",
+                "restart",
+                "health",
+                "guards",
+                "peers"
+            ]
         );
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains("\"result\":\"upgraded\""));
@@ -2004,6 +2421,8 @@ mod tests {
                 node_addr: Some("::1".into()),
                 established: false,
                 idle_ms: None,
+                id: None,
+                rx_packets: None,
             }])
             .await;
         let doc = crate::doctor::ControlQuery::query(&client, "status")
@@ -2040,6 +2459,8 @@ mod tests {
             node_addr: Some(key.into()),
             established,
             idle_ms,
+            id: None,
+            rx_packets: None,
         }
     }
 
@@ -2109,14 +2530,21 @@ mod tests {
         );
         let r = runner(&restarts);
         let mut plan = binary_plan(&target, new);
-        let e = run_upgrade(&plan, &r, &probe)
-            .await
-            .unwrap_err()
-            .to_string();
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = notices.clone();
+        plan.on_notice = Some(Box::new(move |m: &str| {
+            seen.lock().unwrap().push(m.to_string())
+        }));
+        let report = run_upgrade(&plan, &r, &probe).await.unwrap();
+        let e = match &report.outcome {
+            UpgradeOutcome::Refused { reason } => reason.clone(),
+            o => panic!("{o:?}"),
+        };
         assert!(
             e.contains("whole mesh") && e.contains("Nothing was changed"),
             "{e}"
         );
+        assert_eq!(notices.lock().unwrap().as_slice(), std::slice::from_ref(&e));
         assert_eq!(restarts.load(Ordering::SeqCst), 0);
         assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
         assert!(!backup_path(&target).exists());
@@ -2180,7 +2608,10 @@ mod tests {
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
         assert_eq!(report.outcome, UpgradeOutcome::Upgraded, "{report:?}");
         assert!(report.peers_required.is_empty());
-        assert_eq!(report.peers_not_checked, ["fd00::off"]);
+        assert_eq!(
+            report.peers_not_checked,
+            ["fd00::off (no traffic in the last 60 s)"]
+        );
         assert!(report.warnings.iter().any(|w| w.contains("not checked")));
     }
 
@@ -2400,6 +2831,238 @@ mod tests {
             GuardAction::Unchanged
         );
         assert!(g.name().starts_with("file:"));
+    }
+
+    /// The running binary is executed (for its version) only after its
+    /// directory and the file itself passed the trust check, and through
+    /// the checked directory descriptor.
+    #[tokio::test]
+    async fn untrusted_targets_are_never_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let target = dir.path().join("yipd");
+        std::fs::write(
+            &target,
+            format!("#!/bin/sh\ntouch {}\necho yipd 0.3.1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let new = script(dir.path(), "yipd-new", "0.3.2");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let probe = FakeProbe::new(
+            &restarts,
+            Some(snap("0.3.1", 500, &[])),
+            vec![Some(snap("0.3.2", 0, &[]))],
+        );
+        let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = ran.clone();
+        let r = runner_with(
+            restarts.clone(),
+            Box::new(move |prog, _| {
+                log.lock().unwrap().push(prog.to_string());
+                None
+            }),
+        );
+        let target_s = target.to_string_lossy().to_string();
+
+        // A directory owned by someone else: refused, nothing run.
+        let mut plan = binary_plan(&target, new.clone());
+        plan.trusted_owner = me(dir.path()) + 1;
+        assert!(run_upgrade(&plan, &r, &probe).await.is_err());
+        // A group-writable binary in a trusted directory: refused too.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let plan = binary_plan(&target, new.clone());
+        let e = run_upgrade(&plan, &r, &probe)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("refusing to run"), "{e}");
+        assert!(!marker.exists(), "an unchecked binary was executed");
+
+        // Checked: it runs, through the directory descriptor.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let report = run_upgrade(&binary_plan(&target, new), &r, &probe)
+            .await
+            .unwrap();
+        assert_eq!(report.from_version.as_deref(), Some("0.3.1"));
+        assert!(marker.exists());
+        let ran = ran.lock().unwrap();
+        assert!(!ran.contains(&target_s), "{ran:?}");
+    }
+
+    /// DNS and the kill switch are checked as soon as the new daemon runs,
+    /// before the wait for peers.
+    #[tokio::test]
+    async fn guards_run_before_the_peer_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let probe = FakeProbe::new(
+            &restarts,
+            Some(snap("0.3.1", 500, &[("fd00::b", true)])),
+            vec![
+                // B never comes back to the new daemon...
+                Some(snap("0.3.2", 0, &[("fd00::b", false)])),
+                // ...but does to the old one.
+                Some(snap("0.3.1", 0, &[("fd00::b", true)])),
+            ],
+        );
+        let r = runner(&restarts);
+        let hits = Arc::new(Mutex::new(vec![]));
+        let mut plan = binary_plan(&target, new);
+        plan.health_timeout = Some(Duration::from_millis(800));
+        plan.guards
+            .push(Box::new(RecordingGuard { hits: hits.clone() }));
+        let start = Instant::now();
+        let report = run_upgrade(&plan, &r, &probe).await.unwrap();
+        assert!(
+            matches!(&report.outcome, UpgradeOutcome::RolledBack { reason } if reason.contains("peers not re-established")),
+            "{report:?}"
+        );
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 2, "after the upgrade and after the rollback");
+        assert!(
+            hits[0].duration_since(start) < Duration::from_millis(400),
+            "the guards waited for the peers: {:?}",
+            hits[0].duration_since(start)
+        );
+    }
+
+    /// A rollback whose daemon does not come back still puts DNS and the
+    /// kill switch back.
+    #[tokio::test]
+    async fn guards_run_in_a_failed_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let probe = FakeProbe::new(&restarts, Some(snap("0.3.1", 500, &[])), vec![None]);
+        let r = runner(&restarts);
+        let hits = Arc::new(Mutex::new(vec![]));
+        let mut plan = binary_plan(&target, new);
+        plan.health_timeout = Some(Duration::from_millis(150));
+        plan.guards
+            .push(Box::new(RecordingGuard { hits: hits.clone() }));
+        let report = run_upgrade(&plan, &r, &probe).await.unwrap();
+        assert!(
+            matches!(report.outcome, UpgradeOutcome::RollbackFailed { .. }),
+            "{report:?}"
+        );
+        assert_eq!(hits.lock().unwrap().len(), 2);
+        assert_eq!(report.guards.len(), 1);
+    }
+
+    /// `last_activity_ms` moves with what this node sends too: a recent
+    /// peer is required only when it answers a probe (its `rx_packets`
+    /// move).
+    #[tokio::test]
+    async fn only_peers_that_answer_are_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let mut base = snap("0.3.1", 500, &[]);
+        for k in ["fd00::a", "fd00::gone"] {
+            let mut p = peer(k, true, Some(1_000));
+            p.rx_packets = Some(5);
+            base.peers.push(p);
+        }
+        let mut probe = FakeProbe::new(
+            &restarts,
+            Some(base),
+            vec![Some(snap("0.3.2", 0, &[("fd00::a", true)]))],
+        );
+        probe.answers = vec!["fd00::a".into()];
+        let r = runner(&restarts);
+        let report = run_upgrade(&binary_plan(&target, new), &r, &probe)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, UpgradeOutcome::Upgraded, "{report:?}");
+        assert_eq!(report.peers_required, ["fd00::a"]);
+        assert_eq!(report.peers_not_checked.len(), 1);
+        assert!(
+            report.peers_not_checked[0].starts_with("fd00::gone (no reply"),
+            "{:?}",
+            report.peers_not_checked
+        );
+    }
+
+    /// A peer the config lists without an endpoint dials in: this node
+    /// cannot reach it after the restart, so it is not required.
+    #[tokio::test]
+    async fn dial_in_peers_are_not_required() {
+        let d = Dialable::from_config(
+            "listen=0.0.0.0:4433\n[peer]\npublic_key=AA\nendpoint=192.0.2.1:4433\n\
+             [peer]\npublic_key=BB\nalias=laptop\n",
+        );
+        assert_eq!(d.dial_in, ["bb".to_string()].into_iter().collect());
+        assert!(!d.lookup);
+        assert!(Dialable::from_config("rendezvous=203.0.113.1:51821\n").lookup);
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let mut base = snap("0.3.1", 500, &[("fd00::a", true)]);
+        base.peers[0].id = Some("aa".into());
+        let mut laptop = peer("fd00::b", true, None);
+        laptop.id = Some("bb".into());
+        base.peers.push(laptop);
+        let probe = FakeProbe::new(
+            &restarts,
+            Some(base),
+            vec![Some(snap("0.3.2", 0, &[("fd00::a", true)]))],
+        );
+        let r = runner(&restarts);
+        let mut plan = binary_plan(&target, new);
+        plan.dialable = Some(d);
+        let report = run_upgrade(&plan, &r, &probe).await.unwrap();
+        assert_eq!(report.outcome, UpgradeOutcome::Upgraded, "{report:?}");
+        assert_eq!(report.peers_required, ["fd00::a"]);
+        assert!(report.peers_not_checked[0].contains("dials in"));
+    }
+
+    /// The daemon may set the link's DNS itself; that is kept only while it
+    /// keeps every routing domain and default-route. What it lost is put
+    /// back.
+    #[test]
+    fn resolved_guard_restores_lost_routing_domains() {
+        let state = Arc::new(Mutex::new((
+            vec!["10.0.0.53".to_string()],
+            vec!["~corp.example".to_string(), "~mesh.yip".to_string()],
+            true,
+            true,
+        )));
+        let g = ResolvedLinkGuard {
+            link: "yip0".into(),
+            runner: Arc::new(resolved_runner(state.clone())),
+        };
+        let snap = g.capture().unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // The new yipd sets its own server but drops a domain and the
+        // default route.
+        *state.lock().unwrap() = (
+            vec!["10.0.0.99".into()],
+            vec!["~mesh.yip".into()],
+            false,
+            true,
+        );
+        assert_eq!(g.ensure(&snap, deadline).unwrap(), GuardAction::Restored);
+        let s = state.lock().unwrap().clone();
+        assert_eq!(s.0, ["10.0.0.99"]);
+        assert_eq!(s.1, ["~mesh.yip", "~corp.example"]);
+        assert!(s.2);
+        // Equal or stronger: kept as the daemon set it.
+        *state.lock().unwrap() = (
+            vec!["10.0.0.99".into()],
+            vec!["~mesh.yip".into(), "~corp.example".into(), "~extra".into()],
+            true,
+            true,
+        );
+        assert_eq!(g.ensure(&snap, deadline).unwrap(), GuardAction::SetByDaemon);
+        assert_eq!(state.lock().unwrap().1.len(), 3);
     }
 
     /// (dns, domains, default_route, link_present)

@@ -20,11 +20,13 @@
 #   YIPD_DEB    yip .deb to install (systemd mode); or
 #   YIPD_BIN    yipd binary to use (runit mode)
 #   YIPD_NEW    yipd to upgrade to (default: a copy of the installed one)
-#   YIPD_MIXED_NEW  optional: a yipd that does not handshake with the installed
-#               one (yip main against v0.2.1). A is upgraded to it while B stays:
-#               first without --accept-peer-loss (refused before anything
-#               changes, or rolled back when the versions do not show the
-#               break), then with it (upgraded; B reported as not back)
+#   YIPD_MIXED_NEW  optional, space-separated: yipd builds that do not handshake
+#               with the installed one (yip main against v0.2.1). For each, A
+#               is upgraded to it while B stays: first without
+#               --accept-peer-loss (refused before anything changes, exit 4,
+#               or rolled back when the versions do not show the break), then
+#               with it (upgraded; B reported as not back), then back to A's
+#               own build, after which B must be reachable again
 #   BACKEND     systemd (default) or runit
 #   A_NS        netns for node A (default: a fresh one). A_NS= (empty) runs A
 #               in the root netns so systemd-resolved sees its link; CI only.
@@ -359,67 +361,91 @@ echo "bundle: no secrets, no underlay addresses"
 
 # ---------------------------------------------------------------------------
 MIXED_RESULT=n/a
-if [ -n "${YIPD_MIXED_NEW:-}" ]; then
-    MIXED=$WORK/yipd-mixed
-    cp "$YIPD_MIXED_NEW" "$MIXED"
-    chmod 0755 "$MIXED"
-    FROM_V=$("$TARGET" --version)
-    TO_V=$("$MIXED" --version)
-    log "mixed mesh: A $FROM_V -> $TO_V (a build that does not handshake with B's), B stays on $("$B_BIN" --version)"
-    wait_ping ina "$B_OVL" || fail "tunnel down before the mixed step"
-    below_03() { # VERSION-LINE: true below 0.3
-        local v
-        v=$(printf '%s' "$1" | sed -n 's/[^0-9]*\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
-        set -- $v
-        [ "$1" -eq 0 ] && [ "$2" -lt 3 ]
-    }
-    if below_03 "$FROM_V" && ! below_03 "$TO_V"; then BREAK_SHOWN=1; else BREAK_SHOWN=0; fi
-    GOOD_SUM=$(sha256sum < "$TARGET")
-    mixed_upgrade() { # name args...
-        local name=$1; shift
-        local rc=0
-        ina "$YIPC" upgrade "${SVC_ARGS[@]}" --target "$TARGET" --config "$A_CONF" --socket "$A_SOCK" \
-            --dns-link "$A_DEV" --killswitch-table "$KS_TABLE" --json --binary "$MIXED" "$@" \
-            </dev/null > "$WORK/$name.json" 2> "$WORK/$name.err" || rc=$?
-        cat "$WORK/$name.json" "$WORK/$name.err"
-        return "$rc"
-    }
+below_03() { # VERSION-LINE: true below 0.3
+    local v
+    v=$(printf '%s' "$1" | sed -n 's/[^0-9]*\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+    set -- $v
+    [ "$1" -eq 0 ] && [ "$2" -lt 3 ]
+}
+mixed_upgrade() { # name binary args...
+    local name=$1 bin=$2; shift 2
+    local rc=0
+    ina "$YIPC" upgrade "${SVC_ARGS[@]}" --target "$TARGET" --config "$A_CONF" --socket "$A_SOCK" \
+        --dns-link "$A_DEV" --killswitch-table "$KS_TABLE" --json --binary "$bin" "$@" \
+        </dev/null > "$WORK/$name.json" 2> "$WORK/$name.err" || rc=$?
+    cat "$WORK/$name.json" "$WORK/$name.err"
+    return "$rc"
+}
+# One pass per build in YIPD_MIXED_NEW (space-separated): A to that build,
+# which does not handshake with B's, without and with --accept-peer-loss;
+# then A back to its own build, and the tunnel must return.
+mixed_pass() { # n binary
+    local n=$1 src=$2 rc result
+    local mixed=$WORK/yipd-mixed-$n orig=$WORK/yipd-orig-$n
+    cp "$src" "$mixed"; chmod 0755 "$mixed"
+    cp "$TARGET" "$orig"; chmod 0755 "$orig"
+    local from_v to_v break_shown
+    from_v=$("$TARGET" --version)
+    to_v=$("$mixed" --version)
+    log "mixed $n: A $from_v -> $to_v (a build that does not handshake with B's), B stays on $("$B_BIN" --version)"
+    wait_ping ina "$B_OVL" || fail "mixed $n: tunnel down before the step"
+    if below_03 "$from_v" && ! below_03 "$to_v"; then break_shown=1; else break_shown=0; fi
+    local good_sum
+    good_sum=$(sha256sum < "$TARGET")
 
-    log "mixed 1: without --accept-peer-loss"
-    rc=0; mixed_upgrade mixed-refused || rc=$?
-    if [ "$BREAK_SHOWN" = 1 ]; then
-        [ "$rc" = 1 ] || fail "mixed 1: yipc exited $rc, expected 1 (refused)"
-        grep -q "whole mesh" "$WORK/mixed-refused.err" || fail "mixed 1: no whole-mesh notice"
-        grep -q "Nothing was changed" "$WORK/mixed-refused.err" || fail "mixed 1: refusal does not say nothing changed"
-        MIXED_RESULT="refused before any change"
+    log "mixed $n.1: without --accept-peer-loss"
+    rc=0; mixed_upgrade "mixed$n-plain" "$mixed" || rc=$?
+    if [ "$break_shown" = 1 ]; then
+        [ "$rc" = 4 ] || fail "mixed $n.1: yipc exited $rc, expected 4 (refused)"
+        grep -q '"result": "refused"' "$WORK/mixed$n-plain.json" || fail "mixed $n.1: no refusal recorded"
+        grep -q "whole mesh" "$WORK/mixed$n-plain.err" || fail "mixed $n.1: no whole-mesh notice"
+        grep -q "Nothing was changed" "$WORK/mixed$n-plain.err" || fail "mixed $n.1: refusal does not say nothing changed"
+        result="refused before any change"
     else
         # The versions do not show the break (yip main 78beba6 still calls
         # itself 0.2.1): the health check finds B missing and rolls back.
-        [ "$rc" = 2 ] || fail "mixed 1: yipc exited $rc, expected 2 (rolled back)"
-        grep -q '"result": "rolled_back"' "$WORK/mixed-refused.json" || fail "mixed 1: no rollback recorded"
-        grep -q "peers not re-established" "$WORK/mixed-refused.json" || fail "mixed 1: rollback not for the missing peer"
-        MIXED_RESULT="rolled back (B not back; versions do not show the break)"
+        [ "$rc" = 2 ] || fail "mixed $n.1: yipc exited $rc, expected 2 (rolled back)"
+        grep -q '"result": "rolled_back"' "$WORK/mixed$n-plain.json" || fail "mixed $n.1: no rollback recorded"
+        grep -q "peers not re-established" "$WORK/mixed$n-plain.json" || fail "mixed $n.1: rollback not for the missing peer"
+        result="rolled back (B not back; versions do not show the break)"
     fi
-    [ "$(sha256sum < "$TARGET")" = "$GOOD_SUM" ] || fail "mixed 1: the binary was changed"
+    [ "$(sha256sum < "$TARGET")" = "$good_sum" ] || fail "mixed $n.1: the binary was changed"
     check_state
+    wait_ping ina "$B_OVL" || fail "mixed $n.1: A does not reach B afterwards"
 
-    log "mixed 2: with --accept-peer-loss"
-    rc=0; mixed_upgrade mixed-accepted --accept-peer-loss || rc=$?
-    [ "$rc" = 0 ] || fail "mixed 2: yipc exited $rc, expected 0"
-    grep -q '"result": "upgraded"' "$WORK/mixed-accepted.json" || fail "mixed 2: not upgraded"
-    cmp -s "$MIXED" "$TARGET" || fail "mixed 2: target is not the new binary"
-    if [ "$BREAK_SHOWN" = 1 ]; then
-        grep -q "whole mesh" "$WORK/mixed-accepted.err" || fail "mixed 2: no whole-mesh warning before the upgrade"
+    log "mixed $n.2: with --accept-peer-loss"
+    rc=0; mixed_upgrade "mixed$n-accepted" "$mixed" --accept-peer-loss || rc=$?
+    [ "$rc" = 0 ] || fail "mixed $n.2: yipc exited $rc, expected 0"
+    grep -q '"result": "upgraded"' "$WORK/mixed$n-accepted.json" || fail "mixed $n.2: not upgraded"
+    cmp -s "$mixed" "$TARGET" || fail "mixed $n.2: target is not the new binary"
+    if [ "$break_shown" = 1 ]; then
+        grep -q "whole mesh" "$WORK/mixed$n-accepted.err" || fail "mixed $n.2: no whole-mesh warning before the upgrade"
     fi
-    ina nft list table $KS_TABLE >/dev/null || fail "mixed 2: kill switch table gone"
-    [ "$(leaks)" = 0 ] || fail "mixed 2: B saw $(leaks) non-tunnel packets from A"
+    ina nft list table $KS_TABLE >/dev/null || fail "mixed $n.2: kill switch table gone"
+    [ "$(leaks)" = 0 ] || fail "mixed $n.2: B saw $(leaks) non-tunnel packets from A"
     if wait_ping ina "$B_OVL"; then
-        echo "mixed 2: A still reaches B over the tunnel"
-        MIXED_RESULT="$MIXED_RESULT; accepted: upgraded, B still reachable"
+        echo "mixed $n.2: A still reaches B over the tunnel"
+        result="$result; accepted: upgraded, B still reachable"
     else
-        echo "mixed 2: A no longer reaches B (the versions do not handshake), as expected"
-        MIXED_RESULT="$MIXED_RESULT; accepted: upgraded, B unreachable as expected"
+        echo "mixed $n.2: A no longer reaches B (the versions do not handshake), as expected"
+        result="$result; accepted: upgraded, B unreachable as expected"
     fi
+
+    log "mixed $n.3: A back to $from_v"
+    rc=0; mixed_upgrade "mixed$n-back" "$orig" --accept-peer-loss || rc=$?
+    [ "$rc" = 0 ] || fail "mixed $n.3: yipc exited $rc, expected 0"
+    cmp -s "$orig" "$TARGET" || fail "mixed $n.3: target is not A's own build"
+    wait_ping ina "$B_OVL" || fail "mixed $n.3: A does not reach B after going back"
+    check_state
+    result="$result; back: B reachable"
+    if [ "$MIXED_RESULT" = n/a ]; then MIXED_RESULT="[$n] $result"; else MIXED_RESULT="$MIXED_RESULT / [$n] $result"; fi
+}
+if [ -n "${YIPD_MIXED_NEW:-}" ]; then
+    n=0
+    for bin in $YIPD_MIXED_NEW; do
+        n=$((n + 1))
+        mixed_pass "$n" "$bin"
+    done
 fi
 
 log "results"
