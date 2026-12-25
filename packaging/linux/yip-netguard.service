@@ -11,11 +11,13 @@ Wants=network-pre.target
 [Service]
 Type=simple
 # Re-apply a kill switch that was armed before the reboot (no-op otherwise).
-# "-": a failed restore (a saved state that is refused, or unreadable) must
-# not keep the watcher from starting; it logs why and keeps the table.
+# "-": a failed restore must not keep the watcher from starting, which
+# keeps trying. Until one succeeds nothing is installed (at boot there is no
+# table yet); `killswitch status` and the app's card report it as an error.
 ExecStartPre=-/usr/bin/yip-netguard killswitch restore
-# Then keep it in force: re-arm when the table vanishes (a firewall reload)
-# or yipd restarts, and keep the summary in /run/yip-netguard current.
+# Then keep it in force: re-arm at once on an nftables event that removed
+# the table (a firewall reload), or at the next poll, or when yipd restarts,
+# and keep the summary in /run/yip-netguard current.
 ExecStart=/usr/bin/yip-netguard killswitch watch
 Restart=always
 RestartSec=2

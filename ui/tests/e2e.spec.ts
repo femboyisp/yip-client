@@ -1248,6 +1248,38 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await expect(card.getByTestId('killswitch-state')).toHaveText('OFF');
     });
 
+    test('39d. Kill switch: the periodic refresh keeps a changed setting, and Arm sends what is shown', async ({ page }) => {
+      await page.clock.install();
+      await page.goto('/');
+      const card = page.getByTestId('killswitch-card');
+      const lan = card.getByTestId('killswitch-allow-lan');
+      await lan.check();
+      await card.getByTestId('killswitch-arm').click();
+      await expect(card.getByTestId('killswitch-state')).toHaveText('ARMED');
+      await expect(lan).toBeChecked();
+      // Changed back just before arming again; a refresh passes in between.
+      await lan.uncheck();
+      await page.clock.runFor(6000);
+      await page.waitForTimeout(200);
+      await expect(lan).not.toBeChecked();
+      await card.getByTestId('killswitch-arm').click();
+      const sent = await page.evaluate(
+        () => (window as unknown as Record<string, { allowLan: boolean }>).__yipLastKillSwitchArm,
+      );
+      expect(sent.allowLan).toBe(false);
+    });
+
+    test('40b. Kill switch: a state that cannot be trusted is UNKNOWN, never ARMED', async ({ page }) => {
+      await page.addInitScript(() => {
+        (window as unknown as Record<string, unknown>).__yipMockKillSwitchUnknown =
+          "the kill switch's state is unknown: /run/yip-netguard/status.json is 100 s old";
+      });
+      await page.goto('/');
+      const card = page.getByTestId('killswitch-card');
+      await expect(card.getByTestId('killswitch-state')).toHaveText('UNKNOWN');
+      await expect(card.getByTestId('killswitch-error')).toContainText('100 s old');
+    });
+
     test('40. Kill switch: an unreadable state file is shown as an error, not as off', async ({ page }) => {
       await page.addInitScript(() => {
         (window as unknown as Record<string, unknown>).__yipMockKillSwitchError =

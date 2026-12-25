@@ -1247,6 +1247,8 @@ export interface KillSwitchSettings {
 /** `yip-netguard killswitch status`: what the kernel has, and any error. */
 export interface KillSwitchStatus {
   armed: boolean;
+  /** The state can't be trusted (summary missing, unreadable, old or future-dated): never shown as armed. */
+  unknown?: boolean;
   status: {
     nft_table: boolean;
     blocked_packets?: number | null;
@@ -1290,6 +1292,17 @@ const mockKillSwitch: { status: KillSwitchStatus } = {
   },
 };
 
+/** The status to show when the state can't be read. */
+export function unknownKillSwitchStatus(why: string): KillSwitchStatus {
+  return {
+    armed: false,
+    unknown: true,
+    status: { nft_table: false, blocked_packets: null },
+    saved: null,
+    error: why,
+  };
+}
+
 function mockKillSwitchError(): string | null {
   const w = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : {};
   return typeof w.__yipMockKillSwitchError === 'string' ? (w.__yipMockKillSwitchError as string) : null;
@@ -1298,6 +1311,10 @@ function mockKillSwitchError(): string | null {
 export async function getKillSwitchStatus(): Promise<KillSwitchStatus> {
   if (isTauriEnvironment()) {
     return await invoke<KillSwitchStatus>('netguard_killswitch_status');
+  }
+  const w = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : {};
+  if (typeof w.__yipMockKillSwitchUnknown === 'string') {
+    return unknownKillSwitchStatus(w.__yipMockKillSwitchUnknown as string);
   }
   return { ...mockKillSwitch.status, error: mockKillSwitchError() ?? mockKillSwitch.status.error };
 }
@@ -1315,6 +1332,10 @@ export async function armKillSwitch(opts: KillSwitchArmOptions): Promise<{ warni
     });
   }
   if (opts.exitNode) throw new Error(KILL_SWITCH_EXIT_NODE_REFUSED);
+  if (typeof window !== 'undefined') {
+    // Tests read what the card sent.
+    (window as unknown as Record<string, unknown>).__yipLastKillSwitchArm = { ...opts };
+  }
   mockKillSwitch.status = {
     armed: true,
     status: { nft_table: true, blocked_packets: 0 },

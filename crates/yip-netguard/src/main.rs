@@ -46,6 +46,7 @@ mod linux {
     use yip_netguard::dns::{self, resolvconf, resolved, Backend, DnsState, SplitDnsConfig};
     use yip_netguard::killswitch::{ipv6_available, KillSwitch, Roots};
     use yip_netguard::nft::{self, KillSwitchConfig};
+    use yip_netguard::nftwatch;
     use yip_netguard::ops::{Ops, Watcher};
     use yip_netguard::policy;
     use yip_netguard::public;
@@ -74,10 +75,11 @@ mod linux {
 
     /// Updates the world-readable summary the app shows. Never fails the
     /// command it follows.
+    /// Under the kill-switch lock, so a pass that read ARMED cannot write
+    /// it after a concurrent disarm.
     fn publish<R: CommandRunner + ?Sized>(ops: &Ops<'_, R>) {
-        match ops.status() {
-            Ok(report) => publish_report(&report),
-            Err(e) => eprintln!("yip-netguard: warning: cannot read the status to publish: {e}"),
+        if let Err(e) = ops.status_and(publish_report) {
+            eprintln!("yip-netguard: warning: cannot read the status to publish: {e}");
         }
     }
 
@@ -202,19 +204,61 @@ mod linux {
         store: &StateStore,
         interval: std::time::Duration,
     ) -> ! {
-        eprintln!("yip-netguard: watching the kill switch every {interval:?}");
-        let mut watcher = Watcher::default();
-        // The tunnel ifindex the saved DNS was last applied to. `None` at
-        // start, so a tunnel that is already up is re-applied once.
-        let mut dns_ifindex: Option<i32> = None;
-        loop {
-            for line in watcher.pass(ops) {
-                eprintln!("yip-netguard: {line}");
-            }
-            publish(ops);
-            dns_ifindex = watch_dns(store, dns_ifindex);
-            std::thread::sleep(interval);
+        eprintln!(
+            "yip-netguard: watching the kill switch on nftables events, and every {interval:?}"
+        );
+        // Subscribe before the first check, so a flush in between is seen
+        // (wait for `nft monitor` to start, at most a second).
+        let (tx, rx) = std::sync::mpsc::channel();
+        nftwatch::spawn("nft", tx);
+        if let Ok(nftwatch::Event::SourceEnded(why)) =
+            rx.recv_timeout(std::time::Duration::from_secs(1))
+        {
+            eprintln!("yip-netguard: {why}; polling every {interval:?} and retrying");
         }
+        std::thread::scope(|scope| {
+            // DNS upkeep on its own thread: a hung D-Bus or nmcli call there
+            // must never delay a re-arm.
+            scope.spawn(|| {
+                // The tunnel ifindex the saved DNS was last applied to.
+                // `None` at start, so a tunnel that is already up is
+                // re-applied once.
+                let mut dns_ifindex: Option<i32> = None;
+                loop {
+                    dns_ifindex = watch_dns(store, dns_ifindex);
+                    std::thread::sleep(interval);
+                }
+            });
+            let mut watcher = Watcher::default();
+            loop {
+                // Each pass compares with the kernel and re-arms only when
+                // the table is gone or outdated, so the events our own arm
+                // causes end in one quiet pass.
+                for line in watcher.pass(ops) {
+                    eprintln!("yip-netguard: {line}");
+                }
+                publish(ops);
+                match rx.recv_timeout(interval) {
+                    Ok(first) => {
+                        for ev in std::iter::once(first).chain(rx.try_iter()) {
+                            match ev {
+                                nftwatch::Event::SourceEnded(why) => eprintln!(
+                                    "yip-netguard: {why}; checking now, starting it again in {:?}, polling meanwhile",
+                                    nftwatch::RESTART_DELAY
+                                ),
+                                nftwatch::Event::Started | nftwatch::Event::Changed => {}
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    // The monitor thread keeps its sender while it runs.
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        std::thread::sleep(interval)
+                    }
+                }
+            }
+        });
+        unreachable!("the watch loop never ends")
     }
 
     /// The mesh servers of a saved DNS state, for [`resolvconf::strip_with`].
@@ -352,9 +396,12 @@ mod linux {
                 json(&report)
             }
             Command::Status => {
-                let report = ops.status()?;
-                publish_report(&report);
-                json(&report)
+                let mut out = None;
+                ops.status_and(|r| {
+                    publish_report(r);
+                    out = Some(json(r));
+                })?;
+                out.expect("status_and calls back")
             }
             // Boot, the watcher, and yipd upgrades (yip-client #60) call this:
             // re-apply the saved kill switch with yipd's current endpoints,

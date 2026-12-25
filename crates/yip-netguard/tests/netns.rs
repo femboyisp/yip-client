@@ -173,6 +173,50 @@ impl Drop for Cleanup {
     }
 }
 
+/// Installs the policy routing an earlier version (a1b261e) armed with: the
+/// two rules and the `unreachable` default in table 31081.
+fn install_old_routing(ns: &str) {
+    for fam in ["-4", "-6"] {
+        ns_must(
+            ns,
+            &[
+                "ip",
+                fam,
+                "route",
+                "replace",
+                "unreachable",
+                "default",
+                "table",
+                "31081",
+                "metric",
+                "4278198272",
+            ],
+        );
+        ns_must(
+            ns,
+            &[
+                "ip",
+                fam,
+                "rule",
+                "add",
+                "table",
+                "main",
+                "suppress_prefixlength",
+                "0",
+                "priority",
+                "31080",
+            ],
+        );
+        ns_must(
+            ns,
+            &[
+                "ip", fam, "rule", "add", "not", "fwmark", "0x7969", "table", "31081", "priority",
+                "31081",
+            ],
+        );
+    }
+}
+
 /// No kill-switch `ip rule`s and no routes in its table, in either family.
 fn assert_no_routing(ns: &str) {
     for fam in ["-4", "-6"] {
@@ -318,13 +362,19 @@ impl KillSwitchLab {
         ns_run(&self.client, &full, &self.env())
     }
 
-    /// Starts `yip-netguard killswitch watch` in the client namespace.
+    /// Starts `yip-netguard killswitch watch` in the client namespace,
+    /// polling every second.
     fn spawn_watcher(&self) -> Child {
+        self.spawn_watcher_every("1")
+    }
+
+    /// Starts the watcher with a poll interval of `secs`.
+    fn spawn_watcher_every(&self, secs: &str) -> Child {
         Command::new("ip")
             .args(["netns", "exec", &self.client])
             .args(self.prefix())
             .arg(helper_bin())
-            .args(["killswitch", "watch", "--interval", "1"])
+            .args(["killswitch", "watch", "--interval", secs])
             .envs(self.env())
             .stdin(Stdio::null())
             .spawn()
@@ -1149,7 +1199,7 @@ fn routed_lab(rp: &str) {
         &["nft", "-f", dir.join("leak.nft").to_str().unwrap()],
     );
 
-    let lab = KillSwitchLab {
+    let mut lab = KillSwitchLab {
         client: client.clone(),
         dir: dir.clone(),
         listener_log: dir.join("far.log"),
@@ -1157,9 +1207,13 @@ fn routed_lab(rp: &str) {
         state_dir: dir.join("state"),
         run_dir: dir.join("run"),
         yipd_conf: dir.join("yipd.conf"),
-        cgroup: format!("ygr-{id}-none"),
+        cgroup: format!("ygr-{id}-{rp}"),
         cgroups: false,
     };
+    if let Some(cg) = make_cgroup(&lab.cgroup) {
+        cleanup.cgroups.push(cg);
+        lab.cgroups = true;
+    }
     // Peers by address in both families, one of them on a ULA (fd00::/8,
     // which the mesh drops would otherwise catch), and an IP-literal
     // control server.
@@ -1205,18 +1259,16 @@ fn routed_lab(rp: &str) {
         "the helper must run inside the test namespace"
     );
 
-    // Exit-node mode is refused and leaves nothing behind.
-    let o = lab.helper(&["killswitch", "arm", "--tunnel", "yip0", "--exit-node"]);
-    assert!(!o.ok, "an exit node must be refused: {}", o.stdout);
-    assert!(o.stderr.contains("exit node"), "{}", o.stderr);
-    assert!(!ns_must(&client, &["nft", "list", "tables"]).contains("yip_killswitch"));
-    assert_no_routing(&client);
-    assert!(!lab.state_dir.join("killswitch.json").exists());
+    // An earlier version's policy routing is still there (an upgrade):
+    // the routed peers are cut off until arming removes it.
+    install_old_routing(&client);
+    assert!(lab
+        .probe("udp", "10.234.0.9", 4500, "old")
+        .starts_with("error"));
 
     let arm = ["killswitch", "arm", "--tunnel", "yip0"];
     let o = lab.helper(&arm);
     assert!(o.ok, "arm failed: {}", o.stderr);
-    assert_no_routing(&client);
 
     // The peers behind the router, in both families and on the ULA, and
     // the control server.
@@ -1225,11 +1277,28 @@ fn routed_lab(rp: &str) {
         ("2001:db8:34::9", "u6"),
         ("fd34::9", "ula"),
     ] {
-        assert_eq!(lab.probe("udp", host, 4500, payload), "sent", "{host}");
+        assert_eq!(
+            lab.probe("udp", host, 4500, payload),
+            "sent",
+            "{host}:4500 must be reachable"
+        );
         assert!(lab.received(payload), "{host}:4500 must be reachable");
     }
     assert_eq!(lab.probe("tcp", "10.234.0.9", 8443, "x"), "sent");
     assert!(KillSwitchLab::log_has(&lab.listener_log, "tcp8443"));
+    // Arming removed the old rules and routes, and installed none.
+    assert_no_routing(&client);
+    // A peer behind the router that yipd learned at runtime (no static
+    // entry): yipd's tunnel socket, by cgroup and listen port, reaches it.
+    if lab.cgroups {
+        assert_eq!(
+            lab.probe_as_yipd("10.234.0.9", 4501, "learned", 4600),
+            "sent"
+        );
+        assert!(lab.received("learned"));
+    } else {
+        eprintln!("SKIPPED (cgroup): a runtime-learned peer behind the router");
+    }
     // Other ports on the same hosts stay blocked.
     for (host, payload) in [
         ("10.234.0.9", "x4"),
@@ -1254,7 +1323,9 @@ fn routed_lab(rp: &str) {
     );
     let ticks_now = || read(&ticks).trim().parse::<u64>().unwrap_or(0);
     wait_for("the generator", || ticks_now() > 2);
-    cleanup.children.push(lab.spawn_watcher());
+    let w = lab.spawn_watcher();
+    let first_watcher = w.id().to_string();
+    cleanup.children.push(w);
     for _ in 0..3 {
         assert!(lab.helper(&arm).ok);
     }
@@ -1317,8 +1388,79 @@ fn routed_lab(rp: &str) {
     assert_eq!(lab.probe("udp", "2001:db8:34::9", 4500, "after6"), "sent");
     assert!(lab.received("after6"));
 
+    // Another program flushes the ruleset (a firewall reload). The watcher
+    // polls only every 10 minutes here, so a quick re-arm comes from the
+    // nftables event. Nothing blocks between the flush and the re-arm; the
+    // router counts what got out in that gap.
+    must("kill", &[&first_watcher]);
+    let watcher = lab.spawn_watcher_every("600");
+    let watcher_pid = watcher.id().to_string();
+    cleanup.children.push(watcher);
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut generator = ns_spawn(
+        &client,
+        &[
+            "python3",
+            dir.join("gen.py").to_str().unwrap(),
+            ticks.to_str().unwrap(),
+        ],
+    );
+    let has_table = || {
+        ns_run(&client, &["nft", "list", "tables"], &[])
+            .stdout
+            .contains("yip_killswitch")
+    };
+    let flush_and_time = |what: &str| -> (Duration, u64) {
+        let leaks_before = router_leaks(&router);
+        let t0 = Instant::now();
+        ns_must(&client, &["nft", "flush", "ruleset"]);
+        let start = Instant::now();
+        while !has_table() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{what}: no re-arm within 5 s of a flush (the poll is 600 s, so the event did not work)"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let gap = t0.elapsed();
+        std::thread::sleep(Duration::from_millis(200));
+        let leaked = router_leaks(&router) - leaks_before;
+        eprintln!("{what}: re-armed {gap:?} after the flush; {leaked} packets got out meanwhile");
+        (gap, leaked)
+    };
+    // Upper limits: the re-arm within a second of the flush, and fewer
+    // packets out than the generator sends in a second (about 250).
+    const MAX_GAP: Duration = Duration::from_secs(1);
+    const MAX_LEAKED: u64 = 250;
+    for i in 0..5 {
+        let (gap, leaked) = flush_and_time(&format!("flush {i} (rp_filter={rp})"));
+        assert!(gap < MAX_GAP, "flush {i}: re-armed after {gap:?}");
+        assert!(leaked < MAX_LEAKED, "flush {i}: {leaked} packets got out");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // The event source ends (killed): it is started again, and the next
+    // flush is still re-armed at once.
+    must("pkill", &["-KILL", "-P", &watcher_pid, "-x", "nft"]);
+    std::thread::sleep(Duration::from_millis(2000));
+    let (gap, leaked) = flush_and_time(&format!(
+        "flush after nft monitor was killed (rp_filter={rp})"
+    ));
+    assert!(gap < MAX_GAP && leaked < MAX_LEAKED, "{gap:?}, {leaked}");
+    let _ = generator.kill();
+    let _ = generator.wait();
+
+    // An earlier version's rules put back while armed: disarm removes them.
+    install_old_routing(&client);
     let o = lab.helper(&["killswitch", "disarm"]);
     assert!(o.ok, "disarm failed: {}", o.stderr);
     assert_no_routing(&client);
+
+    // Exit-node mode is refused and leaves nothing behind.
+    let o = lab.helper(&["killswitch", "arm", "--tunnel", "yip0", "--exit-node"]);
+    assert!(!o.ok, "an exit node must be refused: {}", o.stdout);
+    assert!(o.stderr.contains("exit node"), "{}", o.stderr);
+    assert!(!ns_must(&client, &["nft", "list", "tables"]).contains("yip_killswitch"));
+    assert_no_routing(&client);
+    assert!(!lab.state_dir.join("killswitch.json").exists());
     drop(cleanup);
 }

@@ -5,6 +5,7 @@
     disarmKillSwitch,
     getKillSwitchStatus,
     killSwitchNeedsAdmin,
+    unknownKillSwitchStatus,
     type KillSwitchStatus,
   } from '$lib/api';
 
@@ -24,19 +25,37 @@
   let actionError = $state<string | null>(null);
   let needsAdmin = $state(false);
   let warnings = $state<string[]>([]);
+  /** The user changed a setting since the form was last filled: refreshes
+   * leave the form alone, so Arm sends what is shown. */
+  let formChanged = $state(false);
 
-  async function refresh() {
+  /** Updates the status; fills the form from the saved settings only when
+   * `fillForm` (first load, after arming) and the user has changed nothing. */
+  async function refresh(fillForm = false) {
     try {
       status = await getKillSwitchStatus();
-      const saved = status.saved?.config;
-      if (saved) {
-        allowLan = saved.allow_lan;
-        allowForward = saved.allow_forward;
-      }
     } catch (e) {
-      actionError = e instanceof Error ? e.message : String(e);
+      // Never keep showing an earlier ARMED when the state can't be read.
+      status = unknownKillSwitchStatus(e instanceof Error ? e.message : String(e));
+    }
+    const saved = status.saved?.config;
+    if (fillForm && !formChanged && saved) {
+      allowLan = saved.allow_lan;
+      allowForward = saved.allow_forward;
     }
   }
+
+  const badge = $derived(
+    status === null
+      ? { text: 'CHECKING', cls: 'border-neutral-700 text-neutral-400' }
+      : status.unknown
+        ? { text: 'UNKNOWN', cls: 'border-yellow-700 text-yellow-400' }
+        : status.armed
+          ? { text: 'ARMED', cls: 'border-green-700 text-green-400' }
+          : status.saved
+            ? { text: 'NOT IN FORCE', cls: 'border-red-800 text-red-400' }
+            : { text: 'OFF', cls: 'border-neutral-700 text-neutral-400' },
+  );
 
   /** How often the card re-reads the status while it is open. Reading
    * never asks for a password: it is the summary the helper's watch
@@ -44,7 +63,7 @@
   const REFRESH_MS = 5000;
 
   onMount(() => {
-    refresh();
+    refresh(true);
     const t = setInterval(() => {
       if (!busy) refresh();
     }, REFRESH_MS);
@@ -59,13 +78,15 @@
     try {
       const report = await armKillSwitch({ tunnel, exitNode, allowLan, allowForward, admin });
       warnings = report.warnings ?? [];
+      // Armed with what the form shows: it is in step with the saved state.
+      formChanged = false;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       actionError = msg;
       needsAdmin = !admin && killSwitchNeedsAdmin(msg);
     } finally {
       busy = false;
-      await refresh();
+      await refresh(true);
     }
   }
 
@@ -93,13 +114,8 @@
         KILL SWITCH (LINUX)
       </h2>
     </div>
-    <span
-      data-testid="killswitch-state"
-      class="text-[10px] font-mono px-1.5 py-0.5 rounded border {status?.armed
-        ? 'border-green-700 text-green-400'
-        : 'border-neutral-700 text-neutral-400'}"
-    >
-      {status === null ? 'CHECKING' : status.armed ? 'ARMED' : 'OFF'}
+    <span data-testid="killswitch-state" class="text-[10px] font-mono px-1.5 py-0.5 rounded border {badge.cls}">
+      {badge.text}
     </span>
   </div>
 
@@ -149,7 +165,13 @@
 
   <div class="space-y-3">
     <label class="flex items-start gap-2 text-[11px] font-mono text-neutral-300">
-      <input type="checkbox" bind:checked={allowLan} disabled={busy} data-testid="killswitch-allow-lan" />
+      <input
+        type="checkbox"
+        bind:checked={allowLan}
+        onchange={() => (formChanged = true)}
+        disabled={busy}
+        data-testid="killswitch-allow-lan"
+      />
       <span>
         <span class="font-bold">Allow local network</span>: this computer may reach private and link-local
         addresses outside the tunnel (printers, file shares, and replies to SSH from the LAN). DNS to the LAN
@@ -159,7 +181,13 @@
       </span>
     </label>
     <label class="flex items-start gap-2 text-[11px] font-mono text-neutral-300">
-      <input type="checkbox" bind:checked={allowForward} disabled={busy} data-testid="killswitch-allow-forward" />
+      <input
+        type="checkbox"
+        bind:checked={allowForward}
+        onchange={() => (formChanged = true)}
+        disabled={busy}
+        data-testid="killswitch-allow-forward"
+      />
       <span>
         <span class="font-bold">Allow forwarded traffic to the local network</span>: containers and virtual
         machines on this computer may reach those addresses too. Their other traffic is blocked outside the
@@ -185,7 +213,7 @@
     <button
       type="button"
       onclick={disarm}
-      disabled={busy || (status !== null && !status.armed && !status.error)}
+      disabled={busy || (status !== null && !status.armed && !status.error && !status.saved)}
       class="py-1 px-3 rounded border border-neutral-700 text-neutral-300 text-[11px] font-mono"
     >
       Disarm

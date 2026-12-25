@@ -229,6 +229,21 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     /// state is readable.
     pub fn status(&self) -> Result<StatusReport> {
         let lock = self.store.lock_killswitch_within(WATCH_LOCK_WAIT);
+        self.status_locked(lock.as_ref().err().map(|e| e.to_string()))
+    }
+
+    /// Reads the status and hands it to `f` while holding the kill-switch
+    /// lock, so what `f` writes (the public summary) cannot overtake a
+    /// concurrent arm or disarm.
+    pub fn status_and(&self, f: impl FnOnce(&StatusReport)) -> Result<()> {
+        let lock = self.store.lock_killswitch_within(WATCH_LOCK_WAIT);
+        let report = self.status_locked(lock.as_ref().err().map(|e| e.to_string()))?;
+        f(&report);
+        drop(lock);
+        Ok(())
+    }
+
+    fn status_locked(&self, lock_error: Option<String>) -> Result<StatusReport> {
         let (saved, mut error) = match self.store.killswitch_saved() {
             Ok(Saved::Valid(st)) => (Some(st), None),
             Ok(Saved::None) => (None, None),
@@ -238,21 +253,24 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
                 Some(format!("cannot read the saved kill-switch state: {e}")),
             ),
         };
-        if let Err(e) = lock {
+        if let Some(e) = lock_error {
             error.get_or_insert(format!("cannot take the kill-switch lock: {e}"));
-        }
-        if saved.as_ref().is_some_and(|st| st.config.exit_node) {
-            error.get_or_insert(saved_exit_node_notice());
         }
         let cfg = saved
             .as_ref()
             .map(|st| st.config.clone())
             .unwrap_or_else(|| self.fallback.clone());
         let status = self.ks.status(&cfg)?;
-        let warnings = saved
+        if saved.is_some() && !status.armed() {
+            error.get_or_insert(NOT_IN_FORCE.into());
+        }
+        let mut warnings = saved
             .as_ref()
             .map(|st| killswitch::lan_hold_warnings(&st.config, st.mesh4_known, st.mesh6_known))
             .unwrap_or_default();
+        if saved.as_ref().is_some_and(|st| st.config.exit_node) {
+            warnings.insert(0, saved_exit_node_notice());
+        }
         Ok(StatusReport {
             warnings,
             armed: status.armed(),
@@ -269,7 +287,14 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
         let lock = self.store.lock_killswitch()?;
         match self.store.killswitch_saved()? {
             Saved::None => Ok(None),
-            Saved::Valid(st) => self.rearm(&lock, &st, true).map(Some),
+            Saved::Valid(st) => {
+                let (st, was_exit) = without_exit_node(st);
+                let mut report = self.rearm(&lock, &st, true)?;
+                if was_exit {
+                    report.warnings.insert(0, saved_exit_node_notice());
+                }
+                Ok(Some(report))
+            }
             Saved::Corrupt(why) => {
                 let fallback = ArmedState {
                     config: self.fallback.clone(),
@@ -304,12 +329,27 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     }
 }
 
+/// `status` for a kill switch that is saved but not installed.
+pub const NOT_IN_FORCE: &str = "the kill switch is meant to be on but is not in force: \
+     its firewall table is missing and restoring it failed or has not run yet (is the \
+     yip-netguard service running?). Arm it again, or disarm it";
+
 /// For a saved state from an earlier version that armed an exit node.
 fn saved_exit_node_notice() -> String {
     format!(
-        "the saved kill switch is for an exit node: {} Disarm it to remove what is installed.",
-        crate::nft::EXIT_NODE_REFUSED
+        "the saved kill switch was armed for an exit node, which {}; it is re-armed without \
+         the exit node, so it still blocks everything outside the tunnel",
+        crate::nft::EXIT_NODE_REFUSED.trim_start_matches("the kill switch ")
     )
+}
+
+/// The saved state with exit-node mode turned off, and whether it was on.
+/// An exit-node state from an earlier version is re-armed without it: it
+/// still blocks, and its old policy routing is removed.
+fn without_exit_node(mut st: ArmedState) -> (ArmedState, bool) {
+    let was = st.config.exit_node;
+    st.config.exit_node = false;
+    (st, was)
 }
 
 /// The watcher's memory between passes.
@@ -318,8 +358,7 @@ pub struct Watcher {
     /// What the fallback arm installed while the state file is corrupt
     /// (it is not saved, so the file stays and `status` keeps saying so).
     fallback: Option<ArmedState>,
-    /// The saved state is for an exit node, which is refused: said once,
-    /// not on every pass.
+    /// The saved state was for an exit node: said once, not on every pass.
     exit_node_alerted: bool,
 }
 
@@ -365,16 +404,13 @@ impl Watcher {
                 return log;
             }
         };
-        // Saved by an earlier version for an exit node: refused now. The
-        // installed rules stay as they are (they still block); say so once.
-        if armed.config.exit_node {
-            if !self.exit_node_alerted {
-                log.push(format!("ALERT: {}", saved_exit_node_notice()));
-                self.exit_node_alerted = true;
-            }
-            return log;
+        // Saved by an earlier version for an exit node: re-armed without it
+        // (it still blocks, and the old policy routing goes); said once.
+        let (armed, was_exit) = without_exit_node(armed);
+        if was_exit && !self.exit_node_alerted {
+            log.push(format!("ALERT: {}", saved_exit_node_notice()));
+            self.exit_node_alerted = true;
         }
-        self.exit_node_alerted = false;
         let now = match ops.ks.observe(&armed) {
             Ok(now) => now,
             Err(e) => {
@@ -383,9 +419,11 @@ impl Watcher {
             }
         };
         // A fallback that was never armed by this watcher is armed now.
-        let why = killswitch::rearm_reason(&armed, &now).or_else(|| {
-            (!save && self.fallback.is_none()).then(|| "the state file is unreadable".into())
-        });
+        let why = killswitch::rearm_reason(&armed, &now)
+            .or_else(|| {
+                (!save && self.fallback.is_none()).then(|| "the state file is unreadable".into())
+            })
+            .or_else(|| was_exit.then(|| "the saved state was for an exit node".into()));
         if let Some(why) = why {
             log.push(format!("re-arming the kill switch: {why}"));
             match ops.rearm(&lock, &armed, save) {
@@ -633,14 +671,8 @@ mod tests {
         assert!(st.saved.unwrap().config.allow_lan);
     }
 
-    /// A state an earlier version saved for an exit node: status shows
-    /// the error, restore refuses, and the watcher says so once and leaves
-    /// what is installed alone (no retry on every pass). Disarm still works.
-    #[test]
-    fn a_saved_exit_node_state_is_refused_without_a_retry_loop() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = StateStore::new(dir.path().join("state"));
-        let old = ArmedState {
+    fn exit_node_state() -> ArmedState {
+        ArmedState {
             config: KillSwitchConfig {
                 exit_node: true,
                 ..fallback()
@@ -650,41 +682,85 @@ mod tests {
             mesh4_known: false,
             mesh6_known: false,
             pending: false,
-        };
-        store.save_killswitch(&old).unwrap();
+        }
+    }
+
+    /// A state an earlier version saved for an exit node, with its table
+    /// installed or gone: the watcher says so once and re-arms it without
+    /// the exit node (it still blocks), which saves it that way.
+    #[test]
+    fn a_saved_exit_node_state_is_rearmed_without_it() {
+        for table in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = StateStore::new(dir.path().join("state"));
+            store.save_killswitch(&exit_node_state()).unwrap();
+            let fake = Fake::default();
+            *fake.table.lock().unwrap() = table;
+            let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
+            let ops = Ops::new(&ks, &store, &same, fallback());
+            let st = ops.status().unwrap();
+            assert!(st.warnings[0].contains("exit node"), "{st:?}");
+            assert_eq!(st.armed, table, "{st:?}");
+            assert_eq!(st.error.is_some(), !table, "{st:?}");
+            let mut w = Watcher::default();
+            let log = w.pass(&ops);
+            assert!(
+                log[0].starts_with("ALERT:") && log[0].contains("exit node"),
+                "{log:?}"
+            );
+            assert!(log.iter().any(|l| l.contains("re-arming")), "{log:?}");
+            assert!(*fake.table.lock().unwrap(), "table={table}: re-armed");
+            let saved = store.killswitch_saved().unwrap().valid().unwrap();
+            assert!(!saved.config.exit_node);
+            assert!(w.pass(&ops).is_empty(), "said once, re-armed once");
+            let st = ops.status().unwrap();
+            assert!(
+                st.armed && st.error.is_none() && st.warnings.is_empty(),
+                "{st:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_rearms_a_saved_exit_node_state_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().join("state"));
+        store.save_killswitch(&exit_node_state()).unwrap();
         let fake = Fake::default();
-        *fake.table.lock().unwrap() = true;
         let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
         let ops = Ops::new(&ks, &store, &same, fallback());
-        let st = ops.status().unwrap();
-        assert!(st.armed, "{st:?}");
+        let report = ops.restore().unwrap().unwrap();
+        assert!(report.warnings[0].contains("exit node"), "{report:?}");
+        assert!(*fake.table.lock().unwrap());
         assert!(
-            st.error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("exit node"),
-            "{st:?}"
+            !store
+                .killswitch_saved()
+                .unwrap()
+                .valid()
+                .unwrap()
+                .config
+                .exit_node
         );
-        assert!(ops.restore().unwrap_err().to_string().contains("exit node"));
-        let mut w = Watcher::default();
-        let log = w.pass(&ops);
-        assert_eq!(log.len(), 1, "{log:?}");
-        assert!(
-            log[0].starts_with("ALERT:") && log[0].contains("exit node"),
-            "{log:?}"
-        );
-        assert!(w.pass(&ops).is_empty(), "said once");
-        assert!(
-            !fake
-                .nft_scripts()
-                .iter()
-                .any(|s| s.contains("chain output")),
-            "nothing re-armed: {:?}",
-            fake.nft_scripts()
-        );
-        ops.disarm().unwrap();
-        assert_eq!(fake.nft_scripts().last(), Some(&disarm_script()));
-        assert_eq!(store.killswitch_saved().unwrap(), Saved::None);
+    }
+
+    /// Saved but not installed (a restore that keeps failing): status says
+    /// so as an error instead of looking off.
+    #[test]
+    fn saved_without_a_table_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().join("state"));
+        let mut st = exit_node_state();
+        st.config.exit_node = false;
+        store.save_killswitch(&st).unwrap();
+        let fake = Fake::default();
+        let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
+        let ops = Ops::new(&ks, &store, &same, fallback());
+        let report = ops.status().unwrap();
+        assert!(!report.armed);
+        assert_eq!(report.error.as_deref(), Some(NOT_IN_FORCE));
+        let mut seen = None;
+        ops.status_and(|r| seen = Some(r.armed)).unwrap();
+        assert_eq!(seen, Some(false));
     }
 
     fn set(slot: &Mutex<Option<String>>, v: Option<&str>) {

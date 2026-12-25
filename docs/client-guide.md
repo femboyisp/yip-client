@@ -250,8 +250,9 @@ peers are reachable, through the tunnel.
 sends all traffic through an exit node: that needs yipd to mark its own
 traffic, which no yip release does yet (femboyisp/yip#573). Use the exit node
 without the kill switch, or arm the kill switch with a profile that is not
-an exit node. A kill switch an earlier version armed for an exit node stays
-in place until you disarm it, and the card says so.
+an exit node. A kill switch an earlier test build armed for an exit node is
+re-armed without the exit node: it keeps blocking everything outside the
+tunnel, and the service log says so.
 
 - **Arm and disarm** it on the kill switch card. Members of the `yip` group
   can arm it without a password, but only while yipd's tunnel is up. Without
@@ -260,7 +261,11 @@ in place until you disarm it, and the card says so.
   password.
 - **It stays armed** across reboots and firewall reloads until you disarm
   it. The `yip-netguard` systemd service restores it at boot and re-arms it
-  within seconds if it disappears. On Void Linux the package's runit
+  when it disappears: at once when nftables reports the change, otherwise
+  at the next check a few seconds later. A firewall reload that flushes the
+  whole ruleset still lets traffic out for a moment, until the re-arm
+  (usually milliseconds, measured in the tests at well under a second):
+  internet traffic too, not only the LAN. On Void Linux the package's runit
   service `yip-netguard` does the same, but runit starts services in
   parallel, so at boot an interface brought up by another service (dhcpcd,
   wpa_supplicant) can send traffic for a moment before the kill switch is
@@ -269,8 +274,10 @@ in place until you disarm it, and the card says so.
   that runit service, nothing restores it at boot.
 - **The card refreshes** every few seconds while it is open, from a summary
   the service keeps in `/run/yip-netguard/status.json`; looking never asks
-  for a password. If the summary is missing or old, the card says the
-  service is not running or not keeping it current.
+  for a password. If the summary is missing, unreadable, old or dated in
+  the future, the card shows UNKNOWN, never ARMED. If the kill switch is
+  meant to be on but its table is missing (restoring it failed), the card
+  shows NOT IN FORCE in red.
 - **Allow local network** (off by default): this computer may reach private
   and link-local unicast addresses outside the tunnel (`10.0.0.0/8`,
   `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`,
@@ -285,7 +292,9 @@ in place until you disarm it, and the card says so.
   incoming connections from the LAN are blocked too.
 - **Mesh addresses never leave outside the tunnel**, whatever the
   settings: yip's own `fd00::/8` space and every prefix routed into the
-  tunnel. The list of blocked prefixes only grows: a prefix the tunnel
+  tunnel. The one exception is a peer, relay or controller address written
+  in yipd's configuration (a peer on a `fd..` address of the LAN, say), on
+  its port. The list of blocked prefixes only grows: a prefix the tunnel
   starts routing is added within seconds, and one it stops routing stays
   blocked until you disarm (arming again keeps the list; arming for another
   tunnel starts a new one). A LAN that numbers itself in `fd00::/8` (many
@@ -305,8 +314,9 @@ in place until you disarm it, and the card says so.
   site's `10.x` network, or a provider's) is let out too.
 - **Allow forwarded traffic to the local network** (off by default):
   containers and virtual machines on this computer may reach the same
-  addresses, again without DNS. Everything else they send still only goes
-  through the tunnel, or nowhere.
+  addresses, again without DNS. Everything else they send that passes
+  through this computer's firewall goes through the tunnel or nowhere;
+  guests on a bridge or macvlan interface are not covered (below).
 
 **What it does not cover.**
 

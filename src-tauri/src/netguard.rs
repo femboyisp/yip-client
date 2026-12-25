@@ -179,45 +179,79 @@ async fn blocking(args: Vec<String>, admin: bool) -> Result<serde_json::Value, S
         .map(json_or_null)
 }
 
-/// After this long without an update, the summary says the watch service
-/// is not keeping it current.
+/// After this long without an update, the summary is not trusted.
 const STATUS_STALE_SECS: u64 = 30;
+/// A summary dated further ahead than this (a clock set back) is not
+/// trusted either.
+const STATUS_FUTURE_SECS: u64 = 5;
 
-/// The kill switch's summary as the helper last wrote it (see
-/// `yip_netguard::public`), with a note when it is old. Read without the
-/// helper, so looking never asks for a password.
-pub fn status_from_summary(
-    summary: Option<yip_netguard::public::PublicStatus>,
-    now_unix: u64,
-) -> Result<serde_json::Value, String> {
-    let Some(mut st) = summary else {
-        return Err(format!(
-            "the kill switch's state is unknown: {}/{} is missing (is the yip-netguard service running?)",
-            yip_netguard::public::DEFAULT_RUN_DIR,
-            yip_netguard::public::STATUS_FILE
-        ));
-    };
-    let age = now_unix.saturating_sub(st.updated_unix);
-    if age > STATUS_STALE_SECS && st.error.is_none() {
-        st.error = Some(format!(
-            "this state is {age} s old: the yip-netguard service is not updating it, so changes since then are not shown"
-        ));
-    }
-    serde_json::to_value(st).map_err(|e| e.to_string())
+/// What the card shows when the summary can't be trusted: `unknown`, never
+/// armed, with why.
+fn unknown_status(why: String) -> serde_json::Value {
+    serde_json::json!({
+        "armed": false,
+        "unknown": true,
+        "status": { "nft_table": false, "blocked_packets": null },
+        "saved": null,
+        "pending": false,
+        "warnings": [],
+        "error": why,
+    })
 }
 
-/// Kill-switch status (`{"armed": bool, ...}`), from the summary the helper
-/// and its watch service keep in `/run/yip-netguard`.
+/// The kill switch's summary as the helper last wrote it (see
+/// `yip_netguard::public`). Read without the helper, so looking never asks
+/// for a password. A summary that is missing, unreadable, older than
+/// [`STATUS_STALE_SECS`] or dated in the future gives an `unknown` status
+/// instead: the card must never show ARMED from it.
+pub fn status_from_summary(
+    summary: yip_netguard::Result<Option<yip_netguard::public::PublicStatus>>,
+    now_unix: u64,
+) -> serde_json::Value {
+    let path = format!(
+        "{}/{}",
+        yip_netguard::public::DEFAULT_RUN_DIR,
+        yip_netguard::public::STATUS_FILE
+    );
+    let st = match summary {
+        Ok(Some(st)) => st,
+        Ok(None) => {
+            return unknown_status(format!(
+                "the kill switch's state is unknown: {path} is missing (is the yip-netguard service running?)"
+            ))
+        }
+        Err(e) => {
+            return unknown_status(format!(
+                "the kill switch's state is unknown: {path} is unreadable ({e})"
+            ))
+        }
+    };
+    if st.updated_unix > now_unix + STATUS_FUTURE_SECS {
+        return unknown_status(format!(
+            "the kill switch's state is unknown: {path} is dated {} s in the future (was the clock set back?)",
+            st.updated_unix - now_unix
+        ));
+    }
+    let age = now_unix - st.updated_unix.min(now_unix);
+    if age > STATUS_STALE_SECS {
+        return unknown_status(format!(
+            "the kill switch's state is unknown: {path} is {age} s old, so the yip-netguard service is not keeping it current"
+        ));
+    }
+    serde_json::to_value(st).unwrap_or_else(|e| unknown_status(e.to_string()))
+}
+
+/// Kill-switch status (`{"armed": bool, "unknown"?: true, ...}`), from the
+/// summary the helper and its watch service keep in `/run/yip-netguard`.
 #[tauri::command]
 pub async fn netguard_killswitch_status() -> Result<serde_json::Value, String> {
     let summary =
-        yip_netguard::public::read(std::path::Path::new(yip_netguard::public::DEFAULT_RUN_DIR))
-            .map_err(|e| e.to_string())?;
+        yip_netguard::public::read(std::path::Path::new(yip_netguard::public::DEFAULT_RUN_DIR));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    status_from_summary(summary, now)
+    Ok(status_from_summary(summary, now))
 }
 
 /// Arms (or re-arms) the kill switch. Exit-node mode is refused for now:
@@ -297,23 +331,32 @@ mod tests {
         assert_eq!(helper_path(true), PathBuf::from(SYSTEM_HELPER));
     }
 
+    /// Missing, unreadable, old and future-dated summaries are all
+    /// `unknown` and never armed; a fresh one is taken as it is.
     #[test]
-    fn status_comes_from_the_summary_and_says_when_it_is_old() {
+    fn untrusted_summaries_are_unknown_never_armed() {
         let st = yip_netguard::public::PublicStatus {
             armed: true,
             updated_unix: 1000,
             ..Default::default()
         };
-        let fresh = status_from_summary(Some(st.clone()), 1010).unwrap();
+        let fresh = status_from_summary(Ok(Some(st.clone())), 1010);
         assert_eq!(fresh["armed"], true);
+        assert!(fresh.get("unknown").is_none(), "{fresh}");
         assert!(fresh["error"].is_null(), "{fresh}");
-        let old = status_from_summary(Some(st), 1100).unwrap();
-        assert!(
-            old["error"].as_str().unwrap().contains("100 s old"),
-            "{old}"
-        );
-        let none = status_from_summary(None, 1000).unwrap_err();
-        assert!(none.contains("yip-netguard service"), "{none}");
+        let unreadable = Err(yip_netguard::NetguardError::State(
+            "status.json: bad".into(),
+        ));
+        for (v, says) in [
+            (status_from_summary(Ok(None), 1000), "missing"),
+            (status_from_summary(unreadable, 1000), "unreadable"),
+            (status_from_summary(Ok(Some(st.clone())), 1100), "100 s old"),
+            (status_from_summary(Ok(Some(st)), 900), "in the future"),
+        ] {
+            assert_eq!(v["unknown"], true, "{v}");
+            assert_eq!(v["armed"], false, "{v}");
+            assert!(v["error"].as_str().unwrap().contains(says), "{v}");
+        }
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //!   table that keeps blocking non-tunnel egress after `yipd` exits. It
 //!   leaves the routing table alone. Exit-node mode is refused until yipd
 //!   marks its own sockets (femboyisp/yip#573).
+//! * [`nftwatch`]: wakes the watcher on nftables events, so a firewall
+//!   reload is re-armed at once instead of at the next poll.
 //! * [`public`]: the world-readable summary the desktop app shows.
 //! * [`dns`]: split DNS for the mesh. It uses systemd-resolved over D-Bus
 //!   (`SetLinkDNS[Ex]` and `SetLinkDomains` with `~domain` routing domains,
@@ -26,6 +28,7 @@ pub mod errors;
 pub mod fsutil;
 pub mod killswitch;
 pub mod nft;
+pub mod nftwatch;
 pub mod ops;
 pub mod policy;
 pub mod public;
