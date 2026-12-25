@@ -61,22 +61,32 @@ npm run tauri dev
 ---
 
 ### 2.4 Running with the Mock Daemon
-For testing the actual UNIX domain socket IPC commands (`status`, `connect`, `disconnect`, `peers`, `rekey`, `set_workers`) without needing root or a running kernel network driver:
+To try the desktop app's control-socket commands without root or a kernel TUN, run the mock daemon. The app only trusts a socket that root serves, so name the mock's socket and trust your own uid explicitly:
 
 **Terminal 1 (Mock Daemon):**
 ```bash
-cargo run -p yip-core --example mock_yipd
+YIP_SOCKET=~/.yip/yipd.sock cargo run -p yip-core --example mock_yipd
 ```
-*Output: `[yip mock-daemon] Binding to UNIX domain socket: ~/.yip/yipd.sock`*
 
 **Terminal 2 (Desktop App):**
 ```bash
-./target/release/yip-app
-# or
-npm run tauri dev
+YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) npm run tauri dev
 ```
 
-The desktop app will immediately connect to `~/.yip/yipd.sock`, query live daemon state, toggle connections, report ML-KEM-768 session state, and update the UI accordingly.
+### 2.5 Against a stock `yipd` (end to end)
+`scripts/netns-yipd-e2e.sh` runs two yipd, built from the yip commit yip-core pins, in their own network namespaces. It checks that traffic crosses the tunnel, then runs `src-tauri/tests/yipd_e2e.rs` as you, with your group given the read role:
+- the app attaches, sees the node and its peer's traffic, and streams telemetry
+- it rides out a yipd restart
+- it gets typed refusals for operate and admin commands
+- it detaches
+- with the socket closed to you, it reports the `yip` group fix
+
+```bash
+cargo install --locked --git https://github.com/femboyisp/yip.git \
+  --rev "$(grep -o 'rev = "[0-9a-f]*"' crates/yip-core/Cargo.toml | head -1 | cut -d'"' -f2)" \
+  yipd --root ~/.cache/yipd-e2e
+YIPD_BIN=~/.cache/yipd-e2e/bin/yipd scripts/netns-yipd-e2e.sh   # asks for sudo
+```
 
 ---
 

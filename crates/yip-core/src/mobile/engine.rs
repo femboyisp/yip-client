@@ -1203,7 +1203,8 @@ impl MobileTunnelEngine {
             &config.split_exclude_cidrs,
         );
         let state_machine = self.state_machine.clone();
-        state_machine.begin_connect();
+        // Refused only if already active; the engine restarts from there.
+        let _ = state_machine.begin_connect();
         let local_endpoint = udp_socket
             .local_addr()
             .ok()
@@ -1251,7 +1252,7 @@ impl MobileTunnelEngine {
 
         let loop_state_machine = state_machine.clone();
         let join_handle = tokio::spawn(async move {
-            loop_state_machine.mark_connected();
+            let _ = loop_state_machine.mark_connected();
             let mut tun_buf = vec![0u8; (config.mtu as usize + 256).max(2048)];
             let mut udp_buf = vec![0u8; 65536];
             let mut rdv_seq: u64 = 0;

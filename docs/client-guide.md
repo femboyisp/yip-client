@@ -54,14 +54,9 @@ Every session handshake combines:
 | **ML-KEM-1024** | NIST Level 5 (AES-256) | 1,568 bytes | 3,168 bytes | 1,568 bytes | No (Maximum security) |
 | **ML-KEM-512** | NIST Level 1 (AES-128) | 800 bytes | 1,632 bytes | 768 bytes | No (Constrained devices) |
 
-### On-Demand Hybrid Rekeying
+### On-Demand Rekeying
 
-The client supports seamless on-demand forward-secrecy rekeying without interrupting user data flows. Rekeying can be triggered via the Diagnostic Panel in the UI or over the UNIX IPC socket:
-
-```bash
-# Example JSON IPC rekey trigger to ML-KEM-768
-echo '{"cmd":"rekey","kem":"ML-KEM-768"}' | nc -U /run/yipd/yip.sock
-```
+yipd runs every handshake and rekey. An admin (root or yipd's own user) can ask it to rekey a peer now with the `trigger_rekey` control command (`yipctl` in femboyisp/yip). The app has no handshake of its own.
 
 ---
 
@@ -154,12 +149,12 @@ Test full UNIX socket IPC and desktop application controls without needing root 
 
 ```bash
 # Terminal 1: Launch mock network daemon
-cargo run -p yip-core --example mock_yipd
+YIP_SOCKET=~/.yip/yipd.sock cargo run -p yip-core --example mock_yipd
 
-# Terminal 2: Run desktop client
-./target/release/yip-app
+# Terminal 2: Run desktop client, trusting your own uid for the mock
+YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) ./target/release/yip-app
 # Or run with live hot-reloading:
-npm run tauri dev
+YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) npm run tauri dev
 ```
 
 ### Mode C: Production with Live `yipd` Daemon
@@ -169,7 +164,10 @@ When connecting to real mesh nodes or the [yipmesh.tech](https://yipmesh.tech) c
 # Start background daemon
 sudo systemctl start yipd
 
-# Launch desktop app (automatically binds to /run/yipd/yip.sock or ~/.yip/yipd.sock)
+# Read access to the control socket (log out and back in afterwards)
+sudo usermod -aG yip $USER
+
+# Launch desktop app (connects to /run/yipd/yip.sock)
 yip-app
 ```
 
@@ -177,122 +175,38 @@ yip-app
 
 ## 7. Daemon Control Protocol & CLI Interaction
 
-The client communicates with the daemon over a UNIX domain socket using newline-delimited JSON (`\n` terminated).
+### How the desktop app talks to `yipd`
 
-### Socket Paths
+`yipd` owns the tunnel (TUN device, handshakes, FEC). The desktop app runs no data plane: it talks to `yipd` over its local control socket with `yip_core::control`, which uses yipd's own typed request and response types (`yip_proto::control`, control protocol v1, femboyisp/yip#369).
 
-- **Production Systemd**: `/run/yipd/yip.sock`
-- **User / Local Fallback**: `~/.yip/yipd.sock` or `/tmp/yipd.sock`
+- **Socket:** `/run/yipd/yip.sock` (yipd's root-owned runtime directory), or `\\.\pipe\yipd` on Windows. You can override it with `YIP_SOCKET`. There is no `/tmp` or home-directory fallback.
+- **Who serves it:** before the first byte, the client checks that the server is yipd.
+  - On Unix, the socket and its directory must be owned by root (or `YIP_DAEMON_UID`) and not world-writable, and the server's uid (`SO_PEERCRED`) must be root (or `YIP_DAEMON_UID`).
+  - On Windows, the pipe's owner must be LocalSystem, `NT SERVICE\yipd`, `YIP_DAEMON_SID` or Administrators, and the server process must run as LocalSystem, `NT SERVICE\yipd` or `YIP_DAEMON_SID`. The server PID is re-checked while its process is open.
 
-### IPC Command Reference
+  Anything else is refused as possibly impersonating yipd.
+- **Wire:** one JSON object per line. The first request is `hello` with the version range. Then come typed commands (`status`, `list_peers`, `subscribe`, ...), and `subscribe` streams telemetry frames.
+- **Roles:** yipd grants each caller a role from its uid and groups.
 
-#### 1. Status Query (`status`)
-Queries daemon connection state, overlay IPv6, active KEM, and worker count.
+  | role | held by (default) | covers |
+  |---|---|---|
+  | read | group `yip` | `status`, `list_peers`, `subscribe`, `cert_status`, `get_*` |
+  | operate | group `yip-operators` | `set_split_tunnel`, `set_fec_config`, `set_daita_config`, `get_crypto_status`, `ping_peer`, `trace_path` |
+  | admin | root, yipd's own user | `add_peer`, `remove_peer`, `cert_renew`, `trigger_rekey`, `reload`, `create_ticket` |
 
-```bash
-echo '{"cmd":"status"}' | nc -U /run/yipd/yip.sock
-```
+  The socket is `0660 root:yip`. A user outside `yip` gets **"Permission denied ... Add your user to the `yip` group (`sudo usermod -aG yip $USER`), then log out and back in."** A command above your role names the role it needs.
+- **Tunnel state:** the app shows one state machine (`yip_core::tunnel`), driven by `control::DaemonLink`.
+  - **Connecting:** socket, `hello`, `status`.
+  - **Connected:** the telemetry stream is up.
+  - **Reconnecting:** yipd restarted; the app retries with backoff.
+  - **Error:** with the reason and the fix.
+  - **Disconnected:** detached.
 
-*Response:*
-```json
-{
-  "status": "ok",
-  "connected": true,
-  "overlay_ip": "fd00:7969:70e4:f892:a0b1:c2d3:e4f5:6789",
-  "network_id": "e4f892a0b1c2d3e4",
-  "active_kem": "ML-KEM-768 (FIPS 203)",
-  "crypto_workers": 4
-}
-```
-
-#### 2. Connect Profile (`connect`)
-Activates a configured mesh network profile.
+  yipd has no connect or disconnect command, so **Connect** attaches the app to yipd and **Disconnect** detaches it. The tunnel keeps running under the yipd service (`sudo systemctl stop yipd` stops it).
 
 ```bash
-echo '{"cmd":"connect","network_id":"femboy-mesh-primary"}' | nc -U /run/yipd/yip.sock
-```
-
-*Response:*
-```json
-{
-  "status": "ok",
-  "message": "Connected"
-}
-```
-
-#### 3. Disconnect Session (`disconnect`)
-Tears down active tunnels and clears interface routing.
-
-```bash
-echo '{"cmd":"disconnect"}' | nc -U /run/yipd/yip.sock
-```
-
-*Response:*
-```json
-{
-  "status": "ok",
-  "message": "Disconnected"
-}
-```
-
-#### 4. List Peers (`peers`)
-Returns all active mesh peers, their cryptographic algorithms, latencies, and byte counters.
-
-```bash
-echo '{"cmd":"peers"}' | nc -U /run/yipd/yip.sock
-```
-
-*Response:*
-```json
-{
-  "status": "ok",
-  "peers": [
-    {
-      "name": "rendezvous-relay-1",
-      "ip": "fd00:7969:7001::1",
-      "rtt_ms": 11.2,
-      "rx_bytes": 10485760,
-      "tx_bytes": 5242880,
-      "direct": false,
-      "kem_algo": "ML-KEM-768",
-      "pqc_hybrid": true,
-      "endpoint": "rendezvous.yipmesh.tech:51820",
-      "state": "Active"
-    }
-  ]
-}
-```
-
-#### 5. On-Demand Hybrid Rekey (`rekey`)
-Forces immediate key renegotiation with ML-KEM-768, ML-KEM-1024, or ML-KEM-512.
-
-```bash
-echo '{"cmd":"rekey","kem":"ML-KEM-768"}' | nc -U /run/yipd/yip.sock
-```
-
-*Response:*
-```json
-{
-  "status": "ok",
-  "kem": "ML-KEM-768",
-  "session_fingerprint": "a3f8c1...9b2d",
-  "message": "Rekey complete"
-}
-```
-
-#### 6. Configure Crypto Workers (`set_workers`)
-Dynamically adjusts parallel worker threads for cryptographic transforms.
-
-```bash
-echo '{"cmd":"set_workers","workers":8}' | nc -U /run/yipd/yip.sock
-```
-
-*Response:*
-```json
-{
-  "status": "ok",
-  "crypto_workers": 8
-}
+# What the app sends, by hand (as a member of `yip`):
+printf '%s\n' '{"cmd":"hello","min_version":1,"max_version":1}' '{"cmd":"status"}' | nc -U /run/yipd/yip.sock
 ```
 
 ---
@@ -400,15 +314,14 @@ print("Zero-emoji gate passed.")
 
 ## 12. Troubleshooting & FAQ
 
-#### Q: The app displays "Daemon disconnected" upon launch.
-**A**: Ensure `yipd` or the mock daemon is running. Check socket permissions:
-```bash
-ls -la /run/yipd/yip.sock ~/.yip/yipd.sock
-```
-If developing locally without root, start the mock daemon:
-```bash
-cargo run -p yip-core --example mock_yipd
-```
+#### Q: The app says it cannot reach yipd.
+**A**: The banner says why and what to do:
+- **"yipd is not running"**: `sudo systemctl start yipd`.
+- **"Permission denied ... `yip` group"**: `sudo usermod -aG yip $USER`, then log out and back in.
+- **"needs yipd's operate/admin role"**: join `yip-operators` for operate. Admin is root or yipd's own user.
+- **"Refusing the control socket ... impersonating yipd"**: the socket is not owned and served by root. If yipd runs as a service user, set `YIP_DAEMON_UID` (or `YIP_DAEMON_SID` on Windows).
+
+To develop without root, run the mock daemon as in Mode B.
 
 #### Q: How do I verify post-quantum hybrid negotiation?
 **A**: Open the Diagnostic Panel in the desktop client and inspect the `Active KEM` readout, or check the CLI status command:

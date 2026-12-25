@@ -5,7 +5,7 @@ use tauri::State;
 use yip_core::audit::{
     AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, WiresharkDissectorExporter,
 };
-use yip_core::crypto::{HybridHandshakeNegotiator, HybridHandshakeResult, KemAlgorithm};
+use yip_core::control::{DaemonLink, LinkOptions, LinkUpdate};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonSplitTunnelStatus, DaemonStatus, IpcClient,
@@ -30,6 +30,7 @@ use yip_core::telemetry::{
     build_mesh_topology, simulate_fec_recovery, FecSimulationResult, MeshTopologyGraph,
     TelemetryEngine, TelemetrySnapshot,
 };
+use yip_core::tunnel::{TunnelState, TunnelStateMachine};
 use zeroize::Zeroizing;
 
 /// Real RFC 5389 binding probe of the server the user named (#110).
@@ -61,7 +62,7 @@ pub struct ProfileSecrets {
 }
 
 /// A profile as the web view gets it: every setting, no secret values.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ProfileForUi {
     #[serde(flatten)]
     pub profile: Profile,
@@ -169,6 +170,10 @@ pub struct SplitDrift {
     pub profile_enabled: bool,
     pub profile_mode: String,
     pub profile_cidrs: Vec<String>,
+    /// The app is disconnected from yipd, and yipd (which keeps running)
+    /// still applies these split rules: shown so they are not forgotten.
+    #[serde(default)]
+    pub after_disconnect: bool,
 }
 
 /// Why a split push failed.
@@ -203,8 +208,9 @@ pub enum ResyncOutcome {
     /// yipd's rules could not be read: left alone, warning set. `retry` is
     /// false for an unknown command, which asking again will not change.
     Unknown { retry: bool },
-    /// A retry stopped: the profile changed, a gap or an explicit push
-    /// came, or yipd stopped answering.
+    /// A retry stopped, or the check was skipped: the profile changed, a
+    /// gap or an explicit push came, yipd stopped answering, or the user
+    /// disconnected.
     Stopped,
 }
 
@@ -372,10 +378,11 @@ pub fn split_effect_message(config: &SplitTunnelConfig) -> String {
     format!("Applied by yipd: {effect} (yip#559); domain and app rules are saved only")
 }
 
-/// Outcome of saving a split-tunnel policy: whether yipd applied it.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+/// Outcome of saving a split-tunnel policy: whether yipd applied it, and
+/// the UI view of the profile.
+#[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct SplitTunnelUpdate {
-    pub profile: Profile,
+    pub profile: ProfileForUi,
     pub applied: bool,
     pub message: String,
 }
@@ -472,6 +479,28 @@ pub struct AppState {
     /// The peers of the last `list_peers` reply, by node address: the
     /// names the telemetry stream does not carry.
     peer_names: Mutex<PeerNames>,
+    /// The desktop's tunnel state: the app's link to yipd (see
+    /// [`DaemonLink`]). Mobile keeps its own in the engine.
+    pub tunnel: TunnelStateMachine,
+    link: Mutex<Option<RunningLink>>,
+    link_sink: Mutex<Option<LinkSink>>,
+    /// Desktop: the user disconnected (detached from yipd) and has not
+    /// connected since. Warnings about that connection are hidden then.
+    disconnected: std::sync::atomic::AtomicBool,
+    /// Desktop: counts Connects and Disconnects. Changed together with
+    /// `disconnected`, under the `link` lock. A Connect remembers the value
+    /// its attach set and goes on only while it is unchanged, so a
+    /// Disconnect (or a newer Connect) while it waits for yipd wins.
+    connection: std::sync::atomic::AtomicU64,
+}
+
+/// Receives each status and telemetry frame the yipd link reads.
+pub type LinkSink = Arc<dyn Fn(LinkUpdate) + Send + Sync>;
+
+/// A running [`DaemonLink`]: how to stop it, and its task.
+struct RunningLink {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tauri::async_runtime::JoinHandle<()>,
 }
 
 /// Peers by node address, for their names.
@@ -505,7 +534,108 @@ impl AppState {
             tray_error: Mutex::new(None),
             split_epoch: std::sync::atomic::AtomicU64::new(0),
             peer_names: Mutex::new(PeerNames::new()),
+            tunnel: TunnelStateMachine::new(),
+            link: Mutex::new(None),
+            link_sink: Mutex::new(None),
+            disconnected: std::sync::atomic::AtomicBool::new(false),
+            connection: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Where the yipd link sends status and telemetry frames.
+    pub fn set_link_sink(&self, sink: LinkSink) {
+        if let Ok(mut s) = self.link_sink.lock() {
+            *s = Some(sink);
+        }
+    }
+
+    /// The tunnel state the UI shows.
+    pub fn tunnel_state(&self) -> TunnelState {
+        if self.mobile_bridge.is_mobile() {
+            return match self.mobile_bridge.get_mobile_status() {
+                Ok(s) if s.connected => TunnelState::Connected,
+                _ => TunnelState::Disconnected,
+            };
+        }
+        self.tunnel.state()
+    }
+
+    /// Desktop: start watching yipd over its control socket, unless a link
+    /// is already up or trying. Progress and failures (not running, not in
+    /// the `yip` group, ...) arrive as tunnel states. Returns this
+    /// connection's number (see [`Self::is_current_connection`]).
+    pub fn attach_daemon(&self) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.mobile_bridge.is_mobile() {
+            return self.connection.load(SeqCst);
+        }
+        let Ok(mut slot) = self.link.lock() else {
+            return self.connection.load(SeqCst);
+        };
+        self.disconnected.store(false, SeqCst);
+        let connection = self.connection.fetch_add(1, SeqCst) + 1;
+        self.attach_locked(&mut slot);
+        connection
+    }
+
+    fn attach_locked(&self, slot: &mut Option<RunningLink>) {
+        // Everything below happens under the slot lock, so two attaches (or
+        // an attach and a detach) cannot interleave.
+        if self.tunnel.state().is_active() {
+            return; // a live link is already up or trying
+        }
+        if let Some(old) = slot.take() {
+            // Finished (Error) or stopped: make sure it can no longer touch
+            // the state machine, and start from Disconnected.
+            old.task.abort();
+            self.tunnel.disconnect();
+        }
+        // Connecting is entered here, synchronously, so the state never
+        // says Connecting without a task behind it.
+        // The lease keeps an old link that is still winding down (abort
+        // does not wait for a task in the middle of a poll) from moving the
+        // state after this attempt has started.
+        let Ok(lease) = self.tunnel.begin_attempt() else {
+            return;
+        };
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let link = DaemonLink::new(
+            self.client.control_client(),
+            self.tunnel.clone(),
+            LinkOptions::default(),
+        );
+        let sink = self.link_sink.lock().ok().and_then(|s| s.clone());
+        let task = tauri::async_runtime::spawn(async move {
+            let _ = link
+                .run_started(lease, stop_rx, move |update| {
+                    if let Some(sink) = &sink {
+                        sink(update);
+                    }
+                })
+                .await;
+        });
+        *slot = Some(RunningLink { stop, task });
+    }
+
+    /// Desktop: the user disconnected; stop watching yipd. The tunnel keeps
+    /// running under yipd. The `disconnected` flag and the connection count
+    /// change under the `link` lock, like in [`Self::attach_daemon`], so
+    /// the two never interleave.
+    pub fn detach_daemon(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(mut slot) = self.link.lock() else {
+            self.disconnected.store(true, SeqCst);
+            self.connection.fetch_add(1, SeqCst);
+            self.tunnel.disconnect();
+            return;
+        };
+        self.disconnected.store(true, SeqCst);
+        self.connection.fetch_add(1, SeqCst);
+        if let Some(running) = slot.take() {
+            let _ = running.stop.send(true);
+            running.task.abort();
+        }
+        self.tunnel.disconnect();
     }
 
     /// Why the selected profile is not the network yipd runs, if it is not.
@@ -529,6 +659,9 @@ impl AppState {
     /// The warning with the profile it is about, for the window to compare
     /// with the profile it shows.
     pub fn split_warning_for_ui(&self) -> Option<SplitPushWarning> {
+        if self.is_disconnected() {
+            return None; // about the connection that ended
+        }
         let active = self.active_profile_id();
         self.split_warning
             .lock()
@@ -546,6 +679,17 @@ impl AppState {
         if let Ok(mut w) = self.split_warning.lock() {
             *w = warning.map(|msg| (about, msg));
         }
+    }
+
+    /// Desktop: the user disconnected and has not connected since.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether no Disconnect or other Connect came after the attach that
+    /// returned `connection`.
+    pub fn is_current_connection(&self, connection: u64) -> bool {
+        self.connection.load(std::sync::atomic::Ordering::SeqCst) == connection
     }
 
     /// The active profile's id, if any.
@@ -601,6 +745,20 @@ impl AppState {
         self.sync_split_locked(active.as_deref()).await
     }
 
+    /// [`Self::sync_split_to_active`] for a Connect: nothing is pushed if a
+    /// Disconnect (or a newer Connect) came after it, checked under
+    /// `split_push_lock` right before the push.
+    async fn sync_split_for_connection(&self, connection: u64) -> Result<(), String> {
+        self.split_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _turn = self.split_push_lock.lock().await;
+        if !self.is_current_connection(connection) {
+            return Ok(());
+        }
+        let active = self.active_profile_id();
+        self.sync_split_locked(active.as_deref()).await.map(|_| ())
+    }
+
     /// [`Self::sync_split_to_active`] for a caller that holds
     /// `split_push_lock` and decided for the profile `expected`: if the
     /// active profile changed since, nothing is sent (its own push follows).
@@ -630,6 +788,9 @@ impl AppState {
                 display_safe(&e)
             )),
             Err(PushFailure::Ipc(f)) => match f.outcome {
+                IpcOutcome::Refused { .. } if self.is_disconnected() => Err(format!(
+                    "yipd refused this network's split rules ({f}); disconnected meanwhile, so yipd was left as it is"
+                )),
                 IpcOutcome::Refused { .. } => {
                     let off = SplitTunnelConfig::default();
                     Err(match self.push_split_to_yipd(&off).await {
@@ -685,6 +846,12 @@ impl AppState {
     }
 
     async fn resync_locked(&self) -> ResyncOutcome {
+        // Disconnect sets the flag before it waits for `split_push_lock`,
+        // which every caller holds here: a check that started before the
+        // disconnect cannot push or warn after it.
+        if self.is_disconnected() {
+            return ResyncOutcome::Stopped;
+        }
         let Some((id, own)) = self.profiles.lock().ok().and_then(|s| {
             s.get_active()
                 .map(|p| (p.id.clone(), p.split_tunnel.clone()))
@@ -701,6 +868,7 @@ impl AppState {
                     self.set_split_warning(Some(id), None);
                     ResyncOutcome::InSync
                 }
+                GapAction::Push if self.is_disconnected() => ResyncOutcome::Stopped,
                 GapAction::Push => ResyncOutcome::Pushed(self.sync_split_locked(Some(&id)).await),
                 GapAction::AskUser => {
                     self.set_split_warning(
@@ -741,7 +909,9 @@ impl AppState {
         let epoch = self.split_epoch.load(Ordering::SeqCst);
         let profile = self.active_profile_id();
         let unchanged = || {
-            self.split_epoch.load(Ordering::SeqCst) == epoch && self.active_profile_id() == profile
+            self.split_epoch.load(Ordering::SeqCst) == epoch
+                && self.active_profile_id() == profile
+                && !self.is_disconnected()
         };
         let mut delay = first;
         loop {
@@ -778,12 +948,17 @@ impl AppState {
         }) else {
             return Ok(None);
         };
-        let yipd = match self.client.get_split_tunnel().await {
+        let yipd = self.client.get_split_tunnel().await;
+        // Read after the reply: a Disconnect while yipd answered counts.
+        let disconnected = self.is_disconnected();
+        let yipd = match yipd {
             Ok(yipd) => yipd,
+            // Disconnected: only rules yipd is known to still apply count.
+            Err(_) if disconnected => return Ok(None),
             Err(e) => {
                 // yipd down: other warnings say so. yipd up but cannot say
                 // what rules it holds: this profile's may not be applied.
-                if self.client.status().await.is_err() || !own.enabled {
+                if self.client.status().await.is_err() || !own.enabled || self.is_disconnected() {
                     return Ok(None);
                 }
                 return Ok(Some(SplitDrift {
@@ -798,10 +973,17 @@ impl AppState {
                     profile_enabled: own.enabled,
                     profile_mode: split_mode_name(own.mode).to_string(),
                     profile_cidrs: own.cidrs.iter().map(|c| display_safe(c)).collect(),
+                    after_disconnect: false,
                 }));
             }
         };
-        if split_matches(&yipd, &own) {
+        if disconnected {
+            // The comparison with the profile was about the connection
+            // that ended. Rules yipd still applies stay visible.
+            if !yipd.enabled {
+                return Ok(None);
+            }
+        } else if split_matches(&yipd, &own) {
             return Ok(None);
         }
         Ok(Some(SplitDrift {
@@ -818,6 +1000,7 @@ impl AppState {
             profile_enabled: own.enabled,
             profile_mode: split_mode_name(own.mode).to_string(),
             profile_cidrs: own.cidrs.iter().map(|c| display_safe(c)).collect(),
+            after_disconnect: disconnected,
         }))
     }
 
@@ -851,9 +1034,13 @@ impl AppState {
         if self.mobile_bridge.is_mobile() {
             self.mobile_bridge.get_mobile_status()
         } else {
+            // `connected` means the app's link to yipd is up, not only that
+            // yipd answers: after a detach the UI must not claim a link.
             let status = self.client.status().await.map_err(|e| e.to_string());
             self.update_network_warning(status.as_ref().ok());
-            status
+            let mut status = status?;
+            status.connected = status.connected && self.tunnel.state() == TunnelState::Connected;
+            Ok(status)
         }
     }
 
@@ -890,8 +1077,12 @@ impl AppState {
             }
             Ok(())
         } else {
-            // yipd has no `connect` IPC command: the daemon itself owns the tunnel.
-            // Verify yipd is reachable and mark the profile active in the UI store.
+            // yipd owns the tunnel and has no `connect` command: connecting
+            // attaches the app to yipd, whose link reports progress and
+            // failures (not running, not in the `yip` group, ...) through the
+            // tunnel state. The status check below returns the reason at once
+            // and decides about the profile and its split rules.
+            let connection = self.attach_daemon();
             let status = match self.client.status().await {
                 Ok(status) => status,
                 Err(_) => {
@@ -904,6 +1095,9 @@ impl AppState {
                     let _turn = self.split_push_lock.lock().await;
                     match self.client.status().await {
                         Ok(status) => status,
+                        // Disconnected meanwhile: nothing is about this
+                        // connection any more.
+                        Err(_) if !self.is_current_connection(connection) => return Ok(()),
                         Err(e) => {
                             // yipd keeps split rules in memory only: if it
                             // restarted it holds none, even for this same
@@ -926,6 +1120,11 @@ impl AppState {
                     }
                 }
             };
+            // A Disconnect while yipd was answering: the Disconnect wins,
+            // and this Connect neither switches nor pushes.
+            if !self.is_current_connection(connection) {
+                return Ok(());
+            }
             let (switched, save_error) = {
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
                 match store.set_active(Some(profile_id.to_string())) {
@@ -941,7 +1140,7 @@ impl AppState {
             // rules with this profile's (or none), so they don't outlive the
             // switch. Pushed even if saving failed: the switch happened.
             let push_error = if switched {
-                self.sync_split_to_active().await.err()
+                self.sync_split_for_connection(connection).await.err()
             } else {
                 None
             };
@@ -966,10 +1165,24 @@ impl AppState {
             }
             Ok(())
         } else {
-            Err(
-                "yipd does not support disconnecting over IPC; stop the yipd service via your system service manager"
-                    .to_string(),
-            )
+            // Detach the app from yipd. yipd has no `disconnect` command; the
+            // tunnel keeps running under its service manager. The selected
+            // profile stays; only the connection's state and its warnings
+            // (split pushes, drift) go. Rules yipd still applies stay
+            // visible (see `split_drift_inner`).
+            // Flag and epoch first: a gap check or retry already running
+            // stops at its next check (`resync_locked`,
+            // `retry_unknown_split`), and a Connect waiting for yipd stops
+            // before it switches or pushes. The warning is cleared under
+            // `split_push_lock`, after any push that holds it now.
+            // The flag and the connection count change under the link
+            // lock (`detach_daemon`), so a Connect in flight sees it.
+            self.detach_daemon();
+            self.split_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _turn = self.split_push_lock.lock().await;
+            self.set_split_warning(None, None);
+            Ok(())
         }
     }
 
@@ -1101,28 +1314,6 @@ impl AppState {
             .map_err(|e| format!("Certificate renewal not available from yipd: {e}"))
     }
 
-    pub fn negotiate_hybrid_handshake_inner(
-        &self,
-        preferred_kem: Option<&str>,
-    ) -> Result<HybridHandshakeResult, String> {
-        let kem = match preferred_kem {
-            Some("ML-KEM-512") => KemAlgorithm::MlKem512,
-            Some("ML-KEM-1024") => KemAlgorithm::MlKem1024,
-            _ => KemAlgorithm::MlKem768,
-        };
-
-        let (init, pending) =
-            HybridHandshakeNegotiator::initiate(kem).map_err(|e| e.to_string())?;
-        let (resp, _peer_key) =
-            HybridHandshakeNegotiator::respond(&init).map_err(|e| e.to_string())?;
-        let result =
-            HybridHandshakeNegotiator::complete(pending, &resp).map_err(|e| e.to_string())?;
-
-        // Both sides of this handshake run in-process: it is a local
-        // simulation, so it does not change the reported session state.
-        Ok(result)
-    }
-
     pub fn get_split_tunnel_config_inner(
         &self,
         profile_id: &str,
@@ -1194,26 +1385,26 @@ impl AppState {
 
         if !is_active {
             return Ok(SplitTunnelUpdate {
-                profile: updated,
+                profile: profile_for_ui(&updated),
                 applied: false,
                 message: "Saved to profile, not applied: this is not the active network".into(),
             });
         }
         if self.mobile_bridge.is_mobile() {
             return Ok(SplitTunnelUpdate {
-                profile: updated,
+                profile: profile_for_ui(&updated),
                 applied: false,
                 message: "Saved to profile, not applied: takes effect on the next connect".into(),
             });
         }
         match self.sync_split_to_active().await {
             Ok(applied) => Ok(SplitTunnelUpdate {
-                profile: updated,
+                profile: profile_for_ui(&updated),
                 applied: true,
                 message: split_effect_message(&applied),
             }),
             Err(e) => Ok(SplitTunnelUpdate {
-                profile: updated,
+                profile: profile_for_ui(&updated),
                 applied: false,
                 message: format!("Saved to profile, not applied: {e}"),
             }),
@@ -1391,6 +1582,36 @@ impl AppState {
         } else {
             Ok(MagicDnsConfig::default())
         }
+    }
+
+    /// [`Self::update_dns_config_inner`], returning the UI view of the profile.
+    pub fn update_dns_config_for_ui(
+        &self,
+        profile_id: &str,
+        config: MagicDnsConfig,
+    ) -> Result<ProfileForUi, String> {
+        self.update_dns_config_inner(profile_id, config)
+            .map(|p| profile_for_ui(&p))
+    }
+
+    /// [`Self::rename_profile_device_inner`], returning the UI view.
+    pub fn rename_profile_device_for_ui(
+        &self,
+        profile_id: &str,
+        device_name: &str,
+    ) -> Result<ProfileForUi, String> {
+        self.rename_profile_device_inner(profile_id, device_name)
+            .map(|p| profile_for_ui(&p))
+    }
+
+    /// [`Self::set_profile_mdns_inner`], returning the UI view.
+    pub fn set_profile_mdns_for_ui(
+        &self,
+        profile_id: &str,
+        enabled: bool,
+    ) -> Result<ProfileForUi, String> {
+        self.set_profile_mdns_inner(profile_id, enabled)
+            .map(|p| profile_for_ui(&p))
     }
 
     pub fn update_dns_config_inner(
@@ -1869,6 +2090,11 @@ impl AppState {
 }
 
 #[tauri::command]
+pub fn get_tunnel_state(state: State<'_, AppState>) -> TunnelState {
+    state.tunnel_state()
+}
+
+#[tauri::command]
 pub async fn get_status(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
     state.get_status_inner().await
 }
@@ -2015,14 +2241,6 @@ pub async fn check_certificate(state: State<'_, AppState>) -> Result<Certificate
 #[tauri::command]
 pub async fn renew_certificate(state: State<'_, AppState>) -> Result<DaemonCertRenew, String> {
     state.renew_certificate_inner().await
-}
-
-#[tauri::command]
-pub async fn negotiate_hybrid_handshake(
-    preferred_kem: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<HybridHandshakeResult, String> {
-    state.negotiate_hybrid_handshake_inner(preferred_kem.as_deref())
 }
 
 #[tauri::command]
@@ -2181,9 +2399,7 @@ pub async fn update_dns_config(
     profile_id: String,
     config: MagicDnsConfig,
 ) -> Result<ProfileForUi, String> {
-    state
-        .update_dns_config_inner(&profile_id, config)
-        .map(|p| profile_for_ui(&p))
+    state.update_dns_config_for_ui(&profile_id, config)
 }
 
 #[tauri::command]
@@ -2192,9 +2408,7 @@ pub async fn rename_profile_device(
     profile_id: String,
     device_name: String,
 ) -> Result<ProfileForUi, String> {
-    state
-        .rename_profile_device_inner(&profile_id, &device_name)
-        .map(|p| profile_for_ui(&p))
+    state.rename_profile_device_for_ui(&profile_id, &device_name)
 }
 
 #[tauri::command]
@@ -2203,9 +2417,7 @@ pub async fn set_profile_mdns(
     profile_id: String,
     enabled: bool,
 ) -> Result<ProfileForUi, String> {
-    state
-        .set_profile_mdns_inner(&profile_id, enabled)
-        .map(|p| profile_for_ui(&p))
+    state.set_profile_mdns_for_ui(&profile_id, enabled)
 }
 
 #[tauri::command]
@@ -2428,6 +2640,19 @@ pub fn get_windows_service_status() -> yip_core::windows::WindowsServiceStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trust the test user to serve sockets: tests are not root.
+    fn test_trust() -> yip_core::control::DaemonTrust {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dir = tempfile::tempdir().unwrap();
+            let uid = std::fs::metadata(dir.path()).unwrap().uid();
+            yip_core::control::DaemonTrust::root_only().with_uid(uid)
+        }
+        #[cfg(not(unix))]
+        yip_core::control::DaemonTrust::root_only()
+    }
     use tempfile::tempdir;
     use yip_core::mock::MockYipd;
     use yip_core::profile::RouteMode;
@@ -2457,14 +2682,399 @@ mod tests {
         assert_eq!(none.error.as_deref(), Some("no yipd"));
     }
 
+    async fn wait_state(state: &AppState, want: &str) {
+        for _ in 0..400 {
+            if state.tunnel_state().as_str() == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("never reached {want}; at {:?}", state.tunnel_state());
+    }
+
+    /// Attaches and detaches racing each other never leave the state at
+    /// Connecting with no link behind it, nor two links.
+    #[tokio::test]
+    async fn attach_and_detach_do_not_race() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = Arc::new(AppState::new(
+            IpcClient::new(&socket_path).with_trust(test_trust()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        ));
+        for round in 0..20 {
+            let handles: Vec<_> = (0..4)
+                .map(|i| {
+                    let st = Arc::clone(&state);
+                    std::thread::spawn(move || {
+                        if (i + round) % 3 == 0 {
+                            st.detach_daemon();
+                        }
+                        st.attach_daemon();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            // The last call in every thread was an attach: a link must be
+            // running and reach Connected.
+            assert!(state.link.lock().unwrap().is_some(), "round {round}");
+            wait_state(&state, "connected").await;
+        }
+        state.detach_daemon();
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
+        assert!(state.link.lock().unwrap().is_none());
+    }
+
+    /// A link that ended in Error is replaced on the next attach.
+    #[tokio::test]
+    async fn attach_after_an_error_starts_over() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let state = AppState::new(
+            // Nobody may serve this socket: the link ends in Error.
+            IpcClient::new(&socket_path)
+                .with_trust(yip_core::control::DaemonTrust::root_only().with_uid(4_242_424)),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        state.attach_daemon();
+        wait_state(&state, "error").await;
+        // Same client, a socket that still is not trusted: Error again, via
+        // a fresh link (not a stuck Connecting).
+        state.attach_daemon();
+        wait_state(&state, "error").await;
+        match state.tunnel_state() {
+            TunnelState::Error(m) => assert!(m.contains("impersonating yipd"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn split(enabled: bool, cidrs: &[&str]) -> SplitTunnelConfig {
         SplitTunnelConfig {
             enabled,
             mode: SplitMode::Exclude,
             cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
             domains: vec!["*.corp.example".into()],
-            apps: vec!["/usr/bin/curl".into()],
+            apps: vec!["curl".into()],
         }
+    }
+
+    /// A desktop state on a mock yipd, connected to a profile with split
+    /// rules (pushed to yipd).
+    async fn connected_with_split_rules() -> (tempfile::TempDir, MockYipd, AppState, Profile) {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("yipd.sock");
+        let mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path).with_trust(test_trust()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let mut a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        a.split_tunnel = Some(split(true, &["10.0.0.0/8"]));
+        state.save_profile_inner(a.clone()).unwrap();
+        state.connect_profile_inner(&a.id).await.unwrap();
+        (dir, mock, state, a)
+    }
+
+    /// Disconnect keeps the selected profile and drops what was about the
+    /// connection that ended: its split-push warning, and the comparison of
+    /// yipd's rules with the profile's.
+    #[tokio::test]
+    async fn disconnect_keeps_the_profile_and_drops_the_connections_warnings() {
+        let (_dir, _mock, state, a) = connected_with_split_rules().await;
+        state.set_split_warning(Some(a.id.clone()), Some("push failed".into()));
+        assert!(state.split_warning().is_some());
+        // yipd's rules no longer match the profile's: drift while connected.
+        state
+            .client
+            .set_split_tunnel(&SplitTunnelConfig::default())
+            .await
+            .unwrap();
+        assert!(state.split_drift_inner().await.unwrap().is_some());
+
+        state.disconnect_inner().await.unwrap();
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
+        assert!(state.is_active_profile(&a.id), "the profile stays selected");
+        assert_eq!(state.split_warning(), None);
+        assert_eq!(state.split_drift_inner().await.unwrap(), None);
+
+        // Connecting again brings the checks back.
+        state.connect_profile_inner(&a.id).await.unwrap();
+        assert!(!state.is_disconnected());
+    }
+
+    /// A gap check and a retry that are waiting for the split lock when
+    /// the user disconnects push nothing and bring no warning back, in
+    /// whichever order the three get the lock. A new Connect afterwards
+    /// pushes the profile's rules as usual.
+    #[tokio::test]
+    async fn a_check_running_during_disconnect_pushes_nothing() {
+        let (_dir, _mock, state, a) = connected_with_split_rules().await;
+        let state = Arc::new(state);
+        // yipd restarted and holds no rules: a gap check would push them.
+        state
+            .client
+            .set_split_tunnel(&SplitTunnelConfig::default())
+            .await
+            .unwrap();
+        let guard = state.split_push_lock.lock().await;
+        let st = Arc::clone(&state);
+        let gap_check = tokio::spawn(async move { st.resync_split_after_gap().await });
+        let st = Arc::clone(&state);
+        let retry = tokio::spawn(async move {
+            st.retry_unknown_split(
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(10),
+            )
+            .await
+        });
+        let st = Arc::clone(&state);
+        let disconnect = tokio::spawn(async move { st.disconnect_inner().await });
+        // Disconnect sets its flag before it waits for the lock.
+        while !state.is_disconnected() {
+            tokio::task::yield_now().await;
+        }
+        drop(guard);
+        assert_eq!(gap_check.await.unwrap(), ResyncOutcome::Stopped);
+        assert_eq!(retry.await.unwrap(), ResyncOutcome::Stopped);
+        disconnect.await.unwrap().unwrap();
+        let yipd = state.client.get_split_tunnel().await.unwrap();
+        assert!(!yipd.enabled, "nothing pushed after the disconnect");
+        assert_eq!(state.split_warning(), None);
+
+        state.connect_profile_inner(&a.id).await.unwrap();
+        let yipd = state.client.get_split_tunnel().await.unwrap();
+        assert!(yipd.enabled && yipd.cidrs == vec!["10.0.0.0/8".to_string()]);
+        assert_eq!(state.split_warning(), None);
+    }
+
+    /// Every command the web view can call that returns a profile or a
+    /// configuration returns no secret value: checked on the output of
+    /// each one for a profile holding all five secrets, and on the source
+    /// for every registered command (none returns a whole `Profile`, and
+    /// the native provider config is not registered).
+    #[tokio::test]
+    async fn no_command_returns_a_secret_to_the_web_view() {
+        let secrets = [
+            "5ec7e7000000000000000000000000000000000000000000000000000000a001",
+            "5ec7e7000000000000000000000000000000000000000000000000000000a002",
+            "5ec7e7000000000000000000000000000000000000000000000000000000a003",
+            "5ec7e7-control-ticket-a004",
+            "5ec7e7000000000000000000000000000000000000000000000000000000a005",
+        ];
+        let (_dir, _mock, state, a) = connected_with_split_rules().await;
+        let mut p = state.profiles.lock().unwrap().get(&a.id).cloned().unwrap();
+        p.local_private_hex = Some(secrets[0].into());
+        p.member_sign_private_hex = Some(secrets[1].into());
+        p.obf_psk_hex = Some(secrets[2].into());
+        p.control_ticket = Some(secrets[3].into());
+        p.control_sign_private_hex = Some(secrets[4].into());
+        state.profiles.lock().unwrap().replace(p).unwrap();
+
+        let mut outputs: Vec<(&str, String)> = Vec::new();
+        let mut add = |name, v: serde_json::Value| outputs.push((name, v.to_string()));
+        add(
+            "list_profiles",
+            serde_json::to_value(state.list_profiles_for_ui_inner().unwrap()).unwrap(),
+        );
+        add(
+            "update_split_tunnel_config",
+            serde_json::to_value(
+                state
+                    .update_split_tunnel_config_inner(&a.id, split(true, &["10.0.0.0/8"]))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        add(
+            "update_dns_config",
+            serde_json::to_value(
+                state
+                    .update_dns_config_for_ui(&a.id, MagicDnsConfig::default())
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        add(
+            "rename_profile_device",
+            serde_json::to_value(state.rename_profile_device_for_ui(&a.id, "laptop").unwrap())
+                .unwrap(),
+        );
+        add(
+            "set_profile_mdns",
+            serde_json::to_value(state.set_profile_mdns_for_ui(&a.id, true).unwrap()).unwrap(),
+        );
+        add(
+            "get_split_tunnel_config",
+            serde_json::to_value(state.get_split_tunnel_config_inner(&a.id).unwrap()).unwrap(),
+        );
+        add(
+            "get_dns_config",
+            serde_json::to_value(state.get_dns_config_inner(Some(&a.id)).unwrap()).unwrap(),
+        );
+        add(
+            "export_diagnostics",
+            serde_json::Value::String(state.export_diagnostics_inner().await.unwrap()),
+        );
+        add(
+            "get_audit_logs",
+            serde_json::to_value(state.get_audit_logs_inner(None, None).unwrap()).unwrap(),
+        );
+        add(
+            "export_audit_logs",
+            serde_json::Value::String(state.export_audit_logs_inner("json", None, None).unwrap()),
+        );
+        for (name, out) in &outputs {
+            for secret in secrets {
+                assert!(
+                    !out.contains(secret),
+                    "{name} returns a secret value: {out}"
+                );
+            }
+        }
+        // The check above is not vacuous: the stored profile holds them.
+        let stored = serde_json::to_string(&state.profiles.lock().unwrap().get(&a.id)).unwrap();
+        assert!(secrets.iter().all(|s| stored.contains(s)));
+
+        // Every registered command, from the source: none returns a whole
+        // profile, and the provider config is not among them.
+        let lib = include_str!("lib.rs");
+        let handler = &lib[lib.find("generate_handler![").unwrap()..];
+        let handler = &handler[..handler.find("])").unwrap()];
+        let registered: Vec<&str> = handler
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("commands::"))
+            .map(|l| l.trim_end_matches(','))
+            .collect();
+        assert!(registered.len() > 40, "{registered:?}");
+        assert!(!registered.contains(&"get_mobile_provider_config"));
+        let src = include_str!("commands.rs");
+        for name in &registered {
+            let at = src
+                .find(&format!("pub fn {name}("))
+                .or_else(|| src.find(&format!("pub async fn {name}(")))
+                .unwrap_or_else(|| panic!("command {name} not found"));
+            let sig = &src[at..at + src[at..].find('{').unwrap()];
+            let ret = sig.rsplit("->").next().unwrap_or_default();
+            for whole in ["<Profile>", "<Profile,", "Vec<Profile>", "-> Profile"] {
+                assert!(
+                    !ret.contains(whole) && !sig.ends_with(whole),
+                    "{name} returns a whole profile: {sig}"
+                );
+            }
+        }
+    }
+
+    /// A Disconnect while Connect waits for yipd's status wins: the
+    /// Connect neither switches the profile nor pushes its rules, and the
+    /// app stays disconnected.
+    #[tokio::test]
+    async fn a_disconnect_while_connect_waits_for_yipd_wins() {
+        let (_dir, mock, state, a) = connected_with_split_rules().await;
+        let state = Arc::new(state);
+        let mut b = Profile::new("B".into(), "net-b".into(), RouteMode::MeshOnly);
+        b.split_tunnel = Some(split(true, &["192.168.0.0/16"]));
+        state.save_profile_inner(b.clone()).unwrap();
+        state.disconnect_inner().await.unwrap();
+        // yipd holds no rules, so any push would show.
+        state
+            .client
+            .set_split_tunnel(&SplitTunnelConfig::default())
+            .await
+            .unwrap();
+        let gate = mock.hold("status");
+        let st = Arc::clone(&state);
+        let b_id = b.id.clone();
+        let connect = tokio::spawn(async move { st.connect_profile_inner(&b_id).await });
+        gate.arrived().await;
+        assert!(!state.is_disconnected(), "the Connect has attached");
+        state.disconnect_inner().await.unwrap();
+        gate.release();
+        connect.await.unwrap().unwrap();
+
+        assert!(state.is_disconnected());
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
+        assert!(state.is_active_profile(&a.id), "B was not switched to");
+        let yipd = state.client.get_split_tunnel().await.unwrap();
+        assert!(!yipd.enabled, "nothing pushed: {yipd:?}");
+        assert_eq!(state.split_warning(), None);
+
+        // A Connect afterwards switches and pushes as usual.
+        state.connect_profile_inner(&b.id).await.unwrap();
+        assert!(state.is_active_profile(&b.id));
+        let yipd = state.client.get_split_tunnel().await.unwrap();
+        assert_eq!(yipd.cidrs, vec!["192.168.0.0/16".to_string()]);
+    }
+
+    /// A Disconnect while yipd's split rules are being read for the drift
+    /// check: the answer is about the state after the Disconnect, not a
+    /// warning about the connection that ended.
+    #[tokio::test]
+    async fn a_disconnect_while_yipds_rules_are_read_counts() {
+        let (_dir, mock, state, _a) = connected_with_split_rules().await;
+        let state = Arc::new(state);
+        // yipd's rules differ from the profile's: drift while connected.
+        state
+            .client
+            .set_split_tunnel(&SplitTunnelConfig::default())
+            .await
+            .unwrap();
+        let gate = mock.hold("get_split_tunnel");
+        let st = Arc::clone(&state);
+        let drift = tokio::spawn(async move { st.split_drift_inner().await });
+        gate.arrived().await;
+        state.disconnect_inner().await.unwrap();
+        gate.release();
+        // yipd applies no rules, and the comparison was about the
+        // connection that ended: nothing to show.
+        assert_eq!(drift.await.unwrap().unwrap(), None);
+
+        // With rules still applied, they are shown as after the Disconnect.
+        state.connect_profile_inner(&_a.id).await.unwrap();
+        state
+            .client
+            .set_split_tunnel(&split(true, &["172.16.0.0/12"]))
+            .await
+            .unwrap();
+        let gate = mock.hold("get_split_tunnel");
+        let st = Arc::clone(&state);
+        let drift = tokio::spawn(async move { st.split_drift_inner().await });
+        gate.arrived().await;
+        state.disconnect_inner().await.unwrap();
+        gate.release();
+        let left = drift
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("yipd still applies rules");
+        assert!(left.after_disconnect, "{left:?}");
+    }
+
+    /// Split rules yipd still applies after Disconnect (yipd keeps
+    /// running) stay visible.
+    #[tokio::test]
+    async fn rules_yipd_still_applies_stay_visible_after_disconnect() {
+        let (_dir, _mock, state, a) = connected_with_split_rules().await;
+        assert_eq!(state.split_drift_inner().await.unwrap(), None, "in sync");
+        state.disconnect_inner().await.unwrap();
+        let left = state
+            .split_drift_inner()
+            .await
+            .unwrap()
+            .expect("yipd still applies split rules");
+        assert!(left.after_disconnect && left.yipd_enabled);
+        assert_eq!(left.yipd_cidrs, vec!["10.0.0.0/8".to_string()]);
+        assert_eq!(left.profile_id, a.id);
     }
 
     #[tokio::test]
@@ -2476,7 +3086,7 @@ mod tests {
         let blocker = dir.path().join("not-a-dir");
         std::fs::write(&blocker, b"x").unwrap();
         let state = AppState::new(
-            IpcClient::new(socket_path),
+            IpcClient::new(socket_path).with_trust(test_trust()),
             ProfileStore::new(blocker.join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
@@ -2503,7 +3113,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let mock = MockYipd::bind(&socket_path).await.unwrap();
         let state = AppState::new(
-            IpcClient::new(socket_path.clone()),
+            IpcClient::new(socket_path.clone()).with_trust(test_trust()),
             ProfileStore::new(dir.path().join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
@@ -2560,7 +3170,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let _mock = MockYipd::bind(&socket_path).await.unwrap();
         let state = AppState::new(
-            IpcClient::new(socket_path),
+            IpcClient::new(socket_path).with_trust(test_trust()),
             ProfileStore::new(dir.path().join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
@@ -2703,7 +3313,9 @@ mod tests {
     #[cfg(unix)]
     fn app_with_profile_a(dir: &std::path::Path, path: std::path::PathBuf) -> (AppState, String) {
         let state = AppState::new(
-            IpcClient::new(path).with_timeout(std::time::Duration::from_millis(300)),
+            IpcClient::new(path)
+                .with_trust(test_trust())
+                .with_timeout(std::time::Duration::from_millis(300)),
             ProfileStore::new(dir.join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
@@ -2922,7 +3534,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let socket_path = dir.path().join("yipd.sock");
         let state = AppState::new(
-            IpcClient::new(socket_path.clone()),
+            IpcClient::new(socket_path.clone()).with_trust(test_trust()),
             ProfileStore::new(dir.path().join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
@@ -2954,7 +3566,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let socket_path = dir.path().join("yipd.sock");
         let state = AppState::new(
-            IpcClient::new(socket_path.clone()),
+            IpcClient::new(socket_path.clone()).with_trust(test_trust()),
             ProfileStore::new(dir.path().join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
@@ -3058,7 +3670,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let _mock = MockYipd::bind(&socket_path).await.unwrap();
         let state = AppState::new(
-            IpcClient::new(socket_path),
+            IpcClient::new(socket_path).with_trust(test_trust()),
             ProfileStore::new(dir.path().join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
@@ -3097,7 +3709,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let mock = MockYipd::bind(&socket_path).await.unwrap();
         let state = AppState::new(
-            IpcClient::new(socket_path),
+            IpcClient::new(socket_path).with_trust(test_trust()),
             ProfileStore::new(dir.path().join("profiles.json")),
             TelemetryEngine::new(30),
             Arc::new(yip_core::storage::InMemoryStore::new()),
@@ -3800,20 +4412,39 @@ mod tests {
 
         let mock = MockYipd::bind(&socket_path).await.unwrap();
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
 
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
         let state = AppState::new(client, profiles, telemetry, keyring);
 
-        // 1. Initial status (a running yipd daemon is active)
+        // 1. Before attaching, yipd answers but the app has no link.
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
         let status = state.get_status_inner().await.unwrap();
-        assert!(status.connected);
+        assert!(!status.connected);
         assert_eq!(status.overlay_ip.as_deref(), Some("fd00:yip:4f9a::2a"));
 
-        // 2. Connect checks daemon reachability and activates the profile
+        // 2. Connect attaches the app to yipd and activates the profile
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f = Arc::clone(&frames);
+        state.set_link_sink(Arc::new(move |u| {
+            if matches!(u, LinkUpdate::Telemetry(..)) {
+                f.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
         state.connect_profile_inner("prof-1").await.unwrap();
+        for _ in 0..200 {
+            if state.tunnel_state() == TunnelState::Connected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.tunnel_state(), TunnelState::Connected);
+        assert!(frames.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        // Attaching again while attached changes nothing.
+        state.attach_daemon();
+        assert_eq!(state.tunnel_state(), TunnelState::Connected);
         let status = state.get_status_inner().await.unwrap();
         assert!(status.connected);
         assert_eq!(status.overlay_ip.as_deref(), Some("fd00:yip:4f9a::2a"));
@@ -3823,9 +4454,20 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0].name, "core-relay-us-east");
 
-        // 4. Desktop disconnect explains yipd is managed by the OS service manager
-        let disc_err = state.disconnect_inner().await.unwrap_err();
-        assert!(disc_err.contains("service manager"));
+        // 4. Desktop disconnect detaches the app; yipd keeps the tunnel.
+        state.disconnect_inner().await.unwrap();
+        assert_eq!(state.tunnel_state(), TunnelState::Disconnected);
+        assert!(!state.get_status_inner().await.unwrap().connected);
+        // And attaching again works.
+        state.attach_daemon();
+        for _ in 0..200 {
+            if state.tunnel_state() == TunnelState::Connected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.tunnel_state(), TunnelState::Connected);
+        state.detach_daemon();
 
         // 5. Profile management
         let prof = Profile::new(
@@ -3886,20 +4528,6 @@ mod tests {
         let renew = state.renew_certificate_inner().await.unwrap();
         assert_eq!(renew.message, "certificate renewal started");
 
-        // 8. Hybrid Post-Quantum Handshake Negotiation
-        let hs_768 = state
-            .negotiate_hybrid_handshake_inner(Some("ML-KEM-768"))
-            .unwrap();
-        assert_eq!(hs_768.negotiated_kem, KemAlgorithm::MlKem768);
-        assert_eq!(hs_768.security_bits, 320);
-        assert!(!hs_768.session_fingerprint.is_empty());
-
-        let hs_512 = state
-            .negotiate_hybrid_handshake_inner(Some("ML-KEM-512"))
-            .unwrap();
-        assert_eq!(hs_512.negotiated_kem, KemAlgorithm::MlKem512);
-        assert_eq!(hs_512.security_bits, 256);
-
         // 9. System Tray Preferences & Tooltip Formatting
         let default_prefs = state.tray_preferences();
         assert!(default_prefs.close_to_tray);
@@ -3959,7 +4587,7 @@ mod tests {
             .update_split_tunnel_config_inner(&prof2_id, active_split_cfg.clone())
             .await
             .unwrap();
-        assert!(update.profile.split_tunnel.is_some());
+        assert!(update.profile.profile.split_tunnel.is_some());
         assert!(update.applied, "{}", update.message);
         assert!(update.message.contains("blocked"));
         let daemon_split = state.client.get_split_tunnel().await.unwrap();
@@ -4539,7 +5167,7 @@ mod tests {
         let profile_path = dir.path().join("profiles.json");
         let _mock = MockYipd::bind(&socket_path).await.unwrap();
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -4637,7 +5265,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -4721,7 +5349,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());
@@ -4822,7 +5450,7 @@ mod tests {
         let socket_path = dir.path().join("yipd.sock");
         let profile_path = dir.path().join("profiles.json");
 
-        let client = IpcClient::new(socket_path);
+        let client = IpcClient::new(socket_path).with_trust(test_trust());
         let profiles = ProfileStore::new(profile_path);
         let telemetry = TelemetryEngine::new(30);
         let keyring = Arc::new(yip_core::storage::InMemoryStore::new());

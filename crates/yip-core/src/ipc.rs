@@ -1,18 +1,39 @@
+//! JSON-level `yipd` control client used by the desktop app's commands.
+//!
+//! New code should use the typed client in [`crate::control`]; this one
+//! keeps the app's existing calls working and shares its transport rules
+//! and error texts ([`crate::control::ControlError`]): a refused command
+//! says which role it needs, and a socket the user may not open says to
+//! join the `yip` group.
+
 use crate::errors::YipError;
 use crate::profile::{SplitMode, SplitTunnelConfig};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-#[cfg(windows)]
-use tokio::net::windows::named_pipe::ClientOptions;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 pub use yip_proto::control::TelemetryFrame;
 use yip_proto::control::{VersionRange, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
-pub const DEFAULT_RUN_SOCKET: &str = "/run/yipd/yip.sock";
-pub const DEFAULT_TMP_SOCKET: &str = "/tmp/yipd.sock";
-pub const DEFAULT_WINDOWS_PIPE: &str = r"\\.\pipe\yipd";
+use crate::control::{ControlCmd, ControlError, ControlTier, DaemonTrust};
+pub use crate::control::{DEFAULT_SOCKET as DEFAULT_RUN_SOCKET, DEFAULT_WINDOWS_PIPE};
+
+/// The [`YipError`] for a refusal line from `yipd` answering `cmd`: the
+/// typed [`ControlError`] text for permission, version and load refusals
+/// (so the user learns what to do), `yipd`'s own words otherwise.
+fn refusal_error(res: &serde_json::Value, cmd: &serde_json::Value) -> YipError {
+    let tier = serde_json::from_value::<ControlCmd>(cmd.clone())
+        .map(|c| c.tier())
+        .unwrap_or(ControlTier::Read);
+    match ControlError::from_refusal(res, tier) {
+        ControlError::Failed { .. }
+            if res.get("error").or_else(|| res.get("message")).is_none() =>
+        {
+            YipError::Ipc("daemon error".to_string())
+        }
+        ControlError::Failed { message, .. } => YipError::Ipc(message),
+        typed => typed.into(),
+    }
+}
 
 /// Daemon connection and network status.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -555,6 +576,7 @@ pub fn telemetry_frame_from_json(
 #[derive(Debug, Clone)]
 pub struct IpcClient {
     socket_path: PathBuf,
+    trust: DaemonTrust,
     /// Limit for one request, from connecting to the reply, so a hung yipd
     /// cannot block a caller (and a lock it holds) for ever.
     timeout: std::time::Duration,
@@ -651,40 +673,26 @@ impl Default for IpcClient {
 }
 
 impl IpcClient {
-    /// Resolves the default UNIX domain socket path for yipd.
-    /// Checks:
-    /// 1. YIP_SOCKET / YIPD_SOCKET env vars
-    /// 2. /run/yipd/yip.sock
-    /// 3. /tmp/yipd.sock
-    /// 4. ~/.yip/yipd.sock
+    /// The default control socket: [`ControlClient::default_path`](crate::control::ControlClient::default_path).
     pub fn default_socket_path() -> PathBuf {
-        if let Ok(p) = std::env::var("YIP_SOCKET").or_else(|_| std::env::var("YIPD_SOCKET")) {
-            return PathBuf::from(p);
-        }
-        let run_path = Path::new(DEFAULT_RUN_SOCKET);
-        if run_path.exists() {
-            return run_path.to_path_buf();
-        }
-        let tmp_path = Path::new(DEFAULT_TMP_SOCKET);
-        if tmp_path.exists() {
-            return tmp_path.to_path_buf();
-        }
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
-        let user_path = PathBuf::from(format!("{home}/.yip/yipd.sock"));
-        if user_path.exists() {
-            return user_path;
-        }
-        run_path.to_path_buf()
+        crate::control::ControlClient::default_path()
     }
 
     /// Create a new `IpcClient` targeting the given UNIX socket path.
+    /// Like [`ControlClient::new`](crate::control::ControlClient::new), it
+    /// trusts [`DaemonTrust::default`] to serve the socket.
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            trust: DaemonTrust::default(),
             timeout: IPC_TIMEOUT,
         }
+    }
+
+    /// Trust these uids, not the default ones, to serve the socket.
+    pub fn with_trust(mut self, trust: DaemonTrust) -> Self {
+        self.trust = trust;
+        self
     }
 
     /// The same client with another limit per request.
@@ -698,6 +706,12 @@ impl IpcClient {
         &self.socket_path
     }
 
+    /// A typed [`ControlClient`](crate::control::ControlClient) for the same
+    /// socket, with the same trust settings.
+    pub fn control_client(&self) -> crate::control::ControlClient {
+        crate::control::ControlClient::new(&self.socket_path).with_trust(self.trust.clone())
+    }
+
     async fn connect_io(
         &self,
     ) -> Result<
@@ -707,36 +721,7 @@ impl IpcClient {
         ),
         YipError,
     > {
-        #[cfg(unix)]
-        {
-            let stream = UnixStream::connect(&self.socket_path)
-                .await
-                .map_err(|e| YipError::Ipc(format!("Failed to connect to yipd: {e}")))?;
-            let (reader, writer) = stream.into_split();
-            Ok((Box::new(reader), Box::new(writer)))
-        }
-        #[cfg(windows)]
-        {
-            const ERROR_PIPE_BUSY: i32 = 231;
-            let mut attempts = 0u8;
-            let pipe = loop {
-                match ClientOptions::new().open(&self.socket_path) {
-                    Ok(client) => break client,
-                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
-                        attempts += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
-                    Err(e) => {
-                        return Err(YipError::Ipc(format!(
-                            "Failed to connect to yipd named pipe {}: {e}",
-                            self.socket_path.display()
-                        )));
-                    }
-                }
-            };
-            let (reader, writer) = tokio::io::split(pipe);
-            Ok((Box::new(reader), Box::new(writer)))
-        }
+        Ok(crate::control::open(&self.socket_path, &self.trust).await?)
     }
 
     /// Negotiate control protocol v1 (`hello`) on an already-open stream.
@@ -758,10 +743,18 @@ impl IpcClient {
             "max_version": PROTOCOL_VERSION,
         });
         let payload = format!("{hello}\n");
-        writer
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| YipError::Ipc(format!("Failed to write hello to yipd: {e}")))?;
+        if let Err(e) = writer.write_all(payload.as_bytes()).await {
+            // yipd writes its refusal to a caller with no role on accept and
+            // closes: the write can fail while the reason waits to be read.
+            if let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(res) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                        return Err(refusal_error(&res, &hello));
+                    }
+                }
+            }
+            return Err(YipError::Ipc(format!("Failed to write hello to yipd: {e}")));
+        }
 
         let Some(line) = lines
             .next_line()
@@ -801,6 +794,9 @@ impl IpcClient {
             return Ok(None);
         }
 
+        if code.is_some() {
+            return Err(refusal_error(&res, &hello));
+        }
         Err(YipError::Ipc(err_msg.to_string()))
     }
 
@@ -857,12 +853,11 @@ impl IpcClient {
             return Err(IpcFailure::refused(code, msg.to_string()));
         }
         if res.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-            let msg = res
-                .get("error")
-                .and_then(|m| m.as_str())
-                .or_else(|| res.get("message").and_then(|m| m.as_str()))
-                .unwrap_or("daemon error");
-            return Err(IpcFailure::refused(code, msg.to_string()));
+            // The typed text for permission, version and load refusals.
+            return Err(IpcFailure {
+                outcome: IpcOutcome::Refused { code },
+                error: refusal_error(&res, cmd),
+            });
         }
         Ok(res)
     }

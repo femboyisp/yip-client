@@ -51,13 +51,6 @@ export function peerConnected(peer: Pick<PeerInfo, 'state'>): boolean {
   return (peer.state ?? '').trim().toLowerCase() === 'established';
 }
 
-export interface HybridHandshakeResult {
-  negotiated_kem: 'ML-KEM-768' | 'ML-KEM-1024' | 'ML-KEM-512' | string;
-  session_key: number[];
-  session_fingerprint: string;
-  security_bits: number;
-}
-
 export interface TrayPreferences {
   close_to_tray: boolean;
   start_minimized: boolean;
@@ -1065,6 +1058,8 @@ export interface SplitDrift {
   profile_enabled: boolean;
   profile_mode: string;
   profile_cidrs: string[];
+  /** Disconnected, and yipd (still running) still applies these rules. */
+  after_disconnect?: boolean;
 }
 
 /**
@@ -1452,35 +1447,6 @@ export async function renewCertificate(): Promise<CertRenewResult> {
     return await invoke<CertRenewResult>('renew_certificate');
   }
   return { renewed: false, message: 'certificate renewal started', new_not_after: null };
-}
-
-export async function negotiateHybridHandshake(
-  preferredKem?: 'ML-KEM-768' | 'ML-KEM-1024' | 'ML-KEM-512' | string
-): Promise<HybridHandshakeResult> {
-  if (isTauriEnvironment()) {
-    return await invoke<HybridHandshakeResult>('negotiate_hybrid_handshake', {
-      preferredKem,
-    });
-  }
-
-  const algo =
-    preferredKem === 'ML-KEM-512'
-      ? 'ML-KEM-512'
-      : preferredKem === 'ML-KEM-1024'
-      ? 'ML-KEM-1024'
-      : 'ML-KEM-768';
-  return {
-    negotiated_kem: algo,
-    session_key: Array.from({ length: 32 }, (_, i) => (i * 7 + 13) % 256),
-    session_fingerprint:
-      algo === 'ML-KEM-1024'
-        ? '9c2f1a8e...5e4d'
-        : algo === 'ML-KEM-768'
-        ? '7a8f9c0e...3d2b'
-        : '4b1e8a9c...f0e1',
-    security_bits:
-      algo === 'ML-KEM-1024' ? 384 : algo === 'ML-KEM-768' ? 320 : 256,
-  };
 }
 
 export async function setCryptoWorkers(workers: number): Promise<void> {
@@ -2694,6 +2660,78 @@ export interface TelemetryStreamFrame {
   /** null until a peer is measured; 0 is below 1 ms. */
   avg_rtt_ms: number | null;
   peers?: PeerInfo[] | null;
+}
+
+/** The app's tunnel state (yip-core `TunnelState`, #52). */
+export type TunnelStateName = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+
+export interface TunnelState {
+  state: TunnelStateName;
+  /** For `error`: what went wrong and what to do (e.g. join the `yip` group). */
+  detail?: string;
+}
+
+export async function getTunnelState(): Promise<TunnelState> {
+  if (isTauriEnvironment()) {
+    return await invoke<TunnelState>('get_tunnel_state');
+  }
+  return { state: mockConnected ? 'connected' : 'disconnected' };
+}
+
+/** Follow tunnel state changes (`tunnel-state` events). No-op outside Tauri. */
+export async function subscribeTunnelState(
+  onState: (state: TunnelState) => void
+): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<TunnelState>('tunnel-state', (event) => {
+    onState(event.payload);
+  });
+}
+
+/**
+ * Why the desktop link to yipd is still trying (`yip-link-retry` events),
+ * e.g. "yipd is not running ...". No-op outside Tauri.
+ */
+export async function subscribeLinkRetry(onRetry: (reason: string) => void): Promise<() => void> {
+  if (!isTauriEnvironment()) {
+    return () => {};
+  }
+  return await listen<string>('yip-link-retry', (event) => {
+    onRetry(event.payload);
+  });
+}
+
+/** Whether the app is attached to yipd (or trying to be). */
+export function isAttached(t: TunnelState): boolean {
+  return t.state === 'connected' || t.state === 'connecting' || t.state === 'reconnecting';
+}
+
+/** What the desktop link to yipd is doing, for people. */
+export function describeTunnelState(
+  t: TunnelState,
+  lastRetry: string | null = null
+): { title: string; body: string } | null {
+  const retry = lastRetry ? ` Last attempt: ${lastRetry}` : '';
+  switch (t.state) {
+    case 'connecting':
+      return { title: 'CONNECTING TO YIPD', body: `Opening the local yipd control socket.${retry}` };
+    case 'reconnecting':
+      return {
+        title: 'RECONNECTING TO YIPD',
+        body: `The link to yipd dropped (restart or upgrade?). Retrying.${retry}`,
+      };
+    case 'error':
+      return { title: 'CANNOT REACH YIPD', body: t.detail ?? 'Unknown error.' };
+    case 'disconnected':
+      return {
+        title: 'DETACHED FROM YIPD',
+        body: 'The app is not watching yipd. The tunnel itself keeps running under the yipd service; Connect re-attaches.',
+      };
+    default:
+      return null;
+  }
 }
 
 /**

@@ -294,6 +294,7 @@ async fn enroll_with_controller_sends_public_keys_only_and_syncs_deltas() {
                     ca_pubkeys: Vec::new(),
                     bootstrap_token_hex: None,
                     revision: 1,
+                    netmap_pubkey: None,
                 };
                 let json = serde_json::to_string(&resp).unwrap();
                 let http = format!(
@@ -940,15 +941,49 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
     let big_addr = big_listener.local_addr().unwrap();
     let big_srv = tokio::spawn(async move {
         if let Ok((mut s, _)) = big_listener.accept().await {
+            // Read the whole request (headers, then the body its
+            // Content-Length announces) before answering. A reply sent with
+            // request bytes still unread lets the later close turn into a
+            // TCP reset, and on Windows a reset discards the reply the
+            // client has not read yet.
+            let mut req = Vec::new();
             let mut b = [0u8; 2048];
-            let _ = s.read(&mut b).await;
+            let read_all = async {
+                loop {
+                    let n = s.read(&mut b).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let body_len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= end + 4 + body_len {
+                            break;
+                        }
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), read_all).await;
             let _ = s
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n")
                 .await;
             let _ = s.flush().await;
-            // Keep the socket open until the client rejects the oversized Content-Length and closes,
-            // preventing a TCP RST race on Windows.
-            let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await;
+            // Then wait for the client to close first (it rejects the
+            // Content-Length without reading a body), so our close never
+            // races its read of the reply.
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while s.read(&mut b).await.map(|n| n > 0).unwrap_or(false) {}
+            })
+            .await;
         }
     });
     let big_url = format!("http://{big_addr}");
@@ -956,7 +991,8 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
         tokio::task::spawn_blocking(move || enroll_with_controller(&big_url, "tkt", None, None))
             .await
             .unwrap();
-    assert!(big_res.unwrap_err().contains("too large"));
+    let big_err = big_res.unwrap_err();
+    assert!(big_err.contains("too large"), "{big_err}");
     let _ = big_srv.await;
 
     handle.stop();

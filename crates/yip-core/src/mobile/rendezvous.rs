@@ -400,6 +400,7 @@ mod tests {
             version: 1,
             roots: vec![([0x33u8; 32], root_ep)],
             ca_sig: [0u8; 64],
+            pq_keys: Default::default(),
         };
         let rs_body = yip_membership::cert::rootset_signing_body(&rootset);
         rootset.ca_sig = SigningKey::from_bytes(&ca_priv).sign(&rs_body).to_bytes();
