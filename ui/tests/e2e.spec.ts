@@ -1367,7 +1367,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
   });
 
   test('43. While yipd streams frames, the periodic status refresh keeps their figures', async ({ page }) => {
-    await page.clock.install();
+    // Paused: time moves only with runFor, so the refresh lands on a known frame.
+    await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
     await page.addInitScript(() => {
       (window as unknown as Record<string, unknown>).__yipTestTelemetry = true;
     });
@@ -1383,9 +1385,11 @@ test.describe('YIP Client E2E Lifecycle', () => {
       }, seq);
     await feed(1);
     await expect(down).toContainText('12.3');
-    // One frame a second; the 15th second's frame also refreshes status
-    // and the certificate. The frames' figures must survive that refresh.
-    for (let seq = 2; seq <= 17; seq++) {
+    // One frame a second. Frame 16 comes 15 s after the start-up refresh,
+    // so it also refreshes status and the certificate. No frame follows it:
+    // a later frame would put its figures back over a refresh that dropped
+    // them, and hide the bug.
+    for (let seq = 2; seq <= 16; seq++) {
       await page.clock.runFor(1000);
       await feed(seq);
     }
