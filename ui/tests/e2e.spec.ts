@@ -53,9 +53,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('○ DISCONNECTED')).toBeVisible();
     await expect(page.locator('header').getByText('OFFLINE')).toBeVisible();
     await expect(page.getByText('// MESH OFFLINE — NO PEERS', { exact: true })).toBeVisible();
+    // Disconnect detaches the app from yipd; the tunnel stays up under yipd (#52).
+    await expect(page.getByTestId('tunnel-notice')).toContainText('DETACHED FROM YIPD');
+    await expect(page.getByTestId('tunnel-notice')).toContainText('keeps running under the yipd service');
 
     // Click to reconnect
     await disconnectedBtn.click();
+    await expect(page.getByTestId('tunnel-notice')).toHaveCount(0);
 
     // Verify reconnected state
     await expect(page.getByRole('button', { name: 'CONNECTED' })).toBeVisible();
@@ -357,6 +361,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
 
     const exportBtn = page.getByRole('button', { name: 'Export Diagnostics' });
     await expect(exportBtn).toBeVisible();
+    // Said before anything is copied: what the export holds.
+    await expect(page.getByTestId('diagnostics-privacy-note')).toContainText("peers' names");
+    await expect(page.getByTestId('diagnostics-privacy-note')).toContainText('Read it before you share it');
     await exportBtn.click();
 
     // Check visual copied confirmation
@@ -398,7 +405,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     expect(emojiRegex.test(bodyContent!)).toBe(false);
   });
 
-  test('20. Post-Quantum KEM & Hybrid Handshake: renders ML-KEM-768 status, peer KEM badges, and executes hybrid rekey', async ({ page }) => {
+  test('20. Post-Quantum KEM: renders ML-KEM-768 status, peer KEM badges, and the KEM parameter reference', async ({ page }) => {
     await page.goto('/');
 
     // 1. Verify ML-KEM-768 badge in Hero Card
@@ -414,17 +421,10 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('320 BITS (HYBRID)')).toBeVisible();
     await expect(page.getByText('1,184B EK / 1,088B CT')).toBeVisible();
 
-    // 4. Test manual hybrid rekey button
-    const rekeyBtn = page.getByRole('button', { name: 'TEST HYBRID REKEY' });
-    await expect(rekeyBtn).toBeVisible();
-    await rekeyBtn.click();
+    // 4. No in-app handshake: the only handshakes are yipd's (#52).
+    await expect(page.getByRole('button', { name: 'TEST HYBRID REKEY' })).toHaveCount(0);
 
-    // 5. Confirm rekey completed and fingerprint is displayed
-    await expect(page.getByText('REKEY COMPLETE!')).toBeVisible();
-    await expect(page.getByText("SIMULATED SESSION FINGERPRINT (LOCAL TEST, NOT YIPD'S SESSION):")).toBeVisible();
-    await expect(page.getByText('● QUANTUM RESISTANT')).toHaveCount(0);
-
-    // 7. Strict Zero-Emoji Rule check
+    // 5. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();

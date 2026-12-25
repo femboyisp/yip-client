@@ -148,12 +148,12 @@ pub fn build_tray_menu<R: Runtime>(
     Menu::with_items(app, &items)
 }
 
-/// Dynamically updates the tray icon's tooltip and context menu from AppState.
-#[allow(dead_code)]
+/// Dynamically updates the tray icon's tooltip and context menu from
+/// AppState. Called on every tunnel state change.
 pub fn update_tray<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
 
-    let connected = state.client.socket_path().exists();
+    let connected = state.tunnel_state() == yip_core::tunnel::TunnelState::Connected;
     let (active, profiles, prefs, avg_rtt) = {
         let store = match state.profiles.lock() {
             Ok(s) => s,
