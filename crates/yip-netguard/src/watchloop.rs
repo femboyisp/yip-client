@@ -76,6 +76,7 @@ where
     }
     schedule_rechecks(&mut due);
     let mut last_ended: Option<(String, Instant)> = None;
+    let mut last_stopped: Option<Instant> = None;
     loop {
         if (l.stop)() {
             return;
@@ -122,9 +123,16 @@ where
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                (l.log)(
-                    "ALERT: the nftables event source stopped; checking now and starting it again",
-                );
+                // Its thread is gone. Start it again after a short wait (not
+                // in a tight loop if it dies at once), then check.
+                let now = Instant::now();
+                if last_stopped.is_none_or(|t| now.duration_since(t) >= ENDED_LOG_EVERY) {
+                    (l.log)(
+                        "ALERT: the nftables event source stopped; starting it again and checking",
+                    );
+                    last_stopped = Some(now);
+                }
+                std::thread::sleep(crate::nftwatch::RESTART_DELAY.min(wait));
                 rx = start_events(&l.spawn_events);
             }
         }
@@ -169,6 +177,14 @@ mod tests {
 
     type Log = Arc<Mutex<Vec<String>>>;
 
+    /// An event source that sends nothing and keeps its channel open.
+    fn quiet_source(tx: Sender<Event>) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3600));
+            drop(tx);
+        });
+    }
+
     fn logger(log: &Log) -> impl Fn(&str) + Clone + Send + 'static {
         let log = log.clone();
         move |l: &str| log.lock().unwrap().push(l.to_string())
@@ -185,7 +201,7 @@ mod tests {
                     interval: Duration::from_millis(20),
                     kill_pass: || -> Vec<String> { panic!("boom") },
                     dns_pass: Arc::new(|| std::thread::sleep(Duration::from_millis(5))),
-                    spawn_events: |_tx: Sender<Event>| {},
+                    spawn_events: quiet_source,
                     log: |_: &str| {},
                     stop: || false,
                 })
@@ -218,7 +234,7 @@ mod tests {
                     panic!("dns boom");
                 }
             }),
-            spawn_events: |_tx: Sender<Event>| {},
+            spawn_events: quiet_source,
             log: logger(&log),
             stop: move || {
                 stop_log

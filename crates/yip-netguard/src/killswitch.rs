@@ -488,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn arm_applies_table_then_rules_for_both_families() {
+    fn arm_applies_the_table_and_removes_old_rules_in_both_families() {
         let r = runner_with_dupes(0);
         let (_d, roots) = roots(false, false);
         let report = KillSwitch::with_roots(&r, true, roots).arm(&cfg()).unwrap();
@@ -499,22 +499,19 @@ mod tests {
         let script = calls[0].stdin.as_deref().unwrap();
         assert!(script.contains("192.0.2.10 . 4500"));
         assert!(!script.contains("cgroupv2"));
+        // Old rules and routes are removed in both families; none added.
         let lines = r.lines();
-        let v4_mark = lines
-            .iter()
-            .position(|l| l == "ip -4 rule add not fwmark 0x7969 table 31081 priority 31081")
-            .unwrap();
-        let v4_del = lines
-            .iter()
-            .position(|l| l == "ip -4 rule del priority 31081 not fwmark 0x7969 table 31081")
-            .unwrap();
-        assert!(v4_del < v4_mark, "old rules are deleted before adding");
-        assert!(lines.contains(
-            &"ip -6 rule add table main suppress_prefixlength 0 priority 31080".to_string()
-        ));
+        for fam in ["-4", "-6"] {
+            assert!(
+                lines.contains(&format!(
+                    "ip {fam} rule del priority 31081 not fwmark 0x7969 table 31081"
+                )),
+                "{lines:?}"
+            );
+        }
         assert!(!lines
             .iter()
-            .any(|l| l.contains("route replace default dev")));
+            .any(|l| l.contains("rule add") || l.contains("route replace")));
     }
 
     #[test]
@@ -620,11 +617,9 @@ mod tests {
             "{lines:?}"
         );
         // The table goes in before the old rules come out.
-        assert_eq!(
-            lines.iter().position(|l| l == "nft -f -"),
-            Some(0),
-            "{lines:?}"
-        );
+        let table = lines.iter().position(|l| l == "nft -f -").unwrap();
+        let first_del = lines.iter().position(|l| l.contains("rule del")).unwrap();
+        assert!(table < first_del, "{lines:?}");
     }
 
     #[test]
@@ -685,15 +680,13 @@ mod tests {
         });
         let st = KillSwitch::new(&r, false).status(&cfg()).unwrap();
         assert!(st.armed());
-        assert!(st.ip_rules);
-        assert_eq!(st.exit_route, None);
         assert_eq!(st.blocked_packets, Some(42));
-        let exit = KillSwitchConfig {
-            exit_node: true,
-            ..cfg()
-        };
-        let st = KillSwitch::new(&r, false).status(&exit).unwrap();
-        assert_eq!(st.exit_route, Some(false));
+        // Routing is not consulted: the table alone is the kill switch.
+        assert!(
+            !r.lines().iter().any(|l| l.starts_with("ip ")),
+            "{:?}",
+            r.lines()
+        );
 
         let r = RecordingRunner::new(|_| Output::fail(1, "No such file or directory"));
         let st = KillSwitch::new(&r, false).status(&cfg()).unwrap();
