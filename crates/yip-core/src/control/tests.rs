@@ -1174,6 +1174,10 @@ fn the_windows_permission_message_names_the_control_group() {
     assert!(m.contains("YIP_CONTROL_SOCKET_GROUP"), "{m}");
     assert!(!m.contains("signed-in user"), "{m}");
     assert!(!m.contains("usermod"), "{m}");
+    // An unelevated administrator is not admitted, and the group may not
+    // exist yet.
+    assert!(m.contains("elevated Administrators"), "{m}");
+    assert!(m.contains("create that group if it is missing"), "{m}");
     let unix = permission_denied_message_for(false, "/run/yipd/yip.sock");
     assert!(unix.contains("usermod"), "{unix}");
 }
