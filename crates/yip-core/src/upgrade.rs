@@ -1703,8 +1703,14 @@ mod tests {
         assert!(s.ok);
         assert_eq!(s.peers.len(), 2);
         assert_eq!(s.peers[0].key, "fd00:yip:4f9a::1");
-        // The mock reports no session state: not established.
-        assert!(s.established().is_empty());
+        // The mock reports both peers' sessions as established.
+        assert_eq!(
+            s.established(),
+            ["fd00:yip:4f9a::1", "fd00:yip:4f9a::12"]
+                .map(String::from)
+                .into_iter()
+                .collect()
+        );
         // Nudging sends to the discard port; loopback keeps it local.
         client
             .nudge(&[PeerHealth {
