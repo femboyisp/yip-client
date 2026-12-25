@@ -919,7 +919,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('throughput-down')).toHaveText('NO DATA');
     await expect(page.getByTestId('throughput-up')).toHaveText('NO DATA');
     await expect(page.getByText('DOWN:', { exact: true }).locator('..')).not.toContainText('0.0');
-    await expect(page.getByText('PEAK NO DATA')).toBeVisible();
+    await expect(page.getByText('PEAK NO DATA', { exact: true })).toBeVisible();
     // No measured samples are drawn (no zero points) once yipd is gone.
     await expect(page.locator('[data-testid="throughput-sample"][data-measured="true"]')).toHaveCount(0);
   });
