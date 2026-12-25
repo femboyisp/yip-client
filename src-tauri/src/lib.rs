@@ -182,13 +182,18 @@ async fn refresh_split_status(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before anything loads a DLL by name: System32 only, never the
+    // current directory, the exe's directory or PATH (wintun.dll itself is
+    // loaded by its checked path).
+    #[cfg(windows)]
+    if let Err(e) = yip_core::wintun_dll::harden_dll_search() {
+        eprintln!("yip: could not restrict the DLL search order: {e}");
+    }
     let start_minimized = std::env::args().any(|arg| arg == "--minimized" || arg == "-m");
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
     let socket_path = IpcClient::default_socket_path();
-    #[cfg(desktop)]
-    let sub_socket_path = socket_path.clone();
     let profile_path = std::env::var("YIP_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(format!("{home}/.config/yip/profiles.json")));
@@ -208,81 +213,75 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let _ = tray::setup_tray(app.handle());
-                // Stream normalized telemetry frames from yipd `subscribe` to the Status UI (#88).
+                // One link to yipd drives the tunnel state (#52) and streams
+                // normalized telemetry frames to the Status UI (#88).
+                let state = app.state::<AppState>();
+                let state_app = app.handle().clone();
+                state.tunnel.subscribe(Arc::new(move |s| {
+                    let _ = state_app.emit("tunnel-state", s);
+                    tray::update_tray(&state_app);
+                }));
                 let stream_app = app.handle().clone();
-                let stream_sock = sub_socket_path.clone();
-                tauri::async_runtime::spawn(async move {
-                    let ipc = IpcClient::new(stream_sock);
-                    let mut backoff_ms: u64 = 500;
-                    let mut prev_bytes: Option<(u64, u64, std::time::Instant)> = None;
-                    // yipd keeps split rules in memory only: each time it
-                    // comes back (app start, the stream ended, even for a
-                    // quick restart) they are checked once.
-                    let mut gap = commands::YipdGapTracker::default();
-                    let mut last_names_read: Option<std::time::Instant> = None;
-                    loop {
-                        let mut got_frame = false;
-                        match ipc.subscribe(1000, true).await {
-                            Ok(mut sub) => {
-                                // Every IPC call has a time limit, and a
-                                // stream that goes quiet counts as ended.
-                                while let Ok(Some((frame, fec_rate))) =
-                                    sub.next_frame_with_fec_rate().await
-                                {
-                                    if gap.yipd_seen() {
-                                        resync_split_after_gap(&stream_app).await;
-                                    }
-                                    got_frame = true;
-                                    backoff_ms = 500;
-                                    let state = stream_app.state::<AppState>();
-                                    let names = state.peer_names();
-                                    let mut ev = normalize_telemetry_frame(
-                                        &frame,
-                                        fec_rate,
-                                        &mut prev_bytes,
-                                        &names,
-                                    );
-                                    // A peer appeared or was renamed: read
-                                    // the names again (at most every few
-                                    // seconds) and name this frame's peers.
-                                    let stale =
-                                        frame_peers(&frame, &names).is_some_and(|(_, stale)| stale);
-                                    if stale
-                                        && last_names_read.is_none_or(|at: std::time::Instant| {
-                                            at.elapsed() >= std::time::Duration::from_secs(3)
-                                        })
-                                    {
-                                        last_names_read = Some(std::time::Instant::now());
-                                        if state.list_peers_inner().await.is_ok() {
-                                            ev.peers = frame_peers(&frame, &state.peer_names())
-                                                .map(|(peers, _)| peers);
-                                        }
-                                    }
-                                    let _ = stream_app.emit("yip-telemetry", &ev);
-                                }
-                                gap.gap();
-                                stream_app.state::<AppState>().note_yipd_gap();
-                            }
-                            // A yipd without `subscribe` sends no frames: its
-                            // status says when it is back instead.
-                            Err(_) => {
-                                if ipc.status().await.is_ok() {
-                                    if gap.yipd_seen() {
-                                        resync_split_after_gap(&stream_app).await;
-                                    }
-                                } else {
-                                    gap.gap();
-                                    stream_app.state::<AppState>().note_yipd_gap();
-                                }
-                            }
+                let prev_bytes = std::sync::Mutex::new(None);
+                // yipd keeps split rules in memory only: each time the link
+                // reaches it again (app start, after the link dropped, even
+                // for a quick restart) they are checked once.
+                let gap = std::sync::Mutex::new(commands::YipdGapTracker::default());
+                let last_names_read = std::sync::Mutex::new(None::<std::time::Instant>);
+                state.set_link_sink(Arc::new(move |update| match update {
+                    yip_core::control::LinkUpdate::Status(_) => {
+                        if gap.lock().is_ok_and(|mut g| g.yipd_seen()) {
+                            let app = stream_app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                resync_split_after_gap(&app).await;
+                            });
                         }
-                        if !got_frame {
-                            prev_bytes = None;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                        backoff_ms = (backoff_ms * 2).min(5_000);
                     }
-                });
+                    yip_core::control::LinkUpdate::Telemetry(frame, fec_rate) => {
+                        let state = stream_app.state::<AppState>();
+                        let names = state.peer_names();
+                        let ev = {
+                            let Ok(mut prev) = prev_bytes.lock() else {
+                                return;
+                            };
+                            normalize_telemetry_frame(&frame, fec_rate, &mut prev, &names)
+                        };
+                        let _ = stream_app.emit("yip-telemetry", &ev);
+                        // A peer appeared or was renamed: read the names
+                        // again (at most every few seconds) for the next
+                        // frames.
+                        let stale = frame_peers(&frame, &names).is_some_and(|(_, stale)| stale);
+                        let due = stale
+                            && last_names_read.lock().is_ok_and(|mut at| {
+                                let due = at.is_none_or(|at: std::time::Instant| {
+                                    at.elapsed() >= std::time::Duration::from_secs(3)
+                                });
+                                if due {
+                                    *at = Some(std::time::Instant::now());
+                                }
+                                due
+                            });
+                        if due {
+                            let app = stream_app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = app.state::<AppState>().list_peers_inner().await;
+                            });
+                        }
+                    }
+                    // Why the link is still connecting (yipd not up yet, ...),
+                    // or why it dropped: yipd may be restarting.
+                    yip_core::control::LinkUpdate::Retrying(err) => {
+                        if let Ok(mut g) = gap.lock() {
+                            g.gap();
+                        }
+                        if let Ok(mut prev) = prev_bytes.lock() {
+                            *prev = None;
+                        }
+                        stream_app.state::<AppState>().note_yipd_gap();
+                        let _ = stream_app.emit("yip-link-retry", err.to_string());
+                    }
+                }));
+                state.attach_daemon();
             }
 
             if let Some(window) = app.get_webview_window("main") {
@@ -313,6 +312,7 @@ pub fn run() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
+            commands::get_tunnel_state,
             commands::connect_profile,
             commands::disconnect,
             commands::list_profiles,
@@ -324,7 +324,6 @@ pub fn run() {
             commands::check_certificate,
             commands::get_windows_service_status,
             commands::renew_certificate,
-            commands::negotiate_hybrid_handshake,
             commands::get_tray_preferences,
             commands::set_tray_preferences,
             commands::update_tray_menu,
@@ -367,7 +366,8 @@ pub fn run() {
             commands::export_wireshark_dissector,
             commands::get_crypto_sessions,
             commands::trigger_peer_rekey,
-            commands::get_mobile_provider_config,
+            // Not `get_mobile_provider_config`: it builds the native
+            // provider config with the profile's keys, for native code only.
             commands::get_ios_app_group_path,
             commands::derive_node_ipv6,
             commands::set_crypto_workers,

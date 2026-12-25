@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod certificate;
 pub mod clock;
+pub mod control;
 pub mod crypto;
 pub mod device;
 pub mod dns;
@@ -18,6 +19,7 @@ pub mod storage;
 pub mod telemetry;
 pub mod tunnel;
 pub mod windows;
+pub mod wintun_dll;
 
 pub use crypto::{derive_overlay_ipv6, node_addr, verify_addr};
 /// The shared yipd config reader (also used by the `yip-netguard` helper).

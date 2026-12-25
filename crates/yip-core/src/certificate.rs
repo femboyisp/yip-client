@@ -1,5 +1,5 @@
 use crate::errors::YipError;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 
 /// Hexadecimal string encoder helper.
@@ -59,83 +59,81 @@ pub struct MeshCertificate {
 }
 
 impl MeshCertificate {
-    /// Construct the canonical byte sequence signed by the Threshold CA.
-    /// Matches the wire layout of `cert_signing_body` in `yip-membership`.
-    pub fn signing_body(&self) -> Result<Vec<u8>, YipError> {
-        let member_pk = hex_decode(&self.member_pubkey)?;
-        let member_sign_pk = hex_decode(&self.member_sign_pubkey)?;
-        let net_id = hex_decode(&self.network_id)?;
-
-        if member_pk.len() != 32 {
+    /// This certificate as `yip-membership`'s [`Cert`](yip_membership::Cert),
+    /// the type `yipd` and `yip-ca` use. Fails on malformed hex or a field
+    /// of the wrong length.
+    pub fn to_cert(&self) -> Result<yip_membership::Cert, YipError> {
+        fn fixed<const N: usize>(hex: &str, what: &str) -> Result<[u8; N], YipError> {
+            hex_decode(hex)?
+                .try_into()
+                .map_err(|_| YipError::Enrollment(format!("{what} must be exactly {N} bytes")))
+        }
+        let tags = self
+            .tags
+            .iter()
+            .map(|(id, hex)| {
+                let bytes = hex_decode(hex)?;
+                if bytes.len() > usize::from(u16::MAX) {
+                    return Err(YipError::Enrollment("Tag value exceeds u16".to_string()));
+                }
+                Ok((*id, bytes))
+            })
+            .collect::<Result<Vec<_>, YipError>>()?;
+        if tags.len() > usize::from(u16::MAX) {
             return Err(YipError::Enrollment(
-                "member_pubkey must be exactly 32 bytes".to_string(),
+                "Too many certificate tags".to_string(),
             ));
         }
-        if member_sign_pk.len() != 32 {
-            return Err(YipError::Enrollment(
-                "member_sign_pubkey must be exactly 32 bytes".to_string(),
-            ));
-        }
-        if net_id.len() != 16 {
-            return Err(YipError::Enrollment(
-                "network_id must be exactly 16 bytes".to_string(),
-            ));
-        }
-
-        let mut out = Vec::new();
-        out.push(self.version);
-        out.extend_from_slice(&member_pk);
-        out.extend_from_slice(&member_sign_pk);
-        out.extend_from_slice(&net_id);
-        out.extend_from_slice(&self.not_before.to_be_bytes());
-        out.extend_from_slice(&self.not_after.to_be_bytes());
-
-        let tag_count = u16::try_from(self.tags.len())
-            .map_err(|_| YipError::Enrollment("Too many certificate tags".to_string()))?;
-        out.extend_from_slice(&tag_count.to_be_bytes());
-
-        for (tag_id, hex_val) in &self.tags {
-            out.push(*tag_id);
-            let val_bytes = hex_decode(hex_val)?;
-            let len = u16::try_from(val_bytes.len())
-                .map_err(|_| YipError::Enrollment("Tag value exceeds u16".to_string()))?;
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(&val_bytes);
-        }
-
-        Ok(out)
+        let ca_sig = if self.ca_sig.is_empty() {
+            [0u8; 64]
+        } else {
+            fixed(&self.ca_sig, "CA signature")?
+        };
+        Ok(yip_membership::Cert {
+            version: self.version,
+            member_pubkey: fixed(&self.member_pubkey, "member_pubkey")?,
+            member_sign_pubkey: fixed(&self.member_sign_pubkey, "member_sign_pubkey")?,
+            network_id: fixed(&self.network_id, "network_id")?,
+            not_before: self.not_before,
+            not_after: self.not_after,
+            tags,
+            ca_sig,
+        })
     }
 
-    /// Verifies the aggregated FROST Schnorr threshold Ed25519 signature
-    /// strictly against the root group public key without time checks.
-    pub fn verify_signature(&self, root_pubkey_hex: &str) -> Result<(), YipError> {
-        let root_bytes = hex_decode(root_pubkey_hex)?;
-        if root_bytes.len() != 32 {
-            return Err(YipError::Enrollment(
-                "Root public key must be 32 bytes".to_string(),
-            ));
-        }
-        let root_arr: [u8; 32] = root_bytes
-            .try_into()
-            .map_err(|_| YipError::Enrollment("Failed to convert root public key".to_string()))?;
-        let vk = VerifyingKey::from_bytes(&root_arr).map_err(|e| {
-            YipError::Enrollment(format!("Invalid root Ed25519 verifying key: {e}"))
-        })?;
+    /// The bytes the CA signs: `yip_membership::cert::cert_signing_body`.
+    pub fn signing_body(&self) -> Result<Vec<u8>, YipError> {
+        Ok(yip_membership::cert::cert_signing_body(&self.to_cert()?))
+    }
 
-        let sig_bytes = hex_decode(&self.ca_sig)?;
-        if sig_bytes.len() != 64 {
+    /// Verifies the CA's Ed25519 signature (a FROST aggregate) against the
+    /// root group public key, without time checks, with
+    /// `yip_membership::verify_cert`.
+    pub fn verify_signature(&self, root_pubkey_hex: &str) -> Result<(), YipError> {
+        let root: [u8; 32] = hex_decode(root_pubkey_hex)?
+            .try_into()
+            .map_err(|_| YipError::Enrollment("Root public key must be 32 bytes".to_string()))?;
+        if hex_decode(&self.ca_sig)?.len() != 64 {
             return Err(YipError::Enrollment(
                 "CA signature must be exactly 64 bytes".to_string(),
             ));
         }
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| YipError::Enrollment("Failed to convert signature bytes".to_string()))?;
-        let sig = Signature::from_bytes(&sig_arr);
-
-        let body = self.signing_body()?;
-        vk.verify_strict(&body, &sig)
-            .map_err(|e| YipError::Enrollment(format!("FROST signature verification failed: {e}")))
+        let cert = self.to_cert()?;
+        // verify_cert checks the signature first; any later refusal (time,
+        // network, member) means the signature itself verified.
+        match yip_membership::verify_cert(
+            &cert,
+            &[root],
+            &cert.network_id,
+            &cert.member_pubkey,
+            cert.not_before,
+            0,
+        ) {
+            Err(yip_membership::CertError::BadSig) => Err(YipError::Enrollment(
+                "FROST signature verification failed".to_string(),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Verifies the aggregated FROST Schnorr threshold Ed25519 signature against

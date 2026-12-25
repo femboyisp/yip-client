@@ -27,12 +27,41 @@ base64 = "0.21"
 url = "2.5"
 socket2 = "0.6"
 yip-conf = { path = "../yip-conf" }
-yip-crypto = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
-yip-membership = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
-yip-proto = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
-yip-rendezvous = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
-yip-transport = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
-yip-wire = { git = "https://github.com/femboyisp/yip.git", rev = "efc707cd321296db79be90843c3973cc5eaafca5" }
+# yip crates from yip main: 0.3.0 is not on crates.io yet.
+# TODO(0.3.0): switch to crates.io: replace each `git = ..., rev = ...`
+# with `version = "0.3.0"` (one line per crate) and drop the git source
+# from deny.toml `[sources] allow-git`.
+yip-crypto = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
+yip-membership = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
+yip-proto = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
+yip-rendezvous = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
+yip-transport = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
+yip-wire = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux TUN, the same code yipd uses (device::LinuxTun).
+# TODO(0.3.0): switch to crates.io (`version = "0.3.0"`).
+yip-device = { git = "https://github.com/femboyisp/yip.git", rev = "d6f361c302307c382341bb01d5b962bf3ac4fea3" }
+
+[target.'cfg(windows)'.dependencies]
+# Wintun adapter sessions (device::WintunDevice).
+wintun = "0.5.1"
+# Loading the checked wintun.dll with its imports from System32 only.
+libloading = "0.8"
+# Who serves yipd's named pipe (control::trust).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -23,6 +23,12 @@
     updateSplitTunnelConfig,
     updateDaitaConfig,
     subscribeTelemetry,
+    getTunnelState,
+    subscribeTunnelState,
+    subscribeLinkRetry,
+    describeTunnelState,
+    isAttached,
+    type TunnelState,
     PREVIEW_MODE,
     type DaemonStatus,
     type Profile,
@@ -55,6 +61,10 @@
     overlay_ip: null,
     network_id: null,
   });
+
+  let tunnel = $state<TunnelState>({ state: 'connected' });
+  let lastRetry = $state<string | null>(null);
+  const tunnelNotice = $derived(describeTunnelState(tunnel, lastRetry));
 
   let profiles = $state<Profile[]>([]);
   let activeProfileId = $state<string | null>(null);
@@ -161,6 +171,10 @@
   async function refreshData() {
     void refreshSplitWarning();
     try {
+      tunnel = await getTunnelState();
+      if (tunnel.state === 'connected') {
+        lastRetry = null;
+      }
       const [newStatus, newPeers, newTelemetry, newCert] = await Promise.all([
         getStatus(),
         listPeers(),
@@ -251,18 +265,20 @@
   }
 
   async function toggleConnection() {
-    if (status.connected) {
+    // The app's link decides, not whether yipd reported a tunnel.
+    if (isAttached(tunnel)) {
       try {
         await disconnect();
         switchError = null;
       } catch (e) {
-        // Desktop: yipd is stopped through the service manager, not IPC.
         switchError = `DISCONNECT FAILED: ${e instanceof Error ? e.message : String(e)}`;
       }
     } else {
       const targetId = activeProfileId ?? profiles[0]?.id ?? 'femboy-core';
+      // A failure to reach yipd also arrives as the tunnel state's reason.
       await switchTo(targetId);
     }
+    tunnel = await getTunnelState().catch(() => tunnel);
     await refreshData();
   }
 
@@ -304,6 +320,8 @@
     let timer: number;
     let destroyed = false;
     let unlistenTelemetry: (() => void) | null = null;
+    let unlistenTunnel: (() => void) | null = null;
+    let lastStreamMs = 0;
     let unlistenProfileChanged: (() => void) | null = null;
     let unlistenTrayError: (() => void) | null = null;
     let lastStatusRefreshMs = 0;
@@ -358,6 +376,27 @@
         } catch (e) {
           console.warn('Cannot show tray errors:', e);
         }
+        // Listen first, then read: a change between the two is not lost.
+        const unlistenState = await subscribeTunnelState((t) => {
+          tunnel = t;
+          if (t.state === 'connected') {
+            lastRetry = null;
+          }
+          void refreshData();
+        });
+        const unlistenRetry = await subscribeLinkRetry((reason) => {
+          lastRetry = reason;
+        });
+        if (destroyed) {
+          unlistenState();
+          unlistenRetry();
+        } else {
+          unlistenTunnel = () => {
+            unlistenState();
+            unlistenRetry();
+          };
+        }
+        tunnel = await getTunnelState();
         await refreshData();
         lastStatusRefreshMs = Date.now();
         try {
@@ -415,6 +454,9 @@
       clearInterval(timer);
       if (unlistenTelemetry) {
         unlistenTelemetry();
+      }
+      if (unlistenTunnel) {
+        unlistenTunnel();
       }
       unlistenProfileChanged?.();
       unlistenTrayError?.();
@@ -486,6 +528,19 @@
         </div>
       </div>
     </header>
+
+    {#if tunnelNotice}
+      <div
+        role={tunnel.state === 'error' ? 'alert' : 'status'}
+        data-testid="tunnel-notice"
+        class="mx-6 mt-4 rounded border px-4 py-3 font-mono text-xs {tunnel.state === 'error'
+          ? 'border-red-500/50 bg-red-500/10 text-red-200'
+          : 'border-cardBorder bg-neutral-950/60 text-neutral-300'}"
+      >
+        <div class="font-semibold tracking-wider">{tunnelNotice.title}</div>
+        <div class="mt-1 whitespace-pre-wrap break-words">{tunnelNotice.body}</div>
+      </div>
+    {/if}
 
     <!-- Main Content Grid -->
     <div class="p-6 space-y-6 max-w-6xl w-full mx-auto">

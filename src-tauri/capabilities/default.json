@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window may listen for the app's events (yip-telemetry, profile-changed, status-changed).",
+  "description": "The main window may listen for the app's events (`tunnel-state`, `yip-link-retry`, `yip-telemetry`, `profile-changed`, `tray-error`).",
   "windows": [
     "main"
   ],
