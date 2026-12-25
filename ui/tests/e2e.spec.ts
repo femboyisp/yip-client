@@ -1359,4 +1359,33 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(inspector).not.toContainText('DERP RELAY');
     await expect(inspector).not.toContainText('DIRECT P2P');
   });
+
+  test('43. While yipd streams frames, the periodic status refresh keeps their figures', async ({ page }) => {
+    await page.clock.install();
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>).__yipTestTelemetry = true;
+    });
+    await page.goto('/');
+    const down = page.getByTestId('throughput-down');
+    // The snapshot's demo figure, before any frame.
+    await expect(down).toContainText('25.9');
+    await page.waitForFunction(() => '__yipFeedTelemetry' in window);
+    const feed = (seq: number) =>
+      page.evaluate((seq) => {
+        const w = window as unknown as Record<string, (f: unknown) => void>;
+        w.__yipFeedTelemetry({ seq, down_mbps: 12.3, up_mbps: 4.5, fec_recovery_rate: null, avg_rtt_ms: 7.7 });
+      }, seq);
+    await feed(1);
+    await expect(down).toContainText('12.3');
+    // One frame a second; the 15th second's frame also refreshes status
+    // and the certificate. The frames' figures must survive that refresh.
+    for (let seq = 2; seq <= 17; seq++) {
+      await page.clock.runFor(1000);
+      await feed(seq);
+    }
+    // The refresh has settled (it only awaits resolved promises here).
+    await page.waitForTimeout(300);
+    await expect(down).toContainText('12.3');
+    await expect(page.getByTestId('throughput-up')).toContainText('4.5');
+  });
 });

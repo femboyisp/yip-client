@@ -2764,6 +2764,16 @@ export async function subscribeTelemetry(
   onFrame: (frame: TelemetryStreamFrame) => void
 ): Promise<() => void> {
   if (!isTauriEnvironment()) {
+    // Browser tests only: a page that sets `__yipTestTelemetry` before it
+    // loads gets `__yipFeedTelemetry`, which hands a frame to the app the
+    // way yipd's stream does. Without it the preview has no stream.
+    const w = window as unknown as Record<string, unknown>;
+    if (w.__yipTestTelemetry === true) {
+      w.__yipFeedTelemetry = onFrame;
+      return () => {
+        delete w.__yipFeedTelemetry;
+      };
+    }
     return () => {};
   }
   return await listen<TelemetryStreamFrame>('yip-telemetry', (event) => {

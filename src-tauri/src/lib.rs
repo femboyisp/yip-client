@@ -233,7 +233,13 @@ pub fn run() {
                 let gap = std::sync::Mutex::new(commands::YipdGapTracker::default());
                 let last_names_read = std::sync::Mutex::new(None::<std::time::Instant>);
                 state.set_link_sink(Arc::new(move |update| match update {
+                    // A new session (after a drop, or a Disconnect and
+                    // Connect): its first frame is not compared with the
+                    // last one before it, so it has no rate (NO DATA).
                     yip_core::control::LinkUpdate::Status(_) => {
+                        if let Ok(mut prev) = prev_bytes.lock() {
+                            *prev = None;
+                        }
                         if gap.lock().is_ok_and(|mut g| g.yipd_seen()) {
                             let app = stream_app.clone();
                             tauri::async_runtime::spawn(async move {

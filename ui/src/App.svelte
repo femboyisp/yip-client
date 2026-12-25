@@ -320,7 +320,6 @@
     let destroyed = false;
     let unlistenTelemetry: (() => void) | null = null;
     let unlistenTunnel: (() => void) | null = null;
-    let lastStreamMs = 0;
     let unlistenProfileChanged: (() => void) | null = null;
     let unlistenTrayError: (() => void) | null = null;
     let lastStatusRefreshMs = 0;
