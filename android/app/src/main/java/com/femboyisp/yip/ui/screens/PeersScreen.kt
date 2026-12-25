@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.femboyisp.yip.data.PeerInfo
 import com.femboyisp.yip.data.VpnRepository
+import com.femboyisp.yip.data.countOnlinePeers
 import com.femboyisp.yip.ui.components.PeerCard
 import com.femboyisp.yip.ui.theme.CardBorder
 import com.femboyisp.yip.ui.theme.ConnectedGreen
@@ -84,12 +85,11 @@ fun PeersScreen(
             else -> "mixed"
         }
     }
-    val avgRtt = remember(peers) {
-        if (peers.isNotEmpty()) {
-            peers.map { it.rttMs }.average()
-        } else {
-            0.0
-        }
+    // Online: peers a handshake completed with, not every peer registered.
+    val onlineCount = remember(peers) { countOnlinePeers(peers) }
+    // Measured peers only; null when none is measured (not 0.0 ms).
+    val avgRtt: Double? = remember(peers) {
+        peers.mapNotNull { it.rttMs }.takeIf { it.isNotEmpty() }?.average()
     }
 
     Column(
@@ -138,7 +138,7 @@ fun PeersScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "${peers.size} ONLINE",
+                        text = "$onlineCount ONLINE",
                         color = ConnectedGreen,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
@@ -204,8 +204,12 @@ fun PeersScreen(
         ) {
             SummaryTag(
                 label = "AVG LATENCY",
-                value = String.format(Locale.US, "%.1f ms", avgRtt),
-                color = if (avgRtt < 50.0) ConnectedGreen else NeonOrange,
+                value = com.femboyisp.yip.data.formatRtt(avgRtt) ?: "not measured",
+                color = when {
+                    avgRtt == null -> TextSecondary
+                    avgRtt < 50.0 -> ConnectedGreen
+                    else -> NeonOrange
+                },
                 modifier = Modifier.weight(1f)
             )
             SummaryTag(

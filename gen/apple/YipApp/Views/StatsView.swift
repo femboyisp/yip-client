@@ -7,6 +7,9 @@ private struct ThroughputPoint: Identifiable {
     let index: Int
     let value: Double
     let stream: String
+    /// The run of measured samples this point belongs to: each run is its
+    /// own line, so an unmeasured sample is a gap, not a line through 0.
+    let run: Int
 }
 
 private struct LatencyPoint: Identifiable {
@@ -20,51 +23,52 @@ public struct StatsView: View {
 
     public init() {}
 
-    private var downDataPoints: [ThroughputPoint] {
-        vpn.telemetry.downHistory.enumerated().map { index, val in
-            ThroughputPoint(index: index, value: val, stream: "RX")
+    private func throughputPoints(_ history: [Double?], stream: String) -> [ThroughputPoint] {
+        measuredRuns(history).enumerated().flatMap { run, samples in
+            samples.map { ThroughputPoint(index: $0.index, value: $0.value, stream: stream, run: run) }
         }
+    }
+
+    private var downDataPoints: [ThroughputPoint] {
+        throughputPoints(vpn.telemetry.downHistory, stream: "RX")
     }
 
     private var upDataPoints: [ThroughputPoint] {
-        vpn.telemetry.upHistory.enumerated().map { index, val in
-            ThroughputPoint(index: index, value: val, stream: "TX")
-        }
+        throughputPoints(vpn.telemetry.upHistory, stream: "TX")
     }
 
     private var latencyDataPoints: [LatencyPoint] {
-        vpn.telemetry.latencyHistory.enumerated().map { index, val in
+        measuredLatency.enumerated().map { index, val in
             LatencyPoint(index: index, value: val)
         }
     }
 
-    private var minLatency: Double {
-        vpn.telemetry.latencyHistory.min() ?? vpn.rttMs
+    /// The history holds measured readings only (0 is one below 1 ms).
+    /// nil is shown as "not measured", never as 0.0 ms.
+    private var measuredLatency: [Double] {
+        vpn.telemetry.latencyHistory.filter { $0.isFinite }
     }
 
-    private var maxLatency: Double {
-        vpn.telemetry.latencyHistory.max() ?? vpn.rttMs
+    private var minLatency: Double? { measuredLatency.min() }
+
+    private var maxLatency: Double? { measuredLatency.max() }
+
+    private var avgLatency: Double? {
+        let m = measuredLatency
+        guard !m.isEmpty else { return nil }
+        return m.reduce(0.0, +) / Double(m.count)
     }
 
-    private var avgLatency: Double {
-        guard !vpn.telemetry.latencyHistory.isEmpty else { return vpn.rttMs }
-        return vpn.telemetry.latencyHistory.reduce(0.0, +) / Double(vpn.telemetry.latencyHistory.count)
+    /// No jitter tile: the readings are the engine's smoothed RTT averaged
+    /// over peers and polled, not packet samples, so their spread is not
+    /// jitter.
+    private func msText(_ v: Double?) -> String {
+        formatRtt(v) ?? "not measured"
     }
 
-    private var jitter: Double {
-        let history = vpn.telemetry.latencyHistory
-        guard history.count > 1 else { return 0.0 }
-        var diffSum = 0.0
-        for i in 0..<(history.count - 1) {
-            diffSum += abs(history[i + 1] - history[i])
-        }
-        return diffSum / Double(history.count - 1)
-    }
-
-    private var peakThroughput: Double {
-        let maxDown = vpn.telemetry.downHistory.max() ?? 0.0
-        let maxUp = vpn.telemetry.upHistory.max() ?? 0.0
-        return max(maxDown, maxUp)
+    /// Over measured samples only; nil when none is measured.
+    private var peakThroughput: Double? {
+        (vpn.telemetry.downHistory.compactMap { $0 } + vpn.telemetry.upHistory.compactMap { $0 }).max()
     }
 
     public var body: some View {
@@ -85,8 +89,10 @@ public struct StatsView: View {
                     // 3. Reed-Solomon FEC Recovery Stats Card
                     packetCountersCard
 
-                    // 4. NAT Traversal Probe Card
-                    natProbeCard
+                    // 4. NAT Traversal Probe Card: only with a real probe result.
+                    if vpn.telemetry.natProbe.hasResult {
+                        natProbeCard
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
@@ -166,14 +172,15 @@ public struct StatsView: View {
             HStack(spacing: 12) {
                 ratePill(
                     label: "DOWN",
-                    value: String(format: "%.1f Mbps", vpn.downMbps),
+                    // Not measured yet (the first reading): a dash, not 0.0 Mbps.
+                    value: formatMbps(vpn.downMbps).map { "\($0) Mbps" } ?? noDataDash,
                     color: .connectedGreen,
                     icon: "arrow.down"
                 )
 
                 ratePill(
                     label: "UP",
-                    value: String(format: "%.1f Mbps", vpn.upMbps),
+                    value: formatMbps(vpn.upMbps).map { "\($0) Mbps" } ?? noDataDash,
                     color: .neonOrange,
                     icon: "arrow.up"
                 )
@@ -185,7 +192,7 @@ public struct StatsView: View {
                     LineMark(
                         x: .value("Sample", point.index),
                         y: .value("Mbps", point.value),
-                        series: .value("Stream", "Down")
+                        series: .value("Stream", "Down-\(point.run)")
                     )
                     .foregroundStyle(Color.connectedGreen)
                     .lineStyle(StrokeStyle(lineWidth: 2))
@@ -195,7 +202,7 @@ public struct StatsView: View {
                     LineMark(
                         x: .value("Sample", point.index),
                         y: .value("Mbps", point.value),
-                        series: .value("Stream", "Up")
+                        series: .value("Stream", "Up-\(point.run)")
                     )
                     .foregroundStyle(Color.neonOrange)
                     .lineStyle(StrokeStyle(lineWidth: 2))
@@ -239,7 +246,7 @@ public struct StatsView: View {
 
                 Spacer()
 
-                Text(String(format: "Peak: %.0f Mbps", peakThroughput))
+                Text(peakThroughput.map { String(format: "Peak: %.0f Mbps", $0) } ?? "Peak: \(noDataDash)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.textSecondary)
             }
@@ -292,18 +299,18 @@ public struct StatsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("ROUND-TRIP LATENCY & JITTER")
+                        Text("ROUND-TRIP LATENCY")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.textSecondary)
-                        Text("ICMP / Transport RTT Jitter")
+                        Text("Transport RTT")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(.textPrimary)
                     }
                 }
                 Spacer()
-                Text(String(format: "%.1f ms", vpn.rttMs))
+                Text(formatRtt(vpn.rttMs) ?? "not measured")
                     .font(.system(size: 15, weight: .bold, design: .monospaced))
-                    .foregroundColor(vpn.rttMs < 35.0 ? .connectedGreen : .warningYellow)
+                    .foregroundColor(vpn.rttMs.map { $0 < 35.0 ? Color.connectedGreen : Color.warningYellow } ?? .textSecondary)
             }
 
             // Latency Chart
@@ -349,10 +356,9 @@ public struct StatsView: View {
 
             // Metrics Grid
             HStack(spacing: 8) {
-                latencyStatItem(label: "MIN", value: String(format: "%.1f ms", minLatency))
-                latencyStatItem(label: "AVG", value: String(format: "%.1f ms", avgLatency))
-                latencyStatItem(label: "MAX", value: String(format: "%.1f ms", maxLatency))
-                latencyStatItem(label: "JITTER", value: String(format: "+/-%.1f ms", jitter))
+                latencyStatItem(label: "MIN", value: msText(minLatency))
+                latencyStatItem(label: "AVG", value: msText(avgLatency))
+                latencyStatItem(label: "MAX", value: msText(maxLatency))
             }
         }
         .padding(16)
@@ -466,7 +472,7 @@ public struct StatsView: View {
                     }
                 }
                 Spacer()
-                Text(probe.holePunchStatus)
+                Text(probe.holePunchStatus ?? "unknown")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundColor(.connectedGreen)
                     .padding(.horizontal, 8)
@@ -479,10 +485,14 @@ public struct StatsView: View {
             }
 
             VStack(spacing: 8) {
-                natPropertyRow(label: "STUN NAT TYPE", value: probe.stunType.label, color: .textPrimary)
+                natPropertyRow(label: "STUN NAT TYPE", value: probe.stunType?.label ?? "unknown", color: .textPrimary)
                 natPropertyRow(label: "PUBLIC ENDPOINT", value: probe.publicEndpoint, color: .connectedGreen)
                 natPropertyRow(label: "LOCAL ENDPOINT", value: probe.localEndpoint, color: .textSecondary)
-                natPropertyRow(label: "STUN SERVER RTT", value: String(format: "%.1f ms", probe.stunRttMs), color: .textPrimary)
+                natPropertyRow(
+                    label: "STUN SERVER RTT",
+                    value: probe.stunRttMs.map { String(format: "%.1f ms", $0) } ?? "not measured",
+                    color: .textPrimary
+                )
             }
         }
         .padding(16)

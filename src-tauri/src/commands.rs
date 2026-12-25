@@ -5,7 +5,7 @@ use tauri::State;
 use yip_core::audit::{
     AuditEventType, AuditLevel, AuditLogEntry, CryptoAuditStore, WiresharkDissectorExporter,
 };
-use yip_core::control::{DaemonLink, LinkOptions, LinkUpdate};
+use yip_core::control::{DaemonLink, LinkOptions, LinkUpdate, FIRST_PERMISSION_GRACE_ATTEMPTS};
 use yip_core::dns::{DnsResolutionResult, MagicDnsConfig};
 use yip_core::ipc::{
     DaemonCertRenew, DaemonCertStatus, DaemonSplitTunnelStatus, DaemonStatus, IpcClient,
@@ -1083,7 +1083,18 @@ impl AppState {
             // tunnel state. The status check below returns the reason at once
             // and decides about the profile and its split rules.
             let connection = self.attach_daemon();
-            let status = match self.client.status().await {
+            // A socket yipd has just bound is still `0600`: asked again
+            // briefly, as the background link does on its first connection.
+            let opts = LinkOptions::default();
+            let first = self
+                .client
+                .status_with_permission_grace(
+                    FIRST_PERMISSION_GRACE_ATTEMPTS,
+                    opts.initial_backoff,
+                    opts.max_backoff,
+                )
+                .await;
+            let status = match first {
                 Ok(status) => status,
                 Err(_) => {
                     // The tray marks the profile active before connecting: if
@@ -1121,11 +1132,16 @@ impl AppState {
                 }
             };
             // A Disconnect while yipd was answering: the Disconnect wins,
-            // and this Connect neither switches nor pushes.
-            if !self.is_current_connection(connection) {
-                return Ok(());
-            }
+            // and this Connect neither switches nor pushes. Checked under
+            // the link lock, which `detach_daemon` takes to end the
+            // connection, and kept while the profile is switched, so a
+            // Disconnect lands wholly before (no switch) or after it. Lock
+            // order: link, then profiles.
             let (switched, save_error) = {
+                let _link = self.link.lock().map_err(|e| e.to_string())?;
+                if !self.is_current_connection(connection) {
+                    return Ok(());
+                }
                 let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
                 match store.set_active(Some(profile_id.to_string())) {
                     // Saved, so the window and the tray start on it next time.
@@ -1265,9 +1281,10 @@ impl AppState {
             self.mobile_bridge.get_mobile_telemetry()
         } else {
             // Polled only while yipd's telemetry stream is quiet: there is no
-            // measurement then, so report zeros, never a made-up rate (#110).
+            // measurement then, so the rates are `None` (NO DATA), never a
+            // made-up 0.0 (#110).
             let telem = self.telemetry.lock().map_err(|e| e.to_string())?;
-            Ok(telem.snapshot(0.0, 0.0, 0.0))
+            Ok(telem.snapshot(None, None, None))
         }
     }
 
@@ -1494,7 +1511,7 @@ impl AppState {
         let peers = self.list_peers_inner().await.unwrap_or_default();
         let routes = {
             let telem = self.telemetry.lock().map_err(|e| e.to_string())?;
-            telem.snapshot(0.0, 0.0, 0.0).routes
+            telem.snapshot(None, None, None).routes
         };
 
         Ok(build_mesh_topology(
@@ -2041,8 +2058,8 @@ impl AppState {
                 AuditEventType::EpochRotation,
                 peer_id,
                 None,
-                0,
                 // yipd's reply names no algorithm or epoch: not filled in.
+                None,
                 "unknown",
                 format!("Initiated manual rekey for peer {peer_id}"),
                 serde_json::json!({ "result": res }),
@@ -2784,6 +2801,50 @@ mod tests {
         (dir, mock, state, a)
     }
 
+    /// Connect pressed just as yipd binds its socket (still `0600`): asked
+    /// again briefly, the profile is switched once the group and mode
+    /// arrive, with no error. A socket that stays refused still fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_waits_briefly_for_a_socket_yipd_has_just_bound() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempdir().unwrap();
+        // root opens a `0000` socket anyway: nothing to check there.
+        if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+            return;
+        }
+        let socket_path = dir.path().join("yipd.sock");
+        let _mock = MockYipd::bind(&socket_path).await.unwrap();
+        let state = AppState::new(
+            IpcClient::new(socket_path.clone()).with_trust(test_trust()),
+            ProfileStore::new(dir.path().join("profiles.json")),
+            TelemetryEngine::new(30),
+            Arc::new(yip_core::storage::InMemoryStore::new()),
+        );
+        let a = Profile::new("A".into(), "net-a".into(), RouteMode::MeshOnly);
+        state.save_profile_inner(a.clone()).unwrap();
+        let mode = |m| std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let opener = {
+            let socket_path = socket_path.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660))
+                    .unwrap();
+            })
+        };
+        state.connect_profile_inner(&a.id).await.unwrap();
+        opener.await.unwrap();
+        assert!(state.is_active_profile(&a.id));
+
+        // One that stays refused is an error after the short grace.
+        state.disconnect_inner().await.unwrap();
+        mode(0o000).unwrap();
+        let err = state.connect_profile_inner(&a.id).await.unwrap_err();
+        mode(0o660).unwrap();
+        assert!(err.to_lowercase().contains("permission denied"), "{err}");
+    }
+
     /// Disconnect keeps the selected profile and drops what was about the
     /// connection that ended: its split-push warning, and the comparison of
     /// yipd's rules with the profile's.
@@ -2856,13 +2917,12 @@ mod tests {
         assert_eq!(state.split_warning(), None);
     }
 
-    /// Every command the web view can call that returns a profile or a
-    /// configuration returns no secret value: checked on the output of
-    /// each one for a profile holding all five secrets, and on the source
-    /// for every registered command (none returns a whole `Profile`, and
-    /// the native provider config is not registered).
+    /// Commands return the UI view of a profile: checked on the output of
+    /// each one for a profile with every field set, and on the source for
+    /// every registered command (none returns a whole `Profile`, and the
+    /// mobile bridge's provider config is not registered).
     #[tokio::test]
-    async fn no_command_returns_a_secret_to_the_web_view() {
+    async fn profile_commands_return_the_ui_view() {
         let secrets = [
             "5ec7e7000000000000000000000000000000000000000000000000000000a001",
             "5ec7e7000000000000000000000000000000000000000000000000000000a002",
@@ -2914,6 +2974,24 @@ mod tests {
             serde_json::to_value(state.set_profile_mdns_for_ui(&a.id, true).unwrap()).unwrap(),
         );
         add(
+            "update_daita_config",
+            serde_json::to_value(profile_for_ui(
+                &state
+                    .update_daita_config_inner(&a.id, DaitaConfig::default())
+                    .unwrap(),
+            ))
+            .unwrap(),
+        );
+        add(
+            "update_fec_config",
+            serde_json::to_value(profile_for_ui(
+                &state
+                    .update_fec_config_inner(&a.id, FecConfig::default())
+                    .unwrap(),
+            ))
+            .unwrap(),
+        );
+        add(
             "get_split_tunnel_config",
             serde_json::to_value(state.get_split_tunnel_config_inner(&a.id).unwrap()).unwrap(),
         );
@@ -2937,7 +3015,7 @@ mod tests {
             for secret in secrets {
                 assert!(
                     !out.contains(secret),
-                    "{name} returns a secret value: {out}"
+                    "{name} returns a field the UI view leaves out: {out}"
                 );
             }
         }
@@ -4433,8 +4511,12 @@ mod tests {
             }
         }));
         state.connect_profile_inner("prof-1").await.unwrap();
+        // The link reports Connected once subscribed, before it has read
+        // the first frame: wait for both.
         for _ in 0..200 {
-            if state.tunnel_state() == TunnelState::Connected {
+            if state.tunnel_state() == TunnelState::Connected
+                && frames.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4487,12 +4569,16 @@ mod tests {
         assert!(list_after.is_empty());
 
         // 6. Telemetry & Diagnostics
-        // With yipd's stream quiet there is no data: zeros, no invented samples.
+        // With yipd's stream quiet there is no data: no rate (null, NO
+        // DATA), not 0.0, and no invented samples.
         let telem = state.get_telemetry_inner().unwrap();
         assert!(telem.sparkline_samples.is_empty());
-        assert_eq!(telem.down_mbps, 0.0);
-        assert_eq!(telem.up_mbps, 0.0);
-        assert_eq!(telem.avg_rtt_ms, 0.0);
+        assert_eq!(telem.down_mbps, None);
+        assert_eq!(telem.up_mbps, None);
+        let json = serde_json::to_value(&telem).unwrap();
+        assert!(json["down_mbps"].is_null(), "sent to the UI as null");
+        assert!(json["up_mbps"].is_null());
+        assert_eq!(telem.avg_rtt_ms, None);
         assert_eq!(telem.fec_recovery_rate, 0.0);
         assert_eq!(telem.histogram.buckets.len(), 6);
 
@@ -4542,14 +4628,19 @@ mod tests {
             true,
             Some("fd00:yip:4f9a::2a"),
             Some("femboy-mesh"),
-            6.2,
+            Some(6.2),
             true,
         );
         assert!(tooltip_online.contains("fd00:yip:4f9a::2a"));
         assert!(tooltip_online.contains("6.2 ms"));
+        // Measured below 1 ms: "<1 ms"; not measured: no figure at all.
+        let lan = crate::tray::format_tray_tooltip(true, Some("fd00::1"), None, Some(0.0), true);
+        assert!(lan.contains("<1 ms RTT"), "{lan}");
+        let unmeasured = crate::tray::format_tray_tooltip(true, Some("fd00::1"), None, None, true);
+        assert!(unmeasured.ends_with("Connected"), "{unmeasured}");
 
         let tooltip_offline =
-            crate::tray::format_tray_tooltip(false, None, Some("femboy-mesh"), 0.0, true);
+            crate::tray::format_tray_tooltip(false, None, Some("femboy-mesh"), None, true);
         assert!(tooltip_offline.contains("Disconnected"));
 
         // 10. Split-Tunneling Configuration & Route Evaluation
@@ -4730,7 +4821,7 @@ mod tests {
         state.connect_profile_inner(&prof2_id).await.unwrap();
         let topology_conn = state.get_mesh_topology_inner().await.unwrap();
         assert_eq!(topology_conn.nodes[0].ip, "fd00:yip:4f9a::2a");
-        assert!(topology_conn.avg_rtt_ms > 0.0);
+        assert!(topology_conn.avg_rtt_ms.is_some_and(|v| v > 0.0));
 
         // 13. Reed-Solomon FEC redundancy controls & loss recovery simulation
         use yip_core::profile::FecMode;
@@ -5175,7 +5266,7 @@ mod tests {
                 event_type: AuditEventType::AntiReplayAlert,
                 peer_id: "core-relay".to_string(),
                 peer_name: None,
-                epoch: 2,
+                epoch: Some(2),
                 kem_algo: "unknown".to_string(),
                 summary: "Replay rejected".to_string(),
                 details: serde_json::json!({}),
@@ -5202,7 +5293,7 @@ mod tests {
                 event_type: AuditEventType::FrostCertUpdate,
                 peer_id: "sec-node".to_string(),
                 peer_name: Some("Security Node".to_string()),
-                epoch: 10,
+                epoch: Some(10),
                 kem_algo: "ML-KEM-1024".to_string(),
                 summary: "Threshold quorum re-sign complete".to_string(),
                 details: serde_json::json!({ "signers": 3 }),
@@ -5236,6 +5327,17 @@ mod tests {
             .await
             .unwrap();
         assert!(rekey_ack.contains("Forward-secrecy rekey initiated"));
+        // yipd's reply names no epoch: the audit entry has none (shown as
+        // a dash), never a made-up e:0.
+        let rotations: Vec<_> = state
+            .get_audit_logs_inner(None, Some("7a8b9c0d1e2f3a4b"))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == AuditEventType::EpochRotation)
+            .collect();
+        assert_eq!(rotations.len(), 1);
+        assert_eq!(rotations[0].epoch, None);
+        assert_eq!(rotations[0].kem_algo, "unknown");
     }
 
     #[tokio::test]
@@ -5293,10 +5395,11 @@ mod tests {
 
         // 6. Verify telemetry snapshot
         // Only measured values: no canned rate, RTT or FEC figure (#110).
+        // The first reading has nothing to compare with: no rate yet.
         let telem = state.get_telemetry_inner().unwrap();
-        assert_ne!(telem.down_mbps, 24.8);
-        assert_ne!(telem.up_mbps, 12.4);
-        assert_eq!(telem.avg_rtt_ms, 0.0);
+        assert_eq!(telem.down_mbps, None);
+        assert_eq!(telem.up_mbps, None);
+        assert_eq!(telem.avg_rtt_ms, None);
         assert_eq!(telem.fec_recovery_rate, 0.0);
         assert_eq!(telem.active_kem, "unknown");
 
@@ -5493,8 +5596,9 @@ mod tests {
         assert_eq!(peers[0].ip, "127.0.0.1:51821");
 
         let telem = state.get_telemetry_inner().unwrap();
-        assert_ne!(telem.down_mbps, 24.8);
-        assert_eq!(telem.avg_rtt_ms, 0.0);
+        // The first reading has nothing to compare with: no rate yet.
+        assert_eq!(telem.down_mbps, None);
+        assert_eq!(telem.avg_rtt_ms, None);
 
         // 5. Disconnect lifecycle
         state.disconnect_inner().await.unwrap();

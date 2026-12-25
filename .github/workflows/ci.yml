@@ -19,8 +19,10 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # The version rust-toolchain.toml pins: cargo uses that one.
+          toolchain: "1.100"
           components: clippy, rustfmt, llvm-tools-preview
 
       - name: Install cargo-llvm-cov
@@ -68,6 +70,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # The version rust-toolchain.toml pins: cargo uses that one.
+          toolchain: "1.100"
 
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@v2
@@ -136,8 +144,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain (iOS Simulator target)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # The version rust-toolchain.toml pins: cargo uses that one.
+          toolchain: "1.100"
           targets: aarch64-apple-ios-sim
 
       - name: Check yip-core for iOS Simulator
@@ -161,8 +171,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain (Apple XCFramework targets)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # The version rust-toolchain.toml pins: cargo uses that one.
+          toolchain: "1.100"
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Build YipCore.xcframework
@@ -186,8 +198,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # The version rust-toolchain.toml pins: cargo uses that one.
+          toolchain: "1.100"
           components: clippy
 
       - name: Clippy Linter (macOS)
@@ -204,8 +218,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # The version rust-toolchain.toml pins: cargo uses that one.
+          toolchain: "1.100"
           components: clippy
 
       - name: Clippy Linter (Windows)
@@ -228,8 +244,10 @@ jobs:
           java-version: '17'
 
       - name: Setup Rust toolchain (Android x86_64)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # The version rust-toolchain.toml pins: cargo uses that one.
+          toolchain: "1.100"
           targets: x86_64-linux-android
 
       - name: Install cargo-ndk

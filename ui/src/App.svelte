@@ -84,19 +84,20 @@
     return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0;
   }
 
-  // No data until yipd reports some: zeros, never a canned sample (#110).
+  // No data until yipd reports some: null rates (NO DATA) and no samples,
+  // never zeros or a canned sample (#110).
   function emptyTelemetry(): TelemetrySnapshot {
     return {
-      down_mbps: 0,
-      up_mbps: 0,
+      down_mbps: null,
+      up_mbps: null,
       fec_recovery_rate: 0,
-      avg_rtt_ms: 0,
+      avg_rtt_ms: null,
       sparkline_samples: [],
     };
   }
   let telemetry = $state<TelemetrySnapshot>(emptyTelemetry());
   // When yipd last pushed a telemetry frame; while frames arrive, the live
-  // figures come from them, never from the polled snapshot (zeros).
+  // figures come from them, never from the polled snapshot (no rates).
   let lastStreamMs = 0;
   // The FEC rate shown is a measurement: from a live frame, or from a
   // snapshot that carries counters. Otherwise it is shown as NO DATA.
@@ -169,7 +170,6 @@
   }
 
   async function refreshData() {
-    void refreshSplitWarning();
     try {
       tunnel = await getTunnelState();
       if (tunnel.state === 'connected') {
@@ -196,7 +196,7 @@
         };
       } else {
         telemetry = newTelemetry;
-        // The desktop poll has no measured rate (zeros, no counters).
+        // The desktop poll has no measured rate (null rates, no counters).
         setFecRateKnown(newStatus.connected && !!newTelemetry.fec_counters);
         if (fecRateKnown) {
           fecSamples = [...fecSamples.slice(-29), clampFec(newTelemetry.fec_recovery_rate)];
@@ -222,6 +222,9 @@
       certInfo = null;
       setFecRateKnown(false);
       fecSamples = Array(30).fill(0);
+    } finally {
+      // After the new status, so the warnings match the state they sit beside.
+      void refreshSplitWarning();
     }
   }
 
@@ -405,11 +408,18 @@
             // null: yipd has recovered and lost nothing yet (NO DATA).
             const fecRate = frame.fec_recovery_rate;
             setFecRateKnown(typeof fecRate === 'number' && Number.isFinite(fecRate));
-            const totalMbps = Math.round((frame.down_mbps + frame.up_mbps) * 10) / 10;
+            // An unmeasured frame (the first one) is a gap in the graph,
+            // not a 0 point: null + null would be 0 in JS.
+            const down = frame.down_mbps;
+            const up = frame.up_mbps;
+            const totalMbps =
+              typeof down === 'number' && typeof up === 'number'
+                ? Math.round((down + up) * 10) / 10
+                : null;
             telemetry = {
               ...telemetry,
-              down_mbps: frame.down_mbps,
-              up_mbps: frame.up_mbps,
+              down_mbps: down ?? null,
+              up_mbps: up ?? null,
               avg_rtt_ms: frame.avg_rtt_ms,
               fec_recovery_rate: fecRate ?? 0,
               sparkline_samples: [...telemetry.sparkline_samples.slice(-29), totalMbps],
@@ -522,7 +532,7 @@
         <div class="flex items-center gap-1.5">
           <span class="w-2 h-2 rounded-full {status.connected ? 'bg-optimalGreen glow-green' : 'bg-neutral-600'}"></span>
           <span class="{status.connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-            {status.connected ? 'MESH SYNCHRONIZED' : 'OFFLINE'}
+            {status.connected ? 'YIPD CONNECTED' : 'OFFLINE'}
           </span>
         </div>
       </div>

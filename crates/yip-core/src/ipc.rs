@@ -64,14 +64,6 @@ fn default_status_kem() -> Option<String> {
     None
 }
 
-fn deserialize_null_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<f64>::deserialize(deserializer)?;
-    Ok(opt.unwrap_or(0.0))
-}
-
 /// Mesh peer routing and transfer information.
 ///
 /// yipd reports a peer's names as separate fields, any of them absent:
@@ -95,13 +87,26 @@ pub struct PeerInfo {
     /// The label shown for the peer: the alias, else yipd's resolved name,
     /// else the controller's name, else a name from the public key.
     pub name: String,
+    /// A stable id for the peer: its public key (or node id) in hex, empty
+    /// when unknown. Keys lists and graphs, since `ip` can repeat (every
+    /// relayed mobile peer reads "relayed").
+    #[serde(default)]
+    pub id: String,
     pub ip: String,
-    #[serde(default, deserialize_with = "deserialize_null_f64")]
-    pub rtt_ms: f64,
+    /// `None` until yipd has measured it. yipd reports whole
+    /// milliseconds, so `Some(0.0)` is a real reading below 1 ms.
     #[serde(default)]
-    pub rx_bytes: u64,
+    pub rtt_ms: Option<f64>,
+    /// `None` (NO DATA) when nothing counted this peer's bytes, e.g. a
+    /// mobile peer when the tunnel's counters cover several peers.
     #[serde(default)]
-    pub tx_bytes: u64,
+    pub rx_bytes: Option<u64>,
+    /// As `rx_bytes`.
+    #[serde(default)]
+    pub tx_bytes: Option<u64>,
+    /// The path to a connected peer: direct, or through a relay. Says
+    /// nothing about a peer that is not connected (see
+    /// [`PeerInfo::is_connected`]).
     #[serde(default = "default_true")]
     pub direct: bool,
     #[serde(default = "default_kem_algo")]
@@ -110,6 +115,10 @@ pub struct PeerInfo {
     pub pqc_hybrid: bool,
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// yipd's session state: `idle`, `handshaking` or `established`. The
+    /// mobile engine's peers read `established` once a handshake completed.
+    /// `None` when nothing reported it (the peer then counts as not
+    /// connected).
     #[serde(default)]
     pub state: Option<String>,
     /// The alias the operator set for this peer.
@@ -144,6 +153,12 @@ pub struct PeerInfo {
 struct RawPeerInfo {
     #[serde(default)]
     name: Option<String>,
+    /// This app's own format.
+    #[serde(default)]
+    id: Option<String>,
+    /// yipd: 32 bytes as an array, or a string.
+    #[serde(default)]
+    public_key: Option<serde_json::Value>,
     #[serde(default)]
     alias: Option<String>,
     /// `Some(..)` when the key is present (this app's own format).
@@ -157,12 +172,12 @@ struct RawPeerInfo {
     ip: Option<String>,
     #[serde(default)]
     node_addr: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_f64")]
-    rtt_ms: f64,
     #[serde(default)]
-    rx_bytes: u64,
+    rtt_ms: Option<f64>,
     #[serde(default)]
-    tx_bytes: u64,
+    rx_bytes: Option<u64>,
+    #[serde(default)]
+    tx_bytes: Option<u64>,
     #[serde(default = "default_true")]
     direct: bool,
     #[serde(default = "default_kem_algo")]
@@ -173,6 +188,16 @@ struct RawPeerInfo {
     endpoint: Option<String>,
     #[serde(default)]
     state: Option<String>,
+}
+
+/// A measured RTT for display: "<1 ms" below one millisecond (yipd and the
+/// mobile engine count whole milliseconds, so 0 is a real reading).
+pub fn format_rtt(rtt_ms: f64) -> String {
+    if rtt_ms < 1.0 {
+        "<1 ms".to_string()
+    } else {
+        format!("{rtt_ms:.1} ms")
+    }
 }
 
 /// A field that may be `null`: `Some(None)` when present as `null`, and
@@ -200,8 +225,12 @@ impl From<RawPeerInfo> for PeerInfo {
             Some(own) => (non_empty(own), non_empty(raw.name)),
             None => (non_empty(raw.name), None),
         };
+        let id = non_empty(raw.id)
+            .or_else(|| raw.public_key.as_ref().and_then(public_key_hex))
+            .unwrap_or_default();
         let mut peer = Self {
             name: own_label.unwrap_or_else(default_peer_name),
+            id,
             ip: non_empty(raw.ip)
                 .or_else(|| non_empty(raw.node_addr))
                 .unwrap_or_default(),
@@ -225,7 +254,33 @@ impl From<RawPeerInfo> for PeerInfo {
     }
 }
 
+/// A public key as yipd sends it (an array of bytes or a string), in hex.
+fn public_key_hex(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Array(items) => {
+            let bytes: Option<Vec<u8>> = items
+                .iter()
+                .map(|b| b.as_u64().and_then(|x| u8::try_from(x).ok()))
+                .collect();
+            bytes
+                .filter(|b| !b.is_empty())
+                .map(|b| crate::certificate::hex_encode(&b))
+        }
+        serde_json::Value::String(s) => non_empty(Some(s.clone())),
+        _ => None,
+    }
+}
+
 impl PeerInfo {
+    /// The key to tell peers apart: the id, else the address.
+    pub fn key(&self) -> &str {
+        if self.id.is_empty() {
+            &self.ip
+        } else {
+            &self.id
+        }
+    }
+
     /// Whether yipd reported any name for this peer.
     pub fn has_reported_name(&self) -> bool {
         self.alias.is_some() || self.resolved_name.is_some() || self.controller_name.is_some()
@@ -244,14 +299,34 @@ impl PeerInfo {
         self.relabel();
     }
 
-    /// Work out `name`, `name_unverified` and `resolved_name_shown` from
-    /// the name fields. With no name reported, `name` is left as it is (a
-    /// name from the public key).
-    pub fn relabel(&mut self) {
-        let resolved_vouched = self
-            .name_source
+    /// Whether the peer has an established session: yipd's `state` is
+    /// `established` (any case). A peer that is idle or still handshaking,
+    /// or whose state nobody reported, is not connected: it is neither
+    /// online nor direct nor relayed, whatever its endpoint says.
+    pub fn is_connected(&self) -> bool {
+        self.state
             .as_deref()
-            .is_some_and(|s| VOUCHED_NAME_SOURCES.contains(&s));
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("established"))
+    }
+
+    /// Whether yipd's resolved name comes from a source that vouches for it
+    /// (the operator's alias, a CA-pinned name or the controller's
+    /// certificate), not a name the peer chose itself.
+    pub fn resolved_name_vouched(&self) -> bool {
+        self.name_source
+            .as_deref()
+            .is_some_and(|s| VOUCHED_NAME_SOURCES.contains(&s))
+    }
+
+    /// Work out the label from the name fields. `name` becomes, in order:
+    /// the operator's alias (verified); yipd's resolved name (unverified
+    /// unless its source vouches for it, see
+    /// [`PeerInfo::resolved_name_vouched`]); the controller's name
+    /// (unverified); else `name` is left as it is (a name from the public
+    /// key) and is not marked. `resolved_name_shown` is yipd's resolved name
+    /// when it differs from the new label (ignoring case), else `None`.
+    pub fn relabel(&mut self) {
+        let resolved_vouched = self.resolved_name_vouched();
         let (name, unverified) = if let Some(alias) = &self.alias {
             (alias.clone(), false)
         } else if let Some(resolved) = &self.resolved_name {
@@ -274,10 +349,11 @@ impl Default for PeerInfo {
     fn default() -> Self {
         Self {
             name: default_peer_name(),
+            id: String::new(),
             ip: String::new(),
-            rtt_ms: 0.0,
-            rx_bytes: 0,
-            tx_bytes: 0,
+            rtt_ms: None,
+            rx_bytes: None,
+            tx_bytes: None,
             direct: true,
             kem_algo: default_kem_algo(),
             pqc_hybrid: false,
@@ -903,6 +979,42 @@ impl IpcClient {
         Ok(TelemetrySubscription { lines, writer })
     }
 
+    /// [`Self::status`], but a refused socket is asked again up to
+    /// `attempts` times first, `backoff` apart (doubling, at most
+    /// `max_backoff`): yipd binds its socket `0600` and only then sets its
+    /// group and mode, so a Connect pressed as yipd starts would otherwise
+    /// report "permission denied" a moment before the background link
+    /// connects. Only a failed request opens one more connection, to tell a
+    /// refused socket apart from other failures.
+    pub async fn status_with_permission_grace(
+        &self,
+        attempts: u32,
+        mut backoff: std::time::Duration,
+        max_backoff: std::time::Duration,
+    ) -> Result<DaemonStatus, YipError> {
+        let mut denied = 0;
+        loop {
+            let err = match self.status().await {
+                Ok(status) => return Ok(status),
+                Err(e) => e,
+            };
+            if denied >= attempts || !self.refuses_access().await {
+                return Err(err);
+            }
+            denied += 1;
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(max_backoff);
+        }
+    }
+
+    /// Whether opening yipd's socket is refused for lack of rights.
+    async fn refuses_access(&self) -> bool {
+        matches!(
+            crate::control::open(&self.socket_path, &self.trust).await,
+            Err(ControlError::PermissionDenied { .. })
+        )
+    }
+
     /// Query the current status of the daemon.
     pub async fn status(&self) -> Result<DaemonStatus, YipError> {
         let res = self
@@ -1053,6 +1165,9 @@ impl IpcClient {
                     peer.endpoint = Some(ep.to_string());
                 }
             }
+            // `direct` describes the path to a connected peer only: a peer
+            // without an endpoint and not relayed has not been reached, and
+            // `state` (not `direct`) says so (see `PeerInfo::is_connected`).
             if let Some(direct_val) = item.get("direct").and_then(|v| v.as_bool()) {
                 peer.direct = direct_val;
             } else {

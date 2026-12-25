@@ -42,9 +42,11 @@ public final class VpnManager: ObservableObject {
     @Published public var telemetry: TelemetrySnapshot = TelemetrySnapshot()
     @Published public var settings: NetworkSettings = NetworkSettings()
 
-    @Published public var downMbps: Double = 0.0
-    @Published public var upMbps: Double = 0.0
-    @Published public var rttMs: Double = 0.0
+    /// Measured between two counter readings; nil (shown as a dash) until then, never 0.0.
+    @Published public var downMbps: Double? = nil
+    @Published public var upMbps: Double? = nil
+    /// Average over measured peers; nil until one is measured.
+    @Published public var rttMs: Double? = nil
     @Published public var overlayIp: String = "Not Enrolled"
 
     private var providerManager: NETunnelProviderManager?
@@ -488,55 +490,34 @@ public final class VpnManager: ObservableObject {
     }
 
     private func processStatsPayload(data: Data) {
+        // A late reply after the tunnel stopped must not refill the peer
+        // list or seed the next tunnel's first reading.
+        guard status == .connected else { return }
         guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let rxBytes = (dict["rx_bytes"] as? NSNumber)?.uint64Value ?? 0
         let txBytes = (dict["tx_bytes"] as? NSNumber)?.uint64Value ?? 0
         let rxPackets = (dict["rx_packets"] as? NSNumber)?.uint64Value ?? 0
         let replayDrops = (dict["replay_drops"] as? NSNumber)?.uint64Value ?? 0
 
+        // nil (not measured) for the first reading, no time passed or a
+        // counter reset: never a made-up 0.0.
         let now = Date().timeIntervalSince1970
-        if lastStatsTimestamp > 0 {
-            let deltaSecs = max(now - lastStatsTimestamp, 0.1)
-            let deltaRx = rxBytes >= lastRxBytes ? Double(rxBytes - lastRxBytes) : 0
-            let deltaTx = txBytes >= lastTxBytes ? Double(txBytes - lastTxBytes) : 0
-            let currentDown = (deltaRx * 8.0) / (deltaSecs * 1_000_000.0)
-            let currentUp = (deltaTx * 8.0) / (deltaSecs * 1_000_000.0)
-
-            if currentDown > 0.0 || currentUp > 0.0 {
-                self.downMbps = (currentDown * 10).rounded() / 10
-                self.upMbps = (currentUp * 10).rounded() / 10
-            } else {
-                self.downMbps = 0.0
-                self.upMbps = 0.0
-            }
-        } else {
-            self.downMbps = 0.0
-            self.upMbps = 0.0
-        }
+        let prevAt: TimeInterval? = lastStatsTimestamp > 0 ? lastStatsTimestamp : nil
+        self.downMbps = mbpsBetween(prevBytes: lastRxBytes, prevAt: prevAt, nowBytes: rxBytes, nowAt: now)
+        self.upMbps = mbpsBetween(prevBytes: lastTxBytes, prevAt: prevAt, nowBytes: txBytes, nowAt: now)
 
         self.lastRxBytes = rxBytes
         self.lastTxBytes = txBytes
         self.lastStatsTimestamp = now
 
-        if let peersArray = dict["peers"] as? [[String: Any]] {
-            self.peers = peersArray.compactMap { p in
-                guard let id = p["id"] as? String,
-                      let endpoint = p["endpoint"] as? String else { return nil }
-                let rtt = (p["rtt_ms"] as? NSNumber)?.doubleValue ?? 0.0
-                let handshake = (p["handshake_secs_ago"] as? NSNumber)?.intValue ?? 0
-                let kyber = p["pq_kyber_state"] as? String ?? "unknown"
-                let alias = p["alias"] as? String ?? "peer-\(id.prefix(6))"
-                return PeerInfo(id: id, endpoint: endpoint, rttMs: rtt, handshakeSecsAgo: handshake, pqKyberState: kyber, alias: alias)
-            }
-        } else {
-            self.peers = []
-        }
-        let activeRtts = self.peers.map(\.rttMs).filter { $0 > 0.0 }
+        // nil RTT (JSON null: not measured) stays nil; 0 is below 1 ms.
+        self.peers = parseEnginePeers(dict["peers"] as? [[String: Any]])
+        let activeRtts = self.peers.compactMap(\.rttMs)
         if !activeRtts.isEmpty {
             let avgRtt = activeRtts.reduce(0.0, +) / Double(activeRtts.count)
             self.rttMs = (avgRtt * 10.0).rounded() / 10.0
         } else {
-            self.rttMs = 0.0
+            self.rttMs = nil
         }
 
         // Only yipmesh.tech-issued networks talk to yipmesh.tech's peer
@@ -551,6 +532,7 @@ public final class VpnManager: ObservableObject {
             syncPeerDirectory(profile: registrant.profile, generation: registrant.generation, localNodeId: localNodeId)
         }
 
+        // An unmeasured rate is a nil sample: a gap in the graph, not 0.
         self.telemetry.downHistory.append(self.downMbps)
         if self.telemetry.downHistory.count > 30 {
             self.telemetry.downHistory.removeFirst()
@@ -559,7 +541,10 @@ public final class VpnManager: ObservableObject {
         if self.telemetry.upHistory.count > 30 {
             self.telemetry.upHistory.removeFirst()
         }
-        self.telemetry.latencyHistory.append(self.rttMs)
+        // Only measured readings go into the history.
+        if let rtt = self.rttMs {
+            self.telemetry.latencyHistory.append(rtt)
+        }
         if self.telemetry.latencyHistory.count > 30 {
             self.telemetry.latencyHistory.removeFirst()
         }
@@ -888,28 +873,38 @@ public final class VpnManager: ObservableObject {
     }
 
     private func updateStatus(_ newStatus: NEVPNStatus) {
+        let wasUp = self.status == .connected || self.status == .reasserting
         self.status = newStatus
         switch newStatus {
         case .invalid:
             directorySession.end()
             self.statusDescription = "Invalid Configuration"
-            self.downMbps = 0.0
-            self.upMbps = 0.0
-            self.rttMs = 0.0
+            self.downMbps = nil
+            self.upMbps = nil
+            self.rttMs = nil
+            // No tunnel, no peers: the last list is not shown as current.
+            self.peers = []
             stopStatsTimer()
         case .disconnected:
             directorySession.end()
             self.statusDescription = "Disconnected"
-            self.downMbps = 0.0
-            self.upMbps = 0.0
-            self.rttMs = 0.0
+            self.downMbps = nil
+            self.upMbps = nil
+            self.rttMs = nil
+            self.peers = []
             stopStatsTimer()
         case .connecting:
             self.statusDescription = "Connecting..."
-            self.downMbps = 0.0
-            self.upMbps = 0.0
-            self.rttMs = 0.0
+            self.downMbps = nil
+            self.upMbps = nil
+            self.rttMs = nil
         case .connected:
+            if !wasUp {
+                // A new tunnel: the last one's readings are not its own.
+                self.telemetry.downHistory.removeAll()
+                self.telemetry.upHistory.removeAll()
+                self.telemetry.latencyHistory.removeAll()
+            }
             if !directorySession.isTracking {
                 // Connected without this process starting it (app relaunch
                 // while the tunnel ran): heartbeat only for the profile the
