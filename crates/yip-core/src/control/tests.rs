@@ -917,6 +917,55 @@ async fn permission_denied_that_stays_is_an_error() {
     assert_eq!(denied, PERMISSION_GRACE_ATTEMPTS as usize);
 }
 
+/// A socket still `0600` on the first connect (yipd just bound it) is
+/// retried briefly too, then reported.
+#[tokio::test]
+async fn permission_denied_on_the_first_connect_is_retried_briefly() {
+    use std::os::unix::fs::PermissionsExt;
+    if is_root() {
+        return;
+    }
+    let (_d, path) = sock();
+    serve(&path, vec![session(0, 10_000)]);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let machine = TunnelStateMachine::new();
+    let (updates, sink) = collector();
+    let link = DaemonLink::new(client(&path), machine.clone(), opts());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(link.run(stop_rx, sink));
+    until("a permission retry", || {
+        updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u == "retry permission_denied")
+    })
+    .await;
+    // The group and mode arrive: the link connects.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+    wait_for(&machine, "connected").await;
+    stop_tx.send(true).unwrap();
+    task.await.unwrap().unwrap();
+
+    // One that stays is an error after the short grace.
+    let (_d, path) = sock();
+    serve(&path, vec![session(0, 10_000)]);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let machine = TunnelStateMachine::new();
+    let (updates, sink) = collector();
+    let link = DaemonLink::new(client(&path), machine.clone(), opts());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let err = link.run(stop_rx, sink).await.unwrap_err();
+    assert!(err.is_permission(), "{err:?}");
+    let denied = updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|u| *u == "retry permission_denied")
+        .count();
+    assert_eq!(denied, FIRST_PERMISSION_GRACE_ATTEMPTS as usize);
+}
+
 /// A stream that goes silent counts as dropped.
 #[tokio::test]
 async fn a_silent_stream_counts_as_dropped() {
@@ -1113,4 +1162,22 @@ async fn a_live_server_of_the_wrong_uid_is_refused() {
     assert!(super::connect_peer(&path, &me()).await.is_ok());
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+/// yipd's pipe admits SYSTEM, Administrators, its service account and its
+/// control group (yip #548's DACL), not "the signed-in user".
+#[test]
+fn the_windows_permission_message_names_the_control_group() {
+    let m = permission_denied_message_for(true, r"\\.\pipe\yipd");
+    assert!(m.contains(r"\\.\pipe\yipd"), "{m}");
+    assert!(m.contains(&format!("`{DEFAULT_CONTROL_GROUP}`")), "{m}");
+    assert!(m.contains("YIP_CONTROL_SOCKET_GROUP"), "{m}");
+    assert!(!m.contains("signed-in user"), "{m}");
+    assert!(!m.contains("usermod"), "{m}");
+    // An unelevated administrator is not admitted, and the group may not
+    // exist yet.
+    assert!(m.contains("elevated Administrators"), "{m}");
+    assert!(m.contains("create that group if it is missing"), "{m}");
+    let unix = permission_denied_message_for(false, "/run/yipd/yip.sock");
+    assert!(unix.contains("usermod"), "{unix}");
 }

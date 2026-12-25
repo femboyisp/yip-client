@@ -22,6 +22,7 @@ let package = Package(
                 "Tests",
             ],
             sources: [
+                "BoundedRead.swift",
                 "KeychainVault.swift",
                 "KeyBackupJson.swift",
                 "Models.swift",

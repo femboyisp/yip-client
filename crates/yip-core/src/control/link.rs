@@ -54,6 +54,12 @@ pub enum LinkUpdate {
 /// socket `0600` and only then sets its group and mode.
 pub const PERMISSION_GRACE_ATTEMPTS: u32 = 5;
 
+/// The same for the first connection: the app may start (or Connect may
+/// be pressed) just as yipd binds its socket. Kept short, so a user who
+/// lacks the group hears so within about a second and a half (with the
+/// default backoff).
+pub const FIRST_PERMISSION_GRACE_ATTEMPTS: u32 = 2;
+
 /// The desktop's tunnel, as seen from the app: a supervised control link
 /// to `yipd` that drives a [`TunnelStateMachine`].
 ///
@@ -69,7 +75,8 @@ pub const PERMISSION_GRACE_ATTEMPTS: u32 = 5;
 /// * **Reconnecting**: the stream dropped (daemon restarted, ...); retrying
 ///   the same way until it is back or [`run`](Self::run) is stopped.
 ///   [`ControlError::PermissionDenied`] here is retried
-///   [`PERMISSION_GRACE_ATTEMPTS`] times first.
+///   [`PERMISSION_GRACE_ATTEMPTS`] times first (while first connecting,
+///   [`FIRST_PERMISSION_GRACE_ATTEMPTS`] times).
 /// * **Error**: a failure that needs the user, with the text to show: the
 ///   user lacks the socket's group or role, the server is not yipd, or the
 ///   versions do not match. `run` returns that error.
@@ -162,8 +169,11 @@ impl DaemonLink {
             let retry = match &err {
                 e if e.is_transient() => true,
                 ControlError::PermissionDenied { .. }
-                    if lease.state() == TunnelState::Reconnecting
-                        && denied < PERMISSION_GRACE_ATTEMPTS =>
+                    if denied
+                        < match lease.state() {
+                            TunnelState::Reconnecting => PERMISSION_GRACE_ATTEMPTS,
+                            _ => FIRST_PERMISSION_GRACE_ATTEMPTS,
+                        } =>
                 {
                     denied += 1;
                     true

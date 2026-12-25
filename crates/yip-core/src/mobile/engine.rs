@@ -79,7 +79,9 @@ struct PeerRuntimeState {
     pending_handshake: Option<PendingHandshake>,
     last_accepted_init_ts: Option<[u8; TAI64N_LEN]>,
     last_handshake_secs: Option<u64>,
-    rtt_ms: f64,
+    /// Smoothed RTT; `None` until measured. `Some(0.0)` is a real reading
+    /// below the estimator's 1 ms resolution.
+    rtt_ms: Option<f64>,
     pq_state: String,
     /// Human-readable / DNS-sanitized device name learned from `CtrlPeer.name` (#64).
     peer_name: Option<String>,
@@ -105,10 +107,22 @@ fn now_epoch_secs() -> u64 {
 pub struct MobilePeerSummary {
     pub id: String,
     pub endpoint: String,
-    pub rtt_ms: f64,
+    /// `None` (JSON null) until measured; a reading below 1 ms is 0 (shown
+    /// as "<1 ms"), not "not measured".
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
     pub handshake_secs_ago: u64,
     pub pq_kyber_state: String,
     pub alias: String,
+    /// `alias` is the name the controller gave the peer (`CtrlPeer.name`):
+    /// a suggestion nobody signed, shown with an "unverified name" marker.
+    /// False for the key-based fallback `peer-xxxxxx`.
+    #[serde(default)]
+    pub name_unverified: bool,
+    /// Whether a handshake with the peer has completed. Until then
+    /// `handshake_secs_ago` is 0 and means nothing.
+    #[serde(default)]
+    pub handshake_seen: bool,
 }
 
 /// Real-time mobile tunnel performance and security metrics.
@@ -471,7 +485,8 @@ fn upsert_rendezvous_peer(
     let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
     let entry = rt_guard.entry(peer_id).or_default();
     entry.full_node_id = Some(node);
-    entry.last_handshake_secs.get_or_insert_with(now_epoch_secs);
+    // No handshake time here: registering a peer is not a handshake, and
+    // the peer list would read "rekey 0s ago" for a peer never reached.
     if entry.pq_state.is_empty() {
         entry.pq_state = PQ_STATE_NONE.to_string();
     }
@@ -713,7 +728,7 @@ fn process_inbound_peer_datagram(
                 if res.is_ok() {
                     opened_active = true;
                     if let Some(srtt_ms) = ws.rtt.srtt_ms() {
-                        rt.rtt_ms = srtt_ms as f64;
+                        rt.rtt_ms = Some(srtt_ms as f64);
                     }
                     res.ok()
                 } else if let Some(ref mut prev) = rt.prev_wire_session {
@@ -2400,7 +2415,7 @@ impl MobileTunnelHandle {
         let mut rt_guard = self.peer_runtime.write().expect("peer runtime lock");
         let entry = rt_guard.entry(peer_id).or_default();
         if let Some(srtt_ms) = session.rtt.srtt_ms() {
-            entry.rtt_ms = srtt_ms as f64;
+            entry.rtt_ms = Some(srtt_ms as f64);
         }
         entry.wire_session = Some(session);
         entry.last_handshake_secs = Some(now_epoch_secs());
@@ -2424,18 +2439,21 @@ impl MobileTunnelHandle {
                         }
                         let alias_len = 6.min(id_hex.len());
                         let rt = rt_guard.as_ref().and_then(|m| m.get(&p.peer_id));
+                        let handshake_seen = rt.and_then(|r| r.last_handshake_secs).is_some();
                         let handshake_secs_ago = rt
                             .and_then(|r| r.last_handshake_secs)
                             .map(|ts| now_secs.saturating_sub(ts))
                             .unwrap_or(0);
-                        let rtt_ms = rt.map(|r| r.rtt_ms).unwrap_or(0.0);
+                        let rtt_ms = rt.and_then(|r| r.rtt_ms);
                         let pq_kyber_state = rt
                             .map(|r| r.pq_state.clone())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| PQ_STATE_UNKNOWN.to_string());
-                        let alias = rt
+                        let controller_name = rt
                             .and_then(|r| r.peer_name.clone())
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty());
+                        let name_unverified = controller_name.is_some();
+                        let alias = controller_name
                             .unwrap_or_else(|| format!("peer-{}", &id_hex[..alias_len]));
                         MobilePeerSummary {
                             id: id_hex.clone(),
@@ -2444,6 +2462,8 @@ impl MobileTunnelHandle {
                             handshake_secs_ago,
                             pq_kyber_state,
                             alias,
+                            name_unverified,
+                            handshake_seen,
                         }
                     })
                     .collect()

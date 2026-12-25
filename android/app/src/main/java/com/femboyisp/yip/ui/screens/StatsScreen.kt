@@ -44,6 +44,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.femboyisp.yip.data.NO_DATA_DASH
+import com.femboyisp.yip.data.formatMbps
+import com.femboyisp.yip.data.formatRtt
 import com.femboyisp.yip.data.VpnRepository
 import com.femboyisp.yip.ui.components.DualSparklineChart
 import com.femboyisp.yip.ui.components.SparklineChart
@@ -127,7 +130,7 @@ fun StatsScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 2. Latency Jitter Graph Card
+        // 2. Latency Graph Card (no jitter measurement exists)
         LatencyJitterCard(
             currentRtt = vpnState.rttMs,
             latencyHistory = telemetry.latencyHistory
@@ -140,19 +143,20 @@ fun StatsScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 4. NAT Traversal Probe Card
-        NatProbeCard(natProbe = telemetry.natProbe)
-
-        Spacer(modifier = Modifier.height(24.dp))
+        // 4. NAT Traversal Probe Card: only with a real probe result.
+        if (telemetry.natProbe.hasResult) {
+            NatProbeCard(natProbe = telemetry.natProbe)
+            Spacer(modifier = Modifier.height(24.dp))
+        }
     }
 }
 
 @Composable
 private fun ThroughputChartCard(
-    downMbps: Double,
-    upMbps: Double,
-    downHistory: List<Float>,
-    upHistory: List<Float>
+    downMbps: Double?,
+    upMbps: Double?,
+    downHistory: List<Float?>,
+    upHistory: List<Float?>
 ) {
     Card(
         modifier = Modifier
@@ -219,15 +223,16 @@ private fun ThroughputChartCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                // Not measured yet (the first reading): a dash, not 0.0 Mbps.
                 RatePill(
                     label = "DOWN",
-                    value = String.format(Locale.US, "%.1f Mbps", downMbps),
+                    value = formatMbps(downMbps)?.let { "$it Mbps" } ?: NO_DATA_DASH,
                     color = ConnectedGreen,
                     icon = Icons.Filled.ArrowDownward
                 )
                 RatePill(
                     label = "UP",
-                    value = String.format(Locale.US, "%.1f Mbps", upMbps),
+                    value = formatMbps(upMbps)?.let { "$it Mbps" } ?: NO_DATA_DASH,
                     color = NeonOrange,
                     icon = Icons.Filled.ArrowUpward
                 )
@@ -292,9 +297,10 @@ private fun ThroughputChartCard(
                     )
                 }
 
-                val peak = maxOf(downHistory.maxOrNull() ?: 0f, upHistory.maxOrNull() ?: 0f)
+                // Over measured samples only; none measured: a dash.
+                val peak = (downHistory.filterNotNull() + upHistory.filterNotNull()).maxOrNull()
                 Text(
-                    text = String.format(Locale.US, "Peak: %.0f Mbps", peak),
+                    text = peak?.let { String.format(Locale.US, "Peak: %.0f Mbps", it) } ?: "Peak: $NO_DATA_DASH",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp,
                     color = TextSecondary
@@ -344,20 +350,31 @@ private fun RatePill(
     }
 }
 
+/**
+ * Min, average and max of the readings; null when there are none. The
+ * history holds measured readings only (0 is one below 1 ms). No jitter:
+ * the readings are the engine's smoothed RTT averaged over peers and
+ * polled, not packet samples, so their spread is not jitter.
+ */
+internal data class LatencyStats(val min: Float?, val avg: Float?, val max: Float?)
+
+internal fun latencyStats(history: List<Float>): LatencyStats {
+    val measured = history.filter { !it.isNaN() }
+    return LatencyStats(
+        min = measured.minOrNull(),
+        avg = measured.takeIf { it.isNotEmpty() }?.average()?.toFloat(),
+        max = measured.maxOrNull()
+    )
+}
+
 @Composable
 private fun LatencyJitterCard(
-    currentRtt: Double,
+    currentRtt: Double?,
     latencyHistory: List<Float>
 ) {
-    val minRtt = latencyHistory.minOrNull() ?: currentRtt.toFloat()
-    val maxRtt = latencyHistory.maxOrNull() ?: currentRtt.toFloat()
-    val avgRtt = if (latencyHistory.isNotEmpty()) latencyHistory.average().toFloat() else currentRtt.toFloat()
-    val jitter = if (latencyHistory.size > 1) {
-        val diffs = latencyHistory.zipWithNext { a, b -> kotlin.math.abs(a - b) }
-        diffs.average().toFloat()
-    } else {
-        1.2f
-    }
+    // null is shown as "not measured", never as 0.0 ms; below 1 ms "<1 ms".
+    val stats = latencyStats(latencyHistory)
+    fun ms(v: Float?) = formatRtt(v?.toDouble()) ?: "not measured"
 
     Card(
         modifier = Modifier
@@ -395,14 +412,14 @@ private fun LatencyJitterCard(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = "ROUND-TRIP LATENCY & JITTER",
+                            text = "ROUND-TRIP LATENCY",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = TextSecondary
                         )
                         Text(
-                            text = "ICMP / Transport RTT Jitter",
+                            text = "Transport RTT",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
                         )
@@ -410,11 +427,15 @@ private fun LatencyJitterCard(
                 }
 
                 Text(
-                    text = String.format(Locale.US, "%.1f ms", currentRtt),
+                    text = formatRtt(currentRtt) ?: "not measured",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (currentRtt < 35.0) ConnectedGreen else WarningYellow
+                    color = when {
+                        currentRtt == null -> TextSecondary
+                        currentRtt < 35.0 -> ConnectedGreen
+                        else -> WarningYellow
+                    }
                 )
             }
 
@@ -444,22 +465,17 @@ private fun LatencyJitterCard(
             ) {
                 LatencyStatItem(
                     label = "MIN",
-                    value = String.format(Locale.US, "%.1f ms", minRtt),
+                    value = ms(stats.min),
                     modifier = Modifier.weight(1f)
                 )
                 LatencyStatItem(
                     label = "AVG",
-                    value = String.format(Locale.US, "%.1f ms", avgRtt),
+                    value = ms(stats.avg),
                     modifier = Modifier.weight(1f)
                 )
                 LatencyStatItem(
                     label = "MAX",
-                    value = String.format(Locale.US, "%.1f ms", maxRtt),
-                    modifier = Modifier.weight(1f)
-                )
-                LatencyStatItem(
-                    label = "JITTER",
-                    value = String.format(Locale.US, "+/-%.1f ms", jitter),
+                    value = ms(stats.max),
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -663,7 +679,7 @@ private fun NatProbeCard(natProbe: com.femboyisp.yip.data.NatProbeInfo) {
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = natProbe.holePunchStatus,
+                        text = natProbe.holePunchStatus ?: "unknown",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -679,7 +695,7 @@ private fun NatProbeCard(natProbe: com.femboyisp.yip.data.NatProbeInfo) {
             ) {
                 NatPropertyRow(
                     label = "STUN NAT TYPE",
-                    value = natProbe.stunType.label,
+                    value = natProbe.stunType?.label ?: "unknown",
                     valueColor = TextPrimary
                 )
                 NatPropertyRow(
@@ -696,7 +712,7 @@ private fun NatProbeCard(natProbe: com.femboyisp.yip.data.NatProbeInfo) {
                 )
                 NatPropertyRow(
                     label = "STUN SERVER RTT",
-                    value = String.format(Locale.US, "%.1f ms", natProbe.stunRttMs),
+                    value = natProbe.stunRttMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "not measured",
                     valueColor = TextPrimary,
                     isMonospace = true
                 )

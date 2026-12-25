@@ -574,6 +574,57 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     let peers_after_snap = handle.stats().peers;
     assert_eq!(peers_after_snap.len(), 2);
+    // The controller's name is shown as unverified; no handshake yet, so
+    // the handshake age means nothing.
+    assert!(peers_after_snap
+        .iter()
+        .all(|p| p.name_unverified && !p.handshake_seen));
+    // Never measured: None, written as JSON null (not 0).
+    assert!(peers_after_snap.iter().all(|p| p.rtt_ms.is_none()));
+    let json = serde_json::to_value(&peers_after_snap[0]).unwrap();
+    assert!(json["rtt_ms"].is_null());
+
+    // Measured below the estimator's 1 ms resolution: Some(0.0), not "not
+    // measured". A feedback report in the same millisecond as the send.
+    {
+        use yip_core::mobile::session::{PqNoiseResponderKeys, YipWireSession};
+        use yip_crypto::{generate_keypair, generate_pq_keypair_for_algo, PqKemAlgorithm};
+        let init_kp = generate_keypair();
+        let resp_kp = generate_keypair();
+        let (pq_ek, pq_dk) = generate_pq_keypair_for_algo(PqKemAlgorithm::MlKem768);
+        let (mut ws, _responder) = YipWireSession::establish_pqnoise_pair(
+            PqKemAlgorithm::MlKem768,
+            &init_kp.private,
+            PqNoiseResponderKeys {
+                static_priv: &resp_kp.private,
+                static_pub: &resp_kp.public,
+                pq_ek: pq_ek.as_bytes(),
+                pq_dk: &pq_dk.to_bytes(),
+            },
+            &[0x44u8; 32],
+            0x1234,
+        )
+        .expect("wire session");
+        ws.rtt.on_send(1, 1_000);
+        ws.rtt.on_feedback(1, 1_000);
+        assert_eq!(ws.rtt.srtt_ms(), Some(0));
+        let lan = &peers_after_snap[0];
+        let mut pid = [0u8; 8];
+        for (i, b) in pid.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&lan.id[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        handle.attach_wire_session(pid, ws);
+        let after = handle.stats().peers;
+        let lan_after = after.iter().find(|p| p.id == lan.id).unwrap();
+        assert_eq!(lan_after.rtt_ms, Some(0.0), "below 1 ms is a reading");
+        assert!(lan_after.handshake_seen);
+        let json = serde_json::to_value(lan_after).unwrap();
+        assert_eq!(json["rtt_ms"], serde_json::json!(0.0));
+        assert!(after
+            .iter()
+            .filter(|p| p.id != lan.id)
+            .all(|p| p.rtt_ms.is_none()));
+    }
 
     // Next full_snapshot keeps only peer1 -> peer2 must be pruned!
     handle.apply_netmap_delta(NetmapDelta {
@@ -890,15 +941,49 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
     let big_addr = big_listener.local_addr().unwrap();
     let big_srv = tokio::spawn(async move {
         if let Ok((mut s, _)) = big_listener.accept().await {
+            // Read the whole request (headers, then the body its
+            // Content-Length announces) before answering. A reply sent with
+            // request bytes still unread lets the later close turn into a
+            // TCP reset, and on Windows a reset discards the reply the
+            // client has not read yet.
+            let mut req = Vec::new();
             let mut b = [0u8; 2048];
-            let _ = s.read(&mut b).await;
+            let read_all = async {
+                loop {
+                    let n = s.read(&mut b).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let body_len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= end + 4 + body_len {
+                            break;
+                        }
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), read_all).await;
             let _ = s
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n")
                 .await;
             let _ = s.flush().await;
-            // Keep the socket open until the client rejects the oversized Content-Length and closes,
-            // preventing a TCP RST race on Windows.
-            let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await;
+            // Then wait for the client to close first (it rejects the
+            // Content-Length without reading a body), so our close never
+            // races its read of the reply.
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while s.read(&mut b).await.map(|n| n > 0).unwrap_or(false) {}
+            })
+            .await;
         }
     });
     let big_url = format!("http://{big_addr}");
@@ -906,7 +991,8 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
         tokio::task::spawn_blocking(move || enroll_with_controller(&big_url, "tkt", None, None))
             .await
             .unwrap();
-    assert!(big_res.unwrap_err().contains("too large"));
+    let big_err = big_res.unwrap_err();
+    assert!(big_err.contains("too large"), "{big_err}");
     let _ = big_srv.await;
 
     handle.stop();

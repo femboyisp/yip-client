@@ -100,8 +100,9 @@ fun SparklineChart(
 
 @Composable
 fun DualSparklineChart(
-    series1: List<Float>,
-    series2: List<Float>,
+    /** A null sample was not measured: it is a gap in the line, not a 0 point. */
+    series1: List<Float?>,
+    series2: List<Float?>,
     color1: Color = ConnectedGreen,
     color2: Color = NeonOrange,
     modifier: Modifier = Modifier,
@@ -114,8 +115,6 @@ fun DualSparklineChart(
     Canvas(
         modifier = modifier.background(OledBlack)
     ) {
-        if (series1.isEmpty() && series2.isEmpty()) return@Canvas
-
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
@@ -133,7 +132,8 @@ fun DualSparklineChart(
             }
         }
 
-        val allPoints = series1 + series2
+        val allPoints = series1.filterNotNull() + series2.filterNotNull()
+        if (allPoints.isEmpty()) return@Canvas
         val rawMin = allPoints.minOrNull() ?: 0f
         val rawMax = allPoints.maxOrNull() ?: 1f
         val min = rawMin.coerceAtMost(rawMax)
@@ -143,65 +143,69 @@ fun DualSparklineChart(
         val effMax = max + range * 0.08f
         val effRange = (effMax - effMin).coerceAtLeast(0.001f)
 
-        fun mapOffsets(series: List<Float>): List<Offset> {
-            return series.mapIndexed { index, value ->
-                val x = if (series.size > 1) {
-                    index.toFloat() / (series.size - 1) * w
-                } else {
-                    w / 2f
+        fun offsetOf(index: Int, count: Int, value: Float): Offset {
+            val x = if (count > 1) {
+                index.toFloat() / (count - 1) * w
+            } else {
+                w / 2f
+            }
+            val normY = (value - effMin) / effRange
+            val y = h - (normY.coerceIn(0f, 1f) * h)
+            return Offset(x, y)
+        }
+
+        // Each run of measured samples is drawn on its own: an unmeasured
+        // (null) sample leaves a gap instead of a line through 0.
+        fun drawSeries(series: List<Float?>, color: Color) {
+            for (run in measuredRuns(series)) {
+                val points = run.map { (index, value) -> offsetOf(index, series.size, value) }
+                if (points.size == 1 && series.size > 1) {
+                    drawCircle(color = color, radius = strokeWidth.toPx(), center = points[0])
+                    continue
                 }
-                val normY = (value - effMin) / effRange
-                val y = h - (normY.coerceIn(0f, 1f) * h)
-                Offset(x, y)
+                val (line, fill) = buildSmoothPaths(points, h, w)
+                drawPath(
+                    path = fill,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(color.copy(alpha = gradientAlpha), Color.Transparent),
+                        startY = 0f,
+                        endY = h
+                    )
+                )
+                drawPath(
+                    path = line,
+                    color = color,
+                    style = Stroke(
+                        width = strokeWidth.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
             }
         }
 
-        // Draw Series 1
-        if (series1.isNotEmpty()) {
-            val points1 = mapOffsets(series1)
-            val (line1, fill1) = buildSmoothPaths(points1, h, w)
-            drawPath(
-                path = fill1,
-                brush = Brush.verticalGradient(
-                    colors = listOf(color1.copy(alpha = gradientAlpha), Color.Transparent),
-                    startY = 0f,
-                    endY = h
-                )
-            )
-            drawPath(
-                path = line1,
-                color = color1,
-                style = Stroke(
-                    width = strokeWidth.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-            )
-        }
+        drawSeries(series1, color1)
+        drawSeries(series2, color2)
+    }
+}
 
-        // Draw Series 2
-        if (series2.isNotEmpty()) {
-            val points2 = mapOffsets(series2)
-            val (line2, fill2) = buildSmoothPaths(points2, h, w)
-            drawPath(
-                path = fill2,
-                brush = Brush.verticalGradient(
-                    colors = listOf(color2.copy(alpha = gradientAlpha), Color.Transparent),
-                    startY = 0f,
-                    endY = h
-                )
-            )
-            drawPath(
-                path = line2,
-                color = color2,
-                style = Stroke(
-                    width = strokeWidth.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-            )
+/**
+ * The runs of consecutive measured (non-null) samples, each with the
+ * samples' positions in [series].
+ */
+internal fun measuredRuns(series: List<Float?>): List<List<Pair<Int, Float>>> {
+    val runs = mutableListOf<List<Pair<Int, Float>>>()
+    var current = mutableListOf<Pair<Int, Float>>()
+    series.forEachIndexed { index, value ->
+        if (value == null || value.isNaN()) {
+            if (current.isNotEmpty()) runs.add(current)
+            current = mutableListOf()
+        } else {
+            current.add(index to value)
         }
     }
+    if (current.isNotEmpty()) runs.add(current)
+    return runs
 }
 
 private fun buildSmoothPaths(

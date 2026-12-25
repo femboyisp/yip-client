@@ -124,9 +124,9 @@ fn test_magic_dns_resolve_mesh_peer() {
     let peers = vec![PeerInfo {
         name: "core-node-1".to_string(),
         ip: "fd00:yip:4f9a::42".to_string(),
-        rtt_ms: 4.2,
-        rx_bytes: 2000,
-        tx_bytes: 1000,
+        rtt_ms: Some(4.2),
+        rx_bytes: Some(2000),
+        tx_bytes: Some(1000),
         direct: true,
         kem_algo: "ML-KEM-768".to_string(),
         pqc_hybrid: true,
@@ -145,7 +145,7 @@ fn test_magic_dns_resolve_mesh_peer() {
     // The peer's measured RTT, or none when yipd has not measured one.
     assert_eq!(res2.latency_ms, Some(4.2));
     let unmeasured = vec![PeerInfo {
-        rtt_ms: 0.0,
+        rtt_ms: None,
         ..peers[0].clone()
     }];
     assert_eq!(

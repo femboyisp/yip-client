@@ -523,7 +523,13 @@ mod tests {
         assert_eq!(new.disconnect().unwrap(), TunnelState::Disconnected);
         assert_eq!(
             *states.read().unwrap(),
-            ["connecting", "disconnected", "connecting", "connected", "disconnected"]
+            [
+                "connecting",
+                "disconnected",
+                "connecting",
+                "connected",
+                "disconnected"
+            ]
         );
     }
 

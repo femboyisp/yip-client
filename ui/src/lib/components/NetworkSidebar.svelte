@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    formatRtt,
     getTrayPreferences,
     previewTicketImport,
     setTrayPreferences,
@@ -16,7 +17,7 @@
     activeProfileId: string | null;
     connected: boolean;
     overlayIp?: string | null;
-    avgRttMs?: number;
+    avgRttMs?: number | null;
     onselect: (id: string) => void;
     onadd: (profile: Profile) => void;
     /** Import a ticket, keeping its keys (#115): bound to the preview. */
@@ -29,7 +30,7 @@
     activeProfileId,
     connected,
     overlayIp = null,
-    avgRttMs = 0,
+    avgRttMs = null,
     onselect,
     onadd,
     onimport,
@@ -72,8 +73,9 @@
     if (connected) {
       const ip = overlayIp ?? '::';
       const name = activeProfile?.name ?? 'Mesh';
-      if (trayPrefs.show_latency && (avgRttMs ?? 0) > 0) {
-        return `yip: ${name} (${ip}) • ${(avgRttMs ?? 0).toFixed(1)} ms RTT`;
+      const rtt = formatRtt(avgRttMs);
+      if (trayPrefs.show_latency && rtt !== null) {
+        return `yip: ${name} (${ip}) • ${rtt} RTT`;
       }
       return `yip: ${name} (${ip}) • Connected`;
     }

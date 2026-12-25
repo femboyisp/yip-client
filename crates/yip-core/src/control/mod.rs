@@ -65,7 +65,9 @@ mod winpipe;
 #[cfg(windows)]
 pub use winpipe::PIPE_CLIENT_ACCESS;
 
-pub use link::{DaemonLink, LinkOptions, LinkUpdate, PERMISSION_GRACE_ATTEMPTS};
+pub use link::{
+    DaemonLink, LinkOptions, LinkUpdate, FIRST_PERMISSION_GRACE_ATTEMPTS, PERMISSION_GRACE_ATTEMPTS,
+};
 pub use trust::{
     DaemonTrust, PipeServer, ADMINISTRATORS_SID, DAEMON_SID_ENV, DAEMON_UID_ENV, LOCAL_SYSTEM_SID,
     YIPD_SERVICE_SID,
@@ -159,9 +161,14 @@ pub enum ControlError {
 }
 
 fn permission_denied_message(path: &str) -> String {
-    if cfg!(windows) {
+    permission_denied_message_for(cfg!(windows), path)
+}
+
+/// The text for a refused socket (`windows`: yipd's named pipe).
+fn permission_denied_message_for(windows: bool, path: &str) -> String {
+    if windows {
         format!(
-            "Permission denied opening yipd's control pipe {path}. yipd's pipe admits SYSTEM, Administrators and the signed-in user; run the app as that user, or ask an administrator to check yipd's service."
+            "Permission denied opening yipd's control pipe {path}. yipd's pipe admits SYSTEM, elevated Administrators, yipd's service account and the members of yipd's control group (the local group `{DEFAULT_CONTROL_GROUP}`, or the one yipd's YIP_CONTROL_SOCKET_GROUP names). Ask an administrator to create that group if it is missing and add your account to it, then sign out and back in."
         )
     } else {
         format!(
@@ -680,7 +687,10 @@ pub struct TelemetryStream {
 impl TelemetryStream {
     /// The next frame; `Ok(None)` once `yipd` closes the stream.
     pub async fn next_frame(&mut self) -> Result<Option<TelemetryFrame>, ControlError> {
-        Ok(self.next_frame_with_fec_rate().await?.map(|(frame, _)| frame))
+        Ok(self
+            .next_frame_with_fec_rate()
+            .await?
+            .map(|(frame, _)| frame))
     }
 
     /// [`next_frame`](Self::next_frame), with the FEC recovery ratio as

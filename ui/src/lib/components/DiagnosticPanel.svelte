@@ -49,8 +49,12 @@
       p90_ms: 0,
       p99_ms: 0,
       jitter_ms: 0,
+      sample_count: 0,
     }
   );
+  // No RTT samples: the percentiles and jitter are not measurements.
+  const hasSamples = $derived(connected && (hist.sample_count ?? 0) > 0);
+  const ms = (v: number, prefix = '') => (hasSamples ? `${prefix}${v.toFixed(1)} ms` : 'NO DATA');
 
   // Absent until something reports counters: shown as NO DATA, not zeros.
   const fec = $derived(connected ? telemetry.fec_counters ?? null : null);
@@ -114,6 +118,9 @@
       {/if}
     </button>
   </div>
+  <p data-testid="diagnostics-privacy-note" class="text-[10px] font-mono text-neutral-400">
+    The export holds your peers' names, their mesh and endpoint addresses and this node's address. Read it before you share it.
+  </p>
 
   <!-- Primary Diagnostics Grid: RTT Jitter Histogram & FEC Recovery Counters -->
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -132,26 +139,26 @@
       <div class="grid grid-cols-4 gap-2 text-center">
         <div class="bg-neutral-950/80 border border-cardBorder p-2 rounded">
           <div class="text-[9px] text-neutral-500 uppercase tracking-wider">p50 MEDIAN</div>
-          <div class="text-xs font-bold {connected ? 'text-optimalGreen' : 'text-neutral-500'}">
-            {connected ? hist.p50_ms.toFixed(1) : 0.0} ms
+          <div class="text-xs font-bold {hasSamples ? 'text-optimalGreen' : 'text-neutral-500'}" data-testid="latency-p50">
+            {ms(hist.p50_ms)}
           </div>
         </div>
         <div class="bg-neutral-950/80 border border-cardBorder p-2 rounded">
           <div class="text-[9px] text-neutral-500 uppercase tracking-wider">p90 TAIL</div>
-          <div class="text-xs font-bold {connected ? 'text-neutral-300' : 'text-neutral-500'}">
-            {connected ? hist.p90_ms.toFixed(1) : 0.0} ms
+          <div class="text-xs font-bold {hasSamples ? 'text-neutral-300' : 'text-neutral-500'}">
+            {ms(hist.p90_ms)}
           </div>
         </div>
         <div class="bg-neutral-950/80 border border-cardBorder p-2 rounded">
           <div class="text-[9px] text-neutral-500 uppercase tracking-wider">p99 PEAK</div>
-          <div class="text-xs font-bold {connected ? 'text-amber-400' : 'text-neutral-500'}">
-            {connected ? hist.p99_ms.toFixed(1) : 0.0} ms
+          <div class="text-xs font-bold {hasSamples ? 'text-amber-400' : 'text-neutral-500'}">
+            {ms(hist.p99_ms)}
           </div>
         </div>
         <div class="bg-neutral-950/80 border border-cardBorder p-2 rounded">
           <div class="text-[9px] text-neutral-500 uppercase tracking-wider">JITTER</div>
-          <div class="text-xs font-bold {connected ? 'text-neonOrange' : 'text-neutral-500'}">
-            ±{connected ? hist.jitter_ms.toFixed(1) : 0.0} ms
+          <div class="text-xs font-bold {hasSamples ? 'text-neonOrange' : 'text-neutral-500'}" data-testid="latency-jitter">
+            {ms(hist.jitter_ms, '±')}
           </div>
         </div>
       </div>
@@ -160,15 +167,15 @@
       <div class="pt-2">
         <div class="h-28 flex items-end justify-between gap-2 px-1">
           {#each hist.buckets as [label, count], idx (idx)}
-            {@const barHeight = connected ? Math.max(6, Math.round((count / maxBucketCount) * 100)) : 6}
+            {@const barHeight = hasSamples ? Math.max(6, Math.round((count / maxBucketCount) * 100)) : 6}
             <div class="flex-1 flex flex-col items-center h-full justify-end group">
               <!-- Bucket Count Tooltip/Label -->
               <span class="text-[9px] text-neutral-500 group-hover:text-neonOrange mb-1 transition-colors">
-                {connected ? count : 0}
+                {hasSamples ? count : '-'}
               </span>
               <!-- Bar -->
               <div
-                class="w-full rounded-t-xs transition-all duration-300 {connected
+                class="w-full rounded-t-xs transition-all duration-300 {hasSamples
                   ? 'bg-gradient-to-t from-neonOrange/60 to-neonOrange group-hover:from-neonOrangeGlow group-hover:to-white'
                   : 'bg-neutral-800'}"
                 style="height: {barHeight}%;"
@@ -328,8 +335,10 @@
 
   </div>
 
-  <!-- Panel 4: Active Routing Table (Collapsible) -->
-  <div class="border border-cardBorder rounded bg-black font-mono overflow-hidden">
+  <!-- Panel 4: Active Routing Table (Collapsible). Only when routes were
+       reported: nothing in the app reports any yet, so it is not shown. -->
+  {#if connected && routes.length > 0}
+  <div class="border border-cardBorder rounded bg-black font-mono overflow-hidden" data-testid="route-table">
     <!-- Collapsible Toggle Header -->
     <button
       type="button"
@@ -421,5 +430,6 @@
       </div>
     {/if}
   </div>
+  {/if}
 
 </div>
