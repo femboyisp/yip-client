@@ -238,8 +238,20 @@ Network profiles are persisted atomically to `~/.config/yip/profiles.json`.
 On Linux the desktop app can arm a kill switch through the `yip-netguard`
 helper (installed by the yip-client system package). While it is armed,
 nothing leaves this computer outside the yip tunnel, even if `yipd` stops or
-restarts. Only yipd's own traffic to its peers, DHCP and IPv6 neighbour
-discovery still go out.
+restarts. Only traffic to yipd's peers, relays and controller, DHCP and IPv6
+neighbour discovery still go out.
+
+**Before you arm it:** the internet stops working. Websites and anything
+else outside the mesh are blocked, and names outside the mesh do not
+resolve, because DNS to your router or provider is blocked too. Only mesh
+peers are reachable, through the tunnel.
+
+**Not with an exit node yet.** Arming is refused while the active profile
+sends all traffic through an exit node: that needs yipd to mark its own
+traffic, which no yip release does yet (femboyisp/yip#573). Use the exit node
+without the kill switch, or arm the kill switch with a profile that is not
+an exit node. A kill switch an earlier version armed for an exit node stays
+in place until you disarm it, and the card says so.
 
 - **Arm and disarm** it on the kill switch card. Members of the `yip` group
   can arm it without a password, but only while yipd's tunnel is up. Without
@@ -247,8 +259,18 @@ discovery still go out.
   **Arm with administrator password** instead. Disarming never needs a
   password.
 - **It stays armed** across reboots and firewall reloads until you disarm
-  it. The `yip-netguard` service restores it at boot and re-arms it within
-  seconds if it disappears.
+  it. The `yip-netguard` systemd service restores it at boot and re-arms it
+  within seconds if it disappears. On Void Linux the package's runit
+  service `yip-netguard` does the same, but runit starts services in
+  parallel, so at boot an interface brought up by another service (dhcpcd,
+  wpa_supplicant) can send traffic for a moment before the kill switch is
+  back. To close that gap, also run `yip-netguard killswitch restore` from
+  `/etc/rc.local`, which runs before any service starts. Without systemd or
+  that runit service, nothing restores it at boot.
+- **The card refreshes** every few seconds while it is open, from a summary
+  the service keeps in `/run/yip-netguard/status.json`; looking never asks
+  for a password. If the summary is missing or old, the card says the
+  service is not running or not keeping it current.
 - **Allow local network** (off by default): this computer may reach private
   and link-local unicast addresses outside the tunnel (`10.0.0.0/8`,
   `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`,
@@ -279,18 +301,31 @@ discovery still go out.
   closed: disarm the kill switch to reach IPv4 devices on the local network.
 - **What counts as the LAN** is decided by address, not by interface: the
   exception does not check that a private address is on a directly
-  connected network. In practice only addresses the routing table reaches
-  without the default route leave this way; a private address behind your
-  default gateway still meets the kill switch's `unreachable` route.
+  connected network. A private address behind your default gateway (another
+  site's `10.x` network, or a provider's) is let out too.
 - **Allow forwarded traffic to the local network** (off by default):
   containers and virtual machines on this computer may reach the same
   addresses, again without DNS. Everything else they send still only goes
   through the tunnel, or nowhere.
 
+**What it does not cover.**
+
+- Any program on this computer, not only yipd, may reach the peer, relay
+  and controller addresses written in yipd's configuration, on their ports.
+- Traffic this computer forwards from the mesh to elsewhere (when it routes
+  for other mesh members) leaves outside the tunnel.
+- Virtual machines on a bridge or a macvlan interface, and yipd's AF_XDP
+  driver (`driver=xdp`), send past the firewall the kill switch lives in.
+  For yipd that is only its own tunnel traffic; for a bridged guest it is
+  everything.
+
 **What the kill switch can't let through yet.** The helper recognises
 yipd's own traffic by yipd's service cgroup and its listen ports, or by the
-peer addresses written in yipd's configuration. Until a yip release marks
-yipd's connections itself, this means that with the kill switch on:
+addresses written in yipd's configuration: peer endpoints, the rendezvous
+servers (`rendezvous=`, `rendezvous_secondary=`) and the controller
+(`control_url=`, port 443 for `https://` and 80 for `http://` unless the URL
+names one). Until a yip release marks yipd's connections itself, this means
+that with the kill switch on:
 
 - a peer reached over TLS that has no fixed address in the configuration
   (one learned through NAT traversal or roaming) can't be reached;
@@ -298,10 +333,8 @@ yipd's connections itself, this means that with the kill switch on:
 - a controller given by name can't be reached.
 
 Give relays, the controller and TLS peers as IP addresses to keep them
-working. Even after that release, a relay or controller given by name works
-with the kill switch on and the tunnel down only if yipd has looked it up
-before: name lookups are not let out around the tunnel. An IP address
-always works.
+working. Names are never looked up into the allowed list, because any
+program may reach what is on it.
 
 **Status and errors.** The card shows what the kernel has installed. If
 arming new settings fails, the kill switch keeps its previous rules, the
@@ -319,8 +352,8 @@ removes the block whenever the tunnel is gone, including at boot, and puts it
 back when the tunnel returns. Your own nameservers are never removed.
 
 From a shell, the same is `yip-netguard killswitch arm --tunnel yip0
-[--exit-node] [--allow-lan] [--allow-forward]`, `yip-netguard killswitch
-disarm` and `yip-netguard killswitch status`.
+[--allow-lan] [--allow-forward]`, `yip-netguard killswitch disarm` and
+`yip-netguard killswitch status` (`--exit-node` is refused for now).
 
 ## 9. Enrolling in Networks via yipmesh.tech
 

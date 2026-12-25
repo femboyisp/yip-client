@@ -179,15 +179,49 @@ async fn blocking(args: Vec<String>, admin: bool) -> Result<serde_json::Value, S
         .map(json_or_null)
 }
 
-/// Kill-switch status from the kernel (`{"armed": bool, ...}`).
-#[tauri::command]
-pub async fn netguard_killswitch_status() -> Result<serde_json::Value, String> {
-    blocking(vec!["killswitch".into(), "status".into()], false).await
+/// After this long without an update, the summary says the watch service
+/// is not keeping it current.
+const STATUS_STALE_SECS: u64 = 30;
+
+/// The kill switch's summary as the helper last wrote it (see
+/// `yip_netguard::public`), with a note when it is old. Read without the
+/// helper, so looking never asks for a password.
+pub fn status_from_summary(
+    summary: Option<yip_netguard::public::PublicStatus>,
+    now_unix: u64,
+) -> Result<serde_json::Value, String> {
+    let Some(mut st) = summary else {
+        return Err(format!(
+            "the kill switch's state is unknown: {}/{} is missing (is the yip-netguard service running?)",
+            yip_netguard::public::DEFAULT_RUN_DIR,
+            yip_netguard::public::STATUS_FILE
+        ));
+    };
+    let age = now_unix.saturating_sub(st.updated_unix);
+    if age > STATUS_STALE_SECS && st.error.is_none() {
+        st.error = Some(format!(
+            "this state is {age} s old: the yip-netguard service is not updating it, so changes since then are not shown"
+        ));
+    }
+    serde_json::to_value(st).map_err(|e| e.to_string())
 }
 
-/// Arms (or re-arms) the kill switch. Call it on every connect: yipd's
-/// restart drops the exit route with its tunnel (the watch service also
-/// restores it).
+/// Kill-switch status (`{"armed": bool, ...}`), from the summary the helper
+/// and its watch service keep in `/run/yip-netguard`.
+#[tauri::command]
+pub async fn netguard_killswitch_status() -> Result<serde_json::Value, String> {
+    let summary =
+        yip_netguard::public::read(std::path::Path::new(yip_netguard::public::DEFAULT_RUN_DIR))
+            .map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    status_from_summary(summary, now)
+}
+
+/// Arms (or re-arms) the kill switch. Exit-node mode is refused for now:
+/// it needs yipd to mark its own sockets (femboyisp/yip#573).
 ///
 /// `allow_lan` lets this host reach private and link-local addresses
 /// outside the tunnel (not their DNS); `allow_forward` lets forwarded
@@ -264,11 +298,30 @@ mod tests {
     }
 
     #[test]
-    fn arm_args_are_validated() {
-        assert_eq!(
-            arm_args("yip0", true, false, false).unwrap().join(" "),
-            "killswitch arm --tunnel yip0 --exit-node"
+    fn status_comes_from_the_summary_and_says_when_it_is_old() {
+        let st = yip_netguard::public::PublicStatus {
+            armed: true,
+            updated_unix: 1000,
+            ..Default::default()
+        };
+        let fresh = status_from_summary(Some(st.clone()), 1010).unwrap();
+        assert_eq!(fresh["armed"], true);
+        assert!(fresh["error"].is_null(), "{fresh}");
+        let old = status_from_summary(Some(st), 1100).unwrap();
+        assert!(
+            old["error"].as_str().unwrap().contains("100 s old"),
+            "{old}"
         );
+        let none = status_from_summary(None, 1000).unwrap_err();
+        assert!(none.contains("yip-netguard service"), "{none}");
+    }
+
+    #[test]
+    fn arm_args_are_validated() {
+        // Exit-node mode is refused until yipd marks its own sockets.
+        assert!(arm_args("yip0", true, false, false)
+            .unwrap_err()
+            .contains("exit node"));
         assert_eq!(
             arm_args("yip0", false, false, false).unwrap().join(" "),
             "killswitch arm --tunnel yip0"

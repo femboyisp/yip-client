@@ -153,14 +153,6 @@ pub struct ArmedState {
 pub struct KillSwitchStatus {
     /// The `inet yip_killswitch` table exists.
     pub nft_table: bool,
-    /// Both `ip rule`s exist, whole, for every family in use.
-    pub ip_rules: bool,
-    /// Both IPv6 `ip rule`s exist (`None` without IPv6).
-    #[serde(default)]
-    pub ip6_rules: Option<bool>,
-    /// The exit route through the tunnel exists (exit-node mode only).
-    #[serde(default)]
-    pub exit_route: Option<bool>,
     /// Packets dropped by the output chain since arming, if readable.
     pub blocked_packets: Option<u64>,
 }
@@ -206,15 +198,6 @@ pub fn rearm_reason(armed: &ArmedState, now: &Observed) -> Option<String> {
     }
     if !now.status.nft_table {
         return Some("the nftables table is gone (firewall reload?)".into());
-    }
-    if !now.status.ip_rules {
-        return Some("the policy routing rules are gone".into());
-    }
-    if armed.config.exit_node && now.tunnel_up && now.status.exit_route == Some(false) {
-        return Some(format!(
-            "{} is back without the exit route (yipd restarted)",
-            armed.config.tunnel_ifname
-        ));
     }
     if armed.config.yipd_cgroup.is_some() && now.cgroup_id != armed.cgroup_id {
         return Some("yipd's cgroup changed (yipd started or restarted)".into());
@@ -313,23 +296,14 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
                 "yipd's cgroup is not there yet; only the static underlay endpoints are allowed until it appears".into(),
             );
         }
+        // No policy routing: the table alone blocks. Rules and routes an
+        // earlier version installed are removed, now that the table is in
+        // place (an `unreachable` default would fail yipd's sends to
+        // anything off the local subnet before nft sees them).
         for fam in self.families() {
             self.delete_rules(&cfg, fam)?;
-            for cmd in routing::arm_commands(&cfg, fam) {
-                self.runner.run_checked("ip", &cmd, None)?;
-            }
-            if cfg.exit_node {
-                let out = self
-                    .runner
-                    .run("ip", &routing::exit_route(&cfg, fam), None)?;
-                if !out.success() {
-                    warnings.push(format!(
-                        "{} exit route via {} not installed (is the tunnel up?): {}",
-                        fam.flag(),
-                        cfg.tunnel_ifname,
-                        out.stderr.trim()
-                    ));
-                }
+            for cmd in routing::route_deletes(&cfg, fam) {
+                let _ = self.runner.run("ip", &cmd, None)?;
             }
         }
         Ok(ArmReport {
@@ -409,31 +383,12 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
     }
 
     /// Reads what is installed from the kernel.
-    pub fn status(&self, cfg: &KillSwitchConfig) -> Result<KillSwitchStatus> {
+    pub fn status(&self, _cfg: &KillSwitchConfig) -> Result<KillSwitchStatus> {
         let table = self.runner.run(
             "nft",
             &args(&["list", "table", TABLE_FAMILY, TABLE_NAME]),
             None,
         )?;
-        let rules_ok = |fam: Family| -> Result<bool> {
-            let out = self.runner.run("ip", &routing::rule_show(fam), None)?;
-            Ok(out.success() && routing::has_rules(&out.stdout, cfg))
-        };
-        let ip4_rules = rules_ok(Family::V4)?;
-        let ip6_rules = if self.ipv6 {
-            Some(rules_ok(Family::V6)?)
-        } else {
-            None
-        };
-        let ip_rules = ip4_rules && ip6_rules.unwrap_or(true);
-        let exit_route = if cfg.exit_node {
-            let r = self
-                .runner
-                .run("ip", &routing::route_show(cfg, Family::V4), None)?;
-            Some(r.success() && routing::has_exit_route(&r.stdout, &cfg.tunnel_ifname))
-        } else {
-            None
-        };
         let blocked_packets = if table.success() {
             let c = self.runner.run(
                 "nft",
@@ -456,9 +411,6 @@ impl<'a, R: CommandRunner + ?Sized> KillSwitch<'a, R> {
         };
         Ok(KillSwitchStatus {
             nft_table: table.success(),
-            ip_rules,
-            ip6_rules,
-            exit_route,
             blocked_packets,
         })
     }
@@ -631,42 +583,48 @@ mod tests {
         assert_eq!(nft_scripts[0], nft_scripts[1]);
     }
 
+    /// Exit-node mode needs yipd to mark its own sockets, which no yip
+    /// release does yet: refused before anything runs.
     #[test]
-    fn arm_exit_node_warns_when_tunnel_missing() {
-        let r = RecordingRunner::new(|inv| {
-            let l = inv.line();
-            if l.contains("default dev yip0") {
-                Output::fail(2, "Cannot find device \"yip0\"")
-            } else if l.contains("rule del") {
-                Output::fail(2, "")
-            } else {
-                Output::ok("")
-            }
-        });
-        let c = KillSwitchConfig {
-            exit_node: true,
-            ..cfg()
-        };
-        let (_d, roots) = roots(false, false);
-        let report = KillSwitch::with_roots(&r, false, roots).arm(&c).unwrap();
-        assert_eq!(report.warnings.len(), 1);
-        assert!(report.warnings[0].contains("Cannot find device"));
-        assert!(!r.lines().iter().any(|l| l.starts_with("ip -6")));
-    }
-
-    #[test]
-    fn arm_exit_node_installs_default_route() {
+    fn arm_refuses_an_exit_node_and_runs_nothing() {
         let r = runner_with_dupes(0);
         let c = KillSwitchConfig {
             exit_node: true,
             ..cfg()
         };
         let (_d, roots) = roots(false, true);
-        let report = KillSwitch::with_roots(&r, false, roots).arm(&c).unwrap();
-        assert!(report.warnings.is_empty());
-        assert!(r
-            .lines()
-            .contains(&"ip -4 route replace default dev yip0 table 31081".to_string()));
+        let err = KillSwitch::with_roots(&r, true, roots).arm(&c).unwrap_err();
+        assert!(err.to_string().contains("exit node"), "{err}");
+        assert!(r.calls().is_empty(), "{:?}", r.lines());
+    }
+
+    /// No policy routing is installed: an `unreachable` default would fail
+    /// yipd's sends to peers off the local subnet before nft sees them.
+    /// Rules and routes an earlier version left are removed.
+    #[test]
+    fn arm_installs_no_routing_and_removes_old_rules() {
+        let r = runner_with_dupes(1);
+        let (_d, roots) = roots(false, true);
+        KillSwitch::with_roots(&r, true, roots).arm(&cfg()).unwrap();
+        let lines = r.lines();
+        assert!(!lines.iter().any(|l| l.contains("rule add")), "{lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.contains("route replace")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("rule del")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("route del") && l.contains("unreachable")),
+            "{lines:?}"
+        );
+        // The table goes in before the old rules come out.
+        assert_eq!(
+            lines.iter().position(|l| l == "nft -f -"),
+            Some(0),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -747,9 +705,6 @@ mod tests {
         Observed {
             status: KillSwitchStatus {
                 nft_table: true,
-                ip_rules: true,
-                ip6_rules: None,
-                exit_route: Some(true),
                 blocked_packets: Some(0),
             },
             tunnel_up: true,
@@ -762,7 +717,6 @@ mod tests {
     fn rearm_reasons() {
         let armed = ArmedState {
             config: KillSwitchConfig {
-                exit_node: true,
                 yipd_cgroup: Some(nft::DEFAULT_YIPD_CGROUP.into()),
                 ..cfg()
             },
@@ -780,14 +734,8 @@ mod tests {
             .unwrap()
             .contains("firewall reload"));
 
+        // The tunnel going away is no reason: the table blocks either way.
         let mut o = healthy();
-        o.status.ip_rules = false;
-        assert!(rearm_reason(&armed, &o).unwrap().contains("rules"));
-
-        let mut o = healthy();
-        o.status.exit_route = Some(false);
-        assert!(rearm_reason(&armed, &o).unwrap().contains("exit route"));
-        // Tunnel still down: nothing to route into yet, so no churn.
         o.tunnel_up = false;
         assert_eq!(rearm_reason(&armed, &o), None);
 
@@ -808,7 +756,6 @@ mod tests {
         };
         let mut o = healthy();
         o.cgroup_id = Some(99);
-        o.status.exit_route = None;
         assert_eq!(rearm_reason(&plain, &o), None);
     }
 

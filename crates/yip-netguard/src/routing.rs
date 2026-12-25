@@ -1,6 +1,15 @@
 //! Policy routing for the kill switch, as `ip` argument lists.
 //!
-//! Per address family:
+//! The kill switch installs none of this now: arming and disarming only
+//! remove the rules and routes an earlier version installed
+//! ([`rule_delete`], [`route_deletes`]). The `unreachable` default below made
+//! yipd's own sends to peers off the local subnet fail with "No route to
+//! host" before nft saw them. The builders stay for exit-node mode, which
+//! needs yipd to mark its own sockets first (femboyisp/yip#573); that mode
+//! will also need `net.ipv4.conf.*.src_valid_mark=1` and a connection mark
+//! for replies, or strict reverse-path filtering drops them.
+//!
+//! What an earlier version installed, per address family:
 //! * `ip rule add table main suppress_prefixlength 0 priority P`: specific
 //!   routes in `main` (the LAN, the mesh prefix on the tunnel) still apply,
 //!   but its default route does not.

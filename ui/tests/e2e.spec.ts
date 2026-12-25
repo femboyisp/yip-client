@@ -1223,6 +1223,11 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await expect(card).toContainText('replies to SSH from the LAN');
       await expect(card).toContainText('containers and virtual machines');
       await expect(card).toContainText('only be armed while yipd');
+      // Said before arming: the internet goes away, and what is not covered.
+      await expect(card.getByTestId('killswitch-offline-warning')).toContainText('websites');
+      await expect(card).toContainText('any program on this computer');
+      await expect(card).toContainText('bridge or macvlan');
+      await expect(card.getByTestId('killswitch-exit-node')).toHaveCount(0);
 
       await card.getByTestId('killswitch-allow-lan').check();
       await card.getByRole('button', { name: 'Arm', exact: true }).click();
@@ -1231,6 +1236,15 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await expect(card.getByTestId('killswitch-allow-forward')).not.toBeChecked();
 
       await card.getByRole('button', { name: 'Disarm' }).click();
+      await expect(card.getByTestId('killswitch-state')).toHaveText('OFF');
+    });
+
+    test('39c. Kill switch: refused for an exit-node profile, with the reason', async ({ page }) => {
+      await page.goto('/');
+      await page.getByRole('button', { name: /us-east-exit/i }).click();
+      const card = page.getByTestId('killswitch-card');
+      await expect(card.getByTestId('killswitch-exit-node')).toContainText("can't be armed for an exit node");
+      await expect(card.getByTestId('killswitch-arm')).toBeDisabled();
       await expect(card.getByTestId('killswitch-state')).toHaveText('OFF');
     });
 

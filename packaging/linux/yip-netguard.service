@@ -11,9 +11,11 @@ Wants=network-pre.target
 [Service]
 Type=simple
 # Re-apply a kill switch that was armed before the reboot (no-op otherwise).
-ExecStartPre=/usr/bin/yip-netguard killswitch restore
-# Then keep it in force: re-arm when the table or rules vanish, when yipd's
-# tunnel returns without the exit route, or when yipd restarts.
+# "-": a failed restore (a saved state that is refused, or unreadable) must
+# not keep the watcher from starting; it logs why and keeps the table.
+ExecStartPre=-/usr/bin/yip-netguard killswitch restore
+# Then keep it in force: re-arm when the table vanishes (a firewall reload)
+# or yipd restarts, and keep the summary in /run/yip-netguard current.
 ExecStart=/usr/bin/yip-netguard killswitch watch
 Restart=always
 RestartSec=2

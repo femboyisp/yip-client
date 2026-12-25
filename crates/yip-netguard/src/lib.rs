@@ -1,9 +1,10 @@
 //! Linux network guards for the yip desktop client (#54).
 //!
 //! * [`killswitch`]: an nftables kill switch in its own `inet yip_killswitch`
-//!   table, plus an fwmark and `ip rule` policy routing that keep blocking
-//!   non-tunnel egress after `yipd` exits, and keep the underlay to peers out
-//!   of the tunnel (exit-node loop prevention).
+//!   table that keeps blocking non-tunnel egress after `yipd` exits. It
+//!   leaves the routing table alone. Exit-node mode is refused until yipd
+//!   marks its own sockets (femboyisp/yip#573).
+//! * [`public`]: the world-readable summary the desktop app shows.
 //! * [`dns`]: split DNS for the mesh. It uses systemd-resolved over D-Bus
 //!   (`SetLinkDNS[Ex]` and `SetLinkDomains` with `~domain` routing domains,
 //!   then `RevertLink`), else NetworkManager, else a managed block in
@@ -27,6 +28,7 @@ pub mod killswitch;
 pub mod nft;
 pub mod ops;
 pub mod policy;
+pub mod public;
 pub mod routing;
 pub mod runner;
 pub mod state;

@@ -48,7 +48,8 @@ mod linux {
     use yip_netguard::nft::{self, KillSwitchConfig};
     use yip_netguard::ops::{Ops, Watcher};
     use yip_netguard::policy;
-    use yip_netguard::runner::SystemRunner;
+    use yip_netguard::public;
+    use yip_netguard::runner::{CommandRunner, SystemRunner};
     use yip_netguard::state::{Saved, StateStore, DEFAULT_STATE_DIR};
     use yip_netguard::{NetguardError, Result};
 
@@ -65,6 +66,28 @@ mod linux {
 
     fn store() -> StateStore {
         StateStore::new(env_path("YIP_NETGUARD_STATE_DIR", DEFAULT_STATE_DIR))
+    }
+
+    fn run_dir() -> PathBuf {
+        env_path("YIP_NETGUARD_RUN_DIR", public::DEFAULT_RUN_DIR)
+    }
+
+    /// Updates the world-readable summary the app shows. Never fails the
+    /// command it follows.
+    fn publish<R: CommandRunner + ?Sized>(ops: &Ops<'_, R>) {
+        match ops.status() {
+            Ok(report) => publish_report(&report),
+            Err(e) => eprintln!("yip-netguard: warning: cannot read the status to publish: {e}"),
+        }
+    }
+
+    fn publish_report(report: &yip_netguard::ops::StatusReport) {
+        if let Err(e) = public::write(&run_dir(), report) {
+            eprintln!(
+                "yip-netguard: warning: cannot write {}: {e}",
+                run_dir().display()
+            );
+        }
     }
 
     fn resolv_conf() -> PathBuf {
@@ -188,6 +211,7 @@ mod linux {
             for line in watcher.pass(ops) {
                 eprintln!("yip-netguard: {line}");
             }
+            publish(ops);
             dns_ifindex = watch_dns(store, dns_ifindex);
             std::thread::sleep(interval);
         }
@@ -314,22 +338,31 @@ mod linux {
         match cmd {
             Command::Print(cfg) => Ok(nft::arm_script(&cfg, true)),
             Command::Arm(cfg) => {
-                let report = ops.arm(cfg)?;
+                let report = ops.arm(cfg);
+                publish(&ops);
+                let report = report?;
                 warn_all(&report.warnings);
                 json(&report)
             }
             Command::Disarm => {
-                let report = ops.disarm()?;
+                let report = ops.disarm();
+                publish(&ops);
+                let report = report?;
                 warn_all(&report.warnings);
                 json(&report)
             }
-            Command::Status => json(&ops.status()?),
+            Command::Status => {
+                let report = ops.status()?;
+                publish_report(&report);
+                json(&report)
+            }
             // Boot, the watcher, and yipd upgrades (yip-client #60) call this:
             // re-apply the saved kill switch with yipd's current endpoints,
             // and take mesh DNS out of resolv.conf while there is no tunnel.
             Command::Restore => {
                 // The kill switch first: DNS upkeep never delays it.
                 let restored = ops.restore();
+                publish(&ops);
                 tidy_dns(&store);
                 match restored? {
                     Some(report) => {

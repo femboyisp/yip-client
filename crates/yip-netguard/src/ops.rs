@@ -241,6 +241,9 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
         if let Err(e) = lock {
             error.get_or_insert(format!("cannot take the kill-switch lock: {e}"));
         }
+        if saved.as_ref().is_some_and(|st| st.config.exit_node) {
+            error.get_or_insert(saved_exit_node_notice());
+        }
         let cfg = saved
             .as_ref()
             .map(|st| st.config.clone())
@@ -301,12 +304,23 @@ impl<'a, R: CommandRunner + ?Sized> Ops<'a, R> {
     }
 }
 
+/// For a saved state from an earlier version that armed an exit node.
+fn saved_exit_node_notice() -> String {
+    format!(
+        "the saved kill switch is for an exit node: {} Disarm it to remove what is installed.",
+        crate::nft::EXIT_NODE_REFUSED
+    )
+}
+
 /// The watcher's memory between passes.
 #[derive(Debug, Default)]
 pub struct Watcher {
     /// What the fallback arm installed while the state file is corrupt
     /// (it is not saved, so the file stays and `status` keeps saying so).
     fallback: Option<ArmedState>,
+    /// The saved state is for an exit node, which is refused: said once,
+    /// not on every pass.
+    exit_node_alerted: bool,
 }
 
 impl Watcher {
@@ -351,6 +365,16 @@ impl Watcher {
                 return log;
             }
         };
+        // Saved by an earlier version for an exit node: refused now. The
+        // installed rules stay as they are (they still block); say so once.
+        if armed.config.exit_node {
+            if !self.exit_node_alerted {
+                log.push(format!("ALERT: {}", saved_exit_node_notice()));
+                self.exit_node_alerted = true;
+            }
+            return log;
+        }
+        self.exit_node_alerted = false;
         let now = match ops.ks.observe(&armed) {
             Ok(now) => now,
             Err(e) => {
@@ -389,13 +413,13 @@ mod tests {
     type Hook = Box<dyn Fn(&Invocation) + Send + Sync>;
 
     /// A thread-safe recording runner. `table` says whether `nft list
-    /// table` finds the kill switch; `fail_ip` makes `ip rule add` fail;
+    /// table` finds the kill switch; `fail_arm` makes an arm's `nft -f -` fail;
     /// `hook` runs before each call is answered.
     #[derive(Default)]
     struct Fake {
         calls: Mutex<Vec<Invocation>>,
         table: Mutex<bool>,
-        fail_ip: std::sync::atomic::AtomicBool,
+        fail_arm: std::sync::atomic::AtomicBool,
         /// What `ip -4 route show table all dev yip0` prints; `None`: it fails.
         routes: Mutex<Option<String>>,
         /// What `ip -6 route show table all dev yip0` prints; `None`: it fails.
@@ -436,44 +460,48 @@ mod tests {
             self.calls.lock().unwrap().push(inv.clone());
             let line = inv.line();
             let mut table = self.table.lock().unwrap();
-            Ok(if line == "nft -f -" {
-                *table = !stdin
-                    .unwrap_or_default()
-                    .contains("delete table inet yip_killswitch\n")
-                    || stdin.unwrap_or_default().contains("chain output");
-                Output::ok("")
-            } else if line.starts_with("nft list table") {
-                if *table {
-                    Output::ok("table inet yip_killswitch {}")
-                } else {
-                    Output::fail(1, "No such file or directory")
-                }
-            } else if line == "ip -4 rule show" || line == "ip -6 rule show" {
-                Output::ok(
-                    "0:\tfrom all lookup local\n\
+            let arm_script = stdin.unwrap_or_default().contains("chain output");
+            Ok(
+                if line == "nft -f -"
+                    && arm_script
+                    && self.fail_arm.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    Output::fail(1, "Error: Could not process rule: Operation not permitted")
+                } else if line == "nft -f -" {
+                    *table = !stdin
+                        .unwrap_or_default()
+                        .contains("delete table inet yip_killswitch\n")
+                        || stdin.unwrap_or_default().contains("chain output");
+                    Output::ok("")
+                } else if line.starts_with("nft list table") {
+                    if *table {
+                        Output::ok("table inet yip_killswitch {}")
+                    } else {
+                        Output::fail(1, "No such file or directory")
+                    }
+                } else if line == "ip -4 rule show" || line == "ip -6 rule show" {
+                    Output::ok(
+                        "0:\tfrom all lookup local\n\
                      31080:\tfrom all lookup main suppress_prefixlength 0\n\
                      31081:\tnot from all fwmark 0x7969 lookup 31081\n\
                      32766:\tfrom all lookup main\n",
-                )
-            } else if line == "ip -6 route show table all dev yip0" {
-                match &*self.routes6.lock().unwrap() {
-                    Some(r) => Output::ok(r),
-                    None => Output::fail(1, "Cannot find device \"yip0\""),
-                }
-            } else if line == "ip -4 route show table all dev yip0" {
-                match &*self.routes.lock().unwrap() {
-                    Some(r) => Output::ok(r),
-                    None => Output::fail(1, "Cannot find device \"yip0\""),
-                }
-            } else if line.contains(" rule add ")
-                && self.fail_ip.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                Output::fail(2, "RTNETLINK answers: Operation not permitted")
-            } else if line.contains(" rule del ") {
-                Output::fail(2, "No such file or directory")
-            } else {
-                Output::ok("")
-            })
+                    )
+                } else if line == "ip -6 route show table all dev yip0" {
+                    match &*self.routes6.lock().unwrap() {
+                        Some(r) => Output::ok(r),
+                        None => Output::fail(1, "Cannot find device \"yip0\""),
+                    }
+                } else if line == "ip -4 route show table all dev yip0" {
+                    match &*self.routes.lock().unwrap() {
+                        Some(r) => Output::ok(r),
+                        None => Output::fail(1, "Cannot find device \"yip0\""),
+                    }
+                } else if line.contains(" rule del ") {
+                    Output::fail(2, "No such file or directory")
+                } else {
+                    Output::ok("")
+                },
+            )
         }
     }
 
@@ -546,7 +574,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::new(dir.path().join("state"));
         let fake = Fake {
-            fail_ip: true.into(),
+            fail_arm: true.into(),
             ..Fake::default()
         };
         let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
@@ -571,13 +599,13 @@ mod tests {
         };
         store.save_killswitch(&old).unwrap();
         let fake = Fake {
-            fail_ip: true.into(),
+            fail_arm: true.into(),
             ..Fake::default()
         };
         let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
         let ops = Ops::new(&ks, &store, &same, fallback());
         let new = KillSwitchConfig {
-            exit_node: true,
+            allow_lan: true,
             ..fallback()
         };
         let e = ops.arm(new.clone()).unwrap_err().to_string();
@@ -596,13 +624,67 @@ mod tests {
         assert!(st.armed && st.pending, "{st:?}");
 
         // The watcher retries; once arming works, nothing is pending.
-        fake.fail_ip
+        fake.fail_arm
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let log = Watcher::default().pass(&ops);
         assert!(log.iter().any(|l| l.contains("not applied yet")), "{log:?}");
         let st = ops.status().unwrap();
         assert!(!st.pending, "{st:?}");
-        assert!(st.saved.unwrap().config.exit_node);
+        assert!(st.saved.unwrap().config.allow_lan);
+    }
+
+    /// A state an earlier version saved for an exit node: status shows
+    /// the error, restore refuses, and the watcher says so once and leaves
+    /// what is installed alone (no retry on every pass). Disarm still works.
+    #[test]
+    fn a_saved_exit_node_state_is_refused_without_a_retry_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().join("state"));
+        let old = ArmedState {
+            config: KillSwitchConfig {
+                exit_node: true,
+                ..fallback()
+            },
+            cgroup_id: None,
+            mesh: Vec::new(),
+            mesh4_known: false,
+            mesh6_known: false,
+            pending: false,
+        };
+        store.save_killswitch(&old).unwrap();
+        let fake = Fake::default();
+        *fake.table.lock().unwrap() = true;
+        let ks = KillSwitch::with_roots(&fake, false, roots(dir.path()));
+        let ops = Ops::new(&ks, &store, &same, fallback());
+        let st = ops.status().unwrap();
+        assert!(st.armed, "{st:?}");
+        assert!(
+            st.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("exit node"),
+            "{st:?}"
+        );
+        assert!(ops.restore().unwrap_err().to_string().contains("exit node"));
+        let mut w = Watcher::default();
+        let log = w.pass(&ops);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(
+            log[0].starts_with("ALERT:") && log[0].contains("exit node"),
+            "{log:?}"
+        );
+        assert!(w.pass(&ops).is_empty(), "said once");
+        assert!(
+            !fake
+                .nft_scripts()
+                .iter()
+                .any(|s| s.contains("chain output")),
+            "nothing re-armed: {:?}",
+            fake.nft_scripts()
+        );
+        ops.disarm().unwrap();
+        assert_eq!(fake.nft_scripts().last(), Some(&disarm_script()));
+        assert_eq!(store.killswitch_saved().unwrap(), Saved::None);
     }
 
     fn set(slot: &Mutex<Option<String>>, v: Option<&str>) {

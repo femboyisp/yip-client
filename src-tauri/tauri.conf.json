@@ -47,9 +47,6 @@
           "iproute2",
           "pkexec | policykit-1"
         ],
-        "recommends": [
-          "systemd-resolved"
-        ],
         "files": {
           "/usr/bin/yip-netguard": "../packaging/linux/build/yip-netguard",
           "/usr/share/polkit-1/actions/com.femboyisp.yip.netguard.policy": "../packaging/linux/com.femboyisp.yip.netguard.policy",
@@ -67,9 +64,6 @@
           "nftables",
           "iproute",
           "polkit"
-        ],
-        "recommends": [
-          "systemd-resolved"
         ],
         "files": {
           "/usr/bin/yip-netguard": "../packaging/linux/build/yip-netguard",

@@ -1249,9 +1249,6 @@ export interface KillSwitchStatus {
   armed: boolean;
   status: {
     nft_table: boolean;
-    ip_rules: boolean;
-    ip6_rules?: boolean | null;
-    exit_route?: boolean | null;
     blocked_packets?: number | null;
   };
   saved: { config: KillSwitchSettings } | null;
@@ -1259,8 +1256,10 @@ export interface KillSwitchStatus {
   pending?: boolean;
   /** What the kill switch holds back for now (a local-network exception waiting for the tunnel's routes). */
   warnings?: string[];
-  /** Why the saved state cannot be trusted (an unreadable state file), if so. */
+  /** Why the state cannot be trusted or shown (unreadable, old, a refused exit-node state), if so. */
   error?: string | null;
+  /** When the helper wrote this summary (seconds since the Unix epoch). */
+  updated_unix?: number;
 }
 
 export interface KillSwitchArmOptions {
@@ -1272,6 +1271,10 @@ export interface KillSwitchArmOptions {
   admin?: boolean;
 }
 
+/** Why arming is refused for an exit node (until yipd marks its own traffic, femboyisp/yip#573). */
+export const KILL_SWITCH_EXIT_NODE_REFUSED =
+  "the kill switch can't be armed for an exit node yet: it needs a yip release in which yipd marks its own traffic";
+
 /** Whether a helper refusal can be retried with the administrator password. */
 export function killSwitchNeedsAdmin(error: string): boolean {
   return error.includes('needs administrator authentication');
@@ -1281,7 +1284,7 @@ export function killSwitchNeedsAdmin(error: string): boolean {
 const mockKillSwitch: { status: KillSwitchStatus } = {
   status: {
     armed: false,
-    status: { nft_table: false, ip_rules: false, ip6_rules: null, exit_route: null, blocked_packets: null },
+    status: { nft_table: false, blocked_packets: null },
     saved: null,
     error: null,
   },
@@ -1301,6 +1304,8 @@ export async function getKillSwitchStatus(): Promise<KillSwitchStatus> {
 
 export async function armKillSwitch(opts: KillSwitchArmOptions): Promise<{ warnings: string[] }> {
   if (isTauriEnvironment()) {
+    // The helper refuses an exit node too; this saves the password prompt.
+    if (opts.exitNode) throw new Error(KILL_SWITCH_EXIT_NODE_REFUSED);
     return await invoke<{ warnings: string[] }>('netguard_killswitch_arm', {
       tunnel: opts.tunnel,
       exitNode: opts.exitNode,
@@ -1309,9 +1314,10 @@ export async function armKillSwitch(opts: KillSwitchArmOptions): Promise<{ warni
       admin: opts.admin ?? false,
     });
   }
+  if (opts.exitNode) throw new Error(KILL_SWITCH_EXIT_NODE_REFUSED);
   mockKillSwitch.status = {
     armed: true,
-    status: { nft_table: true, ip_rules: true, ip6_rules: true, exit_route: opts.exitNode ? true : null, blocked_packets: 0 },
+    status: { nft_table: true, blocked_packets: 0 },
     saved: {
       config: {
         tunnel_ifname: opts.tunnel,
@@ -1331,7 +1337,7 @@ export async function disarmKillSwitch(): Promise<{ warnings: string[] }> {
   }
   mockKillSwitch.status = {
     armed: false,
-    status: { nft_table: false, ip_rules: false, ip6_rules: null, exit_route: null, blocked_packets: null },
+    status: { nft_table: false, blocked_packets: null },
     saved: null,
     error: null,
   };

@@ -141,13 +141,53 @@ impl YipdConf {
         }
     }
 
-    /// Rendezvous servers (`rendezvous=`), every occurrence.
+    /// Rendezvous servers (`rendezvous=` and `rendezvous_secondary=`),
+    /// every occurrence.
     pub fn rendezvous(&self) -> Vec<&str> {
         self.global
             .iter()
-            .filter(|(k, v)| k == "rendezvous" && !v.is_empty())
+            .filter(|(k, v)| {
+                matches!(k.as_str(), "rendezvous" | "rendezvous_secondary") && !v.is_empty()
+            })
             .map(|(_, v)| v.as_str())
             .collect()
+    }
+
+    /// The coordination server (`control_url=`), if set.
+    pub fn control_url(&self) -> Option<&str> {
+        self.value(&["control_url"]).filter(|v| !v.is_empty())
+    }
+}
+
+/// `host:port` of an `http://` or `https://` URL such as yipd's
+/// `control_url=`, with the scheme's port (80, 443) when it names none.
+/// `None` for another scheme or no host.
+pub fn url_host_port(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let default = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // No user info in a server URL; refuse rather than guess.
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        let port = match after {
+            "" => default,
+            p => p.strip_prefix(':')?.parse().ok()?,
+        };
+        return Some(format!("[{host}]:{port}"));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
+            Some(format!("{host}:{}", port.parse::<u16>().ok()?))
+        }
+        Some(_) => None,
+        None => Some(format!("{authority}:{default}")),
     }
 }
 
@@ -214,6 +254,47 @@ endpoint=192.0.2.99:1
         );
         assert_eq!(c.blocks.len(), 3);
         assert_eq!(c.block_values("other", &["endpoint"]), vec!["192.0.2.99:1"]);
+    }
+
+    #[test]
+    fn secondary_rendezvous_and_control_url() {
+        let c = YipdConf::parse(
+            "rendezvous=198.51.100.5:443\nrendezvous_secondary=198.51.100.6:4500\ncontrol_url=\"https://192.0.2.7/\"\n",
+        );
+        assert_eq!(
+            c.rendezvous(),
+            vec!["198.51.100.5:443", "198.51.100.6:4500"]
+        );
+        assert_eq!(c.control_url(), Some("https://192.0.2.7/"));
+        assert_eq!(YipdConf::parse("").control_url(), None);
+    }
+
+    #[test]
+    fn url_host_port_defaults_and_brackets() {
+        let hp = |u: &str| url_host_port(u);
+        assert_eq!(hp("https://192.0.2.7/").as_deref(), Some("192.0.2.7:443"));
+        assert_eq!(hp("http://192.0.2.7").as_deref(), Some("192.0.2.7:80"));
+        assert_eq!(
+            hp("https://192.0.2.7:8443/api?x=1").as_deref(),
+            Some("192.0.2.7:8443")
+        );
+        assert_eq!(
+            hp("HTTPS://[2001:db8::7]/").as_deref(),
+            Some("[2001:db8::7]:443")
+        );
+        assert_eq!(
+            hp("https://[2001:db8::7]:9443").as_deref(),
+            Some("[2001:db8::7]:9443")
+        );
+        assert_eq!(
+            hp("https://ctrl.example.com").as_deref(),
+            Some("ctrl.example.com:443")
+        );
+        assert_eq!(hp("tls://192.0.2.7:443"), None);
+        assert_eq!(hp("https://user@192.0.2.7/"), None);
+        assert_eq!(hp("https://192.0.2.7:99999/"), None);
+        assert_eq!(hp("https://"), None);
+        assert_eq!(hp("192.0.2.7:443"), None);
     }
 
     #[test]

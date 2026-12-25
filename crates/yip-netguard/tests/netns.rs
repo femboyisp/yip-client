@@ -1,14 +1,24 @@
 //! Network-namespace integration tests for the kill switch and the
-//! resolv.conf DNS fallback. They need root, `ip`, `nft` and `python3`, so
-//! they are skipped unless `YIP_NETGUARD_NETNS=1` is set. Everything happens
-//! inside throwaway namespaces; the host's firewall, routes and resolv.conf
-//! are never touched (the DNS test checks the host file is unchanged).
+//! resolv.conf DNS fallback. They need `ip`, `nft`, `python3` and uid 0 in
+//! their user namespace, so they are skipped unless `YIP_NETGUARD_NETNS=1`
+//! is set. Everything happens inside throwaway network namespaces; the
+//! host's firewall, routes and resolv.conf are never touched (the DNS test
+//! checks the host file is unchanged).
 //!
-//! Run:
+//! Run without sudo, in a user namespace of its own (a tmpfs on /run holds
+//! the `ip netns` mounts):
 //! ```sh
 //! cargo test -p yip-netguard --test netns --no-run
-//! sudo YIP_NETGUARD_NETNS=1 target/debug/deps/netns-<hash> --test-threads=1 --nocapture
+//! unshare -Urnm --propagation private sh -c \
+//!   'mount -t tmpfs run /run && mkdir /run/netns &&
+//!    YIP_NETGUARD_NETNS=1 exec target/debug/deps/netns-<hash> --test-threads=1 --nocapture'
 //! ```
+//! A user namespace cannot create cgroups, so the checks that need one for
+//! "yipd" print `SKIPPED (cgroup)` and are left out. CI runs the tests as
+//! root with `YIP_NETGUARD_NETNS_CGROUP=1`, which makes them mandatory.
+//!
+//! `YIP_NETGUARD_TEST_HELPER` runs another `yip-netguard` binary instead of
+//! this build's, for instance an older one, to see these tests fail on it.
 
 #![cfg(target_os = "linux")]
 
@@ -16,20 +26,46 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const HELPER: &str = env!("CARGO_BIN_EXE_yip-netguard");
+/// The helper under test.
+fn helper_bin() -> String {
+    std::env::var("YIP_NETGUARD_TEST_HELPER")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_yip-netguard").to_string())
+}
 
 fn enabled() -> bool {
     if std::env::var("YIP_NETGUARD_NETNS").as_deref() != Ok("1") {
-        eprintln!("skipped: set YIP_NETGUARD_NETNS=1 and run as root");
+        eprintln!("skipped: set YIP_NETGUARD_NETNS=1 (see the file header)");
         return false;
     }
     let uid = Command::new("id").arg("-u").output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&uid.stdout).trim(),
         "0",
-        "YIP_NETGUARD_NETNS=1 needs root"
+        "YIP_NETGUARD_NETNS=1 needs uid 0: root, or unshare -Ur"
     );
     true
+}
+
+/// Creates a throwaway cgroup to stand in for yipd.service's. `None`, said
+/// loudly, where cgroups cannot be created (a user namespace), unless
+/// `YIP_NETGUARD_NETNS_CGROUP=1` makes them mandatory.
+fn make_cgroup(name: &str) -> Option<PathBuf> {
+    let dir = PathBuf::from("/sys/fs/cgroup").join(name);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => Some(dir),
+        Err(e) => {
+            assert!(
+                std::env::var("YIP_NETGUARD_NETNS_CGROUP").as_deref() != Ok("1"),
+                "YIP_NETGUARD_NETNS_CGROUP=1 but {} cannot be created: {e}",
+                dir.display()
+            );
+            eprintln!(
+                "SKIPPED (cgroup): cannot create {} ({e}); the checks of yipd's cgroup match did not run",
+                dir.display()
+            );
+            None
+        }
+    }
 }
 
 struct Out {
@@ -137,6 +173,19 @@ impl Drop for Cleanup {
     }
 }
 
+/// No kill-switch `ip rule`s and no routes in its table, in either family.
+fn assert_no_routing(ns: &str) {
+    for fam in ["-4", "-6"] {
+        let rules = ns_must(ns, &["ip", fam, "rule", "show"]);
+        assert!(
+            !rules.contains("31080:") && !rules.contains("31081:"),
+            "{fam}: {rules}"
+        );
+        let routes = ns_run(ns, &["ip", fam, "route", "show", "table", "31081"], &[]);
+        assert!(routes.stdout.trim().is_empty(), "{fam}: {}", routes.stdout);
+    }
+}
+
 const FAKE_YIPD: &str = r#"
 import fcntl, os, struct, subprocess, sys
 TUNSETIFF = 0x400454ca
@@ -215,8 +264,11 @@ struct KillSwitchLab {
     listener_log: PathBuf,
     tun_log: PathBuf,
     state_dir: PathBuf,
+    run_dir: PathBuf,
     yipd_conf: PathBuf,
     cgroup: String,
+    /// A real cgroup stands in for yipd's (not in a user namespace).
+    cgroups: bool,
 }
 
 impl KillSwitchLab {
@@ -240,17 +292,28 @@ impl KillSwitchLab {
         .to_string()
     }
 
-    fn env(&self) -> [(&str, &str); 3] {
+    fn env(&self) -> [(&str, &str); 4] {
         [
             ("YIP_NETGUARD_STATE_DIR", self.state_dir.to_str().unwrap()),
+            ("YIP_NETGUARD_RUN_DIR", self.run_dir.to_str().unwrap()),
             ("YIP_NETGUARD_YIPD_CONF", self.yipd_conf.to_str().unwrap()),
             ("YIP_NETGUARD_YIPD_CGROUP", self.cgroup.as_str()),
         ]
     }
 
+    /// The command prefix: cgroup2 mounted again where there are cgroups.
+    fn prefix(&self) -> Vec<&'static str> {
+        if self.cgroups {
+            WITH_CGROUP2.to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn helper(&self, args: &[&str]) -> Out {
-        let mut full = WITH_CGROUP2.to_vec();
-        full.push(HELPER);
+        let bin = helper_bin();
+        let mut full = self.prefix();
+        full.push(&bin);
         full.extend_from_slice(args);
         ns_run(&self.client, &full, &self.env())
     }
@@ -259,8 +322,8 @@ impl KillSwitchLab {
     fn spawn_watcher(&self) -> Child {
         Command::new("ip")
             .args(["netns", "exec", &self.client])
-            .args(WITH_CGROUP2)
-            .arg(HELPER)
+            .args(self.prefix())
+            .arg(helper_bin())
             .args(["killswitch", "watch", "--interval", "1"])
             .envs(self.env())
             .stdin(Stdio::null())
@@ -379,14 +442,16 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
         ],
     );
 
-    let lab = KillSwitchLab {
+    let mut lab = KillSwitchLab {
         client: client.clone(),
         dir: dir.clone(),
         listener_log: dir.join("listener.log"),
         tun_log: dir.join("tun.log"),
         state_dir: dir.join("state"),
+        run_dir: dir.join("run"),
         yipd_conf: dir.join("yipd.conf"),
         cgroup: format!("ygk-{id}"),
+        cgroups: false,
     };
     // yipd's config names its peer; the helper takes the static underlay
     // set from it. A throwaway cgroup stands in for yipd.service's.
@@ -395,9 +460,10 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
         "device=yip0\nlisten=0.0.0.0:4600\n[peer]\nendpoint=10.231.0.9:4500\n[peer]\nendpoint=peer.invalid:4502\n",
     )
     .unwrap();
-    let cg_dir = PathBuf::from("/sys/fs/cgroup").join(&lab.cgroup);
-    std::fs::create_dir(&cg_dir).unwrap();
-    cleanup.cgroups.push(cg_dir);
+    if let Some(cg_dir) = make_cgroup(&lab.cgroup) {
+        cleanup.cgroups.push(cg_dir);
+        lab.cgroups = true;
+    }
     cleanup.children.push(ns_spawn(
         &net,
         &[
@@ -423,7 +489,7 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
     );
     wait_for("fake yipd", || dir.join("tun.log.ready").exists());
 
-    let arm = ["killswitch", "arm", "--tunnel", "yip0", "--exit-node"];
+    let arm = ["killswitch", "arm", "--tunnel", "yip0"];
     // Never arm in the root namespace: that would cut the host's network.
     assert_eq!(
         ns_must(&client, &["ip", "netns", "identify"]).trim(),
@@ -434,12 +500,14 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
     assert!(o.ok, "arm failed: {}", o.stderr);
     let st = lab.status();
     assert_eq!(st["armed"], true);
-    // Both rules, whole, for IPv4 and (where the namespace has it) IPv6:
-    // the watcher would re-arm every pass if the kernel's own printing of
-    // a rule did not match what the status expects.
-    assert_eq!(st["status"]["ip_rules"], true, "{st}");
-    assert_ne!(st["status"]["ip6_rules"], false, "{st}");
     assert!(st["error"].is_null(), "{st}");
+    // No policy routing: the table alone blocks.
+    assert_no_routing(&client);
+    // The summary the app reads without the helper.
+    let summary: serde_json::Value =
+        serde_json::from_str(&read(&lab.run_dir.join("status.json"))).unwrap();
+    assert_eq!(summary["armed"], true, "{summary}");
+    assert!(!summary.to_string().contains("10.231.0.9"), "{summary}");
 
     // Armed, yipd running.
     assert!(lab
@@ -459,41 +527,43 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
         .probe("udp", "10.231.0.9", 4501, "armed-other-port")
         .starts_with("error"));
     assert_eq!(lab.probe("loop", "127.0.0.1", 0, "loopback"), "sent");
-    // Tunnel egress: mesh traffic and, in exit-node mode, internet traffic
-    // both go into the tunnel.
+    // Mesh traffic goes into the tunnel; internet traffic (no exit node)
+    // goes nowhere.
     assert_eq!(lab.probe("udp", "10.232.0.7", 9, "mesh"), "sent");
-    assert_eq!(lab.probe("udp", "198.51.100.1", 9, "internet"), "sent");
+    assert!(lab
+        .probe("udp", "198.51.100.1", 9, "internet")
+        .starts_with("error"));
     assert!(
         lab.tunnel_saw("10.232.0.7"),
         "mesh traffic enters the tunnel"
     );
-    assert!(
-        lab.tunnel_saw("198.51.100.1"),
-        "exit-node traffic enters the tunnel"
-    );
-    // Loop prevention: the underlay packet reached the peer over the
-    // physical link instead of being routed into the tunnel.
+    assert!(!lab.tunnel_saw("198.51.100.1"));
+    // The underlay packet reached the peer over the physical link.
     assert!(lab.received("armed-underlay"));
     assert!(!lab.tunnel_saw("10.231.0.9"));
     assert!(!lab.received("armed-leak"));
     assert!(!lab.received("armed-leak6"));
     assert!(!lab.received("armed-other-port"));
     assert!(!read(&lab.listener_log).contains("tcp"));
-    // yipd's tunnel socket (its cgroup, from its listen port) reaches a
-    // peer port that is in no static set: endpoints yipd learns at runtime
-    // keep working.
-    assert_eq!(
-        lab.probe_as_yipd("10.231.0.9", 4501, "yipd-learned-peer", 4600),
-        "sent"
-    );
-    assert!(lab.received("yipd-learned-peer"));
-    assert!(!lab.tunnel_saw("10.231.0.9"));
-    // yipd's other sockets do not get a pass: a DNS forward (ephemeral
-    // source port) to a non-underlay address is dropped like anything else.
-    assert!(lab
-        .probe_as_yipd("10.231.0.1", 8080, "yipd-dns-forward", 0)
-        .starts_with("error"));
-    assert!(!lab.received("yipd-dns-forward"));
+    if lab.cgroups {
+        // yipd's tunnel socket (its cgroup, from its listen port) reaches a
+        // peer port that is in no static set: endpoints yipd learns at
+        // runtime keep working.
+        assert_eq!(
+            lab.probe_as_yipd("10.231.0.9", 4501, "yipd-learned-peer", 4600),
+            "sent"
+        );
+        assert!(lab.received("yipd-learned-peer"));
+        assert!(!lab.tunnel_saw("10.231.0.9"));
+        // yipd's other sockets do not get a pass: a DNS forward (ephemeral
+        // source port) to a non-underlay address is dropped like anything else.
+        assert!(lab
+            .probe_as_yipd("10.231.0.1", 8080, "yipd-dns-forward", 0)
+            .starts_with("error"));
+        assert!(!lab.received("yipd-dns-forward"));
+    } else {
+        eprintln!("SKIPPED (cgroup): yipd's runtime-learned peer and its other sockets");
+    }
     // The host-name peer in yipd.conf was never resolved into the global set.
     let table = ns_must(&client, &["nft", "list", "table", "inet", "yip_killswitch"]);
     assert!(table.contains("10.231.0.9 . 4500"), "{table}");
@@ -519,7 +589,7 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
     assert!(lab
         .probe("udp", "fd31::1", 8080, "dead-leak6")
         .starts_with("error"));
-    // Internet-bound traffic hits the unreachable default instead of main.
+    // Internet-bound traffic is dropped by the table, tunnel or not.
     assert!(lab
         .probe("udp", "198.51.100.1", 8080, "dead-internet")
         .starts_with("error"));
@@ -553,25 +623,17 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
     // and one copy of each rule.
     let o = lab.helper(&arm);
     assert!(o.ok, "re-arm failed: {}", o.stderr);
-    assert!(
-        o.stderr.contains("exit route"),
-        "warns that yip0 is gone: {}",
-        o.stderr
-    );
     let o = lab.helper(&arm);
     assert!(o.ok);
     let tables = ns_must(&client, &["nft", "list", "tables"]);
     assert_eq!(tables.matches("yip_killswitch").count(), 1, "{tables}");
-    let rules = ns_must(&client, &["ip", "-4", "rule", "show"]);
-    assert_eq!(rules.matches("31080:").count(), 1, "{rules}");
-    assert_eq!(rules.matches("31081:").count(), 1, "{rules}");
+    assert_no_routing(&client);
     assert!(lab
         .probe("udp", "10.231.0.1", 8080, "rearmed-leak")
         .starts_with("error"));
     assert!(!lab.received("rearmed-leak"));
 
-    // yipd comes back: the watcher restores the exit route into the new
-    // tunnel by itself.
+    // yipd comes back: mesh traffic enters its new tunnel.
     let _ = std::fs::remove_file(dir.join("tun.log.ready"));
     cleanup.children.push(ns_spawn(
         &client,
@@ -582,9 +644,9 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
         ],
     ));
     wait_for("restarted fake yipd", || dir.join("tun.log.ready").exists());
-    wait_for("exit traffic to enter the restarted tunnel", || {
-        lab.probe("udp", "198.51.100.3", 9, "after-restart");
-        read(&lab.tun_log).lines().any(|l| l == "198.51.100.3")
+    wait_for("mesh traffic to enter the restarted tunnel", || {
+        lab.probe("udp", "10.232.0.8", 9, "after-restart");
+        read(&lab.tun_log).lines().any(|l| l == "10.232.0.8")
     });
     assert!(lab
         .probe("udp", "10.231.0.1", 8080, "restarted-leak")
@@ -593,14 +655,7 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
 
     // Allow LAN: the on-link private network is reachable, DNS to it is
     // not, and the "internet" still is not.
-    let lan_arm = [
-        "killswitch",
-        "arm",
-        "--tunnel",
-        "yip0",
-        "--exit-node",
-        "--allow-lan",
-    ];
+    let lan_arm = ["killswitch", "arm", "--tunnel", "yip0", "--allow-lan"];
     let o = lab.helper(&lan_arm);
     assert!(o.ok, "arm --allow-lan failed: {}", o.stderr);
     assert_eq!(lab.probe("udp", "10.231.0.1", 8080, "lan-ok"), "sent");
@@ -705,11 +760,7 @@ fn kill_switch_blocks_non_tunnel_egress_after_yipd_dies() {
     assert!(o.ok, "second disarm must be a no-op: {}", o.stderr);
     assert_eq!(lab.status()["armed"], false);
     assert!(!ns_must(&client, &["nft", "list", "tables"]).contains("yip_killswitch"));
-    let rules = ns_must(&client, &["ip", "-6", "rule", "show"]);
-    assert!(
-        !rules.contains("31080:") && !rules.contains("31081:"),
-        "{rules}"
-    );
+    assert_no_routing(&client);
     assert_eq!(lab.probe("udp", "10.231.0.1", 8080, "disarmed"), "sent");
     assert!(lab.received("disarmed"));
     assert!(!lab.state_dir.join("killswitch.json").exists());
@@ -749,22 +800,36 @@ fn resolv_conf_fallback_resolves_mesh_names_and_restores() {
     }
     let host_before = std::fs::read("/etc/resolv.conf").ok();
     let ns = format!("ygk-d{}", std::process::id());
-    let etc_ns = PathBuf::from("/etc/netns").join(&ns);
     let dir = tempfile::tempdir().unwrap().keep();
     let mut cleanup = Cleanup {
         namespaces: vec![ns.clone()],
         children: vec![],
-        dirs: vec![dir.clone(), etc_ns.clone()],
+        dirs: vec![dir.clone()],
         cgroups: vec![],
     };
 
-    // `ip netns exec` bind-mounts /etc/netns/<ns>/resolv.conf over
-    // /etc/resolv.conf, so the helper edits this file, never the host's.
-    std::fs::create_dir_all(&etc_ns).unwrap();
+    // The helper edits this file (YIP_NETGUARD_RESOLV_CONF), never the
+    // host's. Lookups see it bind-mounted over /etc/resolv.conf in their
+    // own mount namespace (`ip netns exec` makes one per command), which
+    // works as root and in a user namespace alike.
+    let etc_ns = dir.join("etc");
+    std::fs::create_dir(&etc_ns).unwrap();
     let original = format!(
         "# sentinel {ns}\nsearch example.org\nnameserver 192.0.2.53\noptions timeout:1 attempts:1\n"
     );
     std::fs::write(etc_ns.join("resolv.conf"), &original).unwrap();
+    let resolv = etc_ns.join("resolv.conf");
+    let resolv_s = resolv.to_str().unwrap().to_string();
+    let with_resolv = |args: &[&str]| -> Out {
+        let mut full = vec![
+            "sh",
+            "-c",
+            "mount --bind \"$0\" /etc/resolv.conf && exec \"$@\"",
+            resolv_s.as_str(),
+        ];
+        full.extend_from_slice(args);
+        ns_run(&ns, &full, &[])
+    };
 
     must("ip", &["netns", "add", &ns]);
     must("ip", &["-n", &ns, "link", "set", "lo", "up"]);
@@ -774,9 +839,12 @@ fn resolv_conf_fallback_resolves_mesh_names_and_restores() {
         &["-n", &ns, "addr", "add", "10.233.0.1/24", "dev", "yip0"],
     );
     must("ip", &["-n", &ns, "link", "set", "yip0", "up"]);
+    let seen = with_resolv(&["cat", "/etc/resolv.conf"]);
     assert!(
-        ns_must(&ns, &["cat", "/etc/resolv.conf"]).contains(&format!("sentinel {ns}")),
-        "the namespace must see its own resolv.conf before the helper may write it"
+        seen.ok && seen.stdout.contains(&format!("sentinel {ns}")),
+        "lookups must see the test's resolv.conf: {}{}",
+        seen.stdout,
+        seen.stderr
     );
 
     std::fs::write(dir.join("stub.py"), STUB_DNS).unwrap();
@@ -793,15 +861,19 @@ fn resolv_conf_fallback_resolves_mesh_names_and_restores() {
     wait_for("stub DNS", || ready.exists());
 
     let state = dir.join("state");
-    let env = [("YIP_NETGUARD_STATE_DIR", state.to_str().unwrap())];
-    let getent = |name: &str| ns_run(&ns, &["getent", "hosts", name], &[]);
+    let env = [
+        ("YIP_NETGUARD_STATE_DIR", state.to_str().unwrap()),
+        ("YIP_NETGUARD_RESOLV_CONF", resolv_s.as_str()),
+    ];
+    let getent = |name: &str| with_resolv(&["getent", "hosts", name]);
+    let helper = helper_bin();
     assert!(!getent("laptop.home.yip").ok, "not resolvable before apply");
 
     // The server comes from a yipd `dns status` reply, as it will once
     // yip#375 lands; the domain comes from its mesh_domain.
     let status = r#"{"ok":true,"enabled":true,"listen_addr":"10.233.0.1:53","os_backend":"none","mesh_domain":"home.yip"}"#;
     let apply = [
-        HELPER,
+        helper.as_str(),
         "dns",
         "apply",
         "--link",
@@ -838,7 +910,7 @@ fn resolv_conf_fallback_resolves_mesh_names_and_restores() {
     // config after the managed block was lost.
     std::fs::write(etc_ns.join("resolv.conf"), &original).unwrap();
     assert!(!getent("laptop.home.yip").ok, "lost with the block");
-    let o = ns_run(&ns, &[HELPER, "dns", "restore"], &env);
+    let o = ns_run(&ns, &[helper.as_str(), "dns", "restore"], &env);
     assert!(o.ok, "dns restore failed: {}", o.stderr);
     assert_eq!(
         read(&etc_ns.join("resolv.conf")),
@@ -847,7 +919,7 @@ fn resolv_conf_fallback_resolves_mesh_names_and_restores() {
     );
     assert!(getent("laptop.home.yip").ok, "resolves again after restore");
 
-    let o = ns_run(&ns, &[HELPER, "dns", "revert"], &env);
+    let o = ns_run(&ns, &[helper.as_str(), "dns", "revert"], &env);
     assert!(o.ok, "dns revert failed: {}", o.stderr);
     assert_eq!(
         read(&etc_ns.join("resolv.conf")),
@@ -862,5 +934,391 @@ fn resolv_conf_fallback_resolves_mesh_names_and_restores() {
         host_before,
         "host resolv.conf untouched"
     );
+    drop(cleanup);
+}
+
+const FAR_LISTENER: &str = r#"
+import select, socket, sys
+log = open(sys.argv[1], "a")
+udp, tcp = [], []
+for fam, addr in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
+    for port in (4500, 4501, 9999):
+        s = socket.socket(fam, socket.SOCK_DGRAM)
+        if fam == socket.AF_INET6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind((addr, port))
+        udp.append(s)
+    t = socket.socket(fam, socket.SOCK_STREAM)
+    t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if fam == socket.AF_INET6:
+        t.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    t.bind((addr, 8443))
+    t.listen(8)
+    tcp.append(t)
+open(sys.argv[1] + ".ready", "w").close()
+while True:
+    ready, _, _ = select.select(udp + tcp, [], [])
+    for s in ready:
+        if s in tcp:
+            c, _ = s.accept()
+            log.write("tcp8443\n")
+            c.close()
+        else:
+            data, _ = s.recvfrom(2048)
+            log.write(data.decode() + "\n")
+        log.flush()
+"#;
+
+/// Sends to destinations the kill switch must block, every 20 ms, and
+/// counts its rounds in argv[1].
+const GENERATOR: &str = r#"
+import socket, sys, time
+targets = [("10.234.0.9", 9999), ("2001:db8:34::9", 9999), ("fd34::9", 9999), ("10.234.0.9", 4501)]
+n = 0
+while True:
+    for host, port in targets:
+        fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+        try:
+            s = socket.socket(fam, socket.SOCK_DGRAM)
+            s.sendto(b"leak", (host, port))
+            s.close()
+        except OSError:
+            pass
+    try:
+        t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        t.settimeout(0.02)
+        t.connect(("10.234.0.9", 9999))
+    except OSError:
+        pass
+    finally:
+        t.close()
+    n += 1
+    with open(sys.argv[1], "w") as f:
+        f.write(str(n))
+    time.sleep(0.02)
+"#;
+
+/// Packets the router forwarded from the client other than the allowed
+/// underlay and control traffic.
+fn router_leaks(router: &str) -> u64 {
+    let chain = ns_must(router, &["nft", "list", "chain", "inet", "ygk_leak", "fwd"]);
+    chain
+        .lines()
+        .find(|l| l.contains("counter") && !l.contains("accept"))
+        .and_then(|l| {
+            let mut it = l.split_whitespace();
+            it.find(|w| *w == "packets").and_then(|_| it.next())
+        })
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no leak counter in:\n{chain}"))
+}
+
+/// The peers and the control server sit behind a router, as they do on a
+/// real network (the earlier version's `unreachable` policy route made
+/// yipd's own sends to them fail before nft saw them). Runs with the
+/// client's reverse-path filter off, strict and loose.
+#[test]
+fn routed_peers_stay_reachable_and_nothing_else_leaks() {
+    if !enabled() {
+        return;
+    }
+    for rp in ["0", "1", "2"] {
+        routed_lab(rp);
+    }
+}
+
+fn routed_lab(rp: &str) {
+    eprintln!("== routed lab, rp_filter={rp}");
+    let id = std::process::id();
+    let client = format!("ygr-c{id}-{rp}");
+    let router = format!("ygr-r{id}-{rp}");
+    let far = format!("ygr-f{id}-{rp}");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let mut cleanup = Cleanup {
+        namespaces: vec![client.clone(), router.clone(), far.clone()],
+        children: vec![],
+        dirs: vec![dir.clone()],
+        cgroups: vec![],
+    };
+    for (name, body) in [
+        ("fake_yipd.py", FAKE_YIPD),
+        ("far.py", FAR_LISTENER),
+        ("probe.py", PROBE),
+        ("gen.py", GENERATOR),
+    ] {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+
+    // client (veth-c) <-> (veth-r) router (veth-r2) <-> (veth-f) far.
+    for ns in [&client, &router, &far] {
+        must("ip", &["netns", "add", ns]);
+        must("ip", &["-n", ns, "link", "set", "lo", "up"]);
+    }
+    must(
+        "ip",
+        &[
+            "-n", &client, "link", "add", "veth-c", "type", "veth", "peer", "name", "veth-r",
+            "netns", &router,
+        ],
+    );
+    must(
+        "ip",
+        &[
+            "-n", &router, "link", "add", "veth-r2", "type", "veth", "peer", "name", "veth-f",
+            "netns", &far,
+        ],
+    );
+    for (ns, dev, addrs) in [
+        (
+            &client,
+            "veth-c",
+            vec!["10.231.0.2/24", "2001:db8:31::2/64"],
+        ),
+        (
+            &router,
+            "veth-r",
+            vec!["10.231.0.1/24", "2001:db8:31::1/64"],
+        ),
+        (
+            &router,
+            "veth-r2",
+            vec!["10.234.0.1/24", "2001:db8:34::1/64", "fd34::1/64"],
+        ),
+        (
+            &far,
+            "veth-f",
+            vec!["10.234.0.9/24", "2001:db8:34::9/64", "fd34::9/64"],
+        ),
+    ] {
+        for a in addrs {
+            if a.contains(':') {
+                must(
+                    "ip",
+                    &["-n", ns, "-6", "addr", "add", a, "dev", dev, "nodad"],
+                );
+            } else {
+                must("ip", &["-n", ns, "addr", "add", a, "dev", dev]);
+            }
+        }
+        must("ip", &["-n", ns, "link", "set", dev, "up"]);
+    }
+    ns_must(
+        &router,
+        &[
+            "sysctl",
+            "-qw",
+            "net.ipv4.ip_forward=1",
+            "net.ipv6.conf.all.forwarding=1",
+        ],
+    );
+    for (ns, v4, v6) in [
+        (&client, "10.231.0.1", "2001:db8:31::1"),
+        (&far, "10.234.0.1", "2001:db8:34::1"),
+    ] {
+        must("ip", &["-n", ns, "route", "add", "default", "via", v4]);
+        must(
+            "ip",
+            &["-n", ns, "-6", "route", "add", "default", "via", v6],
+        );
+    }
+    for key in ["all", "default", "veth-c"] {
+        ns_must(
+            &client,
+            &[
+                "sysctl",
+                "-qw",
+                &format!("net.ipv4.conf.{key}.rp_filter={rp}"),
+            ],
+        );
+    }
+    // The router counts what it forwards from the client, apart from the
+    // underlay peers and the control server.
+    let leak_rules = "table inet ygk_leak {
+  chain fwd {
+    type filter hook forward priority 0; policy accept;
+    iifname \"veth-r\" ip daddr 10.234.0.9 udp dport 4500 accept
+    iifname \"veth-r\" ip6 daddr { 2001:db8:34::9, fd34::9 } udp dport 4500 accept
+    iifname \"veth-r\" ip daddr 10.234.0.9 tcp dport 8443 accept
+    iifname \"veth-r\" counter
+  }
+}
+";
+    std::fs::write(dir.join("leak.nft"), leak_rules).unwrap();
+    ns_must(
+        &router,
+        &["nft", "-f", dir.join("leak.nft").to_str().unwrap()],
+    );
+
+    let lab = KillSwitchLab {
+        client: client.clone(),
+        dir: dir.clone(),
+        listener_log: dir.join("far.log"),
+        tun_log: dir.join("tun.log"),
+        state_dir: dir.join("state"),
+        run_dir: dir.join("run"),
+        yipd_conf: dir.join("yipd.conf"),
+        cgroup: format!("ygr-{id}-none"),
+        cgroups: false,
+    };
+    // Peers by address in both families, one of them on a ULA (fd00::/8,
+    // which the mesh drops would otherwise catch), and an IP-literal
+    // control server.
+    std::fs::write(
+        &lab.yipd_conf,
+        "device=yip0\nlisten=0.0.0.0:4600\ncontrol_url=https://10.234.0.9:8443/\n\
+         [peer]\nendpoint=10.234.0.9:4500\n[peer]\nendpoint=[2001:db8:34::9]:4500\n\
+         [peer]\nendpoint=[fd34::9]:4500\n",
+    )
+    .unwrap();
+    cleanup.children.push(ns_spawn(
+        &far,
+        &[
+            "python3",
+            dir.join("far.py").to_str().unwrap(),
+            lab.listener_log.to_str().unwrap(),
+        ],
+    ));
+    wait_for("far listener", || dir.join("far.log.ready").exists());
+    assert_eq!(lab.probe("udp", "10.234.0.9", 4500, "pre"), "sent");
+    assert!(lab.received("pre"), "routing works before arming");
+
+    // Returns the fake yipd's pid (`ip netns exec` execs the command).
+    let spawn_yipd = |cleanup: &mut Cleanup| -> String {
+        let _ = std::fs::remove_file(dir.join("tun.log.ready"));
+        let child = ns_spawn(
+            &client,
+            &[
+                "python3",
+                dir.join("fake_yipd.py").to_str().unwrap(),
+                lab.tun_log.to_str().unwrap(),
+            ],
+        );
+        wait_for("fake yipd", || dir.join("tun.log.ready").exists());
+        let pid = child.id().to_string();
+        cleanup.children.push(child);
+        pid
+    };
+    let mut yipd = spawn_yipd(&mut cleanup);
+    assert_eq!(
+        ns_must(&client, &["ip", "netns", "identify"]).trim(),
+        client,
+        "the helper must run inside the test namespace"
+    );
+
+    // Exit-node mode is refused and leaves nothing behind.
+    let o = lab.helper(&["killswitch", "arm", "--tunnel", "yip0", "--exit-node"]);
+    assert!(!o.ok, "an exit node must be refused: {}", o.stdout);
+    assert!(o.stderr.contains("exit node"), "{}", o.stderr);
+    assert!(!ns_must(&client, &["nft", "list", "tables"]).contains("yip_killswitch"));
+    assert_no_routing(&client);
+    assert!(!lab.state_dir.join("killswitch.json").exists());
+
+    let arm = ["killswitch", "arm", "--tunnel", "yip0"];
+    let o = lab.helper(&arm);
+    assert!(o.ok, "arm failed: {}", o.stderr);
+    assert_no_routing(&client);
+
+    // The peers behind the router, in both families and on the ULA, and
+    // the control server.
+    for (host, payload) in [
+        ("10.234.0.9", "u4"),
+        ("2001:db8:34::9", "u6"),
+        ("fd34::9", "ula"),
+    ] {
+        assert_eq!(lab.probe("udp", host, 4500, payload), "sent", "{host}");
+        assert!(lab.received(payload), "{host}:4500 must be reachable");
+    }
+    assert_eq!(lab.probe("tcp", "10.234.0.9", 8443, "x"), "sent");
+    assert!(KillSwitchLab::log_has(&lab.listener_log, "tcp8443"));
+    // Other ports on the same hosts stay blocked.
+    for (host, payload) in [
+        ("10.234.0.9", "x4"),
+        ("2001:db8:34::9", "x6"),
+        ("fd34::9", "xula"),
+    ] {
+        assert!(lab.probe("udp", host, 4501, payload).starts_with("error"));
+        assert!(!lab.received(payload));
+    }
+
+    // Nothing else reaches the router while the kill switch is re-armed,
+    // yipd stops, restarts, is killed, and the default route changes.
+    let leaks = router_leaks(&router);
+    let ticks = dir.join("gen.ticks");
+    let mut generator = ns_spawn(
+        &client,
+        &[
+            "python3",
+            dir.join("gen.py").to_str().unwrap(),
+            ticks.to_str().unwrap(),
+        ],
+    );
+    let ticks_now = || read(&ticks).trim().parse::<u64>().unwrap_or(0);
+    wait_for("the generator", || ticks_now() > 2);
+    cleanup.children.push(lab.spawn_watcher());
+    for _ in 0..3 {
+        assert!(lab.helper(&arm).ok);
+    }
+    // SIGTERM, a restart, then SIGKILL.
+    must("kill", &["-TERM", &yipd]);
+    wait_for("yip0 to go", || {
+        !ns_run(&client, &["ip", "link", "show", "yip0"], &[]).ok
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    yipd = spawn_yipd(&mut cleanup);
+    std::thread::sleep(Duration::from_millis(1500));
+    must("kill", &["-KILL", &yipd]);
+    wait_for("yip0 to go", || {
+        !ns_run(&client, &["ip", "link", "show", "yip0"], &[]).ok
+    });
+    // A new default route (another uplink, say) takes over.
+    must(
+        "ip",
+        &[
+            "-n",
+            &client,
+            "route",
+            "add",
+            "default",
+            "via",
+            "10.231.0.1",
+            "metric",
+            "5",
+        ],
+    );
+    must(
+        "ip",
+        &[
+            "-n",
+            &client,
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            "2001:db8:31::1",
+            "metric",
+            "5",
+        ],
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    spawn_yipd(&mut cleanup);
+    std::thread::sleep(Duration::from_millis(1500));
+    let before = ticks_now();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(ticks_now() > before, "the generator kept sending");
+    let _ = generator.kill();
+    let _ = generator.wait();
+    assert_eq!(
+        router_leaks(&router),
+        leaks,
+        "packets other than the underlay reached the router (rp_filter={rp})"
+    );
+    // The peers are still reachable after all that.
+    assert_eq!(lab.probe("udp", "2001:db8:34::9", 4500, "after6"), "sent");
+    assert!(lab.received("after6"));
+
+    let o = lab.helper(&["killswitch", "disarm"]);
+    assert!(o.ok, "disarm failed: {}", o.stderr);
+    assert_no_routing(&client);
     drop(cleanup);
 }

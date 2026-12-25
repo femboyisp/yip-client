@@ -60,7 +60,7 @@ jobs:
         run: |
           BIN=$(cargo test -p yip-netguard --test netns --locked --no-run --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "netns") | .executable')
-          sudo env YIP_NETGUARD_NETNS=1 "$BIN" --test-threads=1 --nocapture
+          sudo env YIP_NETGUARD_NETNS=1 YIP_NETGUARD_NETNS_CGROUP=1 "$BIN" --test-threads=1 --nocapture
 
   supply-chain:
     name: Supply Chain (cargo audit & cargo deny)

@@ -74,13 +74,22 @@ impl Default for YipdFacts {
     }
 }
 
-/// Every literal `IP:port` the config names as a peer endpoint or
-/// rendezvous server. Entries with a host name are skipped: they are covered
-/// only by the cgroup-and-port match on yipd's own sockets.
+/// Every literal `IP:port` the config names as a peer endpoint, rendezvous
+/// server (`rendezvous=`, `rendezvous_secondary=`) or coordination server
+/// (`control_url=`, with the scheme's default port). Entries with a host
+/// name are skipped: they are covered only by the cgroup-and-port match on
+/// yipd's own sockets.
 pub fn config_endpoints(conf: &YipdConf) -> Vec<SocketAddr> {
     let mut out = Vec::new();
-    for raw in conf.peer_endpoints().into_iter().chain(conf.rendezvous()) {
-        let Some(a) = yip_conf::host_port(raw).and_then(|hp| hp.parse::<SocketAddr>().ok()) else {
+    let control = conf.control_url().and_then(yip_conf::url_host_port);
+    let literal = conf
+        .peer_endpoints()
+        .into_iter()
+        .chain(conf.rendezvous())
+        .filter_map(yip_conf::host_port)
+        .chain(control.as_deref());
+    for hp in literal {
+        let Ok(a) = hp.parse::<SocketAddr>() else {
             continue;
         };
         if let Ok(a) = crate::nft::normalise_endpoint(a) {
@@ -423,6 +432,30 @@ mod tests {
     }
 
     #[test]
+    fn control_url_and_secondary_rendezvous_by_address_are_allowed() {
+        let conf = YipdConf::parse(
+            "rendezvous=198.51.100.5:443\nrendezvous_secondary=198.51.100.6:4500\ncontrol_url=https://[2001:db8::c]/\n",
+        );
+        let got = config_endpoints(&conf);
+        for want in ["198.51.100.5:443", "198.51.100.6:4500", "[2001:db8::c]:443"] {
+            assert!(
+                got.contains(&want.parse().unwrap()),
+                "{want} missing: {got:?}"
+            );
+        }
+        // By name: left to the cgroup-and-port match, as documented.
+        let named = YipdConf::parse(
+            "rendezvous_secondary=relay2.example.com:4500\ncontrol_url=https://ctrl.example.com:8443/\n",
+        );
+        assert!(config_endpoints(&named).is_empty());
+        let plain = YipdConf::parse("control_url=http://192.0.2.7\n");
+        assert_eq!(
+            config_endpoints(&plain),
+            vec!["192.0.2.7:80".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
     fn tun_flag_and_ownership_checks() {
         assert!(tun_flags_is_tun("0x1001\n"));
         assert!(!tun_flags_is_tun("0x1002"), "TAP is not TUN");
@@ -466,7 +499,7 @@ mod tests {
 
     #[test]
     fn restricted_allows_the_gui_operations() {
-        assert!(allowed("killswitch arm --tunnel yip0 --exit-node"));
+        assert!(allowed("killswitch arm --tunnel yip0"));
         assert!(allowed(
             "killswitch arm --tunnel yip0 --allow-lan --allow-forward"
         ));

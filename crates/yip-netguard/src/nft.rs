@@ -19,40 +19,46 @@
 //!   kill switch. nft binds the cgroup when the ruleset is loaded, so the
 //!   rule is only emitted while the cgroup exists, and the watcher re-arms
 //!   when yipd restarts into a new cgroup. (A yipd that marks its own
-//!   underlay sockets with `SO_MARK` would make this exact; that needs a
-//!   yipd change.);
+//!   underlay sockets with `SO_MARK` would make this exact: femboyisp/yip#573,
+//!   not in a yip release yet.);
 //! * by destination: the `ip . port` sets of literal endpoints from yipd's
 //!   config (peer endpoints, rendezvous) plus any root passes explicitly.
 //!   This covers outbound TCP (TLS transport) from ephemeral ports and
 //!   systems without yipd's cgroup (runit, manual runs). Host names in the
 //!   config are never resolved into this set.
 //!
-//! Chains:
-//! * `mark_underlay` (`type route hook output`): marks yipd's packets with
-//!   the kill-switch fwmark. A mark change in a route chain makes the kernel
-//!   reroute the packet, and the `not fwmark` `ip rule` from
-//!   [`crate::routing`] then sends it through the main table to the physical
-//!   uplink instead of into the tunnel (exit-node loop prevention).
+//! Chains (the normal routing table is left alone: no policy routing rule
+//! can make a send fail before nft has seen it):
 //! * `output` (`type filter`, policy drop): accepts loopback, the tunnel
 //!   interface, yipd's traffic, DHCP to broadcast/multicast server addresses
 //!   and the link-local ICMPv6 that IPv6 neighbours need. Everything else is
 //!   counted and dropped.
 //! * `forward` (`type filter`, policy drop): only forwards traffic to or from
-//!   the tunnel, so containers and VMs behind this host cannot leak either.
+//!   the tunnel, so containers and VMs routed through this host cannot leak
+//!   either. Traffic that arrives from the tunnel is forwarded wherever the
+//!   routing table sends it, outside interfaces included (a host that
+//!   routes for the mesh keeps doing so). Bridged VMs and macvlan/ipvlan interfaces bypass this host's IP
+//!   forwarding, so this chain does not see them.
+//! * `mark_underlay` (`type route hook output`), only for exit-node mode:
+//!   marks yipd's packets for policy routing. Exit-node mode is refused
+//!   until yipd marks its own sockets (see [`crate::routing`]).
 //!
 //! Mesh destinations (yip's `fd00::/8` and the prefixes routed into the
-//! tunnel when the rules load) are dropped right after the tunnel's accept
-//! in both chains, so they never leave through another interface.
+//! tunnel) are dropped right after the tunnel's and yipd's own accepts, in
+//! both chains, so nothing else sends them through another interface.
+//!
+//! The yipd allowances are by address, not by program: any process on this
+//! host may reach a listed peer or relay `ip . port`, and yipd's cgroup
+//! match covers whatever yipd sends from its tunnel port.
 //!
 //! Two settings open it up, both off by default:
 //! * `allow_lan`: this host may reach private and link-local unicast
 //!   addresses ([`LAN_V4`], [`LAN_V6`]) outside the tunnel: printers, file
 //!   shares, and the replies to connections from the LAN (SSH into this
 //!   host, for example; there is no input chain, so those arrive, but their
-//!   replies are output). The match is by address, not by interface: only
-//!   addresses the routing table reaches without the default route
-//!   actually leave on the LAN, since a private address behind the default
-//!   gateway still hits the kill switch's `unreachable` route. DNS, DNS
+//!   replies are output). The match is by address, not by interface: a
+//!   private address reached through the default gateway (a provider's
+//!   carrier-grade or corporate range) is let out too. DNS, DNS
 //!   over TLS and name discovery ([`LAN_BLOCKED_PORTS`]) stay blocked, and
 //!   multicast is not opened.
 //! * `allow_forward`: traffic this host forwards (containers, VMs) may go
@@ -69,6 +75,12 @@ use std::net::{IpAddr, SocketAddr};
 pub const TABLE_FAMILY: &str = "inet";
 /// nftables table name.
 pub const TABLE_NAME: &str = "yip_killswitch";
+/// Why exit-node mode is refused for now.
+pub const EXIT_NODE_REFUSED: &str = "the kill switch can't be armed for an exit node yet: \
+    with all traffic routed into the tunnel, yipd's own packets must be told apart by a \
+    mark yipd sets on its sockets, and no yip release does that yet. Use the exit node \
+    without the kill switch, or arm the kill switch with a profile that is not an exit node.";
+
 /// Default fwmark for underlay packets (`0x7969`, "yi").
 pub const DEFAULT_FWMARK: u32 = 0x7969;
 /// Default policy routing table for non-underlay traffic.
@@ -180,6 +192,9 @@ impl KillSwitchConfig {
     /// endpoints become IPv4, and endpoints are sorted and deduplicated.
     pub fn validated(&self) -> Result<Self> {
         validate::ifname(&self.tunnel_ifname)?;
+        if self.exit_node {
+            return Err(NetguardError::Unsupported(EXIT_NODE_REFUSED.into()));
+        }
         if self.fwmark == 0 {
             return Err(NetguardError::invalid("fwmark", "0"));
         }
@@ -366,23 +381,29 @@ pub fn arm_script_with(
     let _ = writeln!(s, "\tcounter blocked_output {{ }}");
     let _ = writeln!(s, "\tcounter blocked_forward {{ }}");
 
-    let _ = writeln!(s, "\tchain mark_underlay {{");
-    let _ = writeln!(
-        s,
-        "\t\ttype route hook output priority mangle; policy accept;"
-    );
-    if let Some(m) = &cgroup {
-        let _ = writeln!(s, "\t\t{m} meta mark set {mark:#x}");
+    // The mark only steers policy routing, which only exit-node mode
+    // uses (and which is refused until yipd marks its own sockets). Without
+    // it the output chain alone decides: no routing rule can make a send
+    // fail before nft has seen it.
+    if cfg.exit_node {
+        let _ = writeln!(s, "\tchain mark_underlay {{");
+        let _ = writeln!(
+            s,
+            "\t\ttype route hook output priority mangle; policy accept;"
+        );
+        if let Some(m) = &cgroup {
+            let _ = writeln!(s, "\t\t{m} meta mark set {mark:#x}");
+        }
+        let _ = writeln!(
+            s,
+            "\t\tmeta l4proto {{ tcp, udp }} ip daddr . th dport @underlay4 meta mark set {mark:#x}"
+        );
+        let _ = writeln!(
+            s,
+            "\t\tmeta l4proto {{ tcp, udp }} ip6 daddr . th dport @underlay6 meta mark set {mark:#x}"
+        );
+        let _ = writeln!(s, "\t}}");
     }
-    let _ = writeln!(
-        s,
-        "\t\tmeta l4proto {{ tcp, udp }} ip daddr . th dport @underlay4 meta mark set {mark:#x}"
-    );
-    let _ = writeln!(
-        s,
-        "\t\tmeta l4proto {{ tcp, udp }} ip6 daddr . th dport @underlay6 meta mark set {mark:#x}"
-    );
-    let _ = writeln!(s, "\t}}");
 
     let _ = writeln!(s, "\tchain output {{");
     let _ = writeln!(
@@ -391,7 +412,9 @@ pub fn arm_script_with(
     );
     let _ = writeln!(s, "\t\toifname \"lo\" accept");
     let _ = writeln!(s, "\t\toifname \"{tun}\" accept");
-    mesh_drops(&mut s, "blocked_output");
+    // yipd's own traffic first: a peer or relay may sit at an address in
+    // the mesh's space (a LAN numbered in fd00::/8). The mesh drops come
+    // next, before every LAN exception.
     if let Some(m) = &cgroup {
         let _ = writeln!(s, "\t\t{m} accept");
     }
@@ -403,6 +426,7 @@ pub fn arm_script_with(
         s,
         "\t\tmeta l4proto {{ tcp, udp }} ip6 daddr . th dport @underlay6 accept"
     );
+    mesh_drops(&mut s, "blocked_output");
     if cfg.allow_lan {
         lan_rules(&mut s, "blocked_output", hold);
     }
@@ -841,10 +865,10 @@ mod tests {
         assert_eq!(lines[2], "table inet yip_killswitch {");
         assert!(s.contains("elements = { 198.51.100.2 . 3478, 203.0.113.7 . 4500 }"));
         assert!(s.contains("elements = { 2001:db8::5 . 443 }"));
-        assert!(s.contains("type route hook output priority mangle; policy accept;"));
-        assert!(s.contains(
-            "socket cgroupv2 level 2 \"system.slice/yipd.service\" meta l4proto { tcp, udp } th sport { 443, 8443 } meta mark set 0x7969"
-        ));
+        // No exit node: no route chain and no mark. Policy routing could
+        // fail a send before nft sees it; the output chain alone decides.
+        assert!(!s.contains("type route hook"), "{s}");
+        assert!(!s.contains("meta mark set"), "{s}");
         assert!(s.contains(
             "socket cgroupv2 level 2 \"system.slice/yipd.service\" meta l4proto { tcp, udp } th sport { 443, 8443 } accept"
         ));
@@ -853,7 +877,18 @@ mod tests {
         for line in s.lines().filter(|l| l.contains("cgroupv2")) {
             assert!(line.contains("th sport {"), "bare cgroup rule: {line}");
         }
-        assert!(s.contains("ip daddr . th dport @underlay4 meta mark set 0x7969"));
+        // yipd's own traffic is accepted before the mesh drops (a peer may
+        // sit in fd00::/8 on the LAN), and the mesh drops come before the
+        // LAN exceptions.
+        let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}: {s}"));
+        assert!(
+            at("th sport { 443, 8443 } accept")
+                < at("ip6 daddr @mesh6 counter name blocked_output drop")
+        );
+        assert!(
+            at("ip6 daddr . th dport @underlay6 accept")
+                < at("ip6 daddr @mesh6 counter name blocked_output drop")
+        );
         assert!(s.contains("type filter hook output priority filter - 10; policy drop;"));
         assert!(s.contains("oifname \"lo\" accept"));
         assert!(s.contains("oifname \"yip0\" accept"));
@@ -908,7 +943,9 @@ mod tests {
         let elements: Vec<&str> = s.lines().filter(|l| l.contains("elements")).collect();
         assert_eq!(elements, vec!["\t\telements = { fd00::/8 }"], "{s}");
         assert!(!s.contains("sport 68"));
-        assert!(s.contains("meta mark set 0xabc"));
+        // No exit node: no marking, the output chain alone decides.
+        assert!(!s.contains("meta mark set"), "{s}");
+        assert!(!s.contains("mark_underlay"), "{s}");
         assert!(s.contains("oifname \"tun9\" accept"));
     }
 

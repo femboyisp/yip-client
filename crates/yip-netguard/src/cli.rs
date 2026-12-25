@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 pub const USAGE: &str = "\
 usage:
   yip-netguard killswitch arm --tunnel IF [--underlay IP:PORT]... [--exit-node]
+      --exit-node      refused for now: it needs yipd to mark its own sockets
                               [--allow-lan] [--allow-forward]
                               [--no-dhcp] [--fwmark N] [--table N] [--priority N]
       --allow-lan      this host may reach private and link-local addresses
@@ -224,12 +225,15 @@ mod tests {
 
     #[test]
     fn parses_arm_with_everything() {
-        let c = p("killswitch arm --tunnel yip0 --underlay 192.0.2.1:4500 --underlay [2001:db8::1]:443 --exit-node --no-dhcp --fwmark 0x10 --table 200 --priority 300").unwrap();
+        let c = p("killswitch arm --tunnel yip0 --underlay 192.0.2.1:4500 --underlay [2001:db8::1]:443 --no-dhcp --fwmark 0x10 --table 200 --priority 300").unwrap();
+        // Exit-node mode is refused until yipd marks its own sockets.
+        let e = p("killswitch arm --tunnel yip0 --exit-node").unwrap_err();
+        assert!(e.to_string().contains("exit node"), "{e}");
         match c {
             Command::Arm(cfg) => {
                 assert_eq!(cfg.tunnel_ifname, "yip0");
                 assert_eq!(cfg.underlay.len(), 2);
-                assert!(cfg.exit_node);
+                assert!(!cfg.exit_node);
                 assert!(!cfg.allow_dhcp);
                 assert_eq!(
                     (cfg.fwmark, cfg.route_table, cfg.rule_priority),

@@ -38,11 +38,21 @@
     }
   }
 
+  /** How often the card re-reads the status while it is open. Reading
+   * never asks for a password: it is the summary the helper's watch
+   * service keeps, not a helper run. */
+  const REFRESH_MS = 5000;
+
   onMount(() => {
     refresh();
+    const t = setInterval(() => {
+      if (!busy) refresh();
+    }, REFRESH_MS);
+    return () => clearInterval(t);
   });
 
   async function arm(admin = false) {
+    if (exitNode) return;
     busy = true;
     actionError = null;
     needsAdmin = false;
@@ -94,10 +104,31 @@
   </div>
 
   <p class="text-[11px] font-mono text-neutral-400">
-    While armed, this computer sends nothing outside the yip tunnel, even if yipd stops. It stays armed
-    across reboots until you disarm it. It can only be armed while yipd's tunnel is up, unless you use the
-    administrator password.
+    While armed, this computer sends nothing outside the yip tunnel except yipd's own traffic to its peers
+    and relays, even if yipd stops. It stays armed across reboots until you disarm it. It can only be armed
+    while yipd's tunnel is up, unless you use the administrator password.
   </p>
+
+  <p data-testid="killswitch-offline-warning" class="text-[11px] font-mono text-yellow-400">
+    Before you arm it: websites and everything else on the internet stop working, because only mesh
+    peers are reachable through the tunnel. Names outside the mesh do not resolve either, since DNS to
+    your router or provider is blocked.
+  </p>
+
+  <p class="text-[10px] font-mono text-neutral-500">
+    What it does not cover: any program on this computer, not only yipd, may reach the peer and relay
+    addresses yipd is configured with. Traffic this computer forwards from the mesh to elsewhere leaves
+    outside the tunnel. Virtual machines on a bridge or macvlan, and yipd's AF_XDP driver, send past
+    the firewall.
+  </p>
+
+  {#if exitNode}
+    <p data-testid="killswitch-exit-node" class="text-[11px] font-mono text-red-400 border border-red-900 rounded p-2">
+      The active profile uses an exit node, and the kill switch can't be armed for an exit node yet: it
+      needs a yip release in which yipd marks its own traffic. Use the exit node without the kill switch,
+      or arm the kill switch with a profile that is not an exit node.
+    </p>
+  {/if}
 
   {#if status?.error}
     <p data-testid="killswitch-error" class="text-[11px] font-mono text-red-400 border border-red-900 rounded p-2">
@@ -116,12 +147,6 @@
     </p>
   {/if}
 
-  {#if status?.armed && status.status.ip_rules === false}
-    <p class="text-[11px] font-mono text-yellow-400">
-      The firewall table is in place but its routing rules are missing; the watch service puts them back.
-    </p>
-  {/if}
-
   <div class="space-y-3">
     <label class="flex items-start gap-2 text-[11px] font-mono text-neutral-300">
       <input type="checkbox" bind:checked={allowLan} disabled={busy} data-testid="killswitch-allow-lan" />
@@ -129,15 +154,17 @@
         <span class="font-bold">Allow local network</span>: this computer may reach private and link-local
         addresses outside the tunnel (printers, file shares, and replies to SSH from the LAN). DNS to the LAN
         stays blocked, and so do mDNS, LLMNR and NetBIOS name lookups, which would announce this computer's
-        name. Mesh addresses never leave outside the tunnel. Off by default: the LAN is blocked too.
+        name. Private addresses past your router (another site's 10.x network, say) count as local too.
+        Mesh addresses never leave outside the tunnel. Off by default: the LAN is blocked too.
       </span>
     </label>
     <label class="flex items-start gap-2 text-[11px] font-mono text-neutral-300">
       <input type="checkbox" bind:checked={allowForward} disabled={busy} data-testid="killswitch-allow-forward" />
       <span>
         <span class="font-bold">Allow forwarded traffic to the local network</span>: containers and virtual
-        machines on this computer may reach those addresses too. Their other traffic still only goes through
-        the tunnel. Off by default: forwarding is blocked.
+        machines on this computer may reach those addresses too. Their other traffic is blocked outside the
+        tunnel, except bridged and macvlan guests, which the firewall does not see. Off by default:
+        forwarding to the local network is blocked.
       </span>
     </label>
     {#if status?.armed && status.saved && (status.saved.config.allow_lan !== allowLan || status.saved.config.allow_forward !== allowForward)}
@@ -149,7 +176,8 @@
     <button
       type="button"
       onclick={() => arm(false)}
-      disabled={busy}
+      disabled={busy || exitNode}
+      data-testid="killswitch-arm"
       class="py-1 px-3 rounded border border-neonOrange/60 text-neonOrange text-[11px] font-mono"
     >
       {status?.armed ? 'Arm again' : 'Arm'}
@@ -166,7 +194,7 @@
       <button
         type="button"
         onclick={() => arm(true)}
-        disabled={busy}
+        disabled={busy || exitNode}
         data-testid="killswitch-arm-admin"
         class="py-1 px-3 rounded border border-red-800 text-red-300 text-[11px] font-mono"
       >

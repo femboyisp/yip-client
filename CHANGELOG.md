@@ -12,7 +12,9 @@
   can arm it without a password only while the tunnel is up. See "Linux
   Kill Switch" in the client guide, including what it can't let through
   yet (TLS peers without a fixed address, relays and controllers given by
-  name).
+  name) and what it does not cover. While it is armed the internet is
+  blocked; it can't be armed for an exit node until a yip release lets
+  yipd mark its own traffic.
 
 ### Fixed
 
