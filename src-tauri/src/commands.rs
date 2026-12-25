@@ -4511,8 +4511,12 @@ mod tests {
             }
         }));
         state.connect_profile_inner("prof-1").await.unwrap();
+        // The link reports Connected once subscribed, before it has read
+        // the first frame: wait for both.
         for _ in 0..200 {
-            if state.tunnel_state() == TunnelState::Connected {
+            if state.tunnel_state() == TunnelState::Connected
+                && frames.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
