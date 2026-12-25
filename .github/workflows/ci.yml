@@ -161,13 +161,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Run Android Unit Tests
         run: cd android && ./gradlew testDebugUnitTest
@@ -274,7 +274,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -297,7 +297,12 @@ jobs:
           cargo ndk -t x86_64 -o android/app/src/main/jniLibs build -p yip-core --release --locked
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@v5
+
+      # Everything that downloads happens here, before the emulator starts,
+      # with up to 3 tries. The emulator step only installs and runs.
+      - name: Build app and test APKs (retried on download failures)
+        run: scripts/android-instrumented.sh build
 
       - name: Enable KVM for Android Emulator
         run: |
@@ -314,4 +319,4 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
-          script: cd android && ./gradlew connectedDebugAndroidTest -PincludeX86_64
+          script: scripts/android-instrumented.sh run
