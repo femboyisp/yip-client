@@ -264,7 +264,7 @@ tunnel, and the service log says so.
   when it disappears: at once when nftables reports the change, otherwise
   at the next check a few seconds later. A firewall reload that flushes the
   whole ruleset still lets traffic out for a moment, until the re-arm
-  (usually milliseconds, measured in the tests at well under a second):
+  (about a tenth of a second in the tests):
   internet traffic too, not only the LAN. On Void Linux the package's runit
   service `yip-netguard` does the same, but runit starts services in
   parallel, so at boot an interface brought up by another service (dhcpcd,

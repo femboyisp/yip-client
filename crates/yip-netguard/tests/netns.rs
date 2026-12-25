@@ -156,6 +156,13 @@ impl Drop for Cleanup {
             let _ = c.wait();
         }
         for ns in &self.namespaces {
+            // Everything still running in it (a watcher's `nft monitor`
+            // outlives the watcher), then the namespace.
+            if let Ok(out) = Command::new("ip").args(["netns", "pids", ns]).output() {
+                for pid in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                    let _ = Command::new("kill").args(["-KILL", pid]).status();
+                }
+            }
             let _ = Command::new("ip").args(["netns", "del", ns]).status();
         }
         // Empty once their processes are gone; rmdir is how cgroups go away.
@@ -1051,7 +1058,10 @@ while True:
 /// Packets the router forwarded from the client other than the allowed
 /// underlay and control traffic.
 fn router_leaks(router: &str) -> u64 {
-    let chain = ns_must(router, &["nft", "list", "chain", "inet", "ygk_leak", "fwd"]);
+    let chain = ns_must(
+        router,
+        &["nft", "list", "chain", "inet", "ygk_leak", "seen"],
+    );
     chain
         .lines()
         .find(|l| l.contains("counter") && !l.contains("accept"))
@@ -1103,6 +1113,18 @@ fn routed_lab(rp: &str) {
     for ns in [&client, &router, &far] {
         must("ip", &["netns", "add", ns]);
         must("ip", &["-n", ns, "link", "set", "lo", "up"]);
+        // No duplicate address detection on the links made below: a
+        // tentative link-local address can't send neighbour solicitations,
+        // which loses the first IPv6 packets.
+        ns_must(
+            ns,
+            &[
+                "sysctl",
+                "-qw",
+                "net.ipv6.conf.all.accept_dad=0",
+                "net.ipv6.conf.default.accept_dad=0",
+            ],
+        );
     }
     must(
         "ip",
@@ -1184,7 +1206,7 @@ fn routed_lab(rp: &str) {
     // The router counts what it forwards from the client, apart from the
     // underlay peers and the control server.
     let leak_rules = "table inet ygk_leak {
-  chain fwd {
+  chain seen {
     type filter hook forward priority 0; policy accept;
     iifname \"veth-r\" ip daddr 10.234.0.9 udp dport 4500 accept
     iifname \"veth-r\" ip6 daddr { 2001:db8:34::9, fd34::9 } udp dport 4500 accept
@@ -1233,8 +1255,16 @@ fn routed_lab(rp: &str) {
         ],
     ));
     wait_for("far listener", || dir.join("far.log.ready").exists());
-    assert_eq!(lab.probe("udp", "10.234.0.9", 4500, "pre"), "sent");
-    assert!(lab.received("pre"), "routing works before arming");
+    for (host, payload) in [
+        ("10.234.0.9", "pre4"),
+        ("2001:db8:34::9", "pre6"),
+        ("fd34::9", "preula"),
+    ] {
+        // Neighbour discovery on two hops may drop the very first packet.
+        wait_for(&format!("{host}: routing before arming"), || {
+            lab.probe("udp", host, 4500, payload) == "sent" && lab.received(payload)
+        });
+    }
 
     // Returns the fake yipd's pid (`ip netns exec` execs the command).
     let spawn_yipd = |cleanup: &mut Cleanup| -> String {
@@ -1389,16 +1419,16 @@ fn routed_lab(rp: &str) {
     assert!(lab.received("after6"));
 
     // Another program flushes the ruleset (a firewall reload). The watcher
-    // polls only every 10 minutes here, so a quick re-arm comes from the
+    // polls only once a minute here (the longest it allows), so a quick re-arm comes from the
     // nftables event. Nothing blocks between the flush and the re-arm; the
     // router counts what got out in that gap.
     must("kill", &[&first_watcher]);
-    let watcher = lab.spawn_watcher_every("600");
+    let watcher = lab.spawn_watcher_every("60");
     let watcher_pid = watcher.id().to_string();
     cleanup.children.push(watcher);
     // A flush right after the watcher (and its `nft monitor`) started,
     // possibly before the monitor subscribed: the passes it does shortly
-    // after each start catch it, well before the 600 s poll.
+    // after each start catch it, well before the 60 s poll.
     std::thread::sleep(Duration::from_millis(100));
     let t0 = Instant::now();
     ns_must(&client, &["nft", "flush", "ruleset"]);
@@ -1436,7 +1466,7 @@ fn routed_lab(rp: &str) {
         while !has_table() {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
-                "{what}: no re-arm within 5 s of a flush (the poll is 600 s, so the event did not work)"
+                "{what}: no re-arm within 5 s of a flush (the poll is 60 s, so the event did not work)"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
