@@ -2917,13 +2917,12 @@ mod tests {
         assert_eq!(state.split_warning(), None);
     }
 
-    /// Every command the web view can call that returns a profile or a
-    /// configuration returns no secret value: checked on the output of
-    /// each one for a profile holding all five secrets, and on the source
-    /// for every registered command (none returns a whole `Profile`, and
-    /// the native provider config is not registered).
+    /// Commands return the UI view of a profile: checked on the output of
+    /// each one for a profile with every field set, and on the source for
+    /// every registered command (none returns a whole `Profile`, and the
+    /// mobile bridge's provider config is not registered).
     #[tokio::test]
-    async fn no_command_returns_a_secret_to_the_web_view() {
+    async fn profile_commands_return_the_ui_view() {
         let secrets = [
             "5ec7e7000000000000000000000000000000000000000000000000000000a001",
             "5ec7e7000000000000000000000000000000000000000000000000000000a002",
@@ -2975,6 +2974,24 @@ mod tests {
             serde_json::to_value(state.set_profile_mdns_for_ui(&a.id, true).unwrap()).unwrap(),
         );
         add(
+            "update_daita_config",
+            serde_json::to_value(profile_for_ui(
+                &state
+                    .update_daita_config_inner(&a.id, DaitaConfig::default())
+                    .unwrap(),
+            ))
+            .unwrap(),
+        );
+        add(
+            "update_fec_config",
+            serde_json::to_value(profile_for_ui(
+                &state
+                    .update_fec_config_inner(&a.id, FecConfig::default())
+                    .unwrap(),
+            ))
+            .unwrap(),
+        );
+        add(
             "get_split_tunnel_config",
             serde_json::to_value(state.get_split_tunnel_config_inner(&a.id).unwrap()).unwrap(),
         );
@@ -2998,7 +3015,7 @@ mod tests {
             for secret in secrets {
                 assert!(
                     !out.contains(secret),
-                    "{name} returns a secret value: {out}"
+                    "{name} returns a field the UI view leaves out: {out}"
                 );
             }
         }

@@ -370,8 +370,8 @@ pub fn run() {
             commands::export_wireshark_dissector,
             commands::get_crypto_sessions,
             commands::trigger_peer_rekey,
-            // Not `get_mobile_provider_config`: it builds the native
-            // provider config with the profile's keys, for native code only.
+            // Not `get_mobile_provider_config`: it is for the mobile
+            // bridge only.
             commands::get_ios_app_group_path,
             commands::derive_node_ipv6,
             commands::set_crypto_workers,
