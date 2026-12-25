@@ -17,7 +17,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // Verify system nodes & protocols
     await expect(page.getByText('// CONTROL NODE')).toBeVisible();
     await expect(page.getByText('USERSPACE ENGINE')).toBeVisible();
-    await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
+    await expect(page.getByText('YIPD CONNECTED')).toBeVisible();
     await expect(page.getByText(/(?:ML-KEM-768|ML-KEM-512) \(FIPS 203\)/).first()).toBeVisible();
 
     // Verify footer branding
@@ -65,7 +65,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByRole('button', { name: 'CONNECTED' })).toBeVisible();
     await expect(page.getByText('fd00:yip:4f9a::2a').first()).toBeVisible();
     await expect(page.getByText('● MESH ONLINE')).toBeVisible();
-    await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
+    await expect(page.getByText('YIPD CONNECTED')).toBeVisible();
   });
 
   test('3. Profile switching: switches between saved mesh networks and reflects active profile', async ({ page }) => {
@@ -292,10 +292,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('p99 PEAK')).toBeVisible();
     await expect(page.getByText('JITTER', { exact: true })).toBeVisible();
 
-    await expect(page.getByText('5.8 ms')).toBeVisible();
-    await expect(page.getByText('11.4 ms')).toBeVisible();
-    await expect(page.getByText('18.2 ms')).toBeVisible();
-    await expect(page.getByText('±1.4 ms')).toBeVisible();
+    // No RTT samples are recorded: NO DATA, not 0.0 ms.
+    await expect(page.getByTestId('latency-p50')).toHaveText('NO DATA');
+    await expect(page.getByTestId('latency-jitter')).toHaveText('NO DATA');
 
     // Check Bucket Labels
     await expect(page.getByText('< 5ms')).toBeVisible();
@@ -326,7 +325,15 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('RECOVERY EFFICIENCY:').locator('..').getByText('100.0%')).toBeVisible();
   });
 
-  test('11. Active Overlay Routing Table: collapsible route view, next hops, DERP/P2P badges, and MTU margins', async ({ page }) => {
+  test('11. Active Overlay Routing Table: hidden while nothing reports routes; with routes, a collapsible view with next hops, badges and MTU margins', async ({ page }) => {
+    // Like the app, the preview reports no routes: no table at all.
+    await page.goto('/');
+    await expect(page.getByText('MESH DIAGNOSTICS & JITTER ENGINE')).toBeVisible();
+    await expect(page.getByTestId('route-table')).toHaveCount(0);
+
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_ROUTES__?: boolean }).__YIP_PREVIEW_ROUTES__ = true;
+    });
     await page.goto('/');
 
     // Check Route Table Section
@@ -424,7 +431,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
     // 4. No in-app handshake: the only handshakes are yipd's (#52).
     await expect(page.getByRole('button', { name: 'TEST HYBRID REKEY' })).toHaveCount(0);
 
-    // 5. Strict Zero-Emoji Rule check
+    // 5. A name the peer chose itself: the same marker as the peer list.
+    await page.getByPlaceholder('a peer name, e.g. laptop.yip').fill('node-tokyo-edge.yip');
+    await page.getByRole('button', { name: /RESOLVE DOMAIN/i }).click();
+    await expect(page.getByTestId('dns-name-unverified')).toHaveText('(unverified name)');
+    await expect(page.getByTestId('dns-name-conflict')).toHaveCount(0);
+
+    // 6. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();
@@ -638,7 +651,9 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('RTT LATENCY', { exact: true })).toBeVisible();
     await expect(page.getByText('RTT CATEGORY', { exact: true })).toBeVisible();
     await expect(page.getByText('PQC KEM ALGO', { exact: true })).toBeVisible();
-    await expect(page.getByText('HOP METRIC', { exact: true })).toBeVisible();
+    // Nothing reports routes, so there is no metric to show at all.
+    await expect(page.getByText('ROUTE METRIC', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('HOP METRIC', { exact: true })).toHaveCount(0);
 
     // Click a peer node to inspect remote peer details
     const peerNode = page.locator('g[aria-label="core-relay-us-east node"]');
@@ -646,7 +661,19 @@ test.describe('YIP Client E2E Lifecycle', () => {
       await peerNode.click();
       await expect(page.getByText('NODE INSPECTOR: core-relay-us-east')).toBeVisible();
       await expect(page.getByText('DERP RELAY').first()).toBeVisible();
+      await expect(page.getByTestId('topology-name-unverified')).toHaveCount(0);
     }
+
+    // A name the peer chose itself carries the peer list's marker, on the
+    // graph itself (before any node is selected) and in the inspector.
+    const tokyoNode = page.locator('g[aria-label="node-tokyo-edge (unverified name) node"]');
+    await expect(tokyoNode.getByTestId('topology-node-unverified')).toHaveText('(unverified name)');
+    await expect(
+      page.locator('g[aria-label="core-relay-us-east node"]').getByTestId('topology-node-unverified')
+    ).toHaveCount(0);
+    await tokyoNode.click();
+    await expect(page.getByText('NODE INSPECTOR: node-tokyo-edge')).toBeVisible();
+    await expect(page.getByTestId('topology-name-unverified')).toHaveText('(unverified name)');
 
     // 9. Strict Zero-Emoji Rule check
     const bodyContent = await page.textContent('body');
@@ -750,7 +777,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await page.goto('/');
 
     // 1. Verify Card Header & Badges
-    await expect(page.getByText('MAGICDNS OVERLAY SPLITTER & ENCRYPTED RESOLVER')).toBeVisible();
+    await expect(page.getByText('MAGICDNS OVERLAY SPLITTER & RESOLVER')).toBeVisible();
     await expect(page.getByText('YIP MESH NAME RESOLUTION (.YIP) AND DOH/DOT UPSTREAMS (SAVED SETTINGS)')).toBeVisible();
     await expect(page.getByRole('button', { name: 'MAGICDNS ON' })).toBeVisible();
     await expect(page.getByTestId('dns-apply-status')).toHaveText('SAVED TO PROFILE, NOT APPLIED BY YIPD YET');
@@ -793,6 +820,10 @@ test.describe('YIP Client E2E Lifecycle', () => {
     const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
     expect(bodyContent).not.toBeNull();
     expect(emojiRegex.test(bodyContent!)).toBe(false);
+    // No encrypted DNS is done: no TLS/HTTP version or DoH/DoT port shown.
+    await expect(page.getByTestId('dns-doh-not-used')).toBeVisible();
+    await expect(page.getByText('TLS 1.3 / HTTP/2')).toHaveCount(0);
+    await expect(page.getByText('443 (DoH) / 853 (DoT)')).toHaveCount(0);
   });
 
   test('28. Key backup: phrase seals the keys into a file, verified with the phrase typed again, restored after a preview', async ({ page }) => {
@@ -890,7 +921,13 @@ test.describe('YIP Client E2E Lifecycle', () => {
       (window as unknown as { __YIP_PREVIEW_YIPD_OFFLINE__?: boolean }).__YIP_PREVIEW_YIPD_OFFLINE__ = true;
     });
     await expect(rtt).toContainText('NO DATA', { timeout: 5000 });
-    await expect(page.getByText('DOWN:', { exact: true }).locator('..')).toContainText('0.0');
+    // No rate is measured with yipd gone: NO DATA, not a made-up 0.0 Mbps.
+    await expect(page.getByTestId('throughput-down')).toHaveText('NO DATA');
+    await expect(page.getByTestId('throughput-up')).toHaveText('NO DATA');
+    await expect(page.getByText('DOWN:', { exact: true }).locator('..')).not.toContainText('0.0');
+    await expect(page.getByText('PEAK NO DATA', { exact: true })).toBeVisible();
+    // No measured samples are drawn (no zero points) once yipd is gone.
+    await expect(page.locator('[data-testid="throughput-sample"][data-measured="true"]')).toHaveCount(0);
   });
 
   test('30. Clipboard: a clear that cannot read the clipboard stays pending, warns, and retries on focus', async ({ page }) => {
@@ -944,7 +981,7 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByTestId('split-push-warning')).toContainText('turned off in yipd');
     // The card does not claim this profile's rules are in force.
     await expect(page.getByText(/yipd currently BLOCKS/)).toHaveCount(0);
-    await expect(page.getByText('MESH SYNCHRONIZED')).toBeVisible();
+    await expect(page.getByText('YIPD CONNECTED')).toBeVisible();
 
     // yipd accepts the next switch: both warnings go away.
     await page.evaluate(() => {
@@ -1197,5 +1234,168 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(arch.getByTestId('peer-name-unverified')).toHaveCount(0);
     await expect(arch.getByTestId('peer-resolved-name')).toHaveCount(0);
     await expect(arch.getByTestId('peer-controller-name')).toHaveCount(0);
+  });
+
+  test('39. A 63-character unverified name keeps its marker visible in the peer list, DNS tester and topology', async ({ page }) => {
+    const long = 'a'.repeat(30) + '-' + 'b'.repeat(32);
+    expect(long.length).toBe(63);
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_LONG_PEER_NAME__?: boolean }).__YIP_PREVIEW_LONG_PEER_NAME__ = true;
+    });
+    await page.goto('/');
+
+    // The marker is on screen and not covered or clipped: the point at its
+    // centre belongs to it.
+    const unclipped = async (marker: import('@playwright/test').Locator) => {
+      await marker.scrollIntoViewIfNeeded();
+      await expect(marker).toBeVisible();
+      const hit = await marker.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        let clip = el.parentElement;
+        while (clip) {
+          const c = clip.getBoundingClientRect();
+          const style = getComputedStyle(clip);
+          if (style.overflow !== 'visible' || style.overflowX !== 'visible') {
+            if (r.right > c.right + 0.5 || r.left < c.left - 0.5) return false;
+          }
+          clip = clip.parentElement;
+        }
+        return at === el || el.contains(at);
+      });
+      expect(hit).toBe(true);
+    };
+
+    const row = page.locator('tr').filter({ hasText: long.slice(0, 20) });
+    await unclipped(row.getByTestId('peer-name-unverified'));
+
+    await page.getByPlaceholder('a peer name, e.g. laptop.yip').fill(`${long}.yip`);
+    await page.getByRole('button', { name: /RESOLVE DOMAIN/i }).click();
+    await expect(page.getByTestId('dns-authority')).toHaveText(`mesh-node:${long}`);
+    await unclipped(page.getByTestId('dns-name-unverified'));
+
+    await page.locator(`g[aria-label="${long} (unverified name) node"]`).click();
+    await unclipped(page.getByTestId('topology-name-unverified'));
+  });
+
+  test('40. Relayed peers with the same address stay separate rows and nodes; an unmeasured one is neutral and left out of AVG RTT, one below 1 ms reads <1 ms', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_RELAYED_PEERS__?: boolean }).__YIP_PREVIEW_RELAYED_PEERS__ = true;
+    });
+    await page.goto('/');
+
+    // Peer list: one row each, though both read "relayed".
+    await expect(page.getByTestId('peer-name').filter({ hasText: 'relayed-aa01aa01' })).toHaveCount(1);
+    await expect(page.getByTestId('peer-name').filter({ hasText: 'relayed-bb02bb02' })).toHaveCount(1);
+    await expect(page.getByTestId('peer-name').filter({ hasText: 'relayed-cc03cc03' })).toHaveCount(1);
+    // Measured below 1 ms: "<1 ms", not NO DATA; never measured: NO DATA.
+    const row = (id: string) => page.locator('tr', { has: page.getByTestId('peer-name').filter({ hasText: id }) });
+    await expect(row('relayed-cc03cc03').getByTestId('peer-rtt')).toHaveText('<1 ms');
+    // RTT, RX and TX: never measured, and no bytes counted per peer.
+    await expect(row('relayed-aa01aa01').getByText('NO DATA', { exact: true })).toHaveCount(3);
+
+    // Topology: two nodes, the unmeasured one neutral, not OPTIMAL.
+    const unmeasured = page.locator('g[aria-label="relayed-aa01aa01 node"]');
+    const measured = page.locator('g[aria-label="relayed-bb02bb02 node"]');
+    await expect(unmeasured).toHaveCount(1);
+    await expect(measured).toHaveCount(1);
+    await expect(unmeasured).toHaveAttribute('data-latency', 'Unmeasured');
+    await expect(measured).toHaveAttribute('data-latency', 'Normal');
+    await expect(page.locator('g[aria-label="relayed-cc03cc03 node"]')).toHaveAttribute('data-latency', 'Optimal');
+    await expect(page.getByText('NOT MEASURED', { exact: true })).toBeVisible();
+
+    // AVG RTT over the measured peers only, the one below 1 ms counted as 0:
+    // (12.4 + 84.1 + 4.2 + 28.7 + 40 + 0) / 6.
+    await expect(page.getByTestId('topology-avg-rtt')).toHaveText('28.2 ms');
+
+    await unmeasured.click();
+    await expect(page.getByText('NODE INSPECTOR: relayed-aa01aa01')).toBeVisible();
+    await page.locator('g[aria-label="relayed-cc03cc03 node"]').click();
+    await expect(page.getByText('NODE INSPECTOR: relayed-cc03cc03')).toBeVisible();
+    await expect(page.getByText('<1 ms', { exact: true }).last()).toBeVisible();
+    // Several peers share the tunnel's counters: no bytes per peer, NO DATA, not 0 B.
+    await expect(page.getByTestId('topology-rx-tx')).toHaveText('NO DATA / NO DATA');
+    await expect(row('relayed-cc03cc03')).not.toContainText('0 B');
+  });
+
+  test('41. Certificate card: yipd sent no certificate details, so lifetime and renewals read NO DATA', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_CERT_NO_DETAILS__?: boolean }).__YIP_PREVIEW_CERT_NO_DETAILS__ = true;
+    });
+    await page.goto('/');
+    await expect(page.getByText('NODE CERTIFICATE (YIPD)')).toBeVisible();
+    const lifetime = page.getByText('CERTIFICATE LIFETIME', { exact: true }).locator('..');
+    await expect(lifetime).toContainText('NO DATA');
+    await expect(lifetime).not.toContainText('EXPIRED');
+    await expect(lifetime).not.toContainText('0s');
+    await expect(page.getByText('RENEWALS', { exact: true }).locator('..')).toContainText('NO DATA');
+    // No renewal marker at a made-up threshold.
+    await expect(page.locator('[title="yipd renewal threshold"]')).toHaveCount(0);
+  });
+
+  test('42. A peer never reached is NOT CONNECTED: not online, not a relay hop; the local node has no byte counts', async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_UNREACHED_PEER__?: boolean }).__YIP_PREVIEW_UNREACHED_PEER__ = true;
+    });
+    await page.goto('/');
+
+    // Five peers known, four with an established session.
+    await expect(page.getByText('never-reached-peer').first()).toBeVisible();
+    await expect(page.getByText('4 ONLINE')).toBeVisible();
+    await expect(page.getByText('5 ONLINE')).toHaveCount(0);
+    const row = page.locator('tr', { has: page.getByTestId('peer-name').filter({ hasText: 'never-reached-peer' }) });
+    await expect(row.getByTestId('peer-transport')).toHaveText('NOT CONNECTED');
+    await expect(row).not.toContainText('RELAY HOPS');
+    // Latency, RX and TX: nothing measured or counted.
+    await expect(row.getByText('NO DATA', { exact: true })).toHaveCount(3);
+    await expect(row).not.toContainText('0 B');
+
+    // Topology: counted neither as direct nor as relay (2 + 2 of the four).
+    await expect(page.getByText('RELAYS:', { exact: true }).locator('..')).toContainText('2');
+    await expect(page.getByText('DIRECT:', { exact: true }).locator('..')).toContainText('2');
+
+    // The local node is selected first: nothing counts its bytes.
+    await expect(page.getByTestId('topology-rx-tx')).toHaveText('NO DATA / NO DATA');
+
+    await page.locator('g[aria-label="never-reached-peer node"]').click();
+    await expect(page.getByText('NODE INSPECTOR: never-reached-peer')).toBeVisible();
+    await expect(page.getByTestId('topology-not-connected')).toHaveText('NOT CONNECTED');
+    const inspector = page.getByText('NODE INSPECTOR: never-reached-peer').locator('..');
+    await expect(inspector).not.toContainText('DERP RELAY');
+    await expect(inspector).not.toContainText('DIRECT P2P');
+  });
+
+  test('43. While yipd streams frames, the periodic status refresh keeps their figures', async ({ page }) => {
+    // Paused: time moves only with runFor, so the refresh lands on a known frame.
+    await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>).__yipTestTelemetry = true;
+    });
+    await page.goto('/');
+    const down = page.getByTestId('throughput-down');
+    // The snapshot's demo figure (it varies), before any frame.
+    await expect(down).toContainText('Mbps');
+    await page.waitForFunction(() => '__yipFeedTelemetry' in window);
+    const feed = (seq: number) =>
+      page.evaluate((seq) => {
+        const w = window as unknown as Record<string, (f: unknown) => void>;
+        w.__yipFeedTelemetry({ seq, down_mbps: 12.3, up_mbps: 4.5, fec_recovery_rate: null, avg_rtt_ms: 7.7 });
+      }, seq);
+    await feed(1);
+    await expect(down).toContainText('12.3');
+    // One frame a second. Frame 16 comes 15 s after the start-up refresh,
+    // so it also refreshes status and the certificate. No frame follows it:
+    // a later frame would put its figures back over a refresh that dropped
+    // them, and hide the bug.
+    for (let seq = 2; seq <= 16; seq++) {
+      await page.clock.runFor(1000);
+      await feed(seq);
+    }
+    // The refresh has settled (it only awaits resolved promises here).
+    await page.waitForTimeout(300);
+    await expect(down).toContainText('12.3');
+    await expect(page.getByTestId('throughput-up')).toContainText('4.5');
   });
 });

@@ -264,21 +264,38 @@ extension Profile {
     }
 }
 
+/// A measured RTT for display: "<1 ms" below one millisecond (the engine
+/// counts whole milliseconds, so 0 is a real reading); nil when not measured.
+public func formatRtt(_ ms: Double?) -> String? {
+    guard let ms, ms.isFinite else { return nil }
+    return ms < 1 ? "<1 ms" : String(format: "%.1f ms", ms)
+}
+
 public struct PeerInfo: Identifiable, Hashable {
     public let id: String
     public var endpoint: String
-    public var rttMs: Double
+    /// nil until measured; 0 is a real reading below 1 ms.
+    public var rttMs: Double?
     public var handshakeSecsAgo: Int
     public var pqKyberState: String
     public var alias: String?
+    /// The alias is the controller's suggestion, signed by nobody.
+    public var nameUnverified: Bool
+    /// A handshake completed; until then `handshakeSecsAgo` means nothing.
+    public var handshakeSeen: Bool
+
+    /// Whether an RTT was measured.
+    public var rttMeasured: Bool { rttMs != nil }
 
     public init(
         id: String,
         endpoint: String,
-        rttMs: Double,
+        rttMs: Double?,
         handshakeSecsAgo: Int,
         pqKyberState: String,
-        alias: String? = nil
+        alias: String? = nil,
+        nameUnverified: Bool = false,
+        handshakeSeen: Bool = true
     ) {
         self.id = id
         self.endpoint = endpoint
@@ -286,7 +303,72 @@ public struct PeerInfo: Identifiable, Hashable {
         self.handshakeSecsAgo = handshakeSecsAgo
         self.pqKyberState = pqKyberState
         self.alias = alias
+        self.nameUnverified = nameUnverified
+        self.handshakeSeen = handshakeSeen
     }
+}
+
+/// Shown in a tile for a figure that was not measured (rates and RTT alike).
+public let noDataDash = "—"
+
+/// A measured rate with one decimal, or nil when it was not measured.
+public func formatMbps(_ mbps: Double?) -> String? {
+    guard let mbps, mbps.isFinite else { return nil }
+    return String(format: "%.1f", mbps)
+}
+
+/// Mbit/s between two readings of a byte counter, rounded to 0.1. nil (not
+/// measured) for the first reading (`prevAt` nil), when no time passed, or
+/// when the counter went back (a new tunnel): never a made-up 0.0.
+public func mbpsBetween(prevBytes: UInt64, prevAt: TimeInterval?, nowBytes: UInt64, nowAt: TimeInterval) -> Double? {
+    guard let prevAt, nowAt > prevAt, nowBytes >= prevBytes else { return nil }
+    let mbps = Double(nowBytes - prevBytes) * 8.0 / 1_000_000.0 / (nowAt - prevAt)
+    return (mbps * 10).rounded() / 10
+}
+
+/// The engine's `peers` array (stats JSON) as peer cards. A JSON null RTT
+/// stays nil (not measured); 0 is a real reading below 1 ms. A peer without
+/// `handshake_seen` has had no handshake.
+public func parseEnginePeers(_ peersArray: [[String: Any]]?) -> [PeerInfo] {
+    guard let peersArray else { return [] }
+    return peersArray.compactMap { p in
+        guard let id = p["id"] as? String,
+              let endpoint = p["endpoint"] as? String else { return nil }
+        // NSNull (JSON null) is not an NSNumber: nil, not 0.
+        let rtt = (p["rtt_ms"] as? NSNumber)?.doubleValue
+        let handshake = (p["handshake_secs_ago"] as? NSNumber)?.intValue ?? 0
+        let kyber = p["pq_kyber_state"] as? String ?? "unknown"
+        let alias = p["alias"] as? String ?? "peer-\(id.prefix(6))"
+        let unverified = (p["name_unverified"] as? Bool) ?? false
+        let seen = (p["handshake_seen"] as? Bool) ?? false
+        return PeerInfo(
+            id: id, endpoint: endpoint, rttMs: rtt, handshakeSecsAgo: handshake,
+            pqKyberState: kyber, alias: alias, nameUnverified: unverified, handshakeSeen: seen
+        )
+    }
+}
+
+/// Peers a handshake completed with: only those count as online.
+public func countOnlinePeers(_ peers: [PeerInfo]) -> Int {
+    peers.filter(\.handshakeSeen).count
+}
+
+/// The runs of consecutive measured (non-nil) samples, each with the
+/// samples' positions in `series`: each run is drawn as its own line, so
+/// an unmeasured sample is a gap.
+public func measuredRuns(_ series: [Double?]) -> [[(index: Int, value: Double)]] {
+    var runs: [[(index: Int, value: Double)]] = []
+    var current: [(index: Int, value: Double)] = []
+    for (index, value) in series.enumerated() {
+        if let value, value.isFinite {
+            current.append((index: index, value: value))
+        } else if !current.isEmpty {
+            runs.append(current)
+            current = []
+        }
+    }
+    if !current.isEmpty { runs.append(current) }
+    return runs
 }
 
 public enum DaitaMode: String, CaseIterable, Identifiable {
@@ -331,19 +413,24 @@ public enum StunNatType: String, CaseIterable {
     public var label: String { rawValue }
 }
 
+/// A NAT probe result. The engine reports none yet, so every field starts
+/// unknown (nil) and the card is hidden until there is a result.
 public struct NatProbeInfo: Hashable {
-    public var stunType: StunNatType
+    public var stunType: StunNatType?
     public var publicEndpoint: String
     public var localEndpoint: String
-    public var holePunchStatus: String
-    public var stunRttMs: Double
+    public var holePunchStatus: String?
+    public var stunRttMs: Double?
+
+    /// Whether anything was measured: only then is the card shown.
+    public var hasResult: Bool { stunType != nil }
 
     public init(
-        stunType: StunNatType = .openInternet,
+        stunType: StunNatType? = nil,
         publicEndpoint: String = "",
         localEndpoint: String = "",
-        holePunchStatus: String = "Inactive",
-        stunRttMs: Double = 0.0
+        holePunchStatus: String? = nil,
+        stunRttMs: Double? = nil
     ) {
         self.stunType = stunType
         self.publicEndpoint = publicEndpoint
@@ -360,15 +447,16 @@ public struct TelemetryDataPoint: Identifiable {
 }
 
 public struct TelemetrySnapshot: Hashable {
-    public var downHistory: [Double]
-    public var upHistory: [Double]
+    /// Throughput history; a nil sample was not measured and is drawn as a gap.
+    public var downHistory: [Double?]
+    public var upHistory: [Double?]
     public var latencyHistory: [Double]
     public var packetStats: PacketStats
     public var natProbe: NatProbeInfo
 
     public init(
-        downHistory: [Double] = [],
-        upHistory: [Double] = [],
+        downHistory: [Double?] = [],
+        upHistory: [Double?] = [],
         latencyHistory: [Double] = [],
         packetStats: PacketStats = PacketStats(),
         natProbe: NatProbeInfo = NatProbeInfo()

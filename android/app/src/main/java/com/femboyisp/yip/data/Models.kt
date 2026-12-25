@@ -10,20 +10,93 @@ data class VpnState(
     val connected: Boolean = false,
     val overlayIp: String? = null,
     val networkId: String? = null,
-    val rttMs: Double = 0.0,
-    val downMbps: Double = 0.0,
-    val upMbps: Double = 0.0,
+    /** Average over measured peers; null until one is measured. */
+    val rttMs: Double? = null,
+    /** Measured between two counter readings; null (shown as a dash) until then, never 0.0. */
+    val downMbps: Double? = null,
+    val upMbps: Double? = null,
     val status: ConnectionStatus = if (connected) ConnectionStatus.CONNECTED else ConnectionStatus.DISCONNECTED
 )
 
 data class PeerInfo(
     val id: String,
     val endpoint: String,
-    val rttMs: Double,
+    /** null until measured; 0 is a real reading below 1 ms. */
+    val rttMs: Double?,
     val handshakeSecsAgo: Long,
     val pqKyberState: String,
-    val alias: String? = null
-)
+    val alias: String? = null,
+    /** The alias is the controller's suggestion, signed by nobody. */
+    val nameUnverified: Boolean = false,
+    /** A handshake completed; until then [handshakeSecsAgo] means nothing. */
+    val handshakeSeen: Boolean = true
+) {
+    /** Whether an RTT was measured. */
+    val rttMeasured: Boolean get() = rttMs != null
+}
+
+/**
+ * A measured RTT for display: "<1 ms" below one millisecond (the engine
+ * counts whole milliseconds, so 0 is a real reading); null when not measured.
+ */
+fun formatRtt(ms: Double?): String? = when {
+    ms == null || ms.isNaN() -> null
+    ms < 1.0 -> "<1 ms"
+    else -> String.format(java.util.Locale.US, "%.1f ms", ms)
+}
+
+/** Peers a handshake completed with: only those count as online. */
+fun countOnlinePeers(peers: List<PeerInfo>): Int = peers.count { it.handshakeSeen }
+
+/** Shown in a tile for a figure that was not measured (rates and RTT alike). */
+const val NO_DATA_DASH = "—"
+
+/** A measured rate with one decimal, or null when it was not measured. */
+fun formatMbps(mbps: Double?): String? =
+    if (mbps == null || mbps.isNaN()) null else String.format(java.util.Locale.US, "%.1f", mbps)
+
+/**
+ * Mbit/s between two readings of a byte counter, rounded to 0.1. Null (not
+ * measured) for the first reading ([prevAtMs] 0), when no time passed, or
+ * when the counter went back (a new tunnel): never a made-up 0.0 or a
+ * cumulative total read as a rate.
+ */
+fun mbpsBetween(prevBytes: Long, prevAtMs: Long, nowBytes: Long, nowAtMs: Long): Double? {
+    if (prevAtMs <= 0L || nowAtMs <= prevAtMs || nowBytes < prevBytes) return null
+    val secs = (nowAtMs - prevAtMs) / 1000.0
+    val mbps = (nowBytes - prevBytes) * 8.0 / 1_000_000.0 / secs
+    return kotlin.math.round(mbps * 10.0) / 10.0
+}
+
+/**
+ * The engine's `peers` array (stats JSON) as peer cards. A JSON null RTT
+ * stays null (not measured); 0 is a real reading below 1 ms. A peer without
+ * `handshake_seen` has had no handshake.
+ */
+fun parseEnginePeers(peersArray: org.json.JSONArray?): List<PeerInfo> {
+    if (peersArray == null) return emptyList()
+    val peers = mutableListOf<PeerInfo>()
+    for (i in 0 until peersArray.length()) {
+        val p = peersArray.optJSONObject(i) ?: continue
+        peers.add(
+            PeerInfo(
+                id = p.optString("id"),
+                endpoint = p.optString("endpoint"),
+                rttMs = if (p.isNull("rtt_ms")) {
+                    null
+                } else {
+                    p.optDouble("rtt_ms").takeUnless { it.isNaN() }
+                },
+                handshakeSecsAgo = p.optLong("handshake_secs_ago", 0L),
+                pqKyberState = p.optString("pq_kyber_state", "unknown"),
+                alias = p.optString("alias"),
+                nameUnverified = p.optBoolean("name_unverified", false),
+                handshakeSeen = p.optBoolean("handshake_seen", false)
+            )
+        )
+    }
+    return peers
+}
 
 enum class RouteMode(
     val wireValue: String,
@@ -123,17 +196,25 @@ enum class StunNatType(val label: String) {
     OPEN("Open Internet")
 }
 
+/**
+ * A NAT probe result. The mobile engine reports none yet, so every field
+ * starts unknown (null) and the card is hidden until there is a result.
+ */
 data class NatProbeInfo(
-    val stunType: StunNatType = StunNatType.OPEN,
+    val stunType: StunNatType? = null,
     val publicEndpoint: String = "",
     val localEndpoint: String = "",
-    val holePunchStatus: String = "Inactive",
-    val stunRttMs: Double = 0.0
-)
+    val holePunchStatus: String? = null,
+    val stunRttMs: Double? = null
+) {
+    /** Whether anything was measured: only then is the card shown. */
+    val hasResult: Boolean get() = stunType != null
+}
 
 data class TelemetrySnapshot(
-    val downHistory: List<Float> = emptyList(),
-    val upHistory: List<Float> = emptyList(),
+    /** Throughput history; a null sample was not measured and is drawn as a gap. */
+    val downHistory: List<Float?> = emptyList(),
+    val upHistory: List<Float?> = emptyList(),
     val latencyHistory: List<Float> = emptyList(),
     val packetStats: PacketStats = PacketStats(),
     val natProbe: NatProbeInfo = NatProbeInfo()

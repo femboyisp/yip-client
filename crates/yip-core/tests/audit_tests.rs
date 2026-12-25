@@ -18,7 +18,7 @@ fn test_audit_store_ring_buffer_retention() {
             AuditEventType::EpochRotation,
             format!("peer-{i}"),
             Some(format!("node-{i}")),
-            i as u64,
+            Some(i as u64),
             "ML-KEM-768",
             format!("Rotated to epoch {i}"),
             serde_json::json!({ "index": i }),
@@ -50,7 +50,7 @@ fn test_audit_store_filtering_permutations() {
         event_type: AuditEventType::KemRenegotiation,
         peer_id: "peer-alpha".to_string(),
         peer_name: Some("gateway-1".to_string()),
-        epoch: 1,
+        epoch: Some(1),
         kem_algo: "ML-KEM-768".to_string(),
         summary: "Hybrid handshake completed".to_string(),
         details: serde_json::json!({ "cipher": "ChaCha20-Poly1305" }),
@@ -63,7 +63,7 @@ fn test_audit_store_filtering_permutations() {
         event_type: AuditEventType::AntiReplayAlert,
         peer_id: "peer-beta".to_string(),
         peer_name: None,
-        epoch: 1,
+        epoch: Some(1),
         kem_algo: "ML-KEM-768".to_string(),
         summary: "Out-of-window packet detected".to_string(),
         details: serde_json::json!({ "counter": 999 }),
@@ -76,7 +76,7 @@ fn test_audit_store_filtering_permutations() {
         event_type: AuditEventType::FrostCertUpdate,
         peer_id: "coordinator".to_string(),
         peer_name: Some("ca.mesh".to_string()),
-        epoch: 2,
+        epoch: Some(2),
         kem_algo: "ML-KEM-1024".to_string(),
         summary: "Quorum signed certificate updated".to_string(),
         details: serde_json::json!({ "quorum": "2/3" }),
@@ -109,7 +109,7 @@ fn test_audit_export_csv_and_json_fidelity() {
         event_type: AuditEventType::KeylogExport,
         peer_id: "peer-audit".to_string(),
         peer_name: Some("Audit Node".to_string()),
-        epoch: 42,
+        epoch: Some(42),
         kem_algo: "ML-KEM-768".to_string(),
         summary: "Exported forward-secrecy keylog with, comma".to_string(),
         details: serde_json::json!({ "entries": 3 }),
@@ -123,7 +123,7 @@ fn test_audit_export_csv_and_json_fidelity() {
     let json = store.export_json(None, None).expect("JSON serialization");
     let parsed: Vec<AuditLogEntry> = serde_json::from_str(&json).expect("JSON deserialization");
     assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].epoch, 42);
+    assert_eq!(parsed[0].epoch, Some(42));
     assert_eq!(parsed[0].level, AuditLevel::SecCrit);
     assert_eq!(parsed[0].event_type, AuditEventType::KeylogExport);
 }

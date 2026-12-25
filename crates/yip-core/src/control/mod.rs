@@ -168,7 +168,7 @@ fn permission_denied_message(path: &str) -> String {
 fn permission_denied_message_for(windows: bool, path: &str) -> String {
     if windows {
         format!(
-            "Permission denied opening yipd's control pipe {path}. yipd's pipe admits SYSTEM, Administrators, yipd's service account and the members of yipd's control group (the local group `{DEFAULT_CONTROL_GROUP}`, or the one yipd's YIP_CONTROL_SOCKET_GROUP names). Ask an administrator to add your account to that group, then sign out and back in."
+            "Permission denied opening yipd's control pipe {path}. yipd's pipe admits SYSTEM, elevated Administrators, yipd's service account and the members of yipd's control group (the local group `{DEFAULT_CONTROL_GROUP}`, or the one yipd's YIP_CONTROL_SOCKET_GROUP names). Ask an administrator to create that group if it is missing and add your account to it, then sign out and back in."
         )
     } else {
         format!(

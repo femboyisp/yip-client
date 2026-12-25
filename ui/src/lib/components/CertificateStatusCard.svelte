@@ -18,10 +18,11 @@
   const isDue = $derived(certInfo?.is_due_for_renewal ?? false);
   const progress = $derived(certInfo?.renewal_progress ?? 0);
   const ttlSecs = $derived(cert?.ttl_remaining_secs ?? 0);
+  // No certificate details: no renewal marker (not a made-up 70%).
   const thresholdPct = $derived.by(() => {
-    if (!cert) return 70;
+    if (!cert) return null;
     const total = cert.not_after - cert.not_before;
-    return total > 0 ? Math.min(100, Math.max(0, (cert.renewal_threshold_secs / total) * 100)) : 70;
+    return total > 0 ? Math.min(100, Math.max(0, (cert.renewal_threshold_secs / total) * 100)) : null;
   });
 
   function formatDuration(seconds: number): string {
@@ -93,16 +94,19 @@
       <div class="flex items-center justify-between text-[11px]">
         <span class="text-neutral-400 uppercase tracking-wider">CERTIFICATE LIFETIME</span>
         <span class="{isExpired ? 'text-red-400' : isDue ? 'text-neonOrange' : 'text-neutral-300'} font-semibold">
-          {formatDuration(ttlSecs)}
+          <!-- No details reported: NO DATA, not "0s (EXPIRED)". -->
+          {cert ? formatDuration(ttlSecs) : 'NO DATA'}
         </span>
       </div>
 
       <div class="relative w-full h-4 bg-black border border-cardBorder rounded overflow-hidden">
-        <div
-          class="absolute top-0 bottom-0 w-[2px] bg-neonOrange/70 z-10 pointer-events-none"
-          style="left: {thresholdPct}%;"
-          title="yipd renewal threshold"
-        ></div>
+        {#if thresholdPct !== null}
+          <div
+            class="absolute top-0 bottom-0 w-[2px] bg-neonOrange/70 z-10 pointer-events-none"
+            style="left: {thresholdPct}%;"
+            title="yipd renewal threshold"
+          ></div>
+        {/if}
         <div
           class="h-full transition-all duration-500 {isExpired ? 'bg-red-600' : isDue ? 'bg-neonOrange' : 'bg-optimalGreen'}"
           style="width: {Math.min(100, progress)}%;"

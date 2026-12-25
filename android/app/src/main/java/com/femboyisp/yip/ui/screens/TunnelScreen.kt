@@ -67,8 +67,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.femboyisp.yip.data.ConnectionStatus
+import com.femboyisp.yip.data.NO_DATA_DASH
 import com.femboyisp.yip.data.Profile
 import com.femboyisp.yip.data.VpnRepository
+import com.femboyisp.yip.data.formatMbps
 import com.femboyisp.yip.ui.components.StatusBadge
 import com.femboyisp.yip.ui.components.TactileConnectButton
 import com.femboyisp.yip.ui.theme.CardBorder
@@ -199,26 +201,40 @@ fun TunnelScreen(
         ) {
             ThroughputChip(
                 label = "DOWN",
-                value = String.format(Locale.US, "%.1f", vpnState.downMbps),
+                // Not measured yet (the first reading): a dash, not 0.0.
+                value = formatMbps(vpnState.downMbps) ?: NO_DATA_DASH,
                 unit = "Mbps",
                 icon = Icons.Filled.ArrowDownward,
-                accentColor = ConnectedGreen,
+                accentColor = if (vpnState.downMbps == null) TextSecondary else ConnectedGreen,
                 modifier = Modifier.weight(1f)
             )
             ThroughputChip(
                 label = "UP",
-                value = String.format(Locale.US, "%.1f", vpnState.upMbps),
+                value = formatMbps(vpnState.upMbps) ?: NO_DATA_DASH,
                 unit = "Mbps",
                 icon = Icons.Filled.ArrowUpward,
-                accentColor = NeonOrange,
+                accentColor = if (vpnState.upMbps == null) TextSecondary else NeonOrange,
                 modifier = Modifier.weight(1f)
             )
             ThroughputChip(
                 label = "RTT",
-                value = String.format(Locale.US, "%.1f", vpnState.rttMs),
+                // Not measured: a dash, not a green 0.0; below 1 ms: "<1".
+                value = vpnState.rttMs.let { rtt ->
+                    when {
+                        rtt == null -> NO_DATA_DASH
+                        rtt < 1.0 -> "<1"
+                        else -> String.format(Locale.US, "%.1f", rtt)
+                    }
+                },
                 unit = "ms",
                 icon = Icons.Filled.Speed,
-                accentColor = if (vpnState.rttMs < 30.0) ConnectedGreen else NeonOrange,
+                accentColor = vpnState.rttMs.let { rtt ->
+                    when {
+                        rtt == null -> TextSecondary
+                        rtt < 30.0 -> ConnectedGreen
+                        else -> NeonOrange
+                    }
+                },
                 modifier = Modifier.weight(1f)
             )
         }
