@@ -1376,6 +1376,147 @@ export async function getTelemetry(): Promise<TelemetrySnapshot> {
   };
 }
 
+/** The Linux kill switch's settings as the helper saved them. */
+export interface KillSwitchSettings {
+  tunnel_ifname: string;
+  exit_node: boolean;
+  /** This host may reach private and link-local addresses outside the tunnel (not their DNS). */
+  allow_lan: boolean;
+  /** Forwarded traffic (containers, VMs) may reach them too. */
+  allow_forward: boolean;
+}
+
+/** `yip-netguard killswitch status`: what the kernel has, and any error. */
+export interface KillSwitchStatus {
+  armed: boolean;
+  /** The state can't be trusted (summary missing, unreadable, old or future-dated): never shown as armed. */
+  unknown?: boolean;
+  status: {
+    nft_table: boolean;
+    blocked_packets?: number | null;
+  };
+  saved: { config: KillSwitchSettings } | null;
+  /** The saved settings are not applied yet (arming failed; the watch service retries). */
+  pending?: boolean;
+  /** What the kill switch holds back for now (a local-network exception waiting for the tunnel's routes). */
+  warnings?: string[];
+  /** Why the state cannot be trusted or shown (unreadable, old, a refused exit-node state), if so. */
+  error?: string | null;
+  /** When the helper wrote this summary (seconds since the Unix epoch). */
+  updated_unix?: number;
+}
+
+export interface KillSwitchArmOptions {
+  tunnel: string;
+  exitNode: boolean;
+  allowLan: boolean;
+  allowForward: boolean;
+  /** Run the admin helper, which asks for an administrator password. */
+  admin?: boolean;
+}
+
+/** Why arming is refused for an exit node (until yipd marks its own traffic, femboyisp/yip#573). */
+export const KILL_SWITCH_EXIT_NODE_REFUSED =
+  "the kill switch can't be armed for an exit node yet: it needs a yip release in which yipd marks its own traffic";
+
+/** Whether a helper refusal can be retried with the administrator password. */
+export function killSwitchNeedsAdmin(error: string): boolean {
+  return error.includes('needs administrator authentication');
+}
+
+/** Browser preview of the kill switch (no helper outside the desktop app). */
+const mockKillSwitch: { status: KillSwitchStatus } = {
+  status: {
+    armed: false,
+    status: { nft_table: false, blocked_packets: null },
+    saved: null,
+    error: null,
+  },
+};
+
+/** The status to show when the state can't be read. */
+export function unknownKillSwitchStatus(why: string): KillSwitchStatus {
+  return {
+    armed: false,
+    unknown: true,
+    status: { nft_table: false, blocked_packets: null },
+    saved: null,
+    error: why,
+  };
+}
+
+function mockKillSwitchError(): string | null {
+  const w = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : {};
+  return typeof w.__yipMockKillSwitchError === 'string' ? (w.__yipMockKillSwitchError as string) : null;
+}
+
+export async function getKillSwitchStatus(): Promise<KillSwitchStatus> {
+  if (isTauriEnvironment()) {
+    return await invoke<KillSwitchStatus>('netguard_killswitch_status');
+  }
+  const w = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : {};
+  if (typeof w.__yipMockKillSwitchUnknown === 'string') {
+    return unknownKillSwitchStatus(w.__yipMockKillSwitchUnknown as string);
+  }
+  // Tests: armed elsewhere (by the helper or another window) with these settings.
+  const armedElsewhere = w.__yipMockKillSwitchArmedWith as KillSwitchSettings | undefined;
+  if (armedElsewhere && typeof armedElsewhere === 'object') {
+    return {
+      armed: true,
+      status: { nft_table: true, blocked_packets: 0 },
+      saved: { config: armedElsewhere },
+      error: null,
+    };
+  }
+  return { ...mockKillSwitch.status, error: mockKillSwitchError() ?? mockKillSwitch.status.error };
+}
+
+export async function armKillSwitch(opts: KillSwitchArmOptions): Promise<{ warnings: string[] }> {
+  if (isTauriEnvironment()) {
+    // The helper refuses an exit node too; this saves the password prompt.
+    if (opts.exitNode) throw new Error(KILL_SWITCH_EXIT_NODE_REFUSED);
+    return await invoke<{ warnings: string[] }>('netguard_killswitch_arm', {
+      tunnel: opts.tunnel,
+      exitNode: opts.exitNode,
+      allowLan: opts.allowLan,
+      allowForward: opts.allowForward,
+      admin: opts.admin ?? false,
+    });
+  }
+  if (opts.exitNode) throw new Error(KILL_SWITCH_EXIT_NODE_REFUSED);
+  if (typeof window !== 'undefined') {
+    // Tests read what the card sent.
+    (window as unknown as Record<string, unknown>).__yipLastKillSwitchArm = { ...opts };
+  }
+  mockKillSwitch.status = {
+    armed: true,
+    status: { nft_table: true, blocked_packets: 0 },
+    saved: {
+      config: {
+        tunnel_ifname: opts.tunnel,
+        exit_node: opts.exitNode,
+        allow_lan: opts.allowLan,
+        allow_forward: opts.allowForward,
+      },
+    },
+    error: null,
+  };
+  return { warnings: [] };
+}
+
+export async function disarmKillSwitch(): Promise<{ warnings: string[] }> {
+  if (isTauriEnvironment()) {
+    return await invoke<{ warnings: string[] }>('netguard_killswitch_disarm');
+  }
+  mockKillSwitch.status = {
+    armed: false,
+    status: { nft_table: false, blocked_packets: null },
+    saved: null,
+    error: null,
+  };
+  return { warnings: [] };
+}
+
 export async function exportDiagnostics(): Promise<string> {
   if (isTauriEnvironment()) {
     return await invoke<string>('export_diagnostics');

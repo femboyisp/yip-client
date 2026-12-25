@@ -40,6 +40,30 @@ jobs:
       - name: Run Coverage Gate (>= 90%)
         run: cargo llvm-cov -p yip-core --locked --fail-under-lines 90
 
+  linux-netguard-netns:
+    name: Linux kill switch & resolv.conf DNS (netns, root)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install nftables, iproute2 and python3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables iproute2 python3
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the netns tests
+        run: cargo test -p yip-netguard --test netns --locked --no-run
+
+      - name: Run the netns tests as root (namespaces only; the runner's own network is untouched)
+        run: |
+          BIN=$(cargo test -p yip-netguard --test netns --locked --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "netns") | .executable')
+          sudo env YIP_NETGUARD_NETNS=1 YIP_NETGUARD_NETNS_CGROUP=1 "$BIN" --test-threads=1 --nocapture
+
   supply-chain:
     name: Supply Chain (cargo audit & cargo deny)
     runs-on: ubuntu-latest

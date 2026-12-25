@@ -1,0 +1,26 @@
+[Unit]
+Description=yip kill switch: restore at boot, re-arm after firewall reloads and yipd restarts
+Documentation=https://github.com/femboyisp/yip-client/issues/54
+# Restore before any interface comes up, but after the distribution
+# firewall has loaded (its `flush ruleset` would otherwise remove our table).
+DefaultDependencies=no
+After=local-fs.target nftables.service firewalld.service
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=simple
+# Re-apply a kill switch that was armed before the reboot (no-op otherwise).
+# "-": a failed restore must not keep the watcher from starting, which
+# keeps trying. Until one succeeds nothing is installed (at boot there is no
+# table yet); `killswitch status` and the app's card report it as an error.
+ExecStartPre=-/usr/bin/yip-netguard killswitch restore
+# Then keep it in force: re-arm at once on an nftables event that removed
+# the table (a firewall reload), or at the next poll, or when yipd restarts,
+# and keep the summary in /run/yip-netguard current.
+ExecStart=/usr/bin/yip-netguard killswitch watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -28,6 +28,7 @@ url = "2.5"
 socket2 = "0.6"
 flate2 = "1.1"
 regex = "1.13"
+yip-conf = { path = "../yip-conf" }
 # yip crates from yip main: 0.3.0 is not on crates.io yet.
 # TODO(0.3.0): switch to crates.io: replace each `git = ..., rev = ...`
 # with `version = "0.3.0"` (one line per crate) and drop the git source

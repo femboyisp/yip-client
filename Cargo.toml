@@ -1,6 +1,8 @@
 [workspace]
 members = [
+    "crates/yip-conf",
     "crates/yip-core",
+    "crates/yip-netguard",
     "crates/yip-ops",
     "src-tauri",
 ]

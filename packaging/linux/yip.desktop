@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=yip
+Comment=Post-quantum mesh VPN
+Exec=yip
+Icon=yip
+Terminal=false
+Categories=Network;

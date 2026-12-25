@@ -1,0 +1,11 @@
+// Members of the yip group already control yipd over its control socket.
+// Let them run the narrow yip-netguard-user helper (kill switch and mesh DNS
+// on yipd's own tunnel only; the helper enforces that) from an active local
+// session without a password. The admin action
+// (com.femboyisp.yip.netguard.admin) is deliberately not granted here.
+polkit.addRule(function (action, subject) {
+    if (action.id == "com.femboyisp.yip.netguard" &&
+        subject.local && subject.active && subject.isInGroup("yip")) {
+        return polkit.Result.YES;
+    }
+});
