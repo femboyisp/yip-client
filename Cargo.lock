@@ -4842,11 +4842,14 @@ dependencies = [
  "blake3",
  "chacha20poly1305",
  "ed25519-dalek",
+ "flate2",
  "getrandom 0.4.3",
  "jni",
  "keyring",
  "libc",
  "libloading 0.8.9",
+ "regex",
+ "rustix",
  "serde",
  "serde_json",
  "socket2",
@@ -4913,6 +4916,16 @@ dependencies = [
  "tokio",
  "yip-conf",
  "zbus",
+]
+
+[[package]]
+name = "yip-ops"
+version = "0.2.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "yip-core",
 ]
 
 [[package]]

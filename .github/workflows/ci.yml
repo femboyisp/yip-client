@@ -117,6 +117,98 @@ jobs:
       - name: Run E2E Tests
         run: cd ui && npm run test:e2e
 
+  linux-e2e:
+    name: Linux E2E (packages, netns, roam, kill switch, upgrade, doctor)
+    runs-on: ubuntu-latest
+    env:
+      # The yip release whose .deb is installed and upgraded (bump with yip).
+      YIP_RELEASE: v0.2.1
+      # A yip main build that does not handshake with YIP_RELEASE: the
+      # mixed-mesh step upgrades node A to it while node B stays.
+      YIP_MIXED_REV: 78beba61ed9a8e8b499131cf9cdc23347575dc25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # The version rust-toolchain.toml pins, as in the other jobs.
+          toolchain: "1.100"
+
+      - name: Build yipc
+        run: cargo build -p yip-ops --release --locked
+
+      - name: Build yipd at YIP_MIXED_REV (for the mixed-mesh step)
+        # Twice: as it is (it still calls itself 0.2.1, so the upgrade only
+        # sees the break by the missing peer), and labelled 0.3.0, as the
+        # release will be, so the refusal before any change runs too.
+        run: |
+          # BoringSSL needs cmake and libclang (yip's own CI installs these).
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
+          git clone --filter=blob:none https://github.com/femboyisp/yip "$RUNNER_TEMP/yip-src"
+          git -C "$RUNNER_TEMP/yip-src" checkout --detach "$YIP_MIXED_REV"
+          cd "$RUNNER_TEMP/yip-src"
+          cargo build --release --locked -p yipd
+          cp target/release/yipd "$RUNNER_TEMP/yipd-mixed-as-is"
+          sed -i 's/^version.workspace = true$/version = "0.3.0"/' bin/yipd/Cargo.toml
+          python3 - <<'PY'
+          s = open("Cargo.lock").read()
+          old = 'name = "yipd"\nversion = "0.2.1"\n'
+          assert s.count(old) == 1, "yipd's lock entry changed"
+          open("Cargo.lock", "w").write(s.replace(old, 'name = "yipd"\nversion = "0.3.0"\n'))
+          PY
+          cargo build --release --locked -p yipd
+          cp target/release/yipd "$RUNNER_TEMP/yipd-mixed-030"
+          "$RUNNER_TEMP/yipd-mixed-as-is" --version
+          "$RUNNER_TEMP/yipd-mixed-030" --version
+
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables socat
+
+      - name: Download and verify the yip package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$YIP_RELEASE" -R femboyisp/yip -D yip-pkg -p 'yip_*_amd64.deb' -p SHA256SUMS
+          cd yip-pkg && sha256sum -c --ignore-missing SHA256SUMS
+
+      - name: Run Linux E2E (systemd, node A in a netns)
+        run: |
+          sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD"/yip-pkg/yip_*_amd64.deb)" \
+            YIPD_MIXED_NEW="$RUNNER_TEMP/yipd-mixed-030 $RUNNER_TEMP/yipd-mixed-as-is" \
+            BACKEND=systemd WORK="$RUNNER_TEMP/yip-e2e-netns" GITHUB_ACTIONS=true \
+            GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            bash scripts/e2e/linux-e2e.sh </dev/null
+
+      # The disposable runner only: node A in the root netns, so
+      # systemd-resolved sees its link and the per-link DNS guard is tested.
+      - name: Run Linux E2E (systemd, node A in the root netns, resolved DNS)
+        run: |
+          sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD"/yip-pkg/yip_*_amd64.deb)" \
+            BACKEND=systemd A_NS= WORK="$RUNNER_TEMP/yip-e2e-root" GITHUB_ACTIONS=true \
+            GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            bash scripts/e2e/linux-e2e.sh </dev/null
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          sudo journalctl -u yipd --no-pager -n 300 > "$RUNNER_TEMP/yipd-journal.log" || true
+          sudo chmod -R a+rX "$RUNNER_TEMP"/yip-e2e-* || true
+
+      - name: Upload E2E artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-e2e
+          path: |
+            ${{ runner.temp }}/yipd-journal.log
+            ${{ runner.temp }}/yip-e2e-*/*.json
+            ${{ runner.temp }}/yip-e2e-*/*.log
+
   android-unit-tests:
     name: Android (Kotlin Unit Tests)
     runs-on: ubuntu-latest
@@ -125,13 +217,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Run Android Unit Tests
         run: cd android && ./gradlew testDebugUnitTest
@@ -238,7 +330,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -261,7 +353,12 @@ jobs:
           cargo ndk -t x86_64 -o android/app/src/main/jniLibs build -p yip-core --release --locked
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@v5
+
+      # Everything that downloads happens here, before the emulator starts,
+      # with up to 3 tries. The emulator step only installs and runs.
+      - name: Build app and test APKs (retried on download failures)
+        run: scripts/android-instrumented.sh build
 
       - name: Enable KVM for Android Emulator
         run: |
@@ -278,4 +375,8 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
-          script: cd android && ./gradlew connectedDebugAndroidTest -PincludeX86_64
+          # The tests, then a control: a run of a class that does not exist
+          # must be judged failed (the check is not letting everything through).
+          script: |
+            scripts/android-instrumented.sh run
+            scripts/android-instrumented.sh control
