@@ -99,15 +99,29 @@ jobs:
     env:
       # The yip release whose .deb is installed and upgraded (bump with yip).
       YIP_RELEASE: v0.2.1
+      # A yip main build that does not handshake with YIP_RELEASE: the
+      # mixed-mesh step upgrades node A to it while node B stays.
+      YIP_MIXED_REV: 78beba61ed9a8e8b499131cf9cdc23347575dc25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # The version rust-toolchain.toml pins, as in the other jobs.
+          toolchain: "1.100"
 
       - name: Build yipc
         run: cargo build -p yip-ops --release --locked
+
+      - name: Build yipd at YIP_MIXED_REV (for the mixed-mesh step)
+        run: |
+          git clone --filter=blob:none https://github.com/femboyisp/yip "$RUNNER_TEMP/yip-src"
+          git -C "$RUNNER_TEMP/yip-src" checkout --detach "$YIP_MIXED_REV"
+          cd "$RUNNER_TEMP/yip-src"
+          cargo build --release --locked -p yipd
+          ./target/release/yipd --version
 
       - name: Install test tools
         run: |
@@ -124,6 +138,7 @@ jobs:
       - name: Run Linux E2E (systemd, node A in a netns)
         run: |
           sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD"/yip-pkg/yip_*_amd64.deb)" \
+            YIPD_MIXED_NEW="$RUNNER_TEMP/yip-src/target/release/yipd" \
             BACKEND=systemd WORK="$RUNNER_TEMP/yip-e2e-netns" GITHUB_ACTIONS=true \
             GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
             bash scripts/e2e/linux-e2e.sh </dev/null
@@ -319,4 +334,8 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
-          script: scripts/android-instrumented.sh run
+          # The tests, then a control: a run of a class that does not exist
+          # must be judged failed (the check is not letting everything through).
+          script: |
+            scripts/android-instrumented.sh run
+            scripts/android-instrumented.sh control

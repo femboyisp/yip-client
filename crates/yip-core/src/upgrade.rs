@@ -4,9 +4,15 @@
 //! service through the init system yip ships units for (systemd, OpenRC,
 //! runit), and health-checks the result through the control socket: the
 //! daemon must answer `status`, be the freshly started process, and have
-//! re-established every peer that was established before the upgrade. If that
-//! does not happen within the health timeout, the previous binary (or
-//! package) is put back and the daemon restarted again.
+//! re-established every peer that carried traffic shortly before the upgrade
+//! (see [`RECENT_ACTIVITY`]). If that does not happen within the health
+//! timeout ([`HEALTH_TIMEOUT`], [`PEER_HEALTH_TIMEOUT`]), the previous binary
+//! (or package) is put back and the daemon restarted again.
+//!
+//! An upgrade across a wire-protocol break ([`WIRE_BREAKS`]: 0.2.x and 0.3
+//! do not handshake with each other) is refused before anything changes,
+//! unless the caller accepts that this node loses its peers until they are
+//! upgraded too ([`UpgradePlan::accept_peer_loss`]).
 //!
 //! yipd has no drain RPC and no SIGTERM handler: "drain" is the init system's
 //! stop. The kill switch (an nft table) is never flushed or touched by the
@@ -21,7 +27,7 @@ use crate::ipc::IpcClient;
 pub use crate::securefs::{
     check_dir_trusted, secure_replace, FileMeta, TrustedDir, TRUSTED_DIR_OWNER,
 };
-use crate::sysrun::CommandRunner;
+use crate::sysrun::{CmdOutput, CommandRunner};
 use async_trait::async_trait;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -30,7 +36,78 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The acceptance bound for an upgrade (#60): stage, restart, healthy.
+/// Holds for peers yipd reaches directly; see [`PEER_HEALTH_TIMEOUT`].
 pub const UPGRADE_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long the restarted daemon has to become healthy when no peer has to
+/// come back: running, the new process, the expected version, its control
+/// socket answering.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long the restarted daemon has when recently active peers must come
+/// back. From yipd (yip 78beba6): after the restart it handshakes again,
+/// resending its Init every second (`HANDSHAKE_RETRY_MS`). A peer it cannot
+/// reach on the known endpoint waits out the Direct window (`DIRECT_MS`,
+/// 3 s) and the hole-punch window (`PUNCH_MS`, 5 s; both in `path.rs`)
+/// before yipd goes through a relay, whose self-lookup takes 1.5-2 s
+/// (`SELF_LOOKUP_TIMEOUT_*` in `relay_set.rs`). A NATed or relayed peer is
+/// so 9-11 s from the restart at best, and 4 s would roll back every
+/// upgrade of a node with one; 15 s leaves margin for a lost Init. A direct
+/// peer is usually back in well under a second (the Linux E2E measures
+/// 0.3 s), and the wait ends as soon as every required peer is back.
+pub const PEER_HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A peer must come back after the restart only if yipd saw traffic with
+/// it within this time before the upgrade.
+///
+/// yipd keeps a session "established" until the peer is removed, revoked
+/// or its certificate expires, so a laptop switched off yesterday still
+/// reads established, and requiring it would roll back every upgrade.
+/// yipd's `last_activity_ms` moves with Data packets only, sent or received;
+/// its idle keepalives (every 20-25 s, `IDLE_KEEPALIVE_MS` in yipd's
+/// `dataplane.rs`) are Control packets and do not move it. So the field
+/// cannot prove a quiet peer is online; it shows which sessions carried
+/// traffic. 60 s is over twice the keepalive interval, the longest a live
+/// session goes without any packet, and covers the usual application
+/// keepalives (SSH, chat) of a peer in use. Peers quiet for longer are
+/// listed in the report as not checked, not required.
+pub const RECENT_ACTIVITY: Duration = Duration::from_secs(60);
+
+/// Versions at which yipd stops handshaking with older nodes: an upgrade
+/// (or downgrade) that crosses one cuts this node off from peers that are
+/// not upgraded too. 0.3: 0.2.x and 0.3 do not handshake (yip #527 and the
+/// handshake anti-replay changes).
+pub const WIRE_BREAKS: &[(u64, u64)] = &[(0, 3)];
+
+/// `0.3.0`, `0.3.0-1`, `v0.3.0-r1` as (major, minor, patch).
+pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    let v = v.trim().trim_start_matches('v');
+    let mut it = v.split(|c: char| !c.is_ascii_digit()).take(3);
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    let patch = it.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// The wire-protocol break between `from` and `to`, if they straddle one:
+/// the version as `"0.3"`.
+pub fn wire_break(from: &str, to: &str) -> Option<String> {
+    let (f, t) = (parse_semver(from)?, parse_semver(to)?);
+    WIRE_BREAKS.iter().find_map(|&(maj, min)| {
+        let below = |v: (u64, u64, u64)| (v.0, v.1) < (maj, min);
+        (below(f) != below(t)).then(|| format!("{maj}.{min}"))
+    })
+}
+
+/// What to tell the user before an upgrade across a wire-protocol break.
+pub fn wire_break_notice(from: &str, to: &str, at: &str) -> String {
+    format!(
+        "yipd {from} -> {to} crosses {at}: nodes below {at} and nodes at {at} or later do not \
+         handshake with each other. Upgrade the whole mesh together: once this node runs {to}, \
+         every peer still on the other side of {at} is unreachable from it until that peer is \
+         upgraded too. The health check then cannot require those peers."
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Init systems
@@ -306,6 +383,18 @@ pub struct PeerHealth {
     pub key: String,
     pub node_addr: Option<String>,
     pub established: bool,
+    /// How long ago yipd last saw traffic with it, when known (from
+    /// `last_activity_ms` and the daemon's uptime).
+    pub idle_ms: Option<u64>,
+}
+
+impl PeerHealth {
+    /// Carried traffic within [`RECENT_ACTIVITY`]. Unknown counts as
+    /// recent, so a daemon that does not report it keeps the strict check.
+    pub fn recently_active(&self) -> bool {
+        self.idle_ms
+            .is_none_or(|ms| u128::from(ms) <= RECENT_ACTIVITY.as_millis())
+    }
 }
 
 /// What the daemon reported in one health probe.
@@ -322,6 +411,24 @@ impl HealthSnapshot {
         self.peers
             .iter()
             .filter(|p| p.established)
+            .map(|p| p.key.clone())
+            .collect()
+    }
+
+    /// The peers that must come back: established and recently active.
+    pub fn required(&self) -> BTreeSet<String> {
+        self.peers
+            .iter()
+            .filter(|p| p.established && p.recently_active())
+            .map(|p| p.key.clone())
+            .collect()
+    }
+
+    /// Established but quiet: not required, listed as not checked.
+    pub fn quiet(&self) -> BTreeSet<String> {
+        self.peers
+            .iter()
+            .filter(|p| p.established && !p.recently_active())
             .map(|p| p.key.clone())
             .collect()
     }
@@ -353,19 +460,34 @@ impl DaemonProbe for IpcClient {
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let uptime_secs = status.get("uptime_secs").and_then(|v| v.as_u64());
-        let peers = self
-            .list_peers()
-            .await?
-            .into_iter()
-            .map(|p| {
-                let node_addr = (!p.ip.is_empty()).then(|| p.ip.clone());
-                PeerHealth {
-                    key: node_addr.clone().unwrap_or_else(|| p.name.clone()),
-                    node_addr,
-                    established: p.state.as_deref() == Some("established"),
-                }
-            })
-            .collect();
+        // The raw list: `last_activity_ms` (yipd's monotonic clock, ms since
+        // it started) is not in [`crate::ipc::PeerInfo`].
+        let res = self
+            .send_query(&serde_json::json!({ "cmd": "list_peers" }))
+            .await?;
+        let items = res
+            .get("peers")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| YipError::Ipc("list_peers: no 'peers' array".into()))?;
+        let mut peers = Vec::with_capacity(items.len());
+        for item in items {
+            let p: crate::ipc::PeerInfo = serde_json::from_value(item.clone())
+                .map_err(|e| YipError::Ipc(format!("list_peers: {e}")))?;
+            let node_addr = (!p.ip.is_empty()).then(|| p.ip.clone());
+            let idle_ms = match (
+                item.get("last_activity_ms").and_then(|v| v.as_u64()),
+                uptime_secs,
+            ) {
+                (Some(at), Some(up)) => Some(up.saturating_mul(1000).saturating_sub(at)),
+                _ => None,
+            };
+            peers.push(PeerHealth {
+                key: node_addr.clone().unwrap_or_else(|| p.name.clone()),
+                node_addr,
+                established: p.state.as_deref() == Some("established"),
+                idle_ms,
+            });
+        }
         Ok(HealthSnapshot {
             ok,
             version,
@@ -392,7 +514,8 @@ impl DaemonProbe for IpcClient {
     }
 }
 
-/// Whether `now` shows the upgraded daemon up and back to the `baseline`.
+/// Whether `now` shows the upgraded daemon up and back to the `baseline`
+/// (its [`HealthSnapshot::required`] peers established again).
 ///
 /// Fails closed: the daemon must prove it is the new process, by its
 /// uptime (younger than the restart) or by the init system's PID changing
@@ -441,7 +564,7 @@ pub fn health_ok(
     }
     if let Some(base) = baseline {
         let missing: Vec<_> = base
-            .established()
+            .required()
             .difference(&now.established())
             .cloned()
             .collect();
@@ -464,6 +587,12 @@ pub enum GuardAction {
     Skipped,
     Unchanged,
     Restored,
+    /// The new daemon set this state itself; it is left as the daemon set it.
+    SetByDaemon,
+    /// Changed during the upgrade in a directory not owned by root (a
+    /// user's profiles, saved by the app meanwhile): nothing the upgrade
+    /// wrote, so it is kept, not restored.
+    ChangedKept,
 }
 
 /// State that must survive the upgrade unchanged.
@@ -509,6 +638,13 @@ impl StateGuard for FileGuard {
             return Ok(GuardAction::Unchanged);
         }
         let (dir, name) = crate::securefs::split(&self.path)?;
+        // A package or yipd writes only root-owned places. A change in any
+        // other directory (profiles in a home directory, saved by the app
+        // while the upgrade ran) is the user's: keep it. Restoring there
+        // would also be refused, and roll back a good upgrade.
+        if !owned_by(&dir, self.trusted_owner) {
+            return Ok(GuardAction::ChangedKept);
+        }
         let dir = TrustedDir::open(&dir, self.trusted_owner)?;
         let meta = dir.meta(&name).unwrap_or(FileMeta {
             mode: 0o600,
@@ -516,6 +652,20 @@ impl StateGuard for FileGuard {
         });
         dir.replace(&name, snapshot, meta)?;
         Ok(GuardAction::Restored)
+    }
+}
+
+/// Whether `dir` is owned by `owner` (unknown counts as not).
+fn owned_by(dir: &Path, owner: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).is_ok_and(|m| m.uid() == owner)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, owner);
+        true
     }
 }
 
@@ -580,13 +730,24 @@ impl ResolvedLinkGuard {
     }
 
     fn apply(&self, s: &ResolvedLinkState) -> Result<(), YipError> {
+        // Without values `resolvectl dns LINK` only prints; one empty
+        // argument clears the list (resolvectl(1)).
+        let values = |v: &[String]| -> Vec<String> {
+            if v.is_empty() {
+                vec![String::new()]
+            } else {
+                v.to_vec()
+            }
+        };
+        let dns = values(&s.dns);
         let mut args = vec!["dns", self.link.as_str()];
-        args.extend(s.dns.iter().map(String::as_str));
+        args.extend(dns.iter().map(String::as_str));
         self.runner
             .run("resolvectl", &args)?
             .into_result("resolvectl dns")?;
+        let domains = values(&s.domains);
         let mut args = vec!["domain", self.link.as_str()];
-        args.extend(s.domains.iter().map(String::as_str));
+        args.extend(domains.iter().map(String::as_str));
         self.runner
             .run("resolvectl", &args)?
             .into_result("resolvectl domain")?;
@@ -642,6 +803,12 @@ impl StateGuard for ResolvedLinkGuard {
         };
         if current == want {
             return Ok(GuardAction::Unchanged);
+        }
+        // The new yipd configured the link's DNS itself (its own `dns=`
+        // settings): it owns that now. Overwriting it would fight the
+        // daemon, and failing would roll back a good upgrade.
+        if !current.dns.is_empty() || !current.domains.is_empty() {
+            return Ok(GuardAction::SetByDaemon);
         }
         self.apply(&want)?;
         let after = self.read()?;
@@ -712,11 +879,11 @@ impl StateGuard for NftTableGuard {
     }
 }
 
-/// #109's `yip-netguard` state: the kill switch's nft table, fwmark rule
-/// and exit route (`default dev yip0` in its own table), and its split DNS
-/// (including resolved's per-link DNSSEC/DNSOverTLS settings). The route and
-/// the per-link DNS die with the TUN device when yipd restarts; netguard
-/// re-applies them from its saved state.
+/// #109's `yip-netguard` state: the kill switch (an nft table only; it adds
+/// no routes or policy rules) and its split DNS (including resolved's
+/// per-link DNSSEC/DNSOverTLS settings). The per-link DNS dies with the TUN
+/// device when yipd restarts, and the kill switch follows yipd's new cgroup
+/// and routes; `restore` re-applies both from netguard's saved state.
 pub struct NetguardGuard {
     pub helper: PathBuf,
     pub state_dir: PathBuf,
@@ -817,7 +984,14 @@ pub struct UpgradePlan {
     /// The daemon binary the service runs (see [`ServiceBackend::daemon_binary`]).
     pub target: PathBuf,
     /// How long the upgraded (or rolled-back) daemon has to become healthy.
-    pub health_timeout: Duration,
+    /// `None`: [`HEALTH_TIMEOUT`], or [`PEER_HEALTH_TIMEOUT`] when peers
+    /// have to come back.
+    pub health_timeout: Option<Duration>,
+    /// Upgrade even though peers may not come back: across a wire-protocol
+    /// break ([`wire_break`]) the upgrade is refused without it. With it the
+    /// health check covers everything but the peers, and the peers that
+    /// are not back are listed in the report.
+    pub accept_peer_loss: bool,
     pub poll_interval: Duration,
     /// Send a datagram to each previously established peer while waiting.
     pub nudge: bool,
@@ -832,7 +1006,8 @@ impl UpgradePlan {
             backend,
             source,
             target,
-            health_timeout: Duration::from_secs(4),
+            health_timeout: None,
+            accept_peer_loss: false,
             poll_interval: Duration::from_millis(50),
             nudge: true,
             guards: Vec::new(),
@@ -884,7 +1059,15 @@ pub struct UpgradeReport {
     pub downtime_ms: u128,
     pub phases: Vec<PhaseTiming>,
     pub guards: Vec<GuardReport>,
+    /// Established and recently active before: they had to come back.
     pub peers_required: Vec<String>,
+    /// Established but quiet before (see [`RECENT_ACTIVITY`]): not checked.
+    pub peers_not_checked: Vec<String>,
+    /// With [`UpgradePlan::accept_peer_loss`]: required peers that were not
+    /// back when the daemon was otherwise healthy.
+    pub peers_missing: Vec<String>,
+    /// What the user should know: a wire-protocol break, peers not back.
+    pub warnings: Vec<String>,
 }
 
 impl UpgradeReport {
@@ -929,12 +1112,17 @@ fn package_install(
 ) -> Result<(), YipError> {
     let p = pkg.to_string_lossy();
     let ext = pkg.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    // A package manager is never killed half-way (that would leave the
+    // package half-installed while its scripts run): no time limit, and its
+    // output is shown as it runs. The rollback starts only once it exited.
     let out = match ext {
-        "deb" => runner.run("dpkg", &["-i", &p])?,
-        "rpm" if downgrade => runner.run("rpm", &["-U", "--oldpackage", "--force", &p])?,
-        "rpm" => runner.run("rpm", &["-U", "--force", &p])?,
+        "deb" => runner.run_unbounded("dpkg", &["-i", &p])?,
+        "rpm" if downgrade => {
+            runner.run_unbounded("rpm", &["-U", "--oldpackage", "--force", &p])?
+        }
+        "rpm" => runner.run_unbounded("rpm", &["-U", "--force", &p])?,
         // apk checks the package's signature against the installed keys.
-        "apk" => runner.run("apk", &["add", &p])?,
+        "apk" => runner.run_unbounded("apk", &["add", &p])?,
         other => {
             return Err(YipError::Io(format!(
                 "unknown package type '.{other}' (expected .deb, .rpm or .apk)"
@@ -950,6 +1138,43 @@ fn parse_version(out: &str) -> Option<String> {
     let line = out.lines().next()?.trim();
     let v = line.strip_prefix("yipd").unwrap_or(line).trim();
     (!v.is_empty()).then(|| v.to_string())
+}
+
+/// The version a package file holds, read without installing it.
+pub fn package_version(runner: &dyn CommandRunner, pkg: &Path) -> Option<String> {
+    let p = pkg.to_string_lossy();
+    let ext = pkg.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let out = match ext {
+        "deb" => runner.run("dpkg-deb", &["--field", &p, "Version"]),
+        "rpm" => runner.run("rpm", &["-qp", "--queryformat", "%{VERSION}", &p]),
+        // An .apk is a gzip'd tar whose .PKGINFO has `pkgver = 0.3.0-r1`.
+        "apk" => runner.run("tar", &["-xzOf", &p, ".PKGINFO"]),
+        _ => return None,
+    }
+    .ok()
+    .filter(CmdOutput::success)?;
+    let text = out.stdout;
+    let v = if ext == "apk" {
+        text.lines()
+            .find_map(|l| l.strip_prefix("pkgver = "))?
+            .to_string()
+    } else {
+        text.trim().to_string()
+    };
+    (!v.is_empty()).then_some(v)
+}
+
+/// The version the service runs now and the one `plan` installs, as far as
+/// they can be read without changing anything.
+pub fn version_step(
+    plan: &UpgradePlan,
+    runner: &dyn CommandRunner,
+) -> (Option<String>, Option<String>) {
+    let to = match &plan.source {
+        UpgradeSource::Binary(new) => binary_version(runner, new),
+        UpgradeSource::Package { path, .. } => package_version(runner, path),
+    };
+    (binary_version(runner, &plan.target), to)
 }
 
 fn binary_version(runner: &dyn CommandRunner, bin: &Path) -> Option<String> {
@@ -986,7 +1211,8 @@ impl Clock {
     }
 }
 
-/// The daemon is the new process, healthy, and back to the baseline.
+/// The daemon is the new process, healthy, and back to the baseline's
+/// required peers (`baseline` is `None` when peers are not checked).
 #[allow(clippy::too_many_arguments)]
 async fn wait_healthy(
     plan: &UpgradePlan,
@@ -996,8 +1222,9 @@ async fn wait_healthy(
     expect_version: Option<&str>,
     restarted_at: Instant,
     before_pid: Option<u32>,
+    timeout: Duration,
 ) -> Result<HealthSnapshot, String> {
-    let deadline = restarted_at + plan.health_timeout;
+    let deadline = restarted_at + timeout;
     loop {
         let err = match probe.snapshot().await {
             Ok(snap) => {
@@ -1018,7 +1245,11 @@ async fn wait_healthy(
                                 let missing: Vec<_> = base
                                     .peers
                                     .iter()
-                                    .filter(|p| p.established && !have.contains(&p.key))
+                                    .filter(|p| {
+                                        p.established
+                                            && p.recently_active()
+                                            && !have.contains(&p.key)
+                                    })
                                     .cloned()
                                     .collect();
                                 probe.nudge(&missing).await;
@@ -1031,10 +1262,7 @@ async fn wait_healthy(
             Err(e) => e.to_string(),
         };
         if Instant::now() >= deadline {
-            return Err(format!(
-                "not healthy within {:?}: {err}",
-                plan.health_timeout
-            ));
+            return Err(format!("not healthy within {timeout:?}: {err}"));
         }
         tokio::time::sleep(plan.poll_interval).await;
     }
@@ -1069,6 +1297,15 @@ struct Before<'a> {
     from_version: Option<String>,
     snapshots: Vec<(usize, Vec<u8>)>,
     was_active: bool,
+    /// How long a restarted daemon has to become healthy.
+    timeout: Duration,
+}
+
+impl Before<'_> {
+    /// The baseline whose peers must come back, unless peer loss is accepted.
+    fn peers<'b>(&'b self, plan: &UpgradePlan) -> Option<&'b HealthSnapshot> {
+        self.baseline.as_ref().filter(|_| !plan.accept_peer_loss)
+    }
 }
 
 /// Run an upgrade: stage, swap, restart, health-check, and roll back on
@@ -1108,11 +1345,28 @@ pub async fn run_upgrade(
                     return Err(YipError::Io(format!("{what} {} not found", p.display())));
                 }
             }
-            None
+            package_version(runner, path)
         }
     };
     let from_version = binary_version(runner, &plan.target);
     let was_active = plan.backend.is_active(runner);
+    let mut warnings = Vec::new();
+
+    // A wire-protocol break cuts this node off from every peer that is not
+    // upgraded too: say so before anything changes, and go on only if the
+    // caller accepts it.
+    if let (Some(from), Some(to)) = (&from_version, &new_version) {
+        if let Some(at) = wire_break(from, to) {
+            let notice = wire_break_notice(from, to, &at);
+            if !plan.accept_peer_loss {
+                return Err(YipError::Io(format!(
+                    "{notice} Nothing was changed. To upgrade this node anyway, accept that \
+                     its peers drop out (yipc: --accept-peer-loss)."
+                )));
+            }
+            warnings.push(notice);
+        }
+    }
 
     // Baseline: what has to come back. A running daemon we cannot vouch for
     // (untrusted or unreachable socket, refused command) leaves nothing to
@@ -1131,6 +1385,28 @@ pub async fn run_upgrade(
         }
         _ => None,
     };
+    let required = baseline
+        .as_ref()
+        .map(HealthSnapshot::required)
+        .unwrap_or_default();
+    let quiet = baseline
+        .as_ref()
+        .map(HealthSnapshot::quiet)
+        .unwrap_or_default();
+    if !quiet.is_empty() {
+        warnings.push(format!(
+            "not checked (no traffic in the {} s before the upgrade, so possibly offline): {}",
+            RECENT_ACTIVITY.as_secs(),
+            quiet.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let timeout = plan
+        .health_timeout
+        .unwrap_or(if required.is_empty() || plan.accept_peer_loss {
+            HEALTH_TIMEOUT
+        } else {
+            PEER_HEALTH_TIMEOUT
+        });
     let mut snapshots = Vec::new();
     if was_active {
         for (i, g) in plan.guards.iter().enumerate() {
@@ -1170,6 +1446,7 @@ pub async fn run_upgrade(
         from_version,
         snapshots,
         was_active,
+        timeout,
     };
     let mut report = UpgradeReport {
         outcome: UpgradeOutcome::Upgraded,
@@ -1181,11 +1458,10 @@ pub async fn run_upgrade(
         downtime_ms: 0,
         phases: Vec::new(),
         guards: Vec::new(),
-        peers_required: before
-            .baseline
-            .as_ref()
-            .map(|b| b.established().into_iter().collect())
-            .unwrap_or_default(),
+        peers_required: required.iter().cloned().collect(),
+        peers_not_checked: quiet.into_iter().collect(),
+        peers_missing: Vec::new(),
+        warnings,
     };
 
     let restarted_at = Instant::now();
@@ -1205,21 +1481,29 @@ pub async fn run_upgrade(
                         plan,
                         runner,
                         probe,
-                        before.baseline.as_ref(),
+                        before.peers(plan),
                         to_version.as_deref(),
                         restarted_at,
                         before_pid,
+                        before.timeout,
                     )
                     .await
                     {
                         Err(e) => Some(e),
-                        Ok(_) => {
+                        Ok(now) => {
                             clock.mark("health");
-                            match run_guards(
-                                plan,
-                                &before.snapshots,
-                                restarted_at + plan.health_timeout,
-                            ) {
+                            if plan.accept_peer_loss {
+                                report.peers_missing =
+                                    required.difference(&now.established()).cloned().collect();
+                                if !report.peers_missing.is_empty() {
+                                    report.warnings.push(format!(
+                                        "peers not back (accepted): {}",
+                                        report.peers_missing.join(", ")
+                                    ));
+                                }
+                            }
+                            match run_guards(plan, &before.snapshots, restarted_at + before.timeout)
+                            {
                                 Ok(g) => {
                                     report.guards = g;
                                     None
@@ -1285,13 +1569,14 @@ async fn rollback(
         plan,
         runner,
         probe,
-        before.baseline.as_ref(),
+        before.peers(plan),
         before.from_version.as_deref(),
         restarted_at,
         before_pid,
+        before.timeout,
     )
     .await?;
-    run_guards(plan, &before.snapshots, restarted_at + plan.health_timeout)
+    run_guards(plan, &before.snapshots, restarted_at + before.timeout)
 }
 
 #[cfg(all(test, unix))]
@@ -1357,6 +1642,7 @@ mod tests {
                     key: k.to_string(),
                     node_addr: Some(k.to_string()),
                     established: *e,
+                    idle_ms: None,
                 })
                 .collect(),
         }
@@ -1413,13 +1699,13 @@ mod tests {
     #[tokio::test]
     async fn upgrade_swaps_binary_and_finishes_within_budget() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(
             &restarts,
-            Some(snap("0.2.1", 500, &[("fd00::b", true), ("fd00::c", false)])),
-            vec![Some(snap("0.3.0", 0, &[("fd00::b", true)]))],
+            Some(snap("0.3.1", 500, &[("fd00::b", true), ("fd00::c", false)])),
+            vec![Some(snap("0.3.2", 0, &[("fd00::b", true)]))],
         );
         let r = runner(&restarts);
         let profiles = dir.path().join("profiles.json");
@@ -1438,14 +1724,14 @@ mod tests {
         assert_eq!(report.outcome, UpgradeOutcome::Upgraded, "{report:?}");
         assert!(report.succeeded());
         assert!(report.within_budget(), "took {} ms", report.total_ms);
-        assert_eq!(report.from_version.as_deref(), Some("0.2.1"));
-        assert_eq!(report.to_version.as_deref(), Some("0.3.0"));
+        assert_eq!(report.from_version.as_deref(), Some("0.3.1"));
+        assert_eq!(report.to_version.as_deref(), Some("0.3.2"));
         assert_eq!(report.peers_required, vec!["fd00::b".to_string()]);
         assert_eq!(restarts.load(Ordering::SeqCst), 1);
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.0"));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.2"));
         assert!(std::fs::read_to_string(backup_path(&target))
             .unwrap()
-            .contains("0.2.1"));
+            .contains("0.3.1"));
         assert_eq!(report.guards[0].action, GuardAction::Unchanged);
         assert_eq!(report.guards[1].action, GuardAction::Skipped);
         // The lock is released (the file stays; flock is what counts).
@@ -1463,22 +1749,22 @@ mod tests {
     #[tokio::test]
     async fn unhealthy_upgrade_rolls_back_to_previous_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(
             &restarts,
-            Some(snap("0.2.1", 500, &[("fd00::b", true)])),
+            Some(snap("0.3.1", 500, &[("fd00::b", true)])),
             vec![
                 // The new daemon never re-establishes the peer.
-                Some(snap("0.3.0", 0, &[("fd00::b", false)])),
+                Some(snap("0.3.2", 0, &[("fd00::b", false)])),
                 // The rolled-back daemon does.
-                Some(snap("0.2.1", 0, &[("fd00::b", true)])),
+                Some(snap("0.3.1", 0, &[("fd00::b", true)])),
             ],
         );
         let r = runner(&restarts);
         let mut plan = binary_plan(&target, new);
-        plan.health_timeout = Duration::from_millis(300);
+        plan.health_timeout = Some(Duration::from_millis(300));
         plan.poll_interval = Duration::from_millis(20);
 
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
@@ -1494,7 +1780,7 @@ mod tests {
         assert!(!report.succeeded());
         assert!(!report.within_budget());
         assert_eq!(restarts.load(Ordering::SeqCst), 2);
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.1"));
         assert!(probe
             .nudged
             .lock()
@@ -1506,13 +1792,13 @@ mod tests {
     #[tokio::test]
     async fn failed_rollback_is_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let restarts = Arc::new(AtomicUsize::new(0));
-        let probe = FakeProbe::new(&restarts, Some(snap("0.2.1", 500, &[])), vec![None]);
+        let probe = FakeProbe::new(&restarts, Some(snap("0.3.1", 500, &[])), vec![None]);
         let r = runner(&restarts);
         let mut plan = binary_plan(&target, new);
-        plan.health_timeout = Duration::from_millis(100);
+        plan.health_timeout = Some(Duration::from_millis(100));
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
         match report.outcome {
             UpgradeOutcome::RollbackFailed {
@@ -1525,19 +1811,19 @@ mod tests {
             o => panic!("{o:?}"),
         }
         // The binary is back regardless.
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.1"));
     }
 
     #[tokio::test]
     async fn restart_failure_rolls_back() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(
             &restarts,
-            Some(snap("0.2.1", 9, &[])),
-            vec![Some(snap("0.2.1", 0, &[]))],
+            Some(snap("0.3.1", 9, &[])),
+            vec![Some(snap("0.3.1", 0, &[]))],
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let rs = restarts.clone();
@@ -1562,13 +1848,13 @@ mod tests {
             }
             o => panic!("{o:?}"),
         }
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.1"));
     }
 
     #[tokio::test]
     async fn broken_new_binary_is_refused_before_anything_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
+        let target = script(dir.path(), "yipd", "0.3.1");
         let bad = dir.path().join("bad");
         std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
         {
@@ -1591,8 +1877,8 @@ mod tests {
     #[tokio::test]
     async fn concurrent_upgrade_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let td = TrustedDir::open(dir.path(), me(dir.path())).unwrap();
         let _held = td.lock(&lock_name("yipd")).unwrap();
         let restarts = Arc::new(AtomicUsize::new(0));
@@ -1607,18 +1893,18 @@ mod tests {
     #[tokio::test]
     async fn package_upgrade_and_rollback_use_the_package_manager() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let pkg = dir.path().join("yip_0.3.0-1_amd64.deb");
-        let old = dir.path().join("yip_0.2.1-1_amd64.deb");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let pkg = dir.path().join("yip_0.3.2-1_amd64.deb");
+        let old = dir.path().join("yip_0.3.1-1_amd64.deb");
         std::fs::write(&pkg, b"deb").unwrap();
         std::fs::write(&old, b"deb").unwrap();
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(
             &restarts,
-            Some(snap("0.2.1", 50, &[("fd00::b", true)])),
+            Some(snap("0.3.1", 50, &[("fd00::b", true)])),
             vec![
-                Some(snap("0.2.1", 0, &[("fd00::b", false)])),
-                Some(snap("0.2.1", 0, &[("fd00::b", true)])),
+                Some(snap("0.3.1", 0, &[("fd00::b", false)])),
+                Some(snap("0.3.1", 0, &[("fd00::b", true)])),
             ],
         );
         let r = runner(&restarts);
@@ -1631,7 +1917,7 @@ mod tests {
             target.clone(),
         );
         plan.trusted_owner = me(dir.path());
-        plan.health_timeout = Duration::from_millis(150);
+        plan.health_timeout = Some(Duration::from_millis(150));
         plan.poll_interval = Duration::from_millis(10);
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
         assert!(
@@ -1658,16 +1944,16 @@ mod tests {
     #[tokio::test]
     async fn unknown_package_type_rolls_back_from_backup() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
+        let target = script(dir.path(), "yipd", "0.3.1");
         let pkg = dir.path().join("yip.tar.zst");
         std::fs::write(&pkg, b"x").unwrap();
-        let prev = dir.path().join("yip_0.2.1-1_amd64.deb");
+        let prev = dir.path().join("yip_0.3.1-1_amd64.deb");
         std::fs::write(&prev, b"x").unwrap();
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(
             &restarts,
-            Some(snap("0.2.1", 50, &[])),
-            vec![Some(snap("0.2.1", 0, &[]))],
+            Some(snap("0.3.1", 50, &[])),
+            vec![Some(snap("0.3.1", 0, &[]))],
         );
         let r = runner(&restarts);
         let mut plan = UpgradePlan::new(
@@ -1717,6 +2003,7 @@ mod tests {
                 key: "::1".into(),
                 node_addr: Some("::1".into()),
                 established: false,
+                idle_ms: None,
             }])
             .await;
         let doc = crate::doctor::ControlQuery::query(&client, "status")
@@ -1747,29 +2034,200 @@ mod tests {
         assert!(e.to_string().contains("dependency problems"));
     }
 
+    fn peer(key: &str, established: bool, idle_ms: Option<u64>) -> PeerHealth {
+        PeerHealth {
+            key: key.into(),
+            node_addr: Some(key.into()),
+            established,
+            idle_ms,
+        }
+    }
+
+    /// Only peers with traffic in the last minute must come back.
+    #[test]
+    fn only_recently_active_peers_are_required() {
+        let base = HealthSnapshot {
+            ok: true,
+            version: Some("0.3.1".into()),
+            uptime_secs: Some(90_000),
+            peers: vec![
+                peer("fd00::a", true, Some(2_000)),
+                peer(
+                    "fd00::b",
+                    true,
+                    Some(RECENT_ACTIVITY.as_millis() as u64 + 1),
+                ),
+                peer("fd00::c", true, None),
+                peer("fd00::d", false, Some(0)),
+            ],
+        };
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(base.required(), set(&["fd00::a", "fd00::c"]));
+        assert_eq!(base.quiet(), set(&["fd00::b"]));
+        let s = Duration::from_secs(2);
+        let back = |keys: &[&str]| HealthSnapshot {
+            ok: true,
+            version: Some("0.3.2".into()),
+            uptime_secs: Some(1),
+            peers: keys.iter().map(|k| peer(k, true, Some(0))).collect(),
+        };
+        // The quiet peer may stay away; a required one may not.
+        assert!(health_ok(&back(&["fd00::a", "fd00::c"]), Some(&base), None, s, None).is_ok());
+        assert!(health_ok(&back(&["fd00::a"]), Some(&base), None, s, None)
+            .unwrap_err()
+            .contains("fd00::c"));
+    }
+
+    #[test]
+    fn wire_breaks_are_found() {
+        assert_eq!(parse_semver("0.3.0-1"), Some((0, 3, 0)));
+        assert_eq!(parse_semver("v0.3.1-r1"), Some((0, 3, 1)));
+        assert_eq!(parse_semver("1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_semver("yipd"), None);
+        assert_eq!(wire_break("0.2.1", "0.3.0").as_deref(), Some("0.3"));
+        assert_eq!(wire_break("0.2.9", "1.0.0").as_deref(), Some("0.3"));
+        assert_eq!(wire_break("0.3.0", "0.2.1").as_deref(), Some("0.3"));
+        assert_eq!(wire_break("0.2.1", "0.2.2"), None);
+        assert_eq!(wire_break("0.3.0", "0.3.1-1"), None);
+        assert_eq!(wire_break("?", "0.3.0"), None);
+        assert!(wire_break_notice("0.2.1", "0.3.0", "0.3").contains("whole mesh"));
+    }
+
+    /// 0.2.x -> 0.3: refused before anything changes, unless peer loss is
+    /// accepted; then everything but the peers is checked.
+    #[tokio::test]
+    async fn a_wire_break_is_refused_unless_peer_loss_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.2.1");
+        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let probe = FakeProbe::new(
+            &restarts,
+            Some(snap("0.2.1", 500, &[("fd00::b", true)])),
+            // B stays on 0.2.1: the upgraded node cannot reach it.
+            vec![Some(snap("0.3.0", 0, &[("fd00::b", false)]))],
+        );
+        let r = runner(&restarts);
+        let mut plan = binary_plan(&target, new);
+        let e = run_upgrade(&plan, &r, &probe)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("whole mesh") && e.contains("Nothing was changed"),
+            "{e}"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+        assert!(!backup_path(&target).exists());
+
+        plan.accept_peer_loss = true;
+        let report = run_upgrade(&plan, &r, &probe).await.unwrap();
+        assert_eq!(report.outcome, UpgradeOutcome::Upgraded, "{report:?}");
+        assert_eq!(report.peers_missing, ["fd00::b"]);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("crosses 0.3")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("not back")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.0"));
+    }
+
+    /// With peer loss accepted the rest of the check still holds: a daemon
+    /// that reports the wrong version is rolled back.
+    #[tokio::test]
+    async fn accepted_peer_loss_still_checks_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.2.1");
+        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let probe = FakeProbe::new(
+            &restarts,
+            Some(snap("0.2.1", 500, &[])),
+            vec![Some(snap("0.2.1", 0, &[]))],
+        );
+        let r = runner(&restarts);
+        let mut plan = binary_plan(&target, new);
+        plan.accept_peer_loss = true;
+        plan.health_timeout = Some(Duration::from_millis(150));
+        let report = run_upgrade(&plan, &r, &probe).await.unwrap();
+        match report.outcome {
+            UpgradeOutcome::RolledBack { reason } => {
+                assert!(reason.contains("expected 0.3.0"), "{reason}")
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// A quiet peer is listed, not waited for; the default timeout is the
+    /// short one when no peer has to come back.
+    #[tokio::test]
+    async fn quiet_peers_are_listed_not_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let mut base = snap("0.3.1", 7200, &[]);
+        base.peers.push(peer("fd00::off", true, Some(3_600_000)));
+        let probe = FakeProbe::new(&restarts, Some(base), vec![Some(snap("0.3.2", 0, &[]))]);
+        let r = runner(&restarts);
+        let plan = binary_plan(&target, new);
+        let report = run_upgrade(&plan, &r, &probe).await.unwrap();
+        assert_eq!(report.outcome, UpgradeOutcome::Upgraded, "{report:?}");
+        assert!(report.peers_required.is_empty());
+        assert_eq!(report.peers_not_checked, ["fd00::off"]);
+        assert!(report.warnings.iter().any(|w| w.contains("not checked")));
+    }
+
+    #[test]
+    fn package_versions_are_read_without_installing() {
+        let r = FakeRunner::new(|prog, args, _| match prog {
+            "dpkg-deb" => CmdOutput::ok("0.3.0-1\n"),
+            "rpm" if args[0] == "-qp" => CmdOutput::ok("0.3.0"),
+            "tar" => CmdOutput::ok("pkgname = yip\npkgver = 0.3.0-r1\n"),
+            _ => CmdOutput::failed(1, "?"),
+        });
+        for (p, v) in [
+            ("a.deb", "0.3.0-1"),
+            ("a.rpm", "0.3.0"),
+            ("a.apk", "0.3.0-r1"),
+        ] {
+            assert_eq!(package_version(&r, Path::new(p)).as_deref(), Some(v));
+        }
+        assert_eq!(package_version(&r, Path::new("a.zip")), None);
+        assert!(r
+            .calls()
+            .contains(&"dpkg-deb --field a.deb Version".to_string()));
+    }
+
     #[test]
     fn health_rules() {
-        let base = snap("0.2.1", 100, &[("a", true), ("b", false)]);
+        let base = snap("0.3.1", 100, &[("a", true), ("b", false)]);
         let s = Duration::from_secs(2);
         assert!(health_ok(
-            &snap("0.3.0", 1, &[("a", true)]),
+            &snap("0.3.2", 1, &[("a", true)]),
             Some(&base),
-            Some("0.3.0"),
+            Some("0.3.2"),
             s,
             None
         )
         .is_ok());
         assert!(health_ok(
-            &snap("0.3.0", 1, &[("a", true)]),
+            &snap("0.3.2", 1, &[("a", true)]),
             Some(&base),
-            Some("0.4.0"),
+            Some("0.4.9"),
             s,
             None
         )
         .unwrap_err()
-        .contains("expected 0.4.0"));
+        .contains("expected 0.4.9"));
         assert!(health_ok(
-            &snap("0.3.0", 100, &[("a", true)]),
+            &snap("0.3.2", 100, &[("a", true)]),
             Some(&base),
             None,
             s,
@@ -1778,7 +2236,7 @@ mod tests {
         .unwrap_err()
         .contains("old process"));
         assert!(health_ok(
-            &snap("0.3.0", 1, &[("a", false)]),
+            &snap("0.3.2", 1, &[("a", false)]),
             Some(&base),
             None,
             s,
@@ -1786,7 +2244,7 @@ mod tests {
         )
         .unwrap_err()
         .contains("not re-established"));
-        let mut down = snap("0.3.0", 1, &[]);
+        let mut down = snap("0.3.2", 1, &[]);
         down.ok = false;
         assert!(health_ok(&down, None, None, s, None).is_err());
         assert!(health_ok(&snap("x", 1, &[]), None, None, s, None).is_ok());
@@ -1808,8 +2266,8 @@ mod tests {
             Some(PathBuf::from("/usr/local/bin/yipd"))
         );
         assert_eq!(parse_runit_exec_path("exec 2>&1\n"), None);
-        assert_eq!(parse_version("yipd 0.3.0\n").as_deref(), Some("0.3.0"));
-        assert_eq!(parse_version("0.3.0").as_deref(), Some("0.3.0"));
+        assert_eq!(parse_version("yipd 0.3.2\n").as_deref(), Some("0.3.2"));
+        assert_eq!(parse_version("0.3.2").as_deref(), Some("0.3.2"));
         assert_eq!(parse_version("yipd\n"), None);
         assert_eq!(parse_version(""), None);
     }
@@ -1901,6 +2359,26 @@ mod tests {
         );
     }
 
+    /// A file in a directory root does not own (a user's profiles) that
+    /// changed meanwhile was saved by the app: kept, and no failure.
+    #[test]
+    fn file_guard_keeps_changes_outside_root_owned_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("profiles.json");
+        std::fs::write(&p, b"before").unwrap();
+        let g = FileGuard {
+            path: p.clone(),
+            trusted_owner: me(dir.path()).wrapping_add(1),
+        };
+        let snap = g.capture().unwrap().unwrap();
+        std::fs::write(&p, b"saved by the app").unwrap();
+        assert_eq!(
+            g.ensure(&snap, Instant::now()).unwrap(),
+            GuardAction::ChangedKept
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), b"saved by the app");
+    }
+
     #[test]
     fn file_guard_restores_changed_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -1941,12 +2419,21 @@ mod tests {
                     "Link 9 (yip0): {}\n",
                     if s.2 { "yes" } else { "no" }
                 )),
+                // One empty argument clears the list (resolvectl(1)).
                 ("dns", _) => {
-                    s.0 = args[2..].iter().map(|x| x.to_string()).collect();
+                    s.0 = args[2..]
+                        .iter()
+                        .filter(|x| !x.is_empty())
+                        .map(|x| x.to_string())
+                        .collect();
                     CmdOutput::ok("")
                 }
                 ("domain", _) => {
-                    s.1 = args[2..].iter().map(|x| x.to_string()).collect();
+                    s.1 = args[2..]
+                        .iter()
+                        .filter(|x| !x.is_empty())
+                        .map(|x| x.to_string())
+                        .collect();
                     CmdOutput::ok("")
                 }
                 ("default-route", _) => {
@@ -1991,6 +2478,43 @@ mod tests {
         assert_eq!(g.capture().unwrap(), None);
         *state.lock().unwrap() = (vec![], vec![], true, true);
         assert_eq!(g.capture().unwrap(), None);
+    }
+
+    /// An empty list is set with one empty argument (a bare `resolvectl
+    /// domain yip0` only prints), and DNS the new yipd set itself is kept.
+    #[test]
+    fn resolved_guard_clears_empty_lists_and_keeps_daemon_dns() {
+        let state = Arc::new(Mutex::new((
+            vec!["10.0.0.53".to_string()],
+            vec![],
+            false,
+            true,
+        )));
+        let r = Arc::new(resolved_runner(state.clone()));
+        let g = ResolvedLinkGuard {
+            link: "yip0".into(),
+            runner: r.clone(),
+        };
+        let snap = g.capture().unwrap().unwrap();
+        *state.lock().unwrap() = (vec![], vec![], true, true);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(g.ensure(&snap, deadline).unwrap(), GuardAction::Restored);
+        let calls = r.calls();
+        assert!(
+            calls.contains(&"resolvectl dns yip0 10.0.0.53".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&"resolvectl domain yip0 ".to_string()),
+            "{calls:?}"
+        );
+        assert_eq!(state.lock().unwrap().1, Vec::<String>::new());
+
+        // The new yipd configures the link's DNS itself: left as it is,
+        // and not a failure (no rollback of a good upgrade).
+        *state.lock().unwrap() = (vec!["10.9.9.9".into()], vec!["~new.yip".into()], true, true);
+        assert_eq!(g.ensure(&snap, deadline).unwrap(), GuardAction::SetByDaemon);
+        assert_eq!(state.lock().unwrap().0, ["10.9.9.9"]);
     }
 
     #[test]
@@ -2070,8 +2594,8 @@ mod tests {
     #[tokio::test]
     async fn guard_failure_after_upgrade_triggers_rollback() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let loaded = Arc::new(Mutex::new(true));
         let l2 = loaded.clone();
         // nft cannot reload the table: only the rollback's restart brings it back.
@@ -2102,8 +2626,8 @@ mod tests {
         );
         let probe = FakeProbe::new(
             &restarts,
-            Some(snap("0.2.1", 50, &[])),
-            vec![Some(snap("0.3.0", 0, &[])), Some(snap("0.2.1", 0, &[]))],
+            Some(snap("0.3.1", 50, &[])),
+            vec![Some(snap("0.3.2", 0, &[])), Some(snap("0.3.1", 0, &[]))],
         );
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
         match report.outcome {
@@ -2113,14 +2637,14 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert_eq!(report.guards[0].action, GuardAction::Unchanged);
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.1"));
     }
 
     #[tokio::test]
     async fn upgrade_refuses_an_untrusted_target_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(&restarts, None, vec![None]);
         let mut plan = binary_plan(&target, new);
@@ -2130,7 +2654,7 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("refusing to write"), "{e}");
         assert_eq!(restarts.load(Ordering::SeqCst), 0);
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.1"));
     }
 
     /// A control socket the trust rules reject (here: served by a non-root
@@ -2147,8 +2671,8 @@ mod tests {
         let e = DaemonProbe::snapshot(&client).await.unwrap_err();
         assert!(e.to_string().to_lowercase().contains("uid"), "{e}");
 
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let restarts = Arc::new(AtomicUsize::new(0));
         let plan = binary_plan(&target, new);
         // The service is running (the fake `systemctl is-active` succeeds):
@@ -2159,7 +2683,7 @@ mod tests {
         assert!(e.to_string().contains("no trusted health baseline"), "{e}");
         assert_eq!(restarts.load(Ordering::SeqCst), 0);
         assert!(!backup_path(&target).exists());
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.2.1"));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.1"));
 
         // With the service down there is no baseline to keep, and the
         // stopped service is upgraded on disk but not started.
@@ -2171,7 +2695,7 @@ mod tests {
             }),
         );
         let mut plan = plan;
-        plan.health_timeout = Duration::from_millis(200);
+        plan.health_timeout = Some(Duration::from_millis(200));
         let report = run_upgrade(&plan, &stopped, &client).await.unwrap();
         assert_eq!(report.outcome, UpgradeOutcome::InstalledNotStarted);
         assert_eq!(restarts.load(Ordering::SeqCst), 0);
@@ -2180,20 +2704,20 @@ mod tests {
     #[test]
     fn health_fails_closed_without_a_restart_signal() {
         let s = Duration::from_secs(2);
-        let mut no_uptime = snap("0.3.0", 0, &[]);
+        let mut no_uptime = snap("0.3.2", 0, &[]);
         no_uptime.uptime_secs = None;
         assert!(health_ok(&no_uptime, None, None, s, None)
             .unwrap_err()
             .contains("cannot tell"));
         assert!(health_ok(&no_uptime, None, None, s, Some(true)).is_ok());
         assert!(
-            health_ok(&snap("0.3.0", 0, &[]), None, None, s, Some(false))
+            health_ok(&snap("0.3.2", 0, &[]), None, None, s, Some(false))
                 .unwrap_err()
                 .contains("main PID")
         );
-        let mut no_version = snap("0.3.0", 0, &[]);
+        let mut no_version = snap("0.3.2", 0, &[]);
         no_version.version = None;
-        assert!(health_ok(&no_version, None, Some("0.3.0"), s, None)
+        assert!(health_ok(&no_version, None, Some("0.3.2"), s, None)
             .unwrap_err()
             .contains("did not report its version"));
         assert!(health_ok(&no_version, None, None, s, None).is_ok());
@@ -2223,10 +2747,10 @@ mod tests {
     #[tokio::test]
     async fn same_main_pid_is_not_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.2.1");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.1");
         let restarts = Arc::new(AtomicUsize::new(0));
-        let mut no_uptime = snap("0.2.1", 0, &[]);
+        let mut no_uptime = snap("0.3.1", 0, &[]);
         no_uptime.uptime_secs = None;
         let probe = FakeProbe::new(&restarts, Some(no_uptime.clone()), vec![Some(no_uptime)]);
         let r = runner_with(
@@ -2236,7 +2760,7 @@ mod tests {
             }),
         );
         let mut plan = binary_plan(&target, new);
-        plan.health_timeout = Duration::from_millis(150);
+        plan.health_timeout = Some(Duration::from_millis(150));
         let report = run_upgrade(&plan, &r, &probe).await.unwrap();
         match report.outcome {
             UpgradeOutcome::RollbackFailed { reason, .. } => {
@@ -2250,8 +2774,8 @@ mod tests {
     #[tokio::test]
     async fn stopped_service_is_not_started() {
         let dir = tempfile::tempdir().unwrap();
-        let target = script(dir.path(), "yipd", "0.2.1");
-        let new = script(dir.path(), "yipd-new", "0.3.0");
+        let target = script(dir.path(), "yipd", "0.3.1");
+        let new = script(dir.path(), "yipd-new", "0.3.2");
         let restarts = Arc::new(AtomicUsize::new(0));
         let probe = FakeProbe::new(&restarts, None, vec![None]);
         let r = runner_with(
@@ -2269,7 +2793,7 @@ mod tests {
         assert_eq!(report.downtime_ms, 0);
         assert_eq!(restarts.load(Ordering::SeqCst), 0);
         assert!(!r.calls().iter().any(|c| c.contains("restart")));
-        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.0"));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("0.3.2"));
     }
 
     #[test]
@@ -2347,12 +2871,17 @@ mod tests {
             0o600
         );
         assert_eq!(FileGuard::new("/x").trusted_owner, TRUSTED_DIR_OWNER);
-        // An untrusted directory refuses the restore.
+        // In a directory of another owner nothing is written: the change is
+        // kept (see file_guard_keeps_changes_outside_root_owned_dirs).
         let g = FileGuard {
             path: cfg.clone(),
             trusted_owner: me(dir.path()).wrapping_add(1),
         };
-        assert!(g.ensure(b"c", Instant::now()).is_err());
+        assert_eq!(
+            g.ensure(b"c", Instant::now()).unwrap(),
+            GuardAction::ChangedKept
+        );
+        assert_eq!(std::fs::read(&cfg).unwrap(), b"a");
     }
 
     #[test]

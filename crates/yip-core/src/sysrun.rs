@@ -63,6 +63,15 @@ pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> Result<CmdOutput, YipError> {
         self.run_with_input(program, args, None)
     }
+
+    /// Runs a program that must never be killed half-way, such as a package
+    /// manager installing a package: no time limit, and its output goes to
+    /// this process's stderr as it runs, so the user sees the progress (and
+    /// stdout stays free for `--json`). Returns only once it has exited.
+    /// The default (test runners) is [`CommandRunner::run`].
+    fn run_unbounded(&self, program: &str, args: &[&str]) -> Result<CmdOutput, YipError> {
+        self.run(program, args)
+    }
 }
 
 /// Runs real processes, killing any that outlive `timeout`.
@@ -159,6 +168,35 @@ impl CommandRunner for SystemRunner {
             stderr,
         })
     }
+
+    fn run_unbounded(&self, program: &str, args: &[&str]) -> Result<CmdOutput, YipError> {
+        let status = Self::spawn_unbounded(program, args)
+            .map_err(|e| YipError::Io(format!("cannot run {program}: {e}")))?;
+        Ok(CmdOutput {
+            code: status.code(),
+            stdout: String::new(),
+            stderr: if status.success() {
+                String::new()
+            } else {
+                format!("{program} {status}; its output is above")
+            },
+        })
+    }
+}
+
+impl SystemRunner {
+    fn spawn_unbounded(program: &str, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).env("LC_ALL", "C");
+        // Both streams to our stderr: shown live, and stdout stays clean.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd;
+            cmd.stdout(Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?));
+        }
+        cmd.stderr(Stdio::inherit());
+        cmd.status()
+    }
 }
 
 /// A scripted runner for tests: answers each call from a closure and records it.
@@ -248,6 +286,23 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("signal/timeout"));
+    }
+
+    /// No time limit: a run longer than the runner's timeout is not killed.
+    #[test]
+    fn unbounded_runs_are_not_killed() {
+        let r = SystemRunner {
+            timeout: Duration::from_millis(100),
+        };
+        let t = Instant::now();
+        let out = r.run_unbounded("sh", &["-c", "sleep 0.5; exit 4"]).unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(450));
+        assert_eq!(out.code, Some(4));
+        assert!(out.stderr.contains("output is above"), "{}", out.stderr);
+        assert!(r.run_unbounded("true", &[]).unwrap().success());
+        assert!(r
+            .run_unbounded("/nonexistent/yip-no-such-tool", &[])
+            .is_err());
     }
 
     #[test]

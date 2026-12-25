@@ -5,7 +5,7 @@
 //! yipc upgrade (--binary NEW_YIPD | --package PKG --rollback-package OLD_PKG)
 //!              [--target PATH] [--health-timeout-ms N] [--dns-link IF]
 //!              [--killswitch-table "FAMILY TABLE"] [--guard-file PATH]... [--no-nudge]
-//!              [--json] [common options]
+//!              [--accept-peer-loss] [--json] [common options]
 //!
 //! common: --socket PATH  --config PATH  --profiles PATH
 //!         --service NAME  --backend systemd|openrc|runit  --service-dir DIR
@@ -27,7 +27,8 @@ const USAGE: &str = "usage:
   yipc doctor  [--bundle OUT.tar.gz] [--no-logs] [--log-lines N] [options]
   yipc upgrade (--binary NEW_YIPD | --package PKG --rollback-package OLD_PKG)
                [--target PATH] [--health-timeout-ms N] [--dns-link IF]
-               [--killswitch-table \"FAMILY TABLE\"] [--guard-file PATH]... [--no-nudge] [--json]
+               [--killswitch-table \"FAMILY TABLE\"] [--guard-file PATH]... [--no-nudge]
+               [--accept-peer-loss] [--json]
 options:
   --socket PATH       yipd control socket (default: yipd's control_socket=, else
                       $YIP_SOCKET, else /run/yipd/yip.sock; must be served by root)
@@ -36,7 +37,12 @@ options:
   --service NAME      service name (default: yipd)
   --backend KIND      systemd, openrc or runit (default: detected)
   --service-dir DIR   runit service directory
-  --target PATH       the yipd binary the service runs (default: from the service)";
+  --target PATH       the yipd binary the service runs (default: from the service)
+  --health-timeout-ms N   how long the restarted yipd has to become healthy (default:
+                      4 s, or 15 s when peers that carried traffic must come back)
+  --accept-peer-loss  upgrade although peers may not come back: needed across a
+                      wire-protocol break (0.2.x <-> 0.3), where the whole mesh has
+                      to be upgraded together; the check then skips the peers";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -61,6 +67,7 @@ struct Args {
     killswitch_table: Option<String>,
     guard_files: Vec<PathBuf>,
     no_nudge: bool,
+    accept_peer_loss: bool,
     json: bool,
 }
 
@@ -100,6 +107,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--killswitch-table" => a.killswitch_table = Some(val()?),
             "--guard-file" => a.guard_files.push(val()?.into()),
             "--no-nudge" => a.no_nudge = true,
+            "--accept-peer-loss" => a.accept_peer_loss = true,
             "--json" => a.json = true,
             other => return Err(format!("unknown option '{other}'")),
         }
@@ -238,9 +246,22 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
     let config = config_path(a);
     let mut plan = UpgradePlan::new(backend, source, target);
     if let Some(ms) = a.health_timeout_ms {
-        plan.health_timeout = Duration::from_millis(ms);
+        plan.health_timeout = Some(Duration::from_millis(ms));
     }
     plan.nudge = !a.no_nudge;
+    plan.accept_peer_loss = a.accept_peer_loss;
+    // Said before anything changes. Without --accept-peer-loss the run
+    // refuses with the same text.
+    if let (Some(from), Some(to)) = upgrade::version_step(&plan, runner.as_ref()) {
+        if let Some(at) = upgrade::wire_break(&from, &to) {
+            if a.accept_peer_loss {
+                eprintln!(
+                    "yipc: WARNING: {}\nyipc: going ahead (--accept-peer-loss).",
+                    upgrade::wire_break_notice(&from, &to, &at)
+                );
+            }
+        }
+    }
     plan.guards.push(Box::new(FileGuard::new(config.clone())));
     for p in a.profiles.iter().chain(&a.guard_files) {
         plan.guards.push(Box::new(FileGuard::new(p.clone())));
@@ -298,6 +319,9 @@ async fn upgrade_cmd(a: &Args, client: &IpcClient) -> Result<i32, String> {
         );
         for g in &report.guards {
             println!("  guard {}: {:?}", g.guard, g.action);
+        }
+        for w in &report.warnings {
+            println!("  warning: {w}");
         }
     }
     Ok(match report.outcome {
@@ -361,9 +385,11 @@ mod tests {
 
         let a = parse_args(&argv(
             "upgrade --package new.deb --rollback-package old.deb --health-timeout-ms 3000 \
-             --guard-file a --guard-file b --json --no-nudge --backend runit --service-dir /sv/yipd",
+             --guard-file a --guard-file b --json --no-nudge --backend runit --service-dir /sv/yipd \
+             --accept-peer-loss",
         ))
         .unwrap();
+        assert!(a.accept_peer_loss);
         assert_eq!(a.package, Some("new.deb".into()));
         assert_eq!(a.rollback_package, Some("old.deb".into()));
         assert_eq!(a.health_timeout_ms, Some(3000));

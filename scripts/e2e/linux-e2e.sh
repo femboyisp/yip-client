@@ -20,6 +20,11 @@
 #   YIPD_DEB    yip .deb to install (systemd mode); or
 #   YIPD_BIN    yipd binary to use (runit mode)
 #   YIPD_NEW    yipd to upgrade to (default: a copy of the installed one)
+#   YIPD_MIXED_NEW  optional: a yipd that does not handshake with the installed
+#               one (yip main against v0.2.1). A is upgraded to it while B stays:
+#               first without --accept-peer-loss (refused before anything
+#               changes, or rolled back when the versions do not show the
+#               break), then with it (upgraded; B reported as not back)
 #   BACKEND     systemd (default) or runit
 #   A_NS        netns for node A (default: a fresh one). A_NS= (empty) runs A
 #               in the root netns so systemd-resolved sees its link; CI only.
@@ -310,7 +315,10 @@ check_state
 log "upgrade 2: broken binary must roll back"
 GOOD_SUM=$(sha256sum < "$TARGET")
 BAD=$WORK/yipd-broken
-printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "yipd 9.9.9"; exit 0; fi\necho "broken yipd" >&2\nexit 1\n' > "$BAD"
+# It claims the running version (plus a suffix), so no wire-protocol break is
+# seen and the health check is what refuses it.
+BAD_V="$("$TARGET" --version)-broken"
+printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "%s"; exit 0; fi\necho "broken yipd" >&2\nexit 1\n' "$BAD_V" > "$BAD"
 chmod 0755 "$BAD"
 run_upgrade upgrade-rollback 2 --binary "$BAD" --health-timeout-ms 3000
 grep -q '"result": "rolled_back"' "$WORK/upgrade-rollback.json" || fail "no rollback recorded"
@@ -349,9 +357,74 @@ grep -q "local_private=<redacted>" "$WORK/bundle/yip-doctor/yipd.conf.redacted" 
 grep -q '"established"' "$WORK/bundle/yip-doctor/control/list_peers.json" || fail "peer state missing from bundle"
 echo "bundle: no secrets, no underlay addresses"
 
+# ---------------------------------------------------------------------------
+MIXED_RESULT=n/a
+if [ -n "${YIPD_MIXED_NEW:-}" ]; then
+    MIXED=$WORK/yipd-mixed
+    cp "$YIPD_MIXED_NEW" "$MIXED"
+    chmod 0755 "$MIXED"
+    FROM_V=$("$TARGET" --version)
+    TO_V=$("$MIXED" --version)
+    log "mixed mesh: A $FROM_V -> $TO_V (a build that does not handshake with B's), B stays on $("$B_BIN" --version)"
+    wait_ping ina "$B_OVL" || fail "tunnel down before the mixed step"
+    below_03() { # VERSION-LINE: true below 0.3
+        local v
+        v=$(printf '%s' "$1" | sed -n 's/[^0-9]*\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+        set -- $v
+        [ "$1" -eq 0 ] && [ "$2" -lt 3 ]
+    }
+    if below_03 "$FROM_V" && ! below_03 "$TO_V"; then BREAK_SHOWN=1; else BREAK_SHOWN=0; fi
+    GOOD_SUM=$(sha256sum < "$TARGET")
+    mixed_upgrade() { # name args...
+        local name=$1; shift
+        local rc=0
+        ina "$YIPC" upgrade "${SVC_ARGS[@]}" --target "$TARGET" --config "$A_CONF" --socket "$A_SOCK" \
+            --dns-link "$A_DEV" --killswitch-table "$KS_TABLE" --json --binary "$MIXED" "$@" \
+            </dev/null > "$WORK/$name.json" 2> "$WORK/$name.err" || rc=$?
+        cat "$WORK/$name.json" "$WORK/$name.err"
+        return "$rc"
+    }
+
+    log "mixed 1: without --accept-peer-loss"
+    rc=0; mixed_upgrade mixed-refused || rc=$?
+    if [ "$BREAK_SHOWN" = 1 ]; then
+        [ "$rc" = 1 ] || fail "mixed 1: yipc exited $rc, expected 1 (refused)"
+        grep -q "whole mesh" "$WORK/mixed-refused.err" || fail "mixed 1: no whole-mesh notice"
+        grep -q "Nothing was changed" "$WORK/mixed-refused.err" || fail "mixed 1: refusal does not say nothing changed"
+        MIXED_RESULT="refused before any change"
+    else
+        # The versions do not show the break (yip main 78beba6 still calls
+        # itself 0.2.1): the health check finds B missing and rolls back.
+        [ "$rc" = 2 ] || fail "mixed 1: yipc exited $rc, expected 2 (rolled back)"
+        grep -q '"result": "rolled_back"' "$WORK/mixed-refused.json" || fail "mixed 1: no rollback recorded"
+        grep -q "peers not re-established" "$WORK/mixed-refused.json" || fail "mixed 1: rollback not for the missing peer"
+        MIXED_RESULT="rolled back (B not back; versions do not show the break)"
+    fi
+    [ "$(sha256sum < "$TARGET")" = "$GOOD_SUM" ] || fail "mixed 1: the binary was changed"
+    check_state
+
+    log "mixed 2: with --accept-peer-loss"
+    rc=0; mixed_upgrade mixed-accepted --accept-peer-loss || rc=$?
+    [ "$rc" = 0 ] || fail "mixed 2: yipc exited $rc, expected 0"
+    grep -q '"result": "upgraded"' "$WORK/mixed-accepted.json" || fail "mixed 2: not upgraded"
+    cmp -s "$MIXED" "$TARGET" || fail "mixed 2: target is not the new binary"
+    if [ "$BREAK_SHOWN" = 1 ]; then
+        grep -q "whole mesh" "$WORK/mixed-accepted.err" || fail "mixed 2: no whole-mesh warning before the upgrade"
+    fi
+    ina nft list table $KS_TABLE >/dev/null || fail "mixed 2: kill switch table gone"
+    [ "$(leaks)" = 0 ] || fail "mixed 2: B saw $(leaks) non-tunnel packets from A"
+    if wait_ping ina "$B_OVL"; then
+        echo "mixed 2: A still reaches B over the tunnel"
+        MIXED_RESULT="$MIXED_RESULT; accepted: upgraded, B still reachable"
+    else
+        echo "mixed 2: A no longer reaches B (the versions do not handshake), as expected"
+        MIXED_RESULT="$MIXED_RESULT; accepted: upgraded, B unreachable as expected"
+    fi
+fi
+
 log "results"
-printf 'binary upgrade:   %s ms\nrollback:         %s ms\npackage upgrade:  %s ms\nleaks seen by B:  %s\n' \
-    "$T1" "$T2" "$T3" "$(leaks)"
+printf 'binary upgrade:   %s ms\nrollback:         %s ms\npackage upgrade:  %s ms\nleaks seen by B:  %s\nmixed mesh:       %s\n' \
+    "$T1" "$T2" "$T3" "$(leaks)" "$MIXED_RESULT"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
         echo "### Linux E2E ($BACKEND, A in ${A_NS:+a netns}${A_NS:-the root netns})"
@@ -363,6 +436,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo "| package upgrade | ${T3} ms |"
         echo "| kill switch held; DNS kept (checked: $DNS_CHECK); leaks seen by B | $(leaks) |"
         echo "| doctor bundle | no secrets |"
+        echo "| mixed mesh (A upgraded, B not) | $MIXED_RESULT |"
     } >> "$GITHUB_STEP_SUMMARY"
 fi
 echo "E2E PASS"
