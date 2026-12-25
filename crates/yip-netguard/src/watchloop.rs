@@ -78,14 +78,15 @@ where
     let mut last_ended: Option<(String, Instant)> = None;
     let mut last_stopped: Option<Instant> = None;
     loop {
-        if (l.stop)() {
-            return;
-        }
         let lines = (l.kill_pass)();
         let mut alerted = false;
         for line in &lines {
             alerted |= line.starts_with("ALERT:");
             (l.log)(line);
+        }
+        // Checked after the pass, before a wait that may be the whole poll.
+        if (l.stop)() {
+            return;
         }
         let now = Instant::now();
         due.retain(|t| *t > now);
@@ -223,6 +224,7 @@ mod tests {
         let passes = Arc::new(AtomicUsize::new(0));
         let (d, p) = (dns_runs.clone(), passes.clone());
         let stop_log = log.clone();
+        let stop_passes = passes.clone();
         run(Loop {
             interval: Duration::from_millis(20),
             kill_pass: move || {
@@ -245,6 +247,7 @@ mod tests {
                     .count()
                     >= 2
                     && dns_runs.load(Ordering::SeqCst) >= 4
+                    && stop_passes.load(Ordering::SeqCst) > 2
             },
         });
         assert!(passes.load(Ordering::SeqCst) > 2);
@@ -283,8 +286,9 @@ mod tests {
         assert!(times[2] < Duration::from_secs(5), "{times:?}");
     }
 
-    /// An event wakes the loop at once; an alert is retried after a
-    /// second; a source whose thread stops is started again.
+    /// A source whose thread stops is started again; an alert is retried
+    /// after a second. Passes: at start, after the restart (alert), the 1 s
+    /// recheck, and the retry; the poll (600 s) is never reached.
     #[test]
     fn events_alerts_and_a_stopped_source() {
         let starts = Arc::new(AtomicUsize::new(0));
@@ -297,7 +301,9 @@ mod tests {
             interval: Duration::from_secs(600),
             kill_pass: move || {
                 let n = p.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
+                // The second pass (after the source restarted, ~0.3 s)
+                // alerts: its retry at ~1.3 s is apart from the 1 s recheck.
+                if n == 1 {
                     vec!["ALERT: cannot take the kill-switch lock".into()]
                 } else {
                     Vec::new()
