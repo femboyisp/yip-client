@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- Linux: a kill switch card in the desktop app, backed by the `yip-netguard`
+  helper. While it is armed nothing leaves outside the yip tunnel, even if
+  yipd stops; it survives reboots and firewall reloads. Two settings, both
+  off by default, let this computer or its containers reach the local
+  network (DNS and name discovery stay blocked). Members of the `yip` group
+  can arm it without a password only while the tunnel is up. See "Linux
+  Kill Switch" in the client guide, including what it can't let through
+  yet (TLS peers without a fixed address, relays and controllers given by
+  name) and what it does not cover. While it is armed the internet is
+  blocked; it can't be armed for an exit node until a yip release lets
+  yipd mark its own traffic.
+
 ### Fixed
 
 - Desktop: the peer list loads again with yipd 0.3.0. A peer that has both

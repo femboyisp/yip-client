@@ -32,3 +32,6 @@ xtool/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Linux packaging: staged yip-netguard helper
+/packaging/linux/build/

@@ -22,3 +22,5 @@ pub mod windows;
 pub mod wintun_dll;
 
 pub use crypto::{derive_overlay_ipv6, node_addr, verify_addr};
+/// The shared yipd config reader (also used by the `yip-netguard` helper).
+pub use yip_conf as yipd_conf;

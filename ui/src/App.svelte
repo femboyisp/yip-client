@@ -46,6 +46,7 @@
   import DiagnosticPanel from '$lib/components/DiagnosticPanel.svelte';
   import CryptographicAuditCard from '$lib/components/CryptographicAuditCard.svelte';
   import SplitTunnelCard from '$lib/components/SplitTunnelCard.svelte';
+  import KillSwitchCard from '$lib/components/KillSwitchCard.svelte';
   import DaitaDefenseCard from '$lib/components/DaitaDefenseCard.svelte';
   import FecDefenseCard from '$lib/components/FecDefenseCard.svelte';
   import PeerTopologyVisualizer from '$lib/components/PeerTopologyVisualizer.svelte';
@@ -67,6 +68,9 @@
 
   let profiles = $state<Profile[]>([]);
   let activeProfileId = $state<string | null>(null);
+  // The kill switch card: Linux only (the helper is yip-netguard).
+  const isLinuxDesktop =
+    typeof navigator !== 'undefined' && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
   let certInfo = $state<CertificateInfo | null>(null);
   let peers = $state<PeerInfo[]>([]);
 
@@ -589,6 +593,11 @@
       <CryptographicAuditCard
         connected={status.connected}
       />
+
+      <!-- 4c. Linux kill switch (yip-netguard) -->
+      {#if isLinuxDesktop}
+        <KillSwitchCard exitNode={activeProfile?.route_mode === 'ExitNode'} />
+      {/if}
 
       <!-- 5. Split-Tunnel Application & Route Exclusion Engine -->
       <SplitTunnelCard

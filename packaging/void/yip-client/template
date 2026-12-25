@@ -1,0 +1,42 @@
+# Template file for 'yip-client'
+#
+# Copy this directory to srcpkgs/yip-client in a void-packages checkout and
+# run `./xbps-src pkg yip-client`. The release workflow attaches a copy with
+# version and checksum filled in. The `yip` dependency (yipd) comes from the
+# femboyisp/yip template.
+pkgname=yip-client
+version=@@VERSION@@
+revision=1
+archs="x86_64* aarch64*"
+build_style=cargo
+hostmakedepends="cargo pkg-config nodejs"
+makedepends="libwebkit2gtk41-devel libayatana-appindicator-devel librsvg-devel
+ openssl-devel"
+depends="yip>=0.3.0 nftables iproute2 polkit"
+short_desc="Desktop client for the yip mesh VPN (kill switch and mesh DNS)"
+maintainer="FEMBOY CYBER NETWORKS LLC <security@femboy.zip>"
+license="AGPL-3.0-or-later"
+homepage="https://github.com/femboyisp/yip-client"
+distfiles="https://github.com/femboyisp/yip-client/archive/refs/tags/v${version}.tar.gz"
+checksum=@@SHA256@@
+nocross="the Tauri frontend is built with the host's node"
+
+do_build() {
+	(cd ui && npm ci && npm run build)
+	cargo build --release --locked --target ${RUST_TARGET} -p yip-netguard
+	# `tauri build` turns this feature on; without it the app loads the dev URL.
+	cargo build --release --locked --target ${RUST_TARGET} -p yip-app \
+		--features tauri/custom-protocol
+}
+
+do_install() {
+	vbin target/${RUST_TARGET}/release/yip-app yip
+	vbin target/${RUST_TARGET}/release/yip-netguard
+	vinstall target/${RUST_TARGET}/release/yip-netguard 755 usr/libexec/yip-netguard yip-netguard-user
+	vinstall packaging/linux/com.femboyisp.yip.netguard.policy 644 usr/share/polkit-1/actions
+	vinstall packaging/linux/50-yip-netguard.rules 644 usr/share/polkit-1/rules.d
+	vinstall packaging/linux/yip.desktop 644 usr/share/applications
+	vinstall src-tauri/icons/128x128.png 644 usr/share/icons/hicolor/128x128/apps yip.png
+	vsv yip-netguard
+	vlicense LICENSE
+}

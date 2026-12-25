@@ -26,6 +26,7 @@ jni = { version = "0.21", default-features = false }
 base64 = "0.21"
 url = "2.5"
 socket2 = "0.6"
+yip-conf = { path = "../yip-conf" }
 # yip crates from yip main: 0.3.0 is not on crates.io yet.
 # TODO(0.3.0): switch to crates.io: replace each `git = ..., rev = ...`
 # with `version = "0.3.0"` (one line per crate) and drop the git source

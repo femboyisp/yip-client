@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  The yip GUI's kill-switch and mesh-DNS helper, installed twice:
+  * yip-netguard-user: the narrow, everyday operations. The helper itself
+    refuses anything but yipd's own tunnel, yipd's own DNS stub (only
+    through systemd-resolved) and .yip domains
+    when run for a non-root user. 50-yip-netguard.rules grants this action to
+    members of the yip group.
+  * yip-netguard: everything else (DNS for all names, other backends, custom
+    marks and tables). Always requires an administrator.
+-->
+<policyconfig>
+  <vendor>femboyisp</vendor>
+  <vendor_url>https://github.com/femboyisp/yip-client</vendor_url>
+  <action id="com.femboyisp.yip.netguard">
+    <description>Arm the yip kill switch and set mesh DNS on the yip tunnel</description>
+    <message>Authentication is required to change the yip kill switch or mesh DNS</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/yip-netguard/yip-netguard-user</annotate>
+  </action>
+  <action id="com.femboyisp.yip.netguard.admin">
+    <description>Change system-wide DNS or firewall settings for yip</description>
+    <message>Administrator authentication is required to change system-wide DNS or firewall settings for yip</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/yip-netguard</annotate>
+  </action>
+</policyconfig>

@@ -1398,4 +1398,127 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(down).toContainText('12.3');
     await expect(page.getByTestId('throughput-up')).toContainText('4.5');
   });
+
+  test('38b. Kill switch: not shown off Linux (its helper is yip-netguard)', async ({ page }) => {
+    // Playwright's Desktop Chrome reports a Windows user agent.
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: 'SPLIT-TUNNEL FILTERING & EXCLUSION ENGINE' })).toBeVisible();
+    await expect(page.getByTestId('killswitch-card')).toHaveCount(0);
+  });
+
+  test.describe('on a Linux desktop', () => {
+    test.use({
+      userAgent:
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    });
+
+    test('44. Kill switch: LAN and forwarding are described and off by default; arm, disarm, and a state error is shown', async ({ page }) => {
+      await page.goto('/');
+      const card = page.getByTestId('killswitch-card');
+      await expect(card).toBeVisible();
+      await expect(card.getByTestId('killswitch-state')).toHaveText('OFF');
+      await expect(card.getByTestId('killswitch-allow-lan')).not.toBeChecked();
+      await expect(card.getByTestId('killswitch-allow-forward')).not.toBeChecked();
+      await expect(card).toContainText('DNS to the LAN stays blocked');
+      await expect(card).toContainText('replies to SSH from the LAN');
+      await expect(card).toContainText('containers and virtual machines');
+      await expect(card).toContainText('only be armed while yipd');
+      // Said before arming: the internet goes away, and what is not covered.
+      await expect(card.getByTestId('killswitch-offline-warning')).toContainText('websites');
+      await expect(card).toContainText('any program on this computer');
+      await expect(card).toContainText('bridge or macvlan');
+      await expect(card.getByTestId('killswitch-exit-node')).toHaveCount(0);
+
+      await card.getByTestId('killswitch-allow-lan').check();
+      await card.getByRole('button', { name: 'Arm', exact: true }).click();
+      await expect(card.getByTestId('killswitch-state')).toHaveText('ARMED');
+      await expect(card.getByTestId('killswitch-allow-lan')).toBeChecked();
+      await expect(card.getByTestId('killswitch-allow-forward')).not.toBeChecked();
+
+      await card.getByRole('button', { name: 'Disarm' }).click();
+      await expect(card.getByTestId('killswitch-state')).toHaveText('OFF');
+    });
+
+    test('44c. Kill switch: refused for an exit-node profile, with the reason', async ({ page }) => {
+      await page.goto('/');
+      await page.getByRole('button', { name: /us-east-exit/i }).click();
+      const card = page.getByTestId('killswitch-card');
+      await expect(card.getByTestId('killswitch-exit-node')).toContainText("can't be armed for an exit node");
+      await expect(card.getByTestId('killswitch-arm')).toBeDisabled();
+      await expect(card.getByTestId('killswitch-state')).toHaveText('OFF');
+    });
+
+    test('44d. Kill switch: the periodic refresh keeps a changed setting, and Arm sends what is shown', async ({ page }) => {
+      await page.clock.install();
+      await page.goto('/');
+      const card = page.getByTestId('killswitch-card');
+      const lan = card.getByTestId('killswitch-allow-lan');
+      await lan.check();
+      await card.getByTestId('killswitch-arm').click();
+      await expect(card.getByTestId('killswitch-state')).toHaveText('ARMED');
+      await expect(lan).toBeChecked();
+      // Changed back just before arming again; a refresh passes in between.
+      await lan.uncheck();
+      await page.clock.runFor(6000);
+      await page.waitForTimeout(200);
+      await expect(lan).not.toBeChecked();
+      await card.getByTestId('killswitch-arm').click();
+      const sent = await page.evaluate(
+        () => (window as unknown as Record<string, { allowLan: boolean }>).__yipLastKillSwitchArm,
+      );
+      expect(sent.allowLan).toBe(false);
+    });
+
+    test('45b. Kill switch: a state that cannot be trusted is UNKNOWN, never ARMED', async ({ page }) => {
+      await page.addInitScript(() => {
+        (window as unknown as Record<string, unknown>).__yipMockKillSwitchUnknown =
+          "the kill switch's state is unknown: /run/yip-netguard/status.json is 100 s old";
+      });
+      await page.goto('/');
+      const card = page.getByTestId('killswitch-card');
+      await expect(card.getByTestId('killswitch-state')).toHaveText('UNKNOWN');
+      await expect(card.getByTestId('killswitch-error')).toContainText('100 s old');
+    });
+
+    test('45c. Kill switch: after a first UNKNOWN read, the form is filled from the first saved state', async ({ page }) => {
+      await page.clock.install();
+      await page.addInitScript(() => {
+        (window as unknown as Record<string, unknown>).__yipMockKillSwitchUnknown =
+          "the kill switch's state is unknown: /run/yip-netguard/status.json is missing";
+      });
+      await page.goto('/');
+      const card = page.getByTestId('killswitch-card');
+      await expect(card.getByTestId('killswitch-state')).toHaveText('UNKNOWN');
+      // The watch service comes up; the kill switch is armed with the LAN allowed.
+      await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        delete w.__yipMockKillSwitchUnknown;
+        w.__yipMockKillSwitchArmedWith = {
+          tunnel_ifname: 'yip0',
+          exit_node: false,
+          allow_lan: true,
+          allow_forward: false,
+        };
+      });
+      await page.clock.runFor(6000);
+      await expect(card.getByTestId('killswitch-state')).toHaveText('ARMED');
+      await expect(card.getByTestId('killswitch-allow-lan')).toBeChecked();
+      await expect(card.getByTestId('killswitch-allow-forward')).not.toBeChecked();
+    });
+
+    test('45. Kill switch: an unreadable state file is shown as an error, not as off', async ({ page }) => {
+      await page.addInitScript(() => {
+        (window as unknown as Record<string, unknown>).__yipMockKillSwitchError =
+          'the saved kill-switch state is unreadable (killswitch.json: expected value); the kill switch is meant to be on';
+      });
+      await page.goto('/');
+      const card = page.getByTestId('killswitch-card');
+      await expect(card.getByTestId('killswitch-error')).toContainText('unreadable');
+      await expect(card.getByTestId('killswitch-error')).toContainText('meant to be on');
+      // Not OFF beside an error saying it is meant to be on.
+      await expect(card.getByTestId('killswitch-state')).toHaveText('NOT IN FORCE');
+      // Disarm stays possible, to reset it.
+      await expect(card.getByRole('button', { name: 'Disarm' })).toBeEnabled();
+    });
+  });
 });
