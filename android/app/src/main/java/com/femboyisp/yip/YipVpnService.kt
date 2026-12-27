@@ -40,6 +40,15 @@ class YipVpnService : VpnService() {
         const val NOTIFICATION_CHANNEL_ID = "yip_vpn_channel"
         const val NOTIFICATION_CHANNEL_NAME = "YIP Service"
         const val NOTIFICATION_ID = 1001
+
+        /**
+         * The profile the running tunnel was started with, null when none
+         * runs. MainActivity hands it to the repository when the app comes
+         * back while the service kept running.
+         */
+        @Volatile
+        var runningProfileId: String? = null
+            private set
     }
 
     private external fun startTunnel(tunFd: Int, configJson: String, socketProtector: Any): Long
@@ -93,8 +102,14 @@ class YipVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    /**
+     * Stops the native tunnel. `notify` is false when a new connect follows
+     * at once: the repository then keeps the starting tunnel's state and
+     * profile id instead of seeing a disconnect in between.
+     */
     @Synchronized
-    private fun teardownTunnel() {
+    private fun teardownTunnel(notify: Boolean = true) {
+        runningProfileId = null
         stopTelemetryUpdates()
 
         if (tunnelHandle != 0L) {
@@ -114,7 +129,9 @@ class YipVpnService : VpnService() {
             Log.w(TAG, "Error closing VPN interface: ${e.message}", e)
         }
         vpnInterface = null
-        com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
+        if (notify) {
+            com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
+        }
     }
 
     private fun abortWithError(message: String) {
@@ -146,7 +163,7 @@ class YipVpnService : VpnService() {
 
     @Synchronized
     private fun connect(configJson: String) {
-        teardownTunnel()
+        teardownTunnel(notify = false)
 
         if (configJson.isBlank()) {
             abortWithError("Config JSON is blank")
@@ -267,7 +284,9 @@ class YipVpnService : VpnService() {
             builder.establish()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to establish VPN interface: ${e.message}", e)
-            stopSelf()
+            // Reports the disconnect too, so the app does not stay in
+            // "connecting" with the tunnel's profile id.
+            abortWithError("Failed to establish VPN interface: ${e.message}")
             return
         }
 
@@ -301,7 +320,12 @@ class YipVpnService : VpnService() {
         tunnelHandle = handle
         Log.i(TAG, "YIP mobile tunnel started successfully with handle $handle")
 
-        com.femboyisp.yip.data.VpnRepository.current.onTunnelConnected(overlayIpv6, networkId)
+        runningProfileId = tunnelProfileIdFromConfig(configJson)
+        com.femboyisp.yip.data.VpnRepository.current.onTunnelConnected(
+            overlayIpv6,
+            networkId,
+            runningProfileId
+        )
 
         createNotificationChannel()
         val initialNotification = buildNotification("Throughput: 0 B/s", "Mesh tunnel active")
@@ -487,3 +511,11 @@ class YipVpnService : VpnService() {
         return String.format(Locale.US, "%.1f %cB/s", bytesPerSec / Math.pow(1024.0, exp.toDouble()), pre)
     }
 }
+
+/** The id of the profile a tunnel config was made from, if it says. */
+internal fun tunnelProfileIdFromConfig(configJson: String): String? =
+    try {
+        org.json.JSONObject(configJson).optString("profile_id").takeIf { it.isNotBlank() }
+    } catch (_: org.json.JSONException) {
+        null
+    }

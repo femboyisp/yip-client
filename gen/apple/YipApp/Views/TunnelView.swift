@@ -12,6 +12,8 @@ public struct TunnelView: View {
     @State private var showQrScannerSheet = false
     @State private var showProfileEditor = false
     @State private var editingProfile: Profile? = nil
+    /// The profile the running tunnel uses, waiting for "remove and disconnect".
+    @State private var confirmRemoval: Profile? = nil
     @State private var copiedToast = false
     @State private var glowPhase = false
 
@@ -51,6 +53,14 @@ public struct TunnelView: View {
                     // Live Throughput Chips
                     throughputChips
 
+                    // The tunnel keeps the profile it was started with.
+                    if let notice = vpn.tunnelNotice {
+                        Text(notice)
+                            .font(.system(size: 13))
+                            .foregroundColor(.neonOrange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
                     // Active Profile Card
                     activeProfileCard
 
@@ -77,6 +87,22 @@ public struct TunnelView: View {
         }
         .sheet(isPresented: $showProfileSheet) {
             profileSelectionSheet
+                .alert(
+                    "Remove the profile in use?",
+                    isPresented: Binding(
+                        get: { confirmRemoval != nil },
+                        set: { if !$0 { confirmRemoval = nil } }
+                    ),
+                    presenting: confirmRemoval
+                ) { profile in
+                    Button("Remove and disconnect", role: .destructive) {
+                        vpn.removeProfile(id: profile.id)
+                        confirmRemoval = nil
+                    }
+                    Button("Cancel", role: .cancel) { confirmRemoval = nil }
+                } message: { profile in
+                    Text("The tunnel runs on \"\(TicketEnrolment.displaySafe(profile.name))\". Removing the profile disconnects the tunnel; no other profile is connected by itself.")
+                }
         }
         .sheet(isPresented: $showQrScannerSheet) {
             QrScannerSheet()
@@ -153,11 +179,21 @@ public struct TunnelView: View {
         VStack(spacing: 14) {
             Button(action: {
                 triggerHaptic()
-                if vpn.activeProfile == nil {
+                switch MainButtonAction.decide(
+                    tunnelRunning: vpn.tunnelRunning,
+                    hasActiveProfile: vpn.activeProfile != nil,
+                    hasProfiles: !vpn.profiles.isEmpty
+                ) {
+                case .toggle:
+                    vpn.toggleTunnel()
+                case .disconnect:
+                    vpn.stopTunnel()
+                case .openProfiles:
+                    vpn.lastError = "Choose a profile first."
+                    showProfileSheet = true
+                case .openScanner:
                     vpn.lastError = "No profile enrolled. Scan a QR ticket to connect."
                     showQrScannerSheet = true
-                } else {
-                    vpn.toggleTunnel()
                 }
             }) {
                 ZStack {
@@ -219,7 +255,7 @@ public struct TunnelView: View {
 
     private var overlayIpPill: some View {
         Button(action: {
-            if vpn.activeProfile == nil {
+            if vpn.activeProfile == nil && !vpn.tunnelRunning {
                 showQrScannerSheet = true
             } else {
                 copyToClipboard(vpn.overlayIp)
@@ -350,11 +386,11 @@ public struct TunnelView: View {
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(.textSecondary)
 
-                    Text(vpn.activeProfile?.name ?? "No Profile Enrolled")
+                    Text(vpn.activeProfile?.name ?? (vpn.profiles.isEmpty ? "No Profile Enrolled" : "No Profile Selected"))
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.textPrimary)
 
-                    Text(vpn.activeProfile?.networkId ?? "Scan QR or tap to enroll")
+                    Text(vpn.activeProfile?.networkId ?? (vpn.profiles.isEmpty ? "Scan QR or tap to enroll" : "Tap to choose one"))
                         .font(.system(size: 12, weight: .regular, design: .monospaced))
                         .foregroundColor(.textSecondary)
                 }
@@ -438,7 +474,11 @@ public struct TunnelView: View {
                                 .buttonStyle(.plain)
 
                                 Button(action: {
-                                    vpn.removeProfile(id: profile.id)
+                                    if vpn.removalStopsTunnel(profile.id) {
+                                        confirmRemoval = profile
+                                    } else {
+                                        vpn.removeProfile(id: profile.id)
+                                    }
                                 }) {
                                     Image(systemName: "trash")
                                         .font(.system(size: 14))

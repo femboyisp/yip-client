@@ -155,4 +155,21 @@ class QrParserTest {
             profile.relays
         )
     }
+
+    @Test
+    fun testNativeErrorDoesNotFallBackToKotlinParser() {
+        val parser = QrParser()
+        val duplicateParamUri = "yip://join?net=net-1&net=net-2&ip=fd00:7969:70::42/64"
+
+        // Native parser is loaded and explicitly rejects the ticket with {"error": ...}
+        val result = parser.parseTicketWithNative(duplicateParamUri) {
+            """{"error":"duplicate query parameter in ticket"}"""
+        }
+        assertTrue("Expected Error when native parser rejects ticket, got $result", result is QrTicketResult.Error)
+        assertEquals("duplicate query parameter in ticket", (result as QrTicketResult.Error).message)
+
+        // When native parser is unavailable (null), Kotlin fallback still handles the URI
+        val fallbackResult = parser.parseTicketWithNative(duplicateParamUri, null)
+        assertTrue("Expected Success from fallback when native parser is unavailable, got $fallbackResult", fallbackResult is QrTicketResult.Success)
+    }
 }

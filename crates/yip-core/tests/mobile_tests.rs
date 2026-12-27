@@ -3341,3 +3341,61 @@ fn test_c_abi_build_peer_register_body_is_signed() {
         assert!(ptr.is_null());
     }
 }
+
+#[test]
+fn display_safe_matches_the_shared_vectors() {
+    // The Kotlin and Swift copies of this rule are tested against the same
+    // file.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/display_safe_vectors.json"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let vectors = v["vectors"].as_array().unwrap();
+    assert!(vectors.len() >= 10);
+    for t in vectors {
+        let input = t["input"].as_str().unwrap();
+        assert_eq!(
+            yip_core::key_backup::display_safe(input),
+            t["expected"].as_str().unwrap(),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn ticket_network_ids_are_validated() {
+    use yip_core::mobile::{is_valid_network_id, parse_mobile_ticket};
+    for ok in [
+        "sandbox-mesh",
+        "net-1",
+        "e4f892a0e4f892a0e4f892a0e4f892a0",
+        "a",
+        "A.b_c-d",
+    ] {
+        assert!(is_valid_network_id(ok), "{ok}");
+    }
+    let too_long = "a".repeat(65);
+    for bad in [
+        "",
+        " net-1",
+        "net-1 ",
+        "net 1",
+        "-net",
+        "n\u{0435}t",
+        "net\u{202e}1",
+        "net/1",
+        too_long.as_str(),
+    ] {
+        assert!(!is_valid_network_id(bad), "{bad:?}");
+    }
+    assert!(parse_mobile_ticket("yip://enroll?net=sandbox-mesh&ip=fd00::5").is_ok());
+    let err = parse_mobile_ticket("yip://enroll?net=sandbox-mesh%20&ip=fd00::5").unwrap_err();
+    assert!(err.contains("Invalid network ID"), "{err}");
+    let err = parse_mobile_ticket(
+        r#"{"v":1,"name":"x","network_id":"net\u0435","route_mode":"MeshOnly"}"#,
+    )
+    .unwrap_err();
+    assert!(err.contains("Invalid network ID"), "{err}");
+}

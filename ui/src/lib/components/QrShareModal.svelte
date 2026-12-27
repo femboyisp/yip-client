@@ -11,17 +11,28 @@
 
   let copied = $state(false);
 
-  const ticketUri = $derived(
-    encodeTicket({
-      name: profile.name,
-      network_id: profile.network_id,
-      route_mode: profile.route_mode,
-    })
-  );
+  // A network ID outside yip-core's rule makes no ticket: the modal says
+  // so instead of failing to open.
+  const ticket = $derived.by((): { uri: string; error: null } | { uri: null; error: string } => {
+    try {
+      return {
+        uri: encodeTicket({
+          name: profile.name,
+          network_id: profile.network_id,
+          route_mode: profile.route_mode,
+        }),
+        error: null,
+      };
+    } catch (err: unknown) {
+      return { uri: null, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  const ticketUri = $derived(ticket.uri);
 
-  const qrSvg = $derived(generateQrSvg(ticketUri, { pixelSize: 6 }));
+  const qrSvg = $derived(ticketUri ? generateQrSvg(ticketUri, { pixelSize: 6 }) : '');
 
   async function handleCopy() {
+    if (!ticketUri) return;
     try {
       await navigator.clipboard.writeText(ticketUri);
       copied = true;
@@ -32,6 +43,7 @@
   }
 
   function handleDownload() {
+    if (!ticketUri) return;
     const payload = JSON.stringify(
       {
         v: 1,
@@ -80,7 +92,11 @@
     <div class="flex flex-col items-center justify-center py-2">
       <div class="p-3 bg-black border-2 border-neonOrange/60 rounded-md shadow-[0_0_20px_rgba(255,102,0,0.2)]">
         <div class="w-48 h-48 flex items-center justify-center">
-          {@html qrSvg}
+          {#if ticket.error}
+            <span class="text-[10px] text-neonOrange text-center" data-testid="share-ticket-error">{ticket.error}</span>
+          {:else}
+            {@html qrSvg}
+          {/if}
         </div>
       </div>
       <span class="text-[9px] uppercase tracking-widest text-neutral-500 mt-2.5">
@@ -108,6 +124,7 @@
     <div class="grid grid-cols-2 gap-2 pt-1">
       <button
         onclick={handleCopy}
+        disabled={!ticketUri}
         class="py-2 px-3 rounded border {copied ? 'border-optimalGreen text-optimalGreen bg-optimalGreen/10' : 'border-cardBorder text-neutral-300 hover:border-neonOrange hover:text-neonOrange bg-black/60'} text-xs uppercase tracking-wider font-semibold transition-all cursor-pointer flex items-center justify-center gap-1.5"
       >
         {#if copied}
@@ -123,6 +140,7 @@
 
       <button
         onclick={handleDownload}
+        disabled={!ticketUri}
         class="py-2 px-3 rounded border border-cardBorder text-neutral-300 hover:border-neonOrange hover:text-neonOrange bg-black/60 text-xs uppercase tracking-wider font-semibold transition-all cursor-pointer flex items-center justify-center gap-1.5"
       >
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

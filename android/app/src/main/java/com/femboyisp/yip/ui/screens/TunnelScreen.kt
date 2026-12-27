@@ -67,10 +67,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.femboyisp.yip.data.ConnectionStatus
+import com.femboyisp.yip.data.MainButtonAction
 import com.femboyisp.yip.data.NO_DATA_DASH
+import com.femboyisp.yip.data.mainButtonAction
+import com.femboyisp.yip.data.tunnelNotice
 import com.femboyisp.yip.data.Profile
 import com.femboyisp.yip.data.VpnRepository
 import com.femboyisp.yip.data.formatMbps
+import com.femboyisp.yip.qr.TicketEnrolment
 import com.femboyisp.yip.ui.components.StatusBadge
 import com.femboyisp.yip.ui.components.TactileConnectButton
 import com.femboyisp.yip.ui.theme.CardBorder
@@ -93,10 +97,13 @@ fun TunnelScreen(
     val vpnState by repository.vpnState.collectAsStateWithLifecycle()
     val activeProfile by repository.activeProfile.collectAsStateWithLifecycle()
     val profiles by repository.profiles.collectAsStateWithLifecycle()
+    val tunnelProfileId by repository.tunnelProfileId.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     var showProfileSheet by remember { mutableStateOf(false) }
+    // The profile the running tunnel uses, waiting for "remove and disconnect".
+    var confirmRemoval by remember { mutableStateOf<Profile?>(null) }
     var showProfileEditor by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<Profile?>(null) }
     val sheetState = rememberModalBottomSheetState()
@@ -143,11 +150,17 @@ fun TunnelScreen(
         TactileConnectButton(
             vpnState = vpnState,
             onClick = {
-                if (activeProfile == null) {
-                    Toast.makeText(context, "Scan a QR code to enroll first", Toast.LENGTH_SHORT).show()
-                    onScanQrClick()
-                } else {
-                    repository.toggleConnect()
+                when (mainButtonAction(vpnState.status, activeProfile != null, profiles.isNotEmpty())) {
+                    MainButtonAction.TOGGLE -> repository.toggleConnect()
+                    MainButtonAction.DISCONNECT -> repository.disconnect()
+                    MainButtonAction.OPEN_PROFILES -> {
+                        Toast.makeText(context, "Choose a profile first", Toast.LENGTH_SHORT).show()
+                        showProfileSheet = true
+                    }
+                    MainButtonAction.OPEN_SCANNER -> {
+                        Toast.makeText(context, "Scan a QR code to enroll first", Toast.LENGTH_SHORT).show()
+                        onScanQrClick()
+                    }
                 }
             },
             modifier = Modifier.padding(vertical = 12.dp)
@@ -241,6 +254,16 @@ fun TunnelScreen(
 
         Spacer(modifier = Modifier.height(24.dp))
 
+        // The tunnel keeps the profile it was started with.
+        tunnelNotice(vpnState.status, profiles.firstOrNull { it.id == tunnelProfileId }, activeProfile)?.let { notice ->
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.bodySmall,
+                color = NeonOrange,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+            )
+        }
+
         // Active Profile Card
         Card(
             modifier = Modifier
@@ -288,14 +311,16 @@ fun TunnelScreen(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = activeProfile?.name ?: "No Profile Enrolled",
+                            text = activeProfile?.name
+                                ?: if (profiles.isEmpty()) "No Profile Enrolled" else "No Profile Selected",
                             style = MaterialTheme.typography.titleMedium,
                             color = if (activeProfile != null) TextPrimary else TextSecondary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = activeProfile?.networkId ?: "Scan QR or tap to enroll",
+                            text = activeProfile?.networkId
+                                ?: if (profiles.isEmpty()) "Scan QR or tap to enroll" else "Tap to choose one",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -313,6 +338,29 @@ fun TunnelScreen(
     }
 
     // Modal Bottom Sheet for switching networks
+    confirmRemoval?.let { profile ->
+        AlertDialog(
+            onDismissRequest = { confirmRemoval = null },
+            containerColor = SurfaceCard,
+            title = { Text("Remove the profile in use?", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "The tunnel runs on \"${TicketEnrolment.displaySafe(profile.name)}\". Removing the profile disconnects the tunnel; no other profile is connected by itself.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    repository.removeProfile(profile.id)
+                    confirmRemoval = null
+                }) { Text("Remove and disconnect", color = NeonOrange) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRemoval = null }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
     if (showProfileSheet) {
         ModalBottomSheet(
             onDismissRequest = { showProfileSheet = false },
@@ -364,7 +412,11 @@ fun TunnelScreen(
                             showProfileEditor = true
                         },
                         onDelete = {
-                            repository.removeProfile(profile.id)
+                            if (repository.removalStopsTunnel(profile.id)) {
+                                confirmRemoval = profile
+                            } else {
+                                repository.removeProfile(profile.id)
+                            }
                         }
                     )
                     Spacer(modifier = Modifier.height(8.dp))

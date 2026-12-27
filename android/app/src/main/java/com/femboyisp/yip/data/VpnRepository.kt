@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -93,8 +94,47 @@ class VpnRepository(
     private val _settings = MutableStateFlow(NetworkSettings())
     val settings: StateFlow<NetworkSettings> = _settings.asStateFlow()
 
+    // The id of the profile the running (or starting) tunnel was started
+    // with; null when no tunnel runs. It can differ from the active profile
+    // once the user switches profiles while connected. After an app restart
+    // with the service still running, the service reports it again
+    // (onTunnelConnected).
+    private val _tunnelProfileId = MutableStateFlow<String?>(null)
+    val tunnelProfileId: StateFlow<String?> = _tunnelProfileId.asStateFlow()
+
+    /**
+     * The app came back while the service kept the tunnel running: take the
+     * profile id the service reports, so removing that profile still stops
+     * the tunnel.
+     */
+    fun restoreRunningTunnel(profileId: String?) {
+        if (!profileId.isNullOrBlank() && _tunnelProfileId.value == null) {
+            _tunnelProfileId.value = profileId
+            if (_vpnState.value.status == ConnectionStatus.DISCONNECTED) {
+                _vpnState.update { it.copy(connected = true, status = ConnectionStatus.CONNECTED) }
+            }
+            showStoredAddress()
+        }
+    }
+
+    /**
+     * The network and address on screen, from the stored profiles: those of
+     * the profile the tunnel runs on, else of the active one. While a tunnel
+     * runs they stay as they are when the user switches or removes another
+     * profile, so the app never shows a network it is not connected to.
+     */
+    private fun showStoredAddress() {
+        val tunnelId = _tunnelProfileId.value
+        val shown = if (tunnelId == null) {
+            _activeProfile.value
+        } else {
+            _profiles.value.firstOrNull { it.id == tunnelId } ?: return
+        }
+        _vpnState.update { it.copy(networkId = shown?.networkId, overlayIp = shown?.overlayIp) }
+    }
+
     fun toggleConnect() {
-        if (_vpnState.value.connected) {
+        if (_vpnState.value.status != ConnectionStatus.DISCONNECTED) {
             disconnect()
         } else {
             connect()
@@ -107,10 +147,10 @@ class VpnRepository(
         val networkId = profile?.networkId?.trim()
         if (profile == null || overlayIp.isNullOrBlank() || networkId.isNullOrBlank()) {
             Log.w("VpnRepository", "Cannot connect: Invalid or missing profile credentials")
-            _vpnState.value = _vpnState.value.copy(
+            _vpnState.update { it.copy(
                 connected = false,
                 status = ConnectionStatus.DISCONNECTED
-            )
+            ) }
             return
         }
 
@@ -118,13 +158,16 @@ class VpnRepository(
             return
         }
 
-        _vpnState.value = _vpnState.value.copy(
+        _vpnState.update { it.copy(
             connected = false,
             status = ConnectionStatus.CONNECTING
-        )
+        ) }
+        _tunnelProfileId.value = profile.id
 
         appContext?.let { ctx ->
             val configJson = JSONObject().apply {
+                // Handed back by the service in onTunnelConnected.
+                put("profile_id", profile.id)
                 put("overlay_ipv6", profile.overlayIp.substringBefore("/"))
                 put("network_id", profile.networkId)
                 put("route_mode", _settings.value.routeMode.effective().wireValue)
@@ -177,17 +220,21 @@ class VpnRepository(
                 }
             } catch (e: Exception) {
                 Log.e("VpnRepository", "Failed to start YipVpnService: ${e.message}", e)
-                _vpnState.value = _vpnState.value.copy(
+                _vpnState.update { it.copy(
                     connected = false,
                     status = ConnectionStatus.DISCONNECTED
-                )
+                ) }
                 _peers.value = emptyList()
+                _tunnelProfileId.value = null
             }
         }
     }
 
-    fun onTunnelConnected(overlayIp: String, networkId: String) {
-        _vpnState.value = _vpnState.value.copy(
+    fun onTunnelConnected(overlayIp: String, networkId: String, profileId: String? = null) {
+        if (!profileId.isNullOrBlank()) {
+            _tunnelProfileId.value = profileId
+        }
+        _vpnState.update { it.copy(
             connected = true,
             status = ConnectionStatus.CONNECTED,
             overlayIp = overlayIp,
@@ -196,7 +243,7 @@ class VpnRepository(
             downMbps = null,
             upMbps = null,
             rttMs = null
-        )
+        ) }
         // The last tunnel's readings are not this one's.
         _telemetry.value = _telemetry.value.copy(
             downHistory = emptyList(),
@@ -206,13 +253,15 @@ class VpnRepository(
     }
 
     fun onTunnelDisconnected() {
-        _vpnState.value = _vpnState.value.copy(
+        _tunnelProfileId.value = null
+        _vpnState.update { it.copy(
             connected = false,
             status = ConnectionStatus.DISCONNECTED,
             downMbps = null,
             upMbps = null,
             rttMs = null
-        )
+        ) }
+        showStoredAddress()
         // No tunnel, no peers: the last list is not shown as current.
         _peers.value = emptyList()
     }
@@ -235,11 +284,11 @@ class VpnRepository(
         replayDrops: Long,
         peersList: List<PeerInfo>
     ) {
-        _vpnState.value = _vpnState.value.copy(
+        _vpnState.update { it.copy(
             downMbps = downMbps,
             upMbps = upMbps,
             rttMs = rttMs
-        )
+        ) }
         val current = _telemetry.value
         // An unmeasured rate is a null sample: a gap in the graph, not 0.
         val newDown = (current.downHistory + downMbps?.toFloat()).takeLast(30)
@@ -260,13 +309,15 @@ class VpnRepository(
     }
 
     fun disconnect() {
-        _vpnState.value = _vpnState.value.copy(
+        _tunnelProfileId.value = null
+        _vpnState.update { it.copy(
             connected = false,
             status = ConnectionStatus.DISCONNECTED,
             downMbps = null,
             upMbps = null,
             rttMs = null
-        )
+        ) }
+        showStoredAddress()
         _peers.value = emptyList()
 
         appContext?.let { ctx ->
@@ -281,17 +332,26 @@ class VpnRepository(
         }
     }
 
+    /**
+     * Whether removing profile `id` stops the tunnel: it was started with
+     * that profile, whatever the active profile is by now.
+     */
+    fun removalStopsTunnel(id: String): Boolean = _tunnelProfileId.value == id
+
+    /** The saved profiles, loaded first if they are not yet. */
+    @Synchronized
+    fun loadedProfiles(): List<Profile> {
+        ensureLoaded()
+        return _profiles.value
+    }
+
     // Every change to the profile list or the active profile holds this
     // object's lock, so a restore (#114) can't race another change.
     @Synchronized
     fun switchProfile(profile: Profile) {
         ensureLoaded()
         _activeProfile.value = profile
-        val current = _vpnState.value
-        _vpnState.value = current.copy(
-            networkId = profile.networkId,
-            overlayIp = profile.overlayIp
-        )
+        if (_tunnelProfileId.value == null) showStoredAddress()
         _settings.value = _settings.value.copy(
             routeMode = profile.routeMode,
             splitTunneling = (profile.routeMode == RouteMode.SPLIT_TUNNEL)
@@ -301,12 +361,21 @@ class VpnRepository(
 
     // Every change to the profile list or the active profile holds this
     // object's lock, so a restore (#114) can't race another change.
+    //
+    // Adds an enrolled profile. It never replaces a profile with the same
+    // id and never switches to the new one: switching is the user's choice,
+    // made with switchProfile after they confirm it.
     @Synchronized
-    fun enrollProfile(profile: Profile) {
+    fun enrollProfile(profile: Profile): EnrolResult {
         ensureLoaded()
-        val updated = _profiles.value.filter { it.id != profile.id } + profile
-        _profiles.value = updated
-        switchProfile(profile)
+        if (_profiles.value.any { it.id == profile.id }) {
+            return EnrolResult.Refused(
+                "A profile with this id already exists. It was not replaced."
+            )
+        }
+        _profiles.value = _profiles.value + profile
+        savePersistedProfiles()
+        return EnrolResult.Added(profile)
     }
 
     // Every change to the profile list or the active profile holds this
@@ -335,15 +404,18 @@ class VpnRepository(
         ensureLoaded()
         val updated = _profiles.value.filter { it.id != id }
         _profiles.value = updated
+        // The tunnel was started with this profile: it is stopped (the UI
+        // asks first, see removalStopsTunnel), never left running on a
+        // removed profile. The service keeps no config of its own, so
+        // nothing can start it again.
+        if (removalStopsTunnel(id)) {
+            disconnect()
+        }
         if (_activeProfile.value?.id == id) {
-            val next = updated.firstOrNull()
-            if (next != null) {
-                switchProfile(next)
-            } else {
-                _activeProfile.value = null
-                _vpnState.value = _vpnState.value.copy(networkId = null, overlayIp = null)
-                savePersistedProfiles()
-            }
+            // No other profile is picked by itself: the user chooses one.
+            _activeProfile.value = null
+            if (_tunnelProfileId.value == null) showStoredAddress()
+            savePersistedProfiles()
         } else {
             savePersistedProfiles()
         }
@@ -388,9 +460,11 @@ class VpnRepository(
         synchronized(persistLock) {
             if (generation < persistedGeneration) return false
             com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "enrolled_profiles", profilesJson(list), sync)
-            activeId?.let { id ->
-                com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "active_profile_id", id, sync)
-            }
+            // "No active profile" is stored too (as NO_ACTIVE_PROFILE), so the
+            // next start does not pick one by itself.
+            com.femboyisp.yip.security.KeystoreVault.saveSecureString(
+                ctx, "active_profile_id", activeId ?: NO_ACTIVE_PROFILE, sync
+            )
             persistedGeneration = generation
             return true
         }
@@ -439,23 +513,22 @@ class VpnRepository(
         }
         _profiles.value = updated
         val isActive = _activeProfile.value?.id == profile.id
-        val connected = _vpnState.value.connected
+        val tunnelUsesProfile =
+            _tunnelProfileId.value == profile.id && _vpnState.value.status != ConnectionStatus.DISCONNECTED
         if (isActive) {
             _activeProfile.value = profile
-            if (!connected) {
+            if (!tunnelUsesProfile) {
                 // What switchProfile derives from the active profile. While
-                // connected the live values stay until the reconnect.
-                _vpnState.value = _vpnState.value.copy(
-                    networkId = profile.networkId,
-                    overlayIp = profile.overlayIp
-                )
+                // the tunnel runs on this profile the live values stay until
+                // the reconnect.
+                if (_tunnelProfileId.value == null) showStoredAddress()
                 _settings.value = _settings.value.copy(
                     routeMode = profile.routeMode,
                     splitTunneling = (profile.routeMode == RouteMode.SPLIT_TUNNEL)
                 )
             }
         }
-        return isActive && connected
+        return tunnelUsesProfile
     }
 
     // Every change to the profile list or the active profile holds this
@@ -504,20 +577,15 @@ class VpnRepository(
                 )
             }
             _profiles.value = list
-            val matched = if (!activeId.isNullOrBlank()) list.firstOrNull { it.id == activeId } else null
-            val active = matched ?: list.firstOrNull()
+            val active = storedActiveProfile(list, activeId)
             if (active != null) {
                 _activeProfile.value = active
-                val current = _vpnState.value
-                _vpnState.value = current.copy(
-                    networkId = active.networkId,
-                    overlayIp = active.overlayIp
-                )
                 _settings.value = _settings.value.copy(
                     routeMode = active.routeMode,
                     splitTunneling = (active.routeMode == RouteMode.SPLIT_TUNNEL)
                 )
             }
+            showStoredAddress()
         } catch (e: Exception) {
             Log.w("VpnRepository", "Failed to deserialize enrolled profiles: ${e.message}")
         }
@@ -528,16 +596,15 @@ class VpnRepository(
         networkId: String,
         overlayIp: String = "fd00:7969:70::1/64",
         endpoint: String = ""
-    ): Profile {
+    ): EnrolResult {
         val newProfile = Profile(
-            id = "prof-${System.currentTimeMillis()}",
+            id = com.femboyisp.yip.qr.TicketEnrolment.randomProfileId(),
             name = name,
             networkId = networkId,
             overlayIp = overlayIp,
             endpoint = endpoint
         )
-        enrollProfile(newProfile)
-        return newProfile
+        return enrollProfile(newProfile)
     }
 
     fun setSplitTunneling(enabled: Boolean) {
@@ -596,4 +663,53 @@ class VpnRepository(
             )
         }
     }
+}
+
+/** The outcome of adding an enrolled profile. */
+sealed class EnrolResult {
+    data class Added(val profile: Profile) : EnrolResult()
+    data class Refused(val reason: String) : EnrolResult()
+}
+
+/** Stored as the active profile id when no profile is active. */
+internal const val NO_ACTIVE_PROFILE = "-"
+
+/**
+ * The active profile at start: only the one whose id was stored. With "no
+ * active profile" stored, no id stored, or an id that matches nothing, no
+ * profile is active: the app never picks one by itself, so a profile added
+ * without switching never becomes active unasked.
+ */
+internal fun storedActiveProfile(profiles: List<Profile>, storedId: String?): Profile? =
+    if (storedId.isNullOrBlank() || storedId == NO_ACTIVE_PROFILE) null else profiles.firstOrNull { it.id == storedId }
+
+/** What the main tunnel button does. */
+enum class MainButtonAction { TOGGLE, DISCONNECT, OPEN_PROFILES, OPEN_SCANNER }
+
+/**
+ * With an active profile the button connects or disconnects. Without one it
+ * still stops a running or starting tunnel (after the active profile was
+ * removed, say), else opens the profile list when there are profiles, and
+ * the scanner only when there are none.
+ */
+fun mainButtonAction(status: ConnectionStatus, hasActiveProfile: Boolean, hasProfiles: Boolean): MainButtonAction =
+    when {
+        hasActiveProfile -> MainButtonAction.TOGGLE
+        status != ConnectionStatus.DISCONNECTED -> MainButtonAction.DISCONNECT
+        hasProfiles -> MainButtonAction.OPEN_PROFILES
+        else -> MainButtonAction.OPEN_SCANNER
+    }
+
+/**
+ * What the tunnel screen says while the tunnel runs on a profile other than
+ * the active one, null otherwise.
+ */
+fun tunnelNotice(status: ConnectionStatus, tunnelProfile: Profile?, activeProfile: Profile?): String? {
+    if (status == ConnectionStatus.DISCONNECTED || tunnelProfile == null || tunnelProfile.id == activeProfile?.id) {
+        return null
+    }
+    val safe = com.femboyisp.yip.qr.TicketEnrolment::displaySafe
+    val state = if (status == ConnectionStatus.CONNECTED) "Connected to" else "Connecting to"
+    val next = activeProfile?.let { " Disconnect and connect again to use \"${safe(it.name)}\"." }.orEmpty()
+    return "$state \"${safe(tunnelProfile.name)}\".$next"
 }

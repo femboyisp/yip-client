@@ -70,37 +70,50 @@ class QrParser {
         fun isNativeAvailable(): Boolean = nativeLibraryLoaded
 
         fun parseTicket(ticketStr: String): QrTicketResult {
-            return instance.parseTicketInternal(ticketStr)
+            return validated(instance.parseTicketInternal(ticketStr))
         }
+
+        /**
+         * yip-core's network-ID rule, also for the Kotlin fallback parser:
+         * a ticket whose network ID has whitespace, look-alike letters or
+         * anything else is refused.
+         */
+        internal fun validated(result: QrTicketResult): QrTicketResult =
+            if (result is QrTicketResult.Success && !TicketEnrolment.isValidNetworkId(result.ticket.networkId)) {
+                QrTicketResult.Error("Invalid network ID: use 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit")
+            } else {
+                result
+            }
     }
 
     private external fun parseTicket(ticket: String): String
 
     fun parseTicketInternal(ticketStr: String): QrTicketResult {
-        if (nativeLibraryLoaded) {
+        val nativeFn: ((String) -> String)? = if (nativeLibraryLoaded) {
+            { parseTicket(it) }
+        } else {
+            null
+        }
+        return parseTicketWithNative(ticketStr, nativeFn)
+    }
+
+    internal fun parseTicketWithNative(ticketStr: String, nativeParser: ((String) -> String)?): QrTicketResult {
+        if (nativeParser != null) {
             try {
-                val jsonStr = parseTicket(ticketStr)
+                val jsonStr = nativeParser(ticketStr)
                 if (jsonStr.isNotBlank()) {
                     val obj = JSONObject(jsonStr)
                     if (obj.has("error")) {
-                        val errMsg = obj.getString("error")
-                        val fallback = parseTicketFallback(ticketStr)
-                        if (fallback is QrTicketResult.Success) {
-                            return fallback
-                        }
+                        val errMsg = obj.optString("error").ifBlank { "Invalid ticket" }
                         return QrTicketResult.Error(errMsg)
                     }
 
-                    val name = obj.optString("name").takeIf { it.isNotBlank() } ?: "Enrolled Mesh"
-                    val net = obj.optString("network_id").takeIf { it.isNotBlank() }
-                        ?: obj.optString("networkId").takeIf { it.isNotBlank() }
-                    val mode = obj.optString("route_mode", obj.optString("routeMode", "MeshOnly"))
-                    val endpoint = obj.optString("endpoint", "")
-                    val overlayIp = obj.optString("overlay_ipv6").takeIf { it.isNotBlank() }
-                        ?: obj.optString("assigned_ip").takeIf { it.isNotBlank() }
-                        ?: obj.optString("overlayIp").takeIf { it.isNotBlank() }
-                        ?: obj.optString("ip").takeIf { it.isNotBlank() }
-                    val id = obj.optString("id", "prof-${System.currentTimeMillis()}")
+                    val name = optText(obj, "name") ?: "Enrolled Mesh"
+                    val net = optText(obj, "network_id", "networkId")
+                    val mode = optText(obj, "route_mode", "routeMode") ?: "MeshOnly"
+                    val endpoint = optText(obj, "endpoint") ?: ""
+                    val overlayIp = optText(obj, "overlay_ipv6", "assigned_ip", "overlayIp", "ip")
+                    val id = optText(obj, "id") ?: "prof-${System.currentTimeMillis()}"
 
                     if (overlayIp.isNullOrBlank()) {
                         return QrTicketResult.Error("Ticket missing required overlay IP assignment")
@@ -213,18 +226,14 @@ class QrParser {
 
         return try {
             val obj = JSONObject(jsonStr)
-            val name = obj.optString("name").takeIf { it.isNotBlank() } ?: "Enrolled Mesh"
-            val net = obj.optString("network_id").takeIf { it.isNotBlank() }
-                ?: obj.optString("networkId").takeIf { it.isNotBlank() }
+            val name = optText(obj, "name") ?: "Enrolled Mesh"
+            val net = optText(obj, "network_id", "networkId")
                 ?: return QrTicketResult.Error("Ticket missing required network ID")
-            val mode = obj.optString("route_mode", obj.optString("routeMode", "MeshOnly"))
-            val endpoint = obj.optString("endpoint", "")
-            val overlayIp = obj.optString("overlay_ipv6").takeIf { it.isNotBlank() }
-                ?: obj.optString("assigned_ip").takeIf { it.isNotBlank() }
-                ?: obj.optString("overlayIp").takeIf { it.isNotBlank() }
-                ?: obj.optString("ip").takeIf { it.isNotBlank() }
+            val mode = optText(obj, "route_mode", "routeMode") ?: "MeshOnly"
+            val endpoint = optText(obj, "endpoint") ?: ""
+            val overlayIp = optText(obj, "overlay_ipv6", "assigned_ip", "overlayIp", "ip")
                 ?: return QrTicketResult.Error("Ticket missing required overlay IP assignment")
-            val id = obj.optString("id", "prof-${System.currentTimeMillis()}")
+            val id = optText(obj, "id") ?: "prof-${System.currentTimeMillis()}"
 
             QrTicketResult.Success(
                 parsedTicketFromJson(
@@ -288,6 +297,15 @@ class QrParser {
 
         return null
     }
+
+    /**
+     * The first of `keys` with text in it, as written. yip-core writes an
+     * unset field as JSON null, which Android's optString returns as "null".
+     */
+    private fun optText(obj: JSONObject, vararg keys: String): String? =
+        keys.firstNotNullOfOrNull { key ->
+            if (obj.isNull(key)) null else obj.optString(key, "").takeIf { it.isNotBlank() }
+        }
 
     private fun optNonEmpty(obj: JSONObject, vararg keys: String): String {
         for (key in keys) {

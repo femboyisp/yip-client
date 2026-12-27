@@ -35,9 +35,23 @@ export interface TicketPayloadInput {
 }
 
 /**
+ * yip-core's network-ID rule (`is_valid_network_id`): 1 to 64 ASCII
+ * letters, digits, '.', '_' or '-', starting with a letter or digit.
+ * Whitespace, look-alike letters or anything else is refused.
+ */
+export function isValidNetworkId(id: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id);
+}
+
+const INVALID_NETWORK_ID = "Invalid network ID: use 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit";
+
+/**
  * Encodes network enrollment parameters into a portable Base64 URI string.
  */
 export function encodeTicket(input: TicketPayloadInput): string {
+  if (!isValidNetworkId(input.network_id.trim())) {
+    throw new Error(INVALID_NETWORK_ID);
+  }
   const ticket: NetworkTicket = {
     v: 1,
     name: input.name.trim(),
@@ -98,13 +112,13 @@ export function decodeTicket(raw: string): NetworkTicket {
         const name = url.searchParams.get('name') || '';
         const net = url.searchParams.get('net') || url.searchParams.get('network_id') || '';
         const mode = (url.searchParams.get('mode') || 'MeshOnly') as NetworkTicket['route_mode'];
-        return {
+        // Through the same checks as every other ticket (network ID rule).
+        jsonStr = JSON.stringify({
           v: 1,
-          name,
+          name: name || net,
           network_id: net,
           route_mode: mode === 'ExitNode' || mode === 'SplitTunnel' ? mode : 'MeshOnly',
-          created_at: new Date().toISOString(),
-        };
+        });
       }
     } catch {
       throw new Error('Malformed yip:// invitation link');
@@ -133,7 +147,8 @@ export function decodeTicket(raw: string): NetworkTicket {
 
   const p = parsed as Record<string, unknown>;
   const name = typeof p.name === 'string' ? p.name.trim() : '';
-  const network_id = typeof p.network_id === 'string' ? p.network_id.trim() : '';
+  // Not trimmed: a network ID with whitespace is refused, not repaired.
+  const network_id = typeof p.network_id === 'string' ? p.network_id : '';
   const rawMode = typeof p.route_mode === 'string' ? p.route_mode : 'MeshOnly';
   const route_mode: NetworkTicket['route_mode'] =
     rawMode === 'ExitNode' || rawMode === 'SplitTunnel' ? rawMode : 'MeshOnly';
@@ -141,8 +156,11 @@ export function decodeTicket(raw: string): NetworkTicket {
   if (!name) {
     throw new Error('Ticket is missing valid network name');
   }
-  if (!network_id) {
+  if (!network_id.trim()) {
     throw new Error('Ticket is missing valid network ID');
+  }
+  if (!isValidNetworkId(network_id)) {
+    throw new Error(INVALID_NETWORK_ID);
   }
 
   return {

@@ -20,6 +20,15 @@ public final class VpnManager: ObservableObject {
     public static let shared = VpnManager()
 
     @Published public private(set) var status: NEVPNStatus = .disconnected
+    /// The profile the running (or starting) tunnel was started with; nil
+    /// when none runs or the config was not made from a profile. After a
+    /// relaunch it is read back from active_tunnel_config.
+    @Published public private(set) var tunnelProfileId: String?
+    /// True while the QR scanner's ticket preview is open: yip:// links are
+    /// then ignored.
+    @Published public var qrPreviewOpen = false
+    /// Set while a link's preview waits for the user's decision.
+    @Published public var linkPreviewOpen = false
     @Published public var statusDescription: String = "Disconnected"
     @Published public private(set) var isUsingFallbackEngine: Bool = false
     @Published public var isProxyRunning: Bool = false
@@ -216,6 +225,7 @@ public final class VpnManager: ObservableObject {
         // Store active tunnel config in Keychain (never plaintext config.json on disk, #80).
         let vault = KeychainVault(accessGroup: appGroup)
         try? vault.saveSecretString(key: "active_tunnel_config", secretString: effectiveConfigJson)
+        tunnelProfileId = tunnelProfile?.id
         // Clean up any legacy plaintext config.json from earlier builds.
         if let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
             let legacyConfigUrl = containerUrl.appendingPathComponent("config.json")
@@ -285,6 +295,20 @@ public final class VpnManager: ObservableObject {
                             self.lastError = msg
                             self.updateStatus(.disconnected)
                             completion?(error)
+                            return
+                        }
+
+                        // Removed while the preferences were saved: a
+                        // tunnel never starts on a removed profile.
+                        if let id = tunnelProfile?.id, !self.profiles.contains(where: { $0.id == id }) {
+                            let msg = "The profile was removed. Nothing was connected."
+                            self.lastError = msg
+                            self.updateStatus(.disconnected)
+                            completion?(NSError(
+                                domain: "com.femboyisp.yip",
+                                code: -5,
+                                userInfo: [NSLocalizedDescriptionKey: msg]
+                            ))
                             return
                         }
 
@@ -627,48 +651,78 @@ public final class VpnManager: ObservableObject {
         }.resume()
     }
 
+    /// The address on screen, from the stored profiles: that of the profile
+    /// the tunnel runs on, else of the active one. While a tunnel runs it
+    /// stays as it is when the user switches or removes another profile.
+    private func showStoredAddress() {
+        let shown = TunnelProfile.shown(
+            profiles, active: activeProfile, tunnelProfileId: tunnelProfileId, tunnelRunning: tunnelRunning
+        )
+        overlayIp = shown?.overlayIp ?? "Not Enrolled"
+    }
+
+    /// What the tunnel screen says while the tunnel runs on a profile other
+    /// than the active one.
+    public var tunnelNotice: String? {
+        guard tunnelRunning else { return nil }
+        return TunnelProfile.notice(
+            connected: status == .connected,
+            tunnel: profiles.first { $0.id == tunnelProfileId },
+            active: activeProfile
+        )
+    }
+
     public func switchProfile(_ profile: Profile) {
         self.activeProfile = profile
-        self.overlayIp = profile.overlayIp
+        if !tunnelRunning { showStoredAddress() }
         self.settings.routeMode = profile.routeMode
         self.settings.splitTunneling = (profile.routeMode == .splitTunnel)
         savePersistedProfiles()
     }
 
+    /// Add a profile made in the profile editor. It gets a fresh random id,
+    /// never replaces a profile and is not switched to.
+    @discardableResult
     public func enrollProfile(
         name: String,
         networkId: String,
         overlayIp: String = "fd00:7969:70::1/64",
         endpoint: String = "",
-        routeMode: RouteMode = .meshOnly,
-        caPublic: String? = nil,
-        cert: String? = nil,
-        roots: String? = nil,
-        localPrivate: String? = nil,
-        memberSignPrivate: String? = nil,
-        obfPsk: String? = nil,
-        controlUrl: String? = nil,
-        controlTicket: String? = nil
-    ) {
+        routeMode: RouteMode = .meshOnly
+    ) -> Result<Profile, EnrolError> {
         let newProfile = Profile(
-            id: "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
+            id: TicketEnrolment.randomProfileId(),
             name: name,
             networkId: networkId,
             overlayIp: overlayIp,
             endpoint: endpoint,
-            routeMode: routeMode,
-            caPublic: caPublic,
-            cert: cert,
-            roots: roots,
-            localPrivate: localPrivate,
-            memberSignPrivate: memberSignPrivate,
-            obfPsk: obfPsk,
-            controlUrl: controlUrl,
-            controlTicket: controlTicket
+            routeMode: routeMode
         )
-        self.profiles.removeAll { $0.id == newProfile.id }
-        self.profiles.append(newProfile)
-        self.switchProfile(newProfile)
+        return addEnrolledProfile(newProfile).map { newProfile }
+    }
+
+    /// Add a previewed ticket (QR code or yip:// link). It never replaces a
+    /// profile; the active profile changes only when the user picked "Add
+    /// and switch to it" (`switchTo`).
+    @discardableResult
+    public func enroll(_ preview: TicketPreview, switchTo: Bool) -> Result<Profile, EnrolError> {
+        addEnrolledProfile(preview.profile).map { _ in
+            if switchTo {
+                self.switchProfile(preview.profile)
+            }
+            return preview.profile
+        }
+    }
+
+    private func addEnrolledProfile(_ profile: Profile) -> Result<Void, EnrolError> {
+        switch TicketEnrolment.adding(profile, to: self.profiles) {
+        case .success(let updated):
+            self.profiles = updated
+            savePersistedProfiles()
+            return .success(())
+        case .failure(let error):
+            return .failure(error)
+        }
     }
 
     public func updateProfile(_ profile: Profile) {
@@ -684,19 +738,33 @@ public final class VpnManager: ObservableObject {
         }
     }
 
+    /// Whether the tunnel is running, starting or reasserting.
+    public var tunnelRunning: Bool {
+        status == .connected || status == .connecting || status == .reasserting
+    }
+
+    /// Whether removing profile `id` stops the tunnel: it was started with
+    /// that profile, whatever the active profile is by now.
+    public func removalStopsTunnel(_ id: String) -> Bool {
+        TunnelProfile.removalStops(id, tunnelProfileId: tunnelProfileId)
+    }
+
     public func removeProfile(id: String) {
-        self.profiles.removeAll { $0.id == id }
-        if self.activeProfile?.id == id {
-            if let next = self.profiles.first {
-                self.switchProfile(next)
-            } else {
-                self.activeProfile = nil
-                self.overlayIp = "Not Enrolled"
-                savePersistedProfiles()
-            }
-        } else {
-            savePersistedProfiles()
+        // The tunnel was started with this profile: it is stopped (the UI
+        // asks first, see removalStopsTunnel), never left running on a
+        // removed profile. Its saved config goes in savePersistedProfiles.
+        if removalStopsTunnel(id) {
+            stopTunnel()
+            tunnelProfileId = nil
         }
+        self.profiles.removeAll { $0.id == id }
+        // No other profile is picked by itself: the user chooses one.
+        let active = ActiveProfileChoice.afterRemoving(id, active: self.activeProfile)
+        if active == nil && self.activeProfile != nil {
+            self.activeProfile = nil
+            if !tunnelRunning { showStoredAddress() }
+        }
+        savePersistedProfiles()
     }
 
     private func savePersistedProfiles() {
@@ -712,6 +780,7 @@ public final class VpnManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: "active_profile_id")
 
         let activeId = self.activeProfile?.id
+        let profileIds = self.profiles.map(\.id)
         let group = self.appGroup
         let log = self.log
         keychainQueue.async {
@@ -721,14 +790,20 @@ public final class VpnManager: ObservableObject {
             } catch {
                 os_log("YIP failed to save enrolled_profiles to Keychain: %{public}@", log: log, type: .error, error.localizedDescription)
             }
-            if let activeId = activeId {
-                do {
-                    try vault.saveSecretString(key: "active_profile_id", secretString: activeId)
-                } catch {
-                    os_log("YIP failed to save active_profile_id to Keychain: %{public}@", log: log, type: .error, error.localizedDescription)
-                }
-            } else {
-                try? vault.deleteSecretIfExists(key: "active_profile_id")
+            // "No active profile" is stored too, so the next start does not
+            // pick one by itself.
+            do {
+                try vault.saveSecretString(
+                    key: "active_profile_id",
+                    secretString: activeId ?? ActiveProfileChoice.noActiveProfile
+                )
+            } catch {
+                os_log("YIP failed to save active_profile_id to Keychain: %{public}@", log: log, type: .error, error.localizedDescription)
+            }
+            // The saved tunnel config of a removed profile is deleted, so
+            // on-demand or a system start can't bring that tunnel back.
+            let tunnelConfig = try? vault.loadSecretString(key: "active_tunnel_config")
+            if TunnelProfile.configIsOrphaned(tunnelConfig, remainingProfileIds: profileIds) {
                 try? vault.deleteSecretIfExists(key: "active_tunnel_config")
             }
         }
@@ -758,18 +833,23 @@ public final class VpnManager: ObservableObject {
         }
         self.profiles = updated
         let isActive = self.activeProfile?.id == profile.id
-        let connected = self.status == .connected
+        let needsReconnect = TunnelProfile.restoreNeedsReconnect(
+            profile.id,
+            tunnelProfileId: self.tunnelProfileId,
+            tunnelRunning: self.tunnelRunning
+        )
         if isActive {
             self.activeProfile = profile
-            if !connected {
+            if !needsReconnect {
                 // What switchProfile derives from the active profile. While
-                // connected the live values stay until the reconnect.
-                self.overlayIp = profile.overlayIp
+                // the tunnel runs on this profile the live values stay until
+                // the reconnect.
+                if !self.tunnelRunning { self.showStoredAddress() }
                 self.settings.routeMode = profile.routeMode
                 self.settings.splitTunneling = (profile.routeMode == .splitTunnel)
             }
         }
-        return isActive && connected
+        return needsReconnect
     }
 
     private func loadPersistedProfiles() {
@@ -818,17 +898,13 @@ public final class VpnManager: ObservableObject {
         }
 
         self.profiles = loaded
-        if let activeId = activeId, let match = loaded.first(where: { $0.id == activeId }) {
+        // Only the stored active profile; never the first one by default.
+        if let match = ActiveProfileChoice.choose(loaded, storedId: activeId) {
             self.activeProfile = match
-            self.overlayIp = match.overlayIp
             self.settings.routeMode = match.routeMode
             self.settings.splitTunneling = (match.routeMode == .splitTunnel)
-        } else if let first = loaded.first {
-            self.activeProfile = first
-            self.overlayIp = first.overlayIp
-            self.settings.routeMode = first.routeMode
-            self.settings.splitTunneling = (first.routeMode == .splitTunnel)
         }
+        showStoredAddress()
     }
 
     public func setSplitTunneling(_ enabled: Bool) {
@@ -875,10 +951,20 @@ public final class VpnManager: ObservableObject {
     private func updateStatus(_ newStatus: NEVPNStatus) {
         let wasUp = self.status == .connected || self.status == .reasserting
         self.status = newStatus
+        let group = appGroup
+        let knownTunnel = tunnelProfileId
+        tunnelProfileId = TunnelProfile.idAfterStatus(tunnelProfileId, running: tunnelRunning) {
+            try? KeychainVault(accessGroup: group).loadSecretString(key: "active_tunnel_config")
+        }
+        if tunnelProfileId != nil && knownTunnel == nil {
+            // The app came back while the tunnel ran.
+            showStoredAddress()
+        }
         switch newStatus {
         case .invalid:
             directorySession.end()
             self.statusDescription = "Invalid Configuration"
+            showStoredAddress()
             self.downMbps = nil
             self.upMbps = nil
             self.rttMs = nil
@@ -888,6 +974,7 @@ public final class VpnManager: ObservableObject {
         case .disconnected:
             directorySession.end()
             self.statusDescription = "Disconnected"
+            showStoredAddress()
             self.downMbps = nil
             self.upMbps = nil
             self.rttMs = nil
@@ -904,6 +991,7 @@ public final class VpnManager: ObservableObject {
                 self.telemetry.downHistory.removeAll()
                 self.telemetry.upHistory.removeAll()
                 self.telemetry.latencyHistory.removeAll()
+                showStoredAddress()
             }
             if !directorySession.isTracking {
                 // Connected without this process starting it (app relaunch
@@ -913,7 +1001,6 @@ public final class VpnManager: ObservableObject {
                 directorySession.adoptRunningTunnel(configJson: saved, profiles: profiles)
             }
             self.statusDescription = isUsingFallbackEngine ? "Connected (In-App Engine)" : "Connected"
-            self.overlayIp = self.activeProfile?.overlayIp ?? "Not Enrolled"
             startStatsTimer()
         case .reasserting:
             self.statusDescription = "Reasserting..."
