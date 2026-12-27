@@ -75,6 +75,7 @@ public enum QrParserError: LocalizedError, Equatable {
     case invalidBase64
     case invalidJson
     case unparseableUri
+    case invalidNetworkId
 
     public var errorDescription: String? {
         switch self {
@@ -90,6 +91,8 @@ public enum QrParserError: LocalizedError, Equatable {
             return "Invalid JSON ticket format"
         case .unparseableUri:
             return "Unable to parse ticket URL"
+        case .invalidNetworkId:
+            return "Invalid network ID: use 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit"
         }
     }
 }
@@ -100,7 +103,15 @@ public final class QrParser {
     public init() {}
 
     public static func parse(_ raw: String) -> Result<ParsedTicket, QrParserError> {
-        return shared.parseTicket(raw)
+        return validated(shared.parseTicket(raw))
+    }
+
+    /// yip-core's network-ID rule: a ticket whose network ID has whitespace,
+    /// look-alike letters or anything else is refused.
+    static func validated(_ result: Result<ParsedTicket, QrParserError>) -> Result<ParsedTicket, QrParserError> {
+        result.flatMap { ticket in
+            TicketEnrolment.isValidNetworkId(ticket.networkId) ? .success(ticket) : .failure(.invalidNetworkId)
+        }
     }
 
     public func parseTicket(_ raw: String) -> Result<ParsedTicket, QrParserError> {
@@ -147,7 +158,8 @@ public final class QrParser {
             if let ticket = ticketParam?.trimmingCharacters(in: .whitespacesAndNewlines), !ticket.isEmpty {
                 jsonStr = decodeBase64Safe(ticket)
             }
-            if jsonStr == nil, let net = netParam?.trimmingCharacters(in: .whitespacesAndNewlines), !net.isEmpty {
+            // Not trimmed: a network ID with whitespace is refused by validated(), not repaired.
+            if jsonStr == nil, let net = netParam, !net.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 guard let overlayIp = overlayIpParam?.trimmingCharacters(in: .whitespacesAndNewlines), !overlayIp.isEmpty else {
                     return .failure(.missingOverlayIp)
                 }
@@ -268,7 +280,8 @@ public final class QrParser {
                 ?? (dict["networkId"] as? String)
                 ?? (dict["net"] as? String)
 
-            guard let net = networkId?.trimmingCharacters(in: .whitespacesAndNewlines), !net.isEmpty else {
+            // Not trimmed: a network ID with whitespace is refused by validated(), not repaired.
+            guard let net = networkId, !net.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return .failure(.missingNetworkId)
             }
 

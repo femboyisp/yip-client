@@ -505,13 +505,13 @@ private fun RestorePreview(pv: JSONObject) {
 }
 
 @Composable
-private fun Title(text: String) {
+internal fun Title(text: String) {
     Text(text, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
     Spacer(modifier = Modifier.height(8.dp))
 }
 
 @Composable
-private fun Body(text: String, color: Color = TextSecondary) {
+internal fun Body(text: String, color: Color = TextSecondary) {
     Text(text, color = color, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
 }
 
@@ -554,7 +554,7 @@ private fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ActionButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+internal fun ActionButton(text: String, enabled: Boolean, onClick: () -> Unit) {
     Spacer(modifier = Modifier.height(10.dp))
     Text(
         text,

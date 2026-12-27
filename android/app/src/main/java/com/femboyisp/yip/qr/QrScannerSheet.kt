@@ -83,6 +83,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.femboyisp.yip.data.EnrolResult
 import com.femboyisp.yip.data.Profile
 import com.femboyisp.yip.data.VpnRepository
 import com.femboyisp.yip.ui.theme.CardBorder
@@ -162,7 +163,8 @@ fun QrScannerSheet(
     }
 
     fun handleRawPayload(raw: String) {
-        if (isProcessingQr) return
+        // An open preview, here or of a link, is never replaced or covered.
+        if (isProcessingQr || detectedTicket != null || OpenTicketPreviews.linkPreviewOpen) return
         isProcessingQr = true
         errorMessage = null
 
@@ -192,16 +194,13 @@ fun QrScannerSheet(
                             handleRawPayload(match.rawValue!!)
                         } else {
                             errorMessage = "No QR code found in selected image"
-                            isProcessingQr = false
                         }
                     }
                     .addOnFailureListener { e ->
                         errorMessage = "Image scan failed: ${e.message}"
-                        isProcessingQr = false
                     }
             } catch (e: Exception) {
                 errorMessage = "Failed to open image file: ${e.message}"
-                isProcessingQr = false
             }
         }
     }
@@ -496,137 +495,38 @@ fun QrScannerSheet(
         }
     }
 
-    // Enrollment Confirmation Dialog
+    // Preview before anything is added (#114 rules): a fresh profile id,
+    // never a replacement, and no switch unless the user picks it.
+    // Links opened meanwhile are ignored while this preview is open.
+    DisposableEffect(detectedTicket != null) {
+        OpenTicketPreviews.qrPreviewOpen = detectedTicket != null
+        onDispose { OpenTicketPreviews.qrPreviewOpen = false }
+    }
     if (detectedTicket != null) {
         val ticket = detectedTicket!!
-        AlertDialog(
-            onDismissRequest = {
-                detectedTicket = null
-                isProcessingQr = false
-            },
-            containerColor = SurfaceCard,
-            shape = RoundedCornerShape(16.dp),
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Filled.QrCode,
-                        contentDescription = "Enroll",
-                        tint = NeonOrange,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Enroll Mesh Network",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TextPrimary,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "Verify mesh parameters before connecting:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(SurfaceElevated)
-                            .border(1.dp, CardBorder, RoundedCornerShape(8.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        ParameterRow(label = "Network", value = ticket.name, valueColor = NeonOrange)
-                        ParameterRow(label = "Network ID", value = ticket.networkId, valueColor = ConnectedGreen, isMonospace = true)
-                        val ticketMode = com.femboyisp.yip.data.RouteMode.from(ticket.routeMode)
-                        ParameterRow(
-                            label = "Route Mode",
-                            value = if (ticketMode.available) {
-                                ticket.routeMode
-                            } else {
-                                "${ticket.routeMode} (not available yet, connects mesh-only)"
-                            }
-                        )
-                        ParameterRow(
-                            label = "Endpoint",
-                            value = ticket.endpoint.ifBlank { "Dynamic Peer Exchange" },
-                            isMonospace = ticket.endpoint.isNotBlank()
-                        )
-                        ParameterRow(label = "Overlay IP", value = ticket.overlayIp, isMonospace = true)
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val profile = ticket.toProfile()
-                        repository.enrollProfile(profile)
-                        onProfileEnrolled(profile)
+        val preview = remember(ticket) {
+            TicketEnrolment.preview(ticket, repository.loadedProfiles(), TicketSource.QR_CODE)
+        }
+        TicketPreviewDialog(
+            preview = preview,
+            onAdd = { switchTo ->
+                when (val result = TicketEnrolment.add(repository, preview, switchTo)) {
+                    is EnrolResult.Added -> {
+                        onProfileEnrolled(result.profile)
                         detectedTicket = null
                         onDismiss()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = NeonOrange,
-                        contentColor = OledBlack
-                    ),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text(
-                        text = "Enroll & Connect",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
+                    }
+                    is EnrolResult.Refused -> {
+                        errorMessage = result.reason
                         detectedTicket = null
                         isProcessingQr = false
                     }
-                ) {
-                    Text(
-                        text = "Cancel",
-                        color = TextSecondary
-                    )
                 }
+            },
+            onCancel = {
+                detectedTicket = null
+                isProcessingQr = false
             }
-        )
-    }
-}
-
-@Composable
-private fun ParameterRow(
-    label: String,
-    value: String,
-    valueColor: Color = TextPrimary,
-    isMonospace: Boolean = false
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = if (isMonospace) FontFamily.Monospace else FontFamily.Default,
-                fontWeight = FontWeight.SemiBold
-            ),
-            color = valueColor
         )
     }
 }

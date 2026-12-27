@@ -5,7 +5,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.femboyisp.yip.data.DaitaMode
 import com.femboyisp.yip.data.Profile
 import com.femboyisp.yip.data.VpnRepository
+import com.femboyisp.yip.data.EnrolResult
 import com.femboyisp.yip.qr.QrParser
+import com.femboyisp.yip.qr.TicketEnrolment
 import com.femboyisp.yip.qr.QrTicketResult
 import com.femboyisp.yip.security.KeystoreVault
 import com.femboyisp.yip.security.SecurityEnclaveType
@@ -98,13 +100,28 @@ class YipEndToEndInstrumentedTest {
         assertEquals("rendezvous.yipmesh.tech:443", profile.endpoint)
         assertEquals("fd00:7969:70::5e4c", profile.overlayIp)
 
-        // Enroll profile into repository
-        repository.enrollProfile(profile)
+        // Enrolling adds the profile without switching to it; switching
+        // is the user's choice.
+        val before = repository.activeProfile.value
+        val added = repository.enrollProfile(profile.copy(id = TicketEnrolment.randomProfileId()))
+        assertTrue(added is EnrolResult.Added)
+        assertEquals(before, repository.activeProfile.value)
+        repository.switchProfile((added as EnrolResult.Added).profile)
 
         val active = repository.activeProfile.value
         assertNotNull(active)
         assertEquals("sandbox-mesh", active?.networkId)
         assertEquals("fd00:7969:70::5e4c", active?.overlayIp)
+    }
+
+    @Test
+    fun aTicketWithoutAnAddressIsRefused() {
+        // yip-core writes unset fields as JSON null, and only Android's own
+        // org.json reads those as the text "null".
+        val noAddress = """{"v":1,"name":"Home","network_id":"sandbox-mesh","route_mode":"MeshOnly"}"""
+        assertTrue(QrParser.parseTicket(noAddress) is QrTicketResult.Error)
+        val noEndpoint = QrParser.parseTicket("yip://enroll?net=sandbox-mesh&ip=fd00:7969:70::5")
+        assertEquals("", (noEndpoint as QrTicketResult.Success).ticket.endpoint)
     }
 
     @Test

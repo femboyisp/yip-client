@@ -295,6 +295,21 @@ fn reject_duplicate_keys(json: &str) -> Result<(), String> {
         .map_err(|e| format!("Invalid ticket JSON: {e}"))
 }
 
+/// Whether `id` is a network ID a ticket may carry: 1 to 64 characters,
+/// ASCII letters, digits, `.`, `_` and `-`, starting with a letter or digit.
+/// yip's own IDs are 32 hex digits; control-plane names such as
+/// `sandbox-mesh` fit too. Whitespace, look-alike letters or anything else
+/// is refused, so a ticket cannot dodge the "same network" check.
+pub fn is_valid_network_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Parses a raw ticket string, `yip://` URI, or Base64 payload into a validated JSON Profile string.
 pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -436,6 +451,11 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
         if profile.network_id.trim().is_empty() {
             return Err("Profile missing valid network_id".to_string());
         }
+        if !is_valid_network_id(&profile.network_id) {
+            return Err(
+                "Invalid network ID: use 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit".to_string(),
+            );
+        }
         return serde_json::to_string(&profile)
             .map_err(|e| format!("Failed to serialize profile: {e}"));
     }
@@ -449,6 +469,9 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     }
     if ticket.network_id.trim().is_empty() {
         return Err("Ticket is missing valid network ID".to_string());
+    }
+    if !is_valid_network_id(&ticket.network_id) {
+        return Err("Invalid network ID: use 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit".to_string());
     }
 
     let route_mode = match ticket.route_mode.as_str() {

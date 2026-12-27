@@ -16,7 +16,7 @@ public struct QrScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var vpn = VpnManager.shared
 
-    @State private var pendingTicket: ParsedTicket?
+    @State private var pendingTicket: TicketPreview?
     @State private var showManualInput: Bool = false
     @State private var manualInputText: String = ""
     @State private var errorMessage: String?
@@ -48,7 +48,19 @@ public struct QrScannerSheet: View {
                     }
 
                     // Contained 300pt Camera Viewfinder Box
-                    cameraCard
+                    // The camera stops while a preview is open: removing the
+                    // scanner view ends the capture session.
+                    if pendingTicket == nil {
+                        cameraCard
+                    } else {
+                        Text("Camera paused while the ticket preview is open")
+                            .font(.system(size: 12))
+                            .foregroundColor(.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 300)
+                            .background(Color.oledBlack)
+                            .cornerRadius(12)
+                    }
 
                     // Action Buttons Row: From Photos & Manual Input
                     actionButtonsRow
@@ -65,11 +77,21 @@ public struct QrScannerSheet: View {
             // Parameter Verification Confirmation Dialog Overlay
             if let ticket = pendingTicket {
                 Color.oledBlack.opacity(0.85).ignoresSafeArea()
-                confirmationDialog(ticket)
-                    .padding(24)
-                    .transition(.scale.combined(with: .opacity))
+                TicketPreviewView(
+                    preview: ticket,
+                    onAdd: { switchTo in enrollAndDismiss(ticket, switchTo: switchTo) },
+                    onCancel: { pendingTicket = nil }
+                )
+                // A new preview starts with its own state (the look-alike tick).
+                .id(ticket.id)
+                .padding(24)
+                .transition(.scale.combined(with: .opacity))
             }
         }
+        .onChange(of: pendingTicket?.id) { _, id in
+            vpn.qrPreviewOpen = id != nil
+        }
+        .onDisappear { vpn.qrPreviewOpen = false }
         .presentationDetents([.fraction(0.85), .large])
         .presentationDragIndicator(.visible)
         .onChange(of: selectedPhotoItem) { _, newItem in
@@ -352,137 +374,52 @@ public struct QrScannerSheet: View {
         )
     }
 
-    // MARK: - Parameter Verification Confirmation Dialog
-
-    private func confirmationDialog(_ ticket: ParsedTicket) -> some View {
-        VStack(spacing: 16) {
-            HStack(spacing: 8) {
-                Image(systemName: "qrcode")
-                    .font(.system(size: 22))
-                    .foregroundColor(.neonOrange)
-                Text("Enroll Mesh Network")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundColor(.textPrimary)
-                Spacer()
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Verify mesh parameters before connecting:")
-                    .font(.system(size: 12))
-                    .foregroundColor(.textSecondary)
-
-                VStack(spacing: 8) {
-                    paramRow(label: "Network", value: ticket.name, valueColor: .neonOrange)
-                    paramRow(label: "Network ID", value: ticket.networkId, valueColor: .connectedGreen, isMonospace: true)
-                    paramRow(
-                        label: "Route Mode",
-                        value: RouteMode.from(ticket.routeMode).isAvailable
-                            ? ticket.routeMode
-                            : "\(ticket.routeMode) (not available yet, connects mesh-only)"
-                    )
-                    paramRow(
-                        label: "Endpoint",
-                        value: ticket.endpoint.isEmpty ? "Dynamic Peer Exchange" : ticket.endpoint,
-                        isMonospace: !ticket.endpoint.isEmpty
-                    )
-                    paramRow(label: "Overlay IP", value: ticket.overlayIp, isMonospace: true)
-                }
-                .padding(12)
-                .background(Color.surfaceElevated)
-                .cornerRadius(8)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1)
-                )
-            }
-
-            HStack(spacing: 12) {
-                Button(action: {
-                    pendingTicket = nil
-                }) {
-                    Text("Cancel")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.textSecondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-
-                Button(action: {
-                    enrollAndDismiss(ticket)
-                }) {
-                    Text("Enroll & Connect")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.oledBlack)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color.neonOrange)
-                        .cornerRadius(8)
-                }
-            }
-        }
-        .padding(20)
-        .background(Color.surfaceCard)
-        .cornerRadius(16)
-        .overlay(
-            RoundedRectangle(cornerRadius: 16).stroke(Color.cardBorder, lineWidth: 1)
-        )
-    }
-
-    private func paramRow(label: String, value: String, valueColor: Color = .textPrimary, isMonospace: Bool = false) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundColor(.textSecondary)
-            Spacer()
-            Text(value)
-                .font(isMonospace ? .system(size: 11, design: .monospaced) : .system(size: 11))
-                .foregroundColor(valueColor)
-        }
-    }
-
     // MARK: - Actions
 
     private func handleScannedPayload(_ payload: String) {
+        // An open preview is never replaced: the user decides on it first.
+        guard pendingTicket == nil else { return }
+        if vpn.linkPreviewOpen {
+            errorMessage = "A yip:// link is waiting for your decision. Close the scanner to see it."
+            return
+        }
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-
-        #if canImport(UIKit)
-        let generator = UINotificationFeedbackGenerator()
-        generator.prepare()
-        generator.notificationOccurred(.success)
-        #endif
 
         let result = QrParser.parse(trimmed)
         switch result {
         case .success(let ticket):
+            #if canImport(UIKit)
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            generator.notificationOccurred(.success)
+            #endif
             self.errorMessage = nil
-            self.pendingTicket = ticket
+            self.pendingTicket = TicketEnrolment.preview(ticket, existing: vpn.profiles, source: .qrCode)
         case .failure(let err):
+            #if canImport(UIKit)
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            generator.notificationOccurred(.error)
+            #endif
             self.errorMessage = err.localizedDescription
         }
     }
 
-    private func enrollAndDismiss(_ ticket: ParsedTicket) {
-        vpn.enrollProfile(
-            name: ticket.name,
-            networkId: ticket.networkId,
-            overlayIp: ticket.overlayIp,
-            endpoint: ticket.endpoint,
-            routeMode: RouteMode.from(ticket.routeMode),
-            caPublic: ticket.caPublic,
-            cert: ticket.cert,
-            roots: ticket.roots,
-            localPrivate: ticket.localPrivate,
-            memberSignPrivate: ticket.memberSignPrivate,
-            obfPsk: ticket.obfPsk,
-            controlUrl: ticket.controlUrl,
-            controlTicket: ticket.controlTicket
-        )
-        #if canImport(UIKit)
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.prepare()
-        generator.impactOccurred()
-        #endif
-        dismiss()
+    private func enrollAndDismiss(_ preview: TicketPreview, switchTo: Bool) {
+        switch vpn.enroll(preview, switchTo: switchTo) {
+        case .success:
+            #if canImport(UIKit)
+            let generator = UIImpactFeedbackGenerator(style: .medium)
+            generator.prepare()
+            generator.impactOccurred()
+            #endif
+            pendingTicket = nil
+            dismiss()
+        case .failure(let error):
+            pendingTicket = nil
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func decodeImageQr(_ ciImage: CIImage) {

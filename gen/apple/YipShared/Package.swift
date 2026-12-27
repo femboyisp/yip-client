@@ -27,6 +27,7 @@ let package = Package(
                 "KeyBackupJson.swift",
                 "Models.swift",
                 "QrParser.swift",
+                "TicketEnrolment.swift",
             ]
         ),
         .testTarget(

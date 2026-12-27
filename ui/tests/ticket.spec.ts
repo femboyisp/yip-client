@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { encodeTicket, decodeTicket, generateQrSvg } from '../src/lib/ticket';
+import { encodeTicket, decodeTicket, generateQrSvg, isValidNetworkId } from '../src/lib/ticket';
 
 test.describe('Network Invitation Ticket & QR Code Engine', () => {
   test('encodes and decodes network ticket round-trip', () => {
@@ -58,5 +58,20 @@ test.describe('Network Invitation Ticket & QR Code Engine', () => {
     expect(svg.endsWith('</svg>')).toBe(true);
     expect(svg).toContain('fill="#000000"'); // OLED black background
     expect(svg).toContain('fill="#ff6600"'); // Neon orange QR modules
+  });
+
+  test('network IDs follow yip-core\'s rule', () => {
+    for (const ok of ['sandbox-mesh', 'net-1', 'e4f892a0e4f892a0e4f892a0e4f892a0', 'A.b_c-d']) {
+      expect(isValidNetworkId(ok)).toBe(true);
+      expect(decodeTicket(JSON.stringify({ v: 1, name: 'n', network_id: ok })).network_id).toBe(ok);
+    }
+    for (const bad of [' net-1', 'net-1 ', 'net 1', '-net', 'n\u0435t', 'net\u202e1', 'a'.repeat(65)]) {
+      expect(isValidNetworkId(bad)).toBe(false);
+      expect(() => decodeTicket(JSON.stringify({ v: 1, name: 'n', network_id: bad }))).toThrow(/Invalid network ID/);
+    }
+    expect(() => decodeTicket('yip://join?net=sandbox%20mesh&name=x')).toThrow(/Invalid network ID/);
+    expect(() =>
+      encodeTicket({ name: 'n', network_id: 'net\u0435', route_mode: 'MeshOnly' })
+    ).toThrow(/Invalid network ID/);
   });
 });

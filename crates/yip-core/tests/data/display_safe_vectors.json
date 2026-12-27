@@ -1,0 +1,61 @@
+{
+  "_comment": "yip-core display_safe: printable ASCII kept, backslash doubled, anything else as \\u{xxxx}, cut at 160 characters. Shared by the Rust, Kotlin and Swift tests.",
+  "vectors": [
+    {
+      "input": "Home",
+      "expected": "Home"
+    },
+    {
+      "input": "a\\b",
+      "expected": "a\\\\b"
+    },
+    {
+      "input": "Home\u202egpj",
+      "expected": "Home\\u{202e}gpj"
+    },
+    {
+      "input": "x\ny",
+      "expected": "x\\u{000a}y"
+    },
+    {
+      "input": "\u0397ome",
+      "expected": "\\u{0397}ome"
+    },
+    {
+      "input": "caf\u00e9",
+      "expected": "caf\\u{00e9}"
+    },
+    {
+      "input": "\ud83d\ude00",
+      "expected": "\\u{1f600}"
+    },
+    {
+      "input": "tab\there",
+      "expected": "tab\\u{0009}here"
+    },
+    {
+      "input": "~ ! { }",
+      "expected": "~ ! { }"
+    },
+    {
+      "input": "\u007f",
+      "expected": "\\u{007f}"
+    },
+    {
+      "input": "\u200bzero-width",
+      "expected": "\\u{200b}zero-width"
+    },
+    {
+      "input": "",
+      "expected": ""
+    },
+    {
+      "input": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "expected": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz... (+1 chars)"
+    },
+    {
+      "input": "\u0430pple",
+      "expected": "\\u{0430}pple"
+    }
+  ]
+}
