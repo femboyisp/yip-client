@@ -155,7 +155,7 @@ jobs:
           done
           mkdir yip-bin
           tar -xzf "yip-pkg/$YIP_RELEASE"/yip-*.tar.gz -C yip-bin
-          dirname "$(find "$PWD/yip-bin" -type f -name yipd)" > yip-bin/dir
+          dirname "$(find "$PWD/yip-bin" -type f -name yipd -not -path "*/contrib/*")" > yip-bin/dir
           "$(cat yip-bin/dir)/yipd" --version
 
       - name: Run the phone engine against the released yipd
