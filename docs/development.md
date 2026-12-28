@@ -173,7 +173,7 @@ Cutting a version tag (e.g., `git tag v0.3.0 && git push origin v0.3.0`) automat
 ## 5. Ecosystem & Infrastructure References
 
 - **Canonical Domain**: [https://yipmesh.tech](https://yipmesh.tech) (NOT `yip.network`)
-- **Default Rendezvous Endpoint**: `rendezvous.yipmesh.tech:51820`
+- **Default Rendezvous Endpoint**: `rendezvous.yipmesh.tech:4444`
 - **One-Line Join Script**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <token>`
 - **User & CLI Guide**: See [`docs/client-guide.md`](client-guide.md)
 - **Architecture Specification**: See [`docs/architecture.md`](architecture.md)

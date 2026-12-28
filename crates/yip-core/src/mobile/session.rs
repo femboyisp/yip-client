@@ -47,6 +47,12 @@ pub struct PqNoiseResponderKeys<'a> {
     pub pq_dk: &'a [u8],
 }
 
+impl Drop for YipWireSession {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.obf_key);
+    }
+}
+
 /// Real `yip` peer session combining `yip_crypto::Session`, `yip_wire::Codec`,
 /// and `yip_transport::RttEstimator`.
 pub struct YipWireSession {

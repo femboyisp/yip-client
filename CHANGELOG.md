@@ -12,7 +12,11 @@ the whole mesh.
   from a profile or ticket but sent plain packets, so it could not join such
   a mesh. An invalid key now stops the tunnel from starting.
 - Mobile: a peer that does not answer directly is reached over the relay, and
-  the session moves back to the direct path once that works.
+  the session moves back to the direct path once that works. If neither
+  answers, the next handshake starts at the peer's known address again.
+- Mobile: a session whose data stays unanswered for 15 seconds is replaced by
+  a new one, as in yipd. After yipd restarted, the phone had to be
+  reconnected by hand.
 - Mobile: a device has its own ML-KEM seed (`local_pq_seed`), as in yipd
   0.3.0. Tickets, profiles and key backups carry it, and it is redacted like
   the other keys. A profile made without one keeps working as before.

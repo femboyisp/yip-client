@@ -922,3 +922,73 @@ async fn enrolled_with_yip_ctrl_the_phone_and_yipd_meet() {
     let got = bulk(&mut phone, &b, &sock, 1200, 500).await;
     assert!(got.0 >= 490 && got.1 >= 490, "{got:?} of 500");
 }
+
+/// The phone keeps sending, yipd has forgotten the session: the phone makes a
+/// new one by itself.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs yipd and a network namespace"]
+async fn the_phone_comes_back_after_yipd_restarts() {
+    let (a, b) = (Keys::new(), Keys::new());
+    let phone = Phone::new(a.clone(), |_| ());
+    let listen = free_port();
+    phone.knows(b.as_ctrl_peer(Some(listen)));
+    let conf = format!("listen={listen}\n{}", peer_block(&a, phone.addr()));
+    let yipd = Yipd::start(&b, &conf, &[]).await;
+    let sock = app_socket(&b).await;
+    until_phone_reaches(&phone, &b, &sock, SOON).await;
+
+    drop((yipd, sock));
+    let _yipd = Yipd::start(&b, &conf, &[]).await;
+    let sock = app_socket(&b).await;
+    let took = until_phone_reaches(&phone, &b, &sock, Duration::from_secs(40)).await;
+    eprintln!("phone reached the restarted yipd after {took:?}");
+}
+
+/// A report of another address does not move a session that works.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs yipd and a network namespace"]
+async fn a_reported_address_does_not_move_a_working_session() {
+    let (a, b) = (Keys::new(), Keys::new());
+    let mut phone = Phone::new(a.clone(), |_| ());
+    let listen = free_port();
+    phone.knows(b.as_ctrl_peer(Some(listen)));
+    let conf = format!("listen={listen}\n{}", peer_block(&a, phone.addr()));
+    let _yipd = Yipd::start(&b, &conf, &[]).await;
+    let sock = app_socket(&b).await;
+    until_phone_reaches(&phone, &b, &sock, SOON).await;
+    let elsewhere = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    phone.knows(b.as_ctrl_peer(Some(elsewhere.local_addr().unwrap())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let got = bulk(&mut phone, &b, &sock, 600, 200).await;
+    assert_eq!(got, (200, 200));
+    assert_eq!(phone.handle.stats().peers[0].endpoint, listen.to_string());
+    let mut buf = [0u8; 64];
+    assert!(elsewhere.try_recv(&mut buf).is_err(), "sent it elsewhere");
+}
+
+/// The peer's address is known, but it was away, and the relay does not know
+/// it: the phone goes back to the address.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs yipd and a network namespace"]
+async fn the_phone_returns_to_the_known_address_after_the_relay() {
+    let (a, b) = (Keys::new(), Keys::new());
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let mut phone = Phone::new(a.clone(), |c| c.endpoint = relay_addr);
+    let listen = free_port();
+    phone.knows(b.as_ctrl_peer(Some(listen)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    phone.send(&b, b"nobody there yet").await;
+    // By now the handshake goes over the relay.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    // yipd does not know where the phone is.
+    let conf = format!(
+        "listen={listen}\n[peer]\npublic_key={}\npq_public_key={}\n",
+        a.public, a.pq_public
+    );
+    let _yipd = Yipd::start(&b, &conf, &[]).await;
+    let sock = app_socket(&b).await;
+    let took = until_phone_reaches(&phone, &b, &sock, Duration::from_secs(30)).await;
+    eprintln!("phone reached yipd after {took:?}");
+    until_yipd_reaches(&mut phone, &sock, SOON).await;
+}

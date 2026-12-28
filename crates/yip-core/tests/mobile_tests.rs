@@ -2672,6 +2672,82 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
         .unwrap();
     assert_eq!(delivered, b"\x60\x00\x00\x00after-the-replay");
 
+    // 4. A new Init is answered, but its session takes over only once the peer
+    // uses it.
+    let (pending, init_dgs) = WireHandshake::start_initiator(
+        &remote_kp.private,
+        &handle.local_public_key(),
+        handle.local_pq_ek(),
+        &remote_cert,
+        3,
+    )
+    .unwrap();
+    let deliver = |payload: Vec<u8>| {
+        let mut buf = Vec::new();
+        encode(
+            &RendezvousMessage::RelayDeliver {
+                src: remote_node,
+                payload,
+            },
+            &mut buf,
+        );
+        buf
+    };
+    // The next message of the phone to the peer, past what it asks the relay.
+    async fn next_to_peer(relay: &tokio::net::UdpSocket) -> Vec<u8> {
+        let mut buf = [0u8; 4096];
+        loop {
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), relay.recv_from(&mut buf))
+                    .await
+                    .expect("timeout waiting for the phone")
+                    .unwrap();
+            if let Some(RendezvousMessage::RelaySend { payload, .. }) = decode(&buf[..n]) {
+                return payload;
+            }
+        }
+    }
+    for dg in &init_dgs {
+        relay
+            .send_to(&deliver(dg.clone()), client_addr)
+            .await
+            .unwrap();
+    }
+    let mut resp = next_to_peer(&relay).await;
+    while resp[0] != 1 {
+        resp = next_to_peer(&relay).await; // an empty answer to the data above
+    }
+    let (mut newer, _) = pending.complete_initiator(&resp).unwrap();
+    // An IPv6 packet to the peer's address, for it to have a route.
+    let mut to_peer = vec![0u8; 48];
+    to_peer[0] = 0x60;
+    to_peer[5] = 8;
+    to_peer[24..40].copy_from_slice(&"fd00::99".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    ctrl.send_inbound(&to_peer).await.unwrap();
+    let mut dg = next_to_peer(&relay).await;
+    while remote_sess
+        .open_yipd(&dg)
+        .is_ok_and(|i| i == yip_core::mobile::session::Inbound::Packet(Vec::new()))
+    {
+        dg = next_to_peer(&relay).await;
+    }
+    assert!(
+        newer.open_yipd(&dg).is_err(),
+        "moved before the peer used it"
+    );
+    let used = newer
+        .seal_yipd_data(b"\x60\x00\x00\x00first-on-it")
+        .unwrap();
+    relay.send_to(&deliver(used), client_addr).await.unwrap();
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl.recv_outbound())
+        .await
+        .expect("timeout waiting for data on the new session")
+        .unwrap();
+    assert_eq!(delivered, b"\x60\x00\x00\x00first-on-it");
+    ctrl.send_inbound(&to_peer).await.unwrap();
+    let dg = next_to_peer(&relay).await;
+    assert!(newer.open_yipd(&dg).is_ok(), "stayed on the old session");
+
     handle.stop();
 }
 

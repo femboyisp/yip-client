@@ -57,6 +57,17 @@ const INIT_REFRESH_RETRIES: [u8; 2] = [1, 3];
 const DIRECT_SENDS: u8 = 2;
 /// How long a peer that did not answer directly is only tried over the relay.
 const DIRECT_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Each try that fails doubles that wait, this many times at most.
+const DIRECT_RETRY_DOUBLINGS: u32 = 4;
+/// yipd takes one new handshake of a peer in 5 s.
+const NEXT_HANDSHAKE_GAP: Duration = Duration::from_secs(6);
+/// A session whose data stays unanswered this long is lost, as in yipd: a peer
+/// that is there answers, if only with an empty packet.
+const UNANSWERED: Duration = Duration::from_secs(15);
+/// How long a session the peer asked for waits for its first packet.
+const NEXT_SESSION_WAIT: Duration = Duration::from_secs(90);
+/// How far a peer's clock may be behind this device's start, as in yipd.
+const BOOT_FLOOR_SECS: u64 = 5;
 /// The address of a peer that is reached over the relay.
 const VIA_RELAY: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
@@ -144,12 +155,17 @@ struct PeerRuntimeState {
     /// repeats an Init whose answer was lost, and must not get a second session.
     answered_init: Option<([u8; 32], Vec<Vec<u8>>)>,
     path_candidates: Vec<PathCandidate>,
-    /// The peer did not answer directly: until then, an address the relay
-    /// reports for it is not used.
-    direct_failed_until: Option<Instant>,
-    /// An address to try while the session goes over the relay. As in yipd
-    /// that takes a new handshake, sent there directly.
-    direct_address: Option<SocketAddr>,
+    /// The session of an Init answered while there was one already. As in yipd
+    /// it takes over with the peer's first packet on it.
+    next_session: Option<(YipWireSession, Instant)>,
+    /// The peer's address as last reported, or where it last answered.
+    known_address: Option<SocketAddr>,
+    /// While the session goes over the relay: when to try that address next,
+    /// and how often that has failed.
+    direct_retry_at: Option<Instant>,
+    direct_failures: u32,
+    /// Data went out at this time and nothing has come back since.
+    unanswered_since: Option<Instant>,
     /// The last handshake was ours, so the peer has accepted an Init from here.
     /// yipd leaves a relayed session only for an Init newer than such a one.
     peer_took_init: bool,
@@ -538,9 +554,10 @@ pub fn decode_packet(key: &[u8; 32], raw: &[u8]) -> Result<(PacketHeader, Vec<u8
     Ok((header, plaintext))
 }
 
-/// Note a peer and the address reported for it. A peer with a session over the
-/// relay moves to that address only once a handshake succeeds there, and one
-/// that lately did not answer directly stays on the relay.
+/// Note a peer and the address reported for it. The report is no proof, so a
+/// session stays where it is: over the relay, the address is tried with a new
+/// handshake (see [`direct_try_due`]); one that is direct ignores it, as yipd
+/// does.
 fn upsert_rendezvous_peer(
     peers: &Arc<RwLock<Vec<MobilePeer>>>,
     peer_runtime: &Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
@@ -562,57 +579,121 @@ fn upsert_rendezvous_peer(
     let Some(existing) = p_guard.iter_mut().find(|p| p.peer_id == peer_id) else {
         // Never derive key material from network_id (#74); zeroed placeholder cannot
         // transmit until a real PQNoise IK wire session is established.
+        entry.known_address = Some(reflexive).filter(|a| a.port() != 0);
         p_guard.push(MobilePeer::new(peer_id, reflexive, [0u8; 32]));
         stats.active_peers.store(p_guard.len(), Ordering::Relaxed);
         return;
     };
-    if reflexive.port() == 0 || existing.endpoint == reflexive {
+    if reflexive.port() == 0 {
         return;
     }
-    if existing.endpoint.port() == 0 && entry.wire_session.is_some() && entry.yipd_framing {
-        entry.direct_address = Some(reflexive);
+    let new = entry.known_address != Some(reflexive);
+    let relayed = existing.endpoint.port() == 0;
+    if entry.wire_session.is_some() && entry.yipd_framing {
+        if relayed && new {
+            entry.known_address = Some(reflexive);
+            entry.direct_failures = 0;
+        }
         return;
     }
-    if entry
-        .direct_failed_until
-        .is_none_or(|until| Instant::now() >= until)
-    {
+    entry.known_address = Some(reflexive);
+    // An Init that already went over the relay stays there; the next one goes
+    // to the address again.
+    let gave_up = |p: &PendingHandshake| p.direct_sends >= DIRECT_SENDS;
+    if !(relayed && entry.pending_handshake.as_ref().is_some_and(gave_up)) {
         existing.endpoint = reflexive;
     }
 }
 
 /// Where to send a new handshake now, for a peer whose session goes over the
-/// relay and that has an address to try: there, or first over the relay to a
-/// peer that has not accepted a handshake from here.
+/// relay and whose address is known: there, or first over the relay to a peer
+/// that has not accepted a handshake from here.
 fn direct_try_due(rt: &mut PeerRuntimeState, now: Instant) -> Option<SocketAddr> {
     if rt.wire_session.is_none() || rt.pending_handshake.is_some() {
         return None;
     }
-    let addr = rt.direct_address?;
-    if !rt.peer_took_init {
-        return Some(VIA_RELAY);
-    }
-    if rt.direct_failed_until.is_some_and(|until| now < until) {
+    if rt.direct_retry_at.is_none_or(|at| now < at) {
         return None;
     }
-    rt.direct_address = None;
-    rt.direct_failed_until = Some(now + DIRECT_RETRY_AFTER);
-    Some(addr)
+    let addr = rt.known_address?;
+    let doublings = rt.direct_failures.min(DIRECT_RETRY_DOUBLINGS);
+    rt.direct_retry_at = Some(now + DIRECT_RETRY_AFTER * 2u32.pow(doublings));
+    rt.direct_failures = rt.direct_failures.saturating_add(1);
+    Some(if rt.peer_took_init { addr } else { VIA_RELAY })
 }
 
-/// A handshake with the peer completed over this path (`None`: the relay), so
-/// its traffic takes it too.
+/// A handshake of ours with the peer completed over this path (`None`: the
+/// relay), or it was the first one, so its traffic takes it too.
 fn use_handshake_path(
     peers: &mut [MobilePeer],
     peer_id: [u8; 8],
     rt: &mut PeerRuntimeState,
     src: Option<SocketAddr>,
+    ours: bool,
 ) {
-    rt.direct_address = None;
-    rt.direct_failed_until = src.is_none().then(|| Instant::now() + DIRECT_RETRY_AFTER);
+    if src.is_some() {
+        rt.known_address = src;
+        rt.direct_retry_at = None;
+        rt.direct_failures = 0;
+    } else {
+        // A handshake over the relay that only prepared the direct one is
+        // followed by that.
+        let wait = if ours && !rt.peer_took_init && rt.direct_retry_at.is_some() {
+            NEXT_HANDSHAKE_GAP
+        } else {
+            DIRECT_RETRY_AFTER
+        };
+        rt.direct_retry_at = Some(Instant::now() + wait);
+    }
+    rt.peer_took_init = ours;
+    rt.unanswered_since = None;
     if let Some(peer) = peers.iter_mut().find(|p| p.peer_id == peer_id) {
         peer.endpoint = src.unwrap_or(VIA_RELAY);
     }
+}
+
+/// Make `session` the peer's current one; the old one still opens what is on
+/// its way.
+fn install_session(rt: &mut PeerRuntimeState, session: YipWireSession) {
+    rt.prev_wire_session = rt.wire_session.take();
+    rt.prev_wire_session_expires_at = rt
+        .prev_wire_session
+        .as_ref()
+        .map(|_| Instant::now() + PREV_SESSION_GRACE);
+    rt.wire_session = Some(session);
+    rt.next_session = None;
+    rt.session_generation = rt.session_generation.saturating_add(1);
+    rt.yipd_framing = true;
+    rt.path_candidates.clear();
+    rt.last_handshake_secs = Some(now_epoch_secs());
+    rt.pq_state = PQ_STATE_PQNOISE.to_string();
+}
+
+/// Start a handshake with the peer towards `endpoint`. Returns its datagrams;
+/// `None` if the peer's keys are not known.
+fn begin_handshake(
+    rt: &mut PeerRuntimeState,
+    local_private: &[u8; 32],
+    own_cert_bytes: &[u8],
+    hs_msg_id: &mut u32,
+    endpoint: SocketAddr,
+    relay_dst: Option<NodeId>,
+) -> Option<Vec<Vec<u8>>> {
+    let (public, pq_ek) = (rt.remote_static_pub?, rt.remote_pq_ek.as_ref()?);
+    *hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
+    let (handshake, dgs) =
+        WireHandshake::start_initiator(local_private, &public, pq_ek, own_cert_bytes, *hs_msg_id)
+            .ok()?;
+    rt.pending_handshake = Some(PendingHandshake {
+        handshake,
+        init_dgs: dgs.clone(),
+        last_sent_at: Instant::now(),
+        retries: 0,
+        endpoint,
+        relay_dst,
+        direct_sends: u8::from(endpoint.port() != 0),
+    });
+    Some(dgs)
 }
 
 /// Handles an inbound `HandshakeFrag`, `HandshakeInit`, or `HandshakeResp` datagram
@@ -773,23 +854,16 @@ fn handle_inbound_handshake_datagram(
             let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
             let entry = rt_guard.entry(pid).or_default();
             entry.remote_static_pub = Some(outcome.remote_static_pub);
-            entry.prev_wire_session = entry.wire_session.take();
-            entry.prev_wire_session_expires_at = entry
-                .prev_wire_session
-                .as_ref()
-                .map(|_| Instant::now() + PREV_SESSION_GRACE);
-            entry.wire_session = Some(outcome.session);
-            entry.session_generation = entry.session_generation.saturating_add(1);
-            entry.yipd_framing = true;
             entry.pending_handshake = None;
-            use_handshake_path(&mut p_guard, pid, entry, src_addr);
-            entry.peer_took_init = false;
             entry.last_accepted_init_ts = Some(outcome.peer_tai64n);
             entry.answered_init =
                 init_ephemeral(pkt).map(|eph| (eph, outcome.response_datagrams.clone()));
-            entry.path_candidates.clear();
-            entry.last_handshake_secs = Some(now_epoch_secs());
-            entry.pq_state = PQ_STATE_PQNOISE.to_string();
+            if entry.wire_session.is_some() && entry.yipd_framing {
+                entry.next_session = Some((outcome.session, Instant::now() + NEXT_SESSION_WAIT));
+            } else {
+                use_handshake_path(&mut p_guard, pid, entry, src_addr, false);
+                install_session(entry, outcome.session);
+            }
         }
         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
         stats
@@ -808,20 +882,16 @@ fn handle_inbound_handshake_datagram(
             id.copy_from_slice(&node[..8]);
             Some(id)
         } else if let Some(addr) = src_addr {
-            peers
-                .read()
-                .expect("peers lock")
-                .iter()
-                .find(|p| p.endpoint == addr)
-                .map(|p| p.peer_id)
-                .or_else(|| {
-                    // The answer to a handshake sent to a peer's new address.
-                    let rt_guard = peer_runtime.read().expect("peer runtime lock");
-                    let waits = |rt: &PeerRuntimeState| {
-                        rt.pending_handshake.as_ref().map(|p| p.endpoint) == Some(addr)
-                    };
-                    rt_guard.iter().find(|(_, rt)| waits(rt)).map(|(id, _)| *id)
-                })
+            // Where a handshake waits for its answer, or did before it went
+            // over the relay.
+            let rt_guard = peer_runtime.read().expect("peer runtime lock");
+            let sent_to = |want: fn(&PeerRuntimeState, SocketAddr) -> bool| {
+                let mut all = rt_guard.iter();
+                all.find(|(_, rt)| rt.pending_handshake.is_some() && want(rt, addr))
+                    .map(|(id, _)| *id)
+            };
+            sent_to(|rt, a| rt.pending_handshake.as_ref().map(|p| p.endpoint) == Some(a))
+                .or_else(|| sent_to(|rt, a| rt.known_address == Some(a)))
         } else {
             None
         }) else {
@@ -843,22 +913,11 @@ fn handle_inbound_handshake_datagram(
                         let mut p_guard = peers.write().expect("peers lock");
                         let mut rt_guard = peer_runtime.write().expect("peer runtime lock");
                         let entry = rt_guard.entry(pid).or_default();
-                        use_handshake_path(&mut p_guard, pid, entry, src_addr);
-                        entry.peer_took_init = true;
-                        entry.prev_wire_session = entry.wire_session.take();
-                        entry.prev_wire_session_expires_at = entry
-                            .prev_wire_session
-                            .as_ref()
-                            .map(|_| Instant::now() + PREV_SESSION_GRACE);
+                        use_handshake_path(&mut p_guard, pid, entry, src_addr, true);
                         // The responder keeps the old session until the first
                         // packet of the new one: an empty one, if need be.
                         let confirm = session.seal_yipd_data(&[]).ok();
-                        entry.wire_session = Some(session);
-                        entry.session_generation = entry.session_generation.saturating_add(1);
-                        entry.yipd_framing = true;
-                        entry.path_candidates.clear();
-                        entry.last_handshake_secs = Some(now_epoch_secs());
-                        entry.pq_state = PQ_STATE_PQNOISE.to_string();
+                        install_session(entry, session);
                         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
                         stats
                             .rx_bytes
@@ -969,6 +1028,9 @@ fn note_peer_source(
         let moved_back = rt.path_candidates[i].left;
         rt.path_candidates.clear();
         let old = std::mem::replace(endpoint, src);
+        rt.known_address = Some(src);
+        rt.direct_retry_at = None;
+        rt.direct_failures = 0;
         // If the peer is still at the old address after all, its answer moves
         // the traffic back.
         if old.port() != 0 && !moved_back {
@@ -1015,9 +1077,13 @@ fn process_inbound_peer_datagram(
                     ws.open_frame(raw).map(Inbound::Packet)
                 }
             };
+            if rt.next_session.as_ref().is_some_and(|n| now_inst >= n.1) {
+                rt.next_session = None;
+            }
             let Some(ws) = rt.wire_session.as_mut() else {
                 continue;
             };
+            let mut taken_over = false;
             let (inbound, on_current) = match open(ws) {
                 Ok(inbound) => {
                     if let Some(srtt_ms) = ws.rtt.srtt_ms() {
@@ -1025,11 +1091,33 @@ fn process_inbound_peer_datagram(
                     }
                     (inbound, true)
                 }
-                Err(_) => match rt.prev_wire_session.as_mut().map(open) {
-                    Some(Ok(inbound)) => (inbound, false),
-                    _ => continue,
+                Err(_) => match rt.next_session.as_mut().map(|n| n.0.open_yipd(raw)) {
+                    Some(Ok(inbound)) => {
+                        taken_over = true;
+                        (inbound, false)
+                    }
+                    _ => match rt.prev_wire_session.as_mut().map(open) {
+                        Some(Ok(inbound)) => (inbound, false),
+                        _ => continue,
+                    },
                 },
             };
+            rt.unanswered_since = None;
+            if let Some((session, _)) = rt.next_session.take_if(|_| taken_over) {
+                install_session(rt, session);
+                rt.peer_took_init = false;
+                // The peer went over to the relay with it. A direct address
+                // is taken below, once it answers.
+                if src_addr.is_none() {
+                    if let Some(peer) = p_guard.iter_mut().find(|p| p.peer_id == *peer_id) {
+                        if peer.endpoint.port() != 0 {
+                            rt.known_address = Some(peer.endpoint);
+                            peer.endpoint = VIA_RELAY;
+                        }
+                    }
+                    rt.direct_retry_at = Some(now_inst + DIRECT_RETRY_AFTER);
+                }
+            }
             if on_current {
                 rt.prev_wire_session = None;
                 rt.prev_wire_session_expires_at = None;
@@ -1329,7 +1417,12 @@ impl WireSocket {
             .collect();
         let (mut near, mut far) = (Vec::new(), Vec::new());
         for (id, rt) in self.peer_runtime.read().expect("peer runtime lock").iter() {
-            let keys = [&rt.wire_session, &rt.prev_wire_session];
+            let next = rt.next_session.as_ref().map(|n| &n.0);
+            let keys = [
+                rt.wire_session.as_ref(),
+                next,
+                rt.prev_wire_session.as_ref(),
+            ];
             let keys = keys.into_iter().flatten().map(YipWireSession::obf_key);
             if here.contains(id) {
                 near.extend(keys);
@@ -1704,7 +1797,7 @@ impl MobileTunnelEngine {
             let mut id_seed = [0u8; 4];
             let _ = getrandom::fill(&mut id_seed);
             let mut hs_msg_id: u32 = u32::from_be_bytes(id_seed).max(1);
-            let boot_floor_ts = now_tai64n_minus(300);
+            let boot_floor_ts = now_tai64n_minus(BOOT_FLOOR_SECS);
             let mut hs_reassembler = HandshakeReassembler::new();
             let mut known_peer_nodes: Vec<NodeId> = Vec::new();
 
@@ -1848,35 +1941,33 @@ impl MobileTunnelEngine {
                                     rt.prev_wire_session = None;
                                     rt.prev_wire_session_expires_at = None;
                                 }
-                                if let Some(addr) = direct_try_due(rt, now) {
-                                    hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
-                                    if let Some((handshake, dgs)) = rt
-                                        .remote_static_pub
-                                        .zip(rt.remote_pq_ek.as_ref())
-                                        .and_then(|(public, pq_ek)| {
-                                            WireHandshake::start_initiator(
-                                                &local_private.0,
-                                                &public,
-                                                pq_ek,
-                                                &own_cert_bytes,
-                                                hs_msg_id,
-                                            )
-                                            .ok()
-                                        })
-                                    {
+                                let lost = rt.wire_session.is_some()
+                                    && rt.pending_handshake.is_none()
+                                    && rt.unanswered_since.is_some_and(|at| {
+                                        now.saturating_duration_since(at) >= UNANSWERED
+                                    });
+                                let endpoint =
+                                    p_guard.iter().find(|p| p.peer_id == *pid).map(|p| p.endpoint);
+                                let start = if let (true, Some(endpoint)) = (lost, endpoint) {
+                                    // Only data sent after this asks again.
+                                    rt.unanswered_since = None;
+                                    Some((endpoint, rt.full_node_id))
+                                } else {
+                                    direct_try_due(rt, now).map(|addr| {
                                         // One for the address never goes over the
                                         // relay: a session is there already.
-                                        let relay_dst =
-                                            rt.full_node_id.filter(|_| addr == VIA_RELAY);
-                                        rt.pending_handshake = Some(PendingHandshake {
-                                            handshake,
-                                            init_dgs: dgs.clone(),
-                                            last_sent_at: now,
-                                            retries: 0,
-                                            endpoint: addr,
-                                            relay_dst,
-                                            direct_sends: 1,
-                                        });
+                                        (addr, rt.full_node_id.filter(|_| addr == VIA_RELAY))
+                                    })
+                                };
+                                if let Some((addr, relay_dst)) = start {
+                                    if let Some(dgs) = begin_handshake(
+                                        rt,
+                                        &local_private.0,
+                                        &own_cert_bytes,
+                                        &mut hs_msg_id,
+                                        addr,
+                                        relay_dst,
+                                    ) {
                                         out.push((dgs, addr, relay_dst, rt.seen_relays.clone()));
                                     }
                                     continue;
@@ -1888,6 +1979,16 @@ impl MobileTunnelEngine {
                                         || (direct_try && pending.direct_sends >= DIRECT_SENDS)
                                     {
                                         rt.pending_handshake = None;
+                                        // The next one starts at the address again.
+                                        if let (None, Some(addr)) =
+                                            (&rt.wire_session, rt.known_address)
+                                        {
+                                            if let Some(peer) =
+                                                p_guard.iter_mut().find(|p| p.peer_id == *pid)
+                                            {
+                                                peer.endpoint = addr;
+                                            }
+                                        }
                                     } else if now.saturating_duration_since(pending.last_sent_at) >= Duration::from_secs(3) {
                                         pending.retries += 1;
                                         pending.last_sent_at = now;
@@ -1915,7 +2016,24 @@ impl MobileTunnelEngine {
                                             && explicit_exit_gateway_id != Some(*pid)
                                         {
                                             pending.endpoint = VIA_RELAY;
-                                            rt.direct_failed_until = Some(now + DIRECT_RETRY_AFTER);
+                                            // A new one: a peer that did get the last, and
+                                            // whose answer was lost, takes only that as a
+                                            // move to the relay.
+                                            hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
+                                            if let Some(Ok((handshake, dgs))) =
+                                                rt.remote_pq_ek.as_ref().map(|pq_ek| {
+                                                    WireHandshake::start_initiator(
+                                                        &local_private.0,
+                                                        &pending.handshake.peer_static_pub,
+                                                        pq_ek,
+                                                        &own_cert_bytes,
+                                                        hs_msg_id,
+                                                    )
+                                                })
+                                            {
+                                                pending.handshake = handshake;
+                                                pending.init_dgs = dgs;
+                                            }
                                             // An established session keeps its path: only
                                             // the new handshake changes it.
                                             if rt.wire_session.is_none() {
@@ -2195,33 +2313,21 @@ impl MobileTunnelEngine {
                                     if target_pid_opt.is_none() && rt.wire_session.is_none() {
                                         continue;
                                     }
-                                    if let (Some(peer_pub), Some(ref peer_pq_ek)) =
-                                        (rt.remote_static_pub, &rt.remote_pq_ek)
-                                    {
-                                        hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
-                                        if let Ok((pending, dgs)) = WireHandshake::start_initiator(
-                                            &local_private.0,
-                                            &peer_pub,
-                                            peer_pq_ek,
-                                            &own_cert_bytes,
-                                            hs_msg_id,
-                                        ) {
-                                            rt.pending_handshake = Some(PendingHandshake {
-                                                handshake: pending,
-                                                init_dgs: dgs.clone(),
-                                                last_sent_at: now,
-                                                retries: 0,
-                                                endpoint: peer.endpoint,
-                                                relay_dst: rt.full_node_id,
-                                                direct_sends: u8::from(peer.endpoint.port() != 0),
-                                            });
-                                            out.push((
-                                                dgs,
-                                                peer.endpoint,
-                                                rt.full_node_id,
-                                                rt.seen_relays.clone(),
-                                            ));
-                                        }
+                                    let relay_dst = rt.full_node_id;
+                                    if let Some(dgs) = begin_handshake(
+                                        rt,
+                                        &local_private.0,
+                                        &own_cert_bytes,
+                                        &mut hs_msg_id,
+                                        peer.endpoint,
+                                        relay_dst,
+                                    ) {
+                                        out.push((
+                                            dgs,
+                                            peer.endpoint,
+                                            relay_dst,
+                                            rt.seen_relays.clone(),
+                                        ));
                                     }
                                 }
                             }
@@ -2344,40 +2450,27 @@ impl MobileTunnelEngine {
                                             if let Some(ref mut ws) = rt.wire_session {
                                                 let sealed = if rt.yipd_framing {
                                                     rt.owes_answer = false;
+                                                    rt.unanswered_since
+                                                        .get_or_insert_with(Instant::now);
                                                     ws.seal_yipd_data(plaintext)
                                                 } else {
                                                     ws.seal_frame(plaintext)
                                                 };
                                                 sealed.map(|f| vec![f]).unwrap_or_default()
-                                            } else if let (Some(peer_pub), Some(ref peer_pq_ek)) =
-                                                (rt.remote_static_pub, &rt.remote_pq_ek)
+                                            } else if rt.remote_static_pub.is_some()
+                                                && rt.remote_pq_ek.is_some()
                                             {
                                                 if rt.pending_handshake.is_none() {
-                                                    hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
-                                                    match WireHandshake::start_initiator(
+                                                    let relay_dst = rt.full_node_id;
+                                                    begin_handshake(
+                                                        rt,
                                                         &local_private.0,
-                                                        &peer_pub,
-                                                        peer_pq_ek,
                                                         &own_cert_bytes,
-                                                        hs_msg_id,
-                                                    ) {
-                                                        Ok((pending, dgs)) => {
-                                                            rt.pending_handshake =
-                                                                Some(PendingHandshake {
-                                                                    handshake: pending,
-                                                                    init_dgs: dgs.clone(),
-                                                                    last_sent_at: Instant::now(),
-                                                                    retries: 0,
-                                                                    endpoint,
-                                                                    relay_dst: rt.full_node_id,
-                                                                    direct_sends: u8::from(
-                                                                        endpoint.port() != 0,
-                                                                    ),
-                                                                });
-                                                            dgs
-                                                        }
-                                                        Err(_) => Vec::new(),
-                                                    }
+                                                        &mut hs_msg_id,
+                                                        endpoint,
+                                                        relay_dst,
+                                                    )
+                                                    .unwrap_or_default()
                                                 } else {
                                                     Vec::new()
                                                 }

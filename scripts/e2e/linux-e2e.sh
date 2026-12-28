@@ -336,6 +336,9 @@ T3=n/a
 if [ "$BACKEND" = systemd ]; then
     log "upgrade 3: package (reinstall, with the same package as rollback)"
     PKG=$(readlink -f "$YIPD_DEB")
+    # The rollback just restarted A. B takes one new handshake of a peer in
+    # 5 s, and an upgrade does not normally follow another within that.
+    sleep 6
     run_upgrade upgrade-package 0 --package "$PKG" --rollback-package "$PKG"
     T3=$(ms upgrade-package)
     [ "$T3" -lt "$BUDGET_MS" ] || fail "package upgrade took ${T3} ms (budget ${BUDGET_MS} ms)"
