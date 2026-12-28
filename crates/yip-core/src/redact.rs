@@ -124,6 +124,7 @@ pub const YIPD_CONFIG_ALLOW: &[&str] = &[
 /// the [`SecretSet`] and searched for in every other file.
 pub const YIPD_CONFIG_SECRETS: &[&str] = &[
     "local_private",
+    "local_pq_seed",
     "member_sign_private",
     "obf_psk",
     "control_ticket",
@@ -175,6 +176,7 @@ pub const PROFILE_ALLOW: &[&str] = &[
 /// Profile keys that hold secrets (see [`YIPD_CONFIG_SECRETS`]).
 pub const PROFILE_SECRETS: &[&str] = &[
     "local_private_hex",
+    "local_pq_seed_hex",
     "member_sign_private_hex",
     "obf_psk_hex",
     "control_ticket",

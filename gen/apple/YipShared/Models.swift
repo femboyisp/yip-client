@@ -78,6 +78,8 @@ public struct Profile: Identifiable, Hashable, Codable {
     public var cert: String?
     public var roots: String?
     public var localPrivate: String?
+    /// ML-KEM seed; nil on a device enrolled before it had one.
+    public var localPqSeed: String?
     public var memberSignPrivate: String?
     public var obfPsk: String?
     public var controlUrl: String?
@@ -92,7 +94,7 @@ public struct Profile: Identifiable, Hashable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, networkId, overlayIp, endpoint, routeMode
-        case caPublic, cert, roots, localPrivate, memberSignPrivate, obfPsk
+        case caPublic, cert, roots, localPrivate, localPqSeed, memberSignPrivate, obfPsk
         case controlUrl, controlTicket, controlNodeId, directoryNodeId, relays
     }
 
@@ -107,6 +109,7 @@ public struct Profile: Identifiable, Hashable, Codable {
         cert: String? = nil,
         roots: String? = nil,
         localPrivate: String? = nil,
+        localPqSeed: String? = nil,
         memberSignPrivate: String? = nil,
         obfPsk: String? = nil,
         controlUrl: String? = nil,
@@ -125,6 +128,7 @@ public struct Profile: Identifiable, Hashable, Codable {
         self.cert = cert
         self.roots = roots
         self.localPrivate = localPrivate
+        self.localPqSeed = localPqSeed
         self.memberSignPrivate = memberSignPrivate
         self.obfPsk = obfPsk
         self.controlUrl = controlUrl
@@ -146,6 +150,7 @@ public struct Profile: Identifiable, Hashable, Codable {
         cert = try container.decodeIfPresent(String.self, forKey: .cert)
         roots = try container.decodeIfPresent(String.self, forKey: .roots)
         localPrivate = try container.decodeIfPresent(String.self, forKey: .localPrivate)
+        localPqSeed = try container.decodeIfPresent(String.self, forKey: .localPqSeed)
         memberSignPrivate = try container.decodeIfPresent(String.self, forKey: .memberSignPrivate)
         obfPsk = try container.decodeIfPresent(String.self, forKey: .obfPsk)
         controlUrl = try container.decodeIfPresent(String.self, forKey: .controlUrl)

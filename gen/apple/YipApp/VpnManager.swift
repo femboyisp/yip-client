@@ -211,6 +211,7 @@ public final class VpnManager: ObservableObject {
             if let cert = profile.cert, !cert.isEmpty { configDict["cert"] = cert }
             if let roots = profile.roots, !roots.isEmpty { configDict["roots"] = roots }
             if let localPrivate = profile.localPrivate, !localPrivate.isEmpty { configDict["local_private"] = localPrivate }
+            if let localPqSeed = profile.localPqSeed, !localPqSeed.isEmpty { configDict["local_pq_seed"] = localPqSeed }
             if let memberSignPrivate = profile.memberSignPrivate, !memberSignPrivate.isEmpty { configDict["member_sign_private"] = memberSignPrivate }
             if let obfPsk = profile.obfPsk, !obfPsk.isEmpty { configDict["obf_psk"] = obfPsk }
             if let controlUrl = profile.controlUrl, !controlUrl.isEmpty { configDict["control_url"] = controlUrl }

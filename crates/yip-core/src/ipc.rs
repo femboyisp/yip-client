@@ -549,26 +549,15 @@ impl TelemetrySubscription {
     }
 }
 
-/// Parse a `telemetry` object from yipd's stream. `recovery_rate_ratio`
-/// may be a number, `null` or missing: newer yipd sends `null` when nothing
-/// was lost (yip #579), older yipd sends 1.0. The ratio is returned as sent,
-/// `None` for the last two; the frame holds 0.0 then.
+/// Parse a `telemetry` object from yipd's stream, and its
+/// `recovery_rate_ratio`: `None` when yipd sent `null` or nothing, as 0.3.0
+/// does while nothing was lost (yip #579); older yipd sends 1.0 then.
 pub fn telemetry_frame_from_json(
-    mut telem: serde_json::Value,
+    telem: serde_json::Value,
 ) -> Result<(TelemetryFrame, Option<f64>), YipError> {
-    let rate = telem
-        .pointer("/snapshot/fec/recovery_rate_ratio")
-        .and_then(|v| v.as_f64());
-    if rate.is_none() {
-        if let Some(fec) = telem
-            .pointer_mut("/snapshot/fec")
-            .and_then(|f| f.as_object_mut())
-        {
-            fec.insert("recovery_rate_ratio".into(), serde_json::json!(0.0));
-        }
-    }
     let frame: TelemetryFrame = serde_json::from_value(telem)
         .map_err(|e| YipError::Ipc(format!("Invalid telemetry frame: {e}")))?;
+    let rate = frame.snapshot.fec.recovery_rate_ratio;
     Ok((frame, rate))
 }
 

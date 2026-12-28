@@ -8,8 +8,8 @@ use yip_membership::record::{record_signing_body, sign as sign_record};
 use yip_membership::{Cert, Record, RootSet};
 
 pub use yip_rendezvous::{
-    decode, derive_node_id, encode, Message as RendezvousMessage, NodeId,
-    RENDEZVOUS_NODE_ID_CONTEXT_V2,
+    decode, derive_node_id, encode, sign_reg_v2, Message as RendezvousMessage, NodeId,
+    REG_TRANSPORT_UDP, RENDEZVOUS_NODE_ID_CONTEXT_V2,
 };
 
 /// Verified v2 device identity and CA trust anchors for signed rendezvous registration.
@@ -99,22 +99,41 @@ pub fn parse_signed_identity_with_roots(
     })
 }
 
-/// Build a signed `RendezvousMessage::RegisterSigned` record with the given sequence number.
+/// Build the signed registration that answers a relay's UDP `RegChallenge`:
+/// our record with the given sequence number, and a proof bound to that relay
+/// and challenge.
 pub fn build_register_signed(
     identity: &SignedRendezvousIdentity,
     endpoints: Vec<SocketAddr>,
     seq: u64,
+    relay_id: &[u8; 32],
+    nonce: &[u8; 16],
 ) -> RendezvousMessage {
     let mut record = Record {
         node_id: identity.node_id,
         cert: identity.cert.clone(),
         endpoints,
         seq,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record_signing_body(&record);
     record.sig = sign_record(&body, &identity.member_sign_private);
-    RendezvousMessage::RegisterSigned { record }
+    let reg_sig = sign_reg_v2(
+        &identity.member_sign_private,
+        relay_id,
+        REG_TRANSPORT_UDP,
+        nonce,
+        &identity.node_id,
+        seq,
+    );
+    RendezvousMessage::RegisterSignedV2 {
+        record: Box::new(record),
+        relay_id: *relay_id,
+        transport: REG_TRANSPORT_UDP,
+        nonce: *nonce,
+        reg_sig,
+    }
 }
 
 /// Verify a peer's `Record` against the trusted CA public keys and network ID.
@@ -357,12 +376,35 @@ mod tests {
             &identity,
             vec!["127.0.0.1:4444".parse().unwrap()],
             1_700_000_000_000,
+            &[0x77; 32],
+            &[0x88; 16],
         );
         let mut wire = Vec::new();
         encode(&msg, &mut wire);
-        let decoded = decode(&wire).expect("decode RegisterSigned");
+        let decoded = decode(&wire).expect("decode RegisterSignedV2");
         match decoded {
-            RendezvousMessage::RegisterSigned { mut record } => {
+            RendezvousMessage::RegisterSignedV2 {
+                mut record,
+                relay_id,
+                transport,
+                nonce,
+                reg_sig,
+            } => {
+                assert_eq!((relay_id, nonce), ([0x77; 32], [0x88; 16]));
+                let proof_ok = |relay_id: &[u8; 32], nonce: &[u8; 16]| {
+                    yip_rendezvous::verify_reg_v2(
+                        &member_sign_pub,
+                        relay_id,
+                        transport,
+                        nonce,
+                        &record.node_id,
+                        record.seq,
+                        &reg_sig,
+                    )
+                };
+                assert!(proof_ok(&relay_id, &nonce));
+                assert!(!proof_ok(&[0x78; 32], &nonce), "bound to the relay");
+                assert!(!proof_ok(&relay_id, &[0x89; 16]), "bound to the challenge");
                 assert!(verify_peer_record(
                     &record,
                     &identity.ca_pubkeys,
@@ -391,7 +433,7 @@ mod tests {
                     now_secs
                 ));
             }
-            other => panic!("expected RegisterSigned, got {other:?}"),
+            other => panic!("expected RegisterSignedV2, got {other:?}"),
         }
 
         // Valid signed RootSet verifies against ca_public and populates verified_roots.

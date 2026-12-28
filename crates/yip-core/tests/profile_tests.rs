@@ -194,6 +194,7 @@ fn test_profile_and_route_mode_serde() {
         member_cert_hex: None,
         roots_hex: None,
         local_private_hex: None,
+        local_pq_seed_hex: None,
         member_sign_private_hex: None,
         obf_psk_hex: None,
         control_url: None,

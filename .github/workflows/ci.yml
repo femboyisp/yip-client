@@ -122,10 +122,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # The yip release whose .deb is installed and upgraded (bump with yip).
-      YIP_RELEASE: v0.2.1
-      # A yip main build that does not handshake with YIP_RELEASE: the
-      # mixed-mesh step upgrades node A to it while node B stays.
-      YIP_MIXED_REV: 78beba61ed9a8e8b499131cf9cdc23347575dc25
+      YIP_RELEASE: v0.3.0
+      # A release that does not handshake with YIP_RELEASE: the mixed-mesh
+      # step upgrades node A from it while node B stays.
+      YIP_OLD_RELEASE: v0.2.1
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -139,47 +139,52 @@ jobs:
       - name: Build yipc
         run: cargo build -p yip-ops --release --locked
 
-      - name: Build yipd at YIP_MIXED_REV (for the mixed-mesh step)
-        # Twice: as it is (it still calls itself 0.2.1, so the upgrade only
-        # sees the break by the missing peer), and labelled 0.3.0, as the
-        # release will be, so the refusal before any change runs too.
-        run: |
-          # BoringSSL needs cmake and libclang (yip's own CI installs these).
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
-          git clone --filter=blob:none https://github.com/femboyisp/yip "$RUNNER_TEMP/yip-src"
-          git -C "$RUNNER_TEMP/yip-src" checkout --detach "$YIP_MIXED_REV"
-          cd "$RUNNER_TEMP/yip-src"
-          cargo build --release --locked -p yipd
-          cp target/release/yipd "$RUNNER_TEMP/yipd-mixed-as-is"
-          sed -i 's/^version.workspace = true$/version = "0.3.0"/' bin/yipd/Cargo.toml
-          python3 - <<'PY'
-          s = open("Cargo.lock").read()
-          old = 'name = "yipd"\nversion = "0.2.1"\n'
-          assert s.count(old) == 1, "yipd's lock entry changed"
-          open("Cargo.lock", "w").write(s.replace(old, 'name = "yipd"\nversion = "0.3.0"\n'))
-          PY
-          cargo build --release --locked -p yipd
-          cp target/release/yipd "$RUNNER_TEMP/yipd-mixed-030"
-          "$RUNNER_TEMP/yipd-mixed-as-is" --version
-          "$RUNNER_TEMP/yipd-mixed-030" --version
-
       - name: Install test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y nftables socat
+          sudo apt-get install -y nftables socat jq
 
-      - name: Download and verify the yip package
+      - name: Download and verify the yip packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$YIP_RELEASE" -R femboyisp/yip -D yip-pkg -p 'yip_*_amd64.deb' -p SHA256SUMS
-          cd yip-pkg && sha256sum -c --ignore-missing SHA256SUMS
+          for tag in "$YIP_RELEASE" "$YIP_OLD_RELEASE"; do
+            gh release download "$tag" -R femboyisp/yip -D "yip-pkg/$tag" \
+              -p 'yip_*_amd64.deb' -p 'yip-*-x86_64-unknown-linux-musl.tar.gz' -p SHA256SUMS
+            (cd "yip-pkg/$tag" && sha256sum -c --ignore-missing SHA256SUMS)
+          done
+          mkdir yip-bin
+          tar -xzf "yip-pkg/$YIP_RELEASE"/yip-*.tar.gz -C yip-bin
+          dirname "$(find "$PWD/yip-bin" -type f -name yipd)" > yip-bin/dir
+          "$(cat yip-bin/dir)/yipd" --version
 
-      - name: Run Linux E2E (systemd, node A in a netns)
+      - name: Run the phone engine against the released yipd
         run: |
-          sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD"/yip-pkg/yip_*_amd64.deb)" \
-            YIPD_MIXED_NEW="$RUNNER_TEMP/yipd-mixed-030 $RUNNER_TEMP/yipd-mixed-as-is" \
+          cargo test -p yip-core --test yipd_interop_tests --locked --no-run --message-format=json \
+            | jq -r 'select(.executable and .target.name == "yipd_interop_tests").executable' > yip-bin/test
+          bin="$(cat yip-bin/test)"; dir="$(cat yip-bin/dir)"
+          # Each test in a network namespace of its own, so they run at once.
+          pids=()
+          for t in $("$bin" --list --ignored --format terse | sed -n 's/: test$//p'); do
+            sudo unshare -nm env YIP_BIN_DIR="$dir" timeout 170 "$bin" --ignored --nocapture --exact "$t" \
+              </dev/null > "$RUNNER_TEMP/interop-$t.log" 2>&1 &
+            pids+=("$!:$t")
+          done
+          [ "${#pids[@]}" -gt 0 ]
+          failed=0
+          for p in "${pids[@]}"; do
+            if wait "${p%%:*}" && grep -q '1 passed' "$RUNNER_TEMP/interop-${p#*:}.log"; then
+              echo "ok      ${p#*:}"
+            else
+              echo "FAILED  ${p#*:}"; cat "$RUNNER_TEMP/interop-${p#*:}.log"; failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Run Linux E2E (systemd, node A in a netns, from the old release)
+        run: |
+          sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD/yip-pkg/$YIP_OLD_RELEASE"/yip_*_amd64.deb)" \
+            YIPD_MIXED_NEW="$(cat yip-bin/dir)/yipd" \
             BACKEND=systemd WORK="$RUNNER_TEMP/yip-e2e-netns" GITHUB_ACTIONS=true \
             GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
             bash scripts/e2e/linux-e2e.sh </dev/null
@@ -188,7 +193,7 @@ jobs:
       # systemd-resolved sees its link and the per-link DNS guard is tested.
       - name: Run Linux E2E (systemd, node A in the root netns, resolved DNS)
         run: |
-          sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD"/yip-pkg/yip_*_amd64.deb)" \
+          sudo env YIPC="$PWD/target/release/yipc" YIPD_DEB="$(ls "$PWD/yip-pkg/$YIP_RELEASE"/yip_*_amd64.deb)" \
             BACKEND=systemd A_NS= WORK="$RUNNER_TEMP/yip-e2e-root" GITHUB_ACTIONS=true \
             GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
             bash scripts/e2e/linux-e2e.sh </dev/null

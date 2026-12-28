@@ -159,6 +159,8 @@ fn decode_key32(hex: Option<&str>, what: &str) -> Result<Zeroizing<[u8; 32]>, Yi
 /// every existing backup; that needs a new format version. New non-secret
 /// fields (such as a directory node ID) stay out of it. The
 /// `fixed_v1_file_still_opens` test holds it to a file made outside Rust.
+/// `local_pq_seed_hex` came later and is hashed only when present, so files
+/// without one keep their fingerprint.
 pub fn key_fingerprint(profile: &Profile) -> Result<String, YipError> {
     let local = decode_key32(profile.local_private_hex.as_deref(), "local private key")?;
     let sign = decode_key32(
@@ -193,6 +195,16 @@ pub fn key_fingerprint(profile: &Profile) -> Result<String, YipError> {
                 hasher.update(&[0]);
             }
         }
+    }
+    if let Some(seed) = profile.local_pq_seed_hex.as_deref() {
+        if seed.len() != 128 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(YipError::Crypto(
+                "Invalid ML-KEM seed: expected 128 hex characters".to_string(),
+            ));
+        }
+        hasher.update(&[1]);
+        hasher.update(&(seed.len() as u64).to_le_bytes());
+        hasher.update(seed.as_bytes());
     }
     let digest = hasher.finalize();
     Ok(hex_encode(&digest.as_bytes()[..16]))
@@ -367,6 +379,7 @@ fn wipe_secrets(profile: &mut Profile) {
     use zeroize::Zeroize;
     for secret in [
         &mut profile.local_private_hex,
+        &mut profile.local_pq_seed_hex,
         &mut profile.member_sign_private_hex,
         &mut profile.control_sign_private_hex,
         &mut profile.obf_psk_hex,
@@ -512,6 +525,7 @@ fn setting_values(profile: &Profile) -> Vec<(&'static str, serde_json::Value)> {
         // Secrets: covered by key_fingerprint and the whole-profile hash,
         // never displayed.
         local_private_hex: _,
+        local_pq_seed_hex: _,
         member_sign_private_hex: _,
         obf_psk_hex: _,
         control_ticket: _,
@@ -834,6 +848,23 @@ mod tests {
         assert_eq!(restored.assigned_ip, profile.assigned_ip);
         assert_eq!(restored.id, profile.id);
         assert_eq!(key_fingerprint(&restored).unwrap(), backup.fingerprint);
+    }
+
+    #[test]
+    fn the_ml_kem_seed_is_backed_up_and_fingerprinted() {
+        let without = keyed_profile();
+        let mut with = keyed_profile();
+        with.local_pq_seed_hex = Some("66".repeat(64));
+        let backup = seal_profile_keys(&with, PHRASE, "").unwrap();
+        assert!(!backup.to_text().unwrap().contains(&"66".repeat(64)));
+        assert_ne!(backup.fingerprint, key_fingerprint(&without).unwrap());
+        let restored = open_key_backup(&backup, PHRASE, "").unwrap();
+        assert_eq!(restored.local_pq_seed_hex, with.local_pq_seed_hex);
+
+        for bad in ["66".repeat(32), "zz".repeat(64)] {
+            with.local_pq_seed_hex = Some(bad);
+            assert!(key_fingerprint(&with).is_err());
+        }
     }
 
     #[test]

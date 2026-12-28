@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-0.2.1}"
+VERSION="${1:-0.3.0}"
 OUT_DIR="${2:-${ROOT_DIR}/dist-release}"
 APP_NAME="YIP"
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"

@@ -14,6 +14,7 @@ export interface NetworkTicket {
   cert?: string;
   roots?: string;
   local_private?: string;
+  local_pq_seed?: string;
   member_sign_private?: string;
   obf_psk?: string;
 }
@@ -176,6 +177,7 @@ export function decodeTicket(raw: string): NetworkTicket {
     cert: typeof p.cert === 'string' ? p.cert : undefined,
     roots: typeof p.roots === 'string' ? p.roots : undefined,
     local_private: typeof p.local_private === 'string' ? p.local_private : undefined,
+    local_pq_seed: typeof p.local_pq_seed === 'string' ? p.local_pq_seed : undefined,
     member_sign_private: typeof p.member_sign_private === 'string' ? p.member_sign_private : undefined,
     obf_psk: typeof p.obf_psk === 'string' ? p.obf_psk : undefined,
   };

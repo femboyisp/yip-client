@@ -9,6 +9,7 @@ pub mod engine;
 pub mod ffi_c;
 pub mod ffi_jni;
 pub mod handshake;
+pub mod obf;
 pub mod proxy;
 pub mod relay_set;
 pub mod rendezvous;
@@ -56,6 +57,10 @@ pub struct MobileConfig {
     pub roots: String,
     #[serde(default)]
     pub local_private: String,
+    /// Hex-encoded 64-byte ML-KEM seed, as yipd's `local_pq_seed`. Empty for a
+    /// device enrolled before it had one.
+    #[serde(default)]
+    pub local_pq_seed: String,
     /// Optional hex-encoded 32-byte X25519 public key (used to derive `NodeId`
     /// matching `yip-ctrl` peers when no CA cert is present).
     #[serde(default)]
@@ -117,6 +122,7 @@ impl Default for MobileConfig {
             cert: String::new(),
             roots: String::new(),
             local_private: String::new(),
+            local_pq_seed: String::new(),
             local_public: String::new(),
             member_sign_private: String::new(),
             obf_psk: String::new(),
@@ -182,6 +188,7 @@ impl std::fmt::Debug for MobileConfig {
             .field("control_node_id", &self.control_node_id)
             .field("relays", &self.relays)
             .field("local_private", &"<redacted>")
+            .field("local_pq_seed", &"<redacted>")
             .field("member_sign_private", &"<redacted>")
             .field("obf_psk", &"<redacted>")
             .field("control_sign_private", &"<redacted>")
@@ -214,6 +221,8 @@ pub struct NetworkTicket {
     pub roots: Option<String>,
     #[serde(default)]
     pub local_private: Option<String>,
+    #[serde(default)]
+    pub local_pq_seed: Option<String>,
     #[serde(default)]
     pub member_sign_private: Option<String>,
     #[serde(default)]
@@ -251,6 +260,10 @@ impl std::fmt::Debug for NetworkTicket {
             .field(
                 "local_private",
                 &self.local_private.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "local_pq_seed",
+                &self.local_pq_seed.as_ref().map(|_| "<redacted>"),
             )
             .field(
                 "member_sign_private",
@@ -419,6 +432,7 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
                     cert: None,
                     roots: None,
                     local_private: None,
+                    local_pq_seed: None,
                     member_sign_private: None,
                     obf_psk: None,
                     control_url: ctrl_url_param,
@@ -498,6 +512,7 @@ pub fn parse_mobile_ticket(ticket_str: &str) -> Result<String, String> {
     profile.member_cert_hex = trim_opt(ticket.cert);
     profile.roots_hex = trim_opt(ticket.roots);
     profile.local_private_hex = trim_opt(ticket.local_private);
+    profile.local_pq_seed_hex = trim_opt(ticket.local_pq_seed);
     profile.member_sign_private_hex = trim_opt(ticket.member_sign_private);
     profile.obf_psk_hex = trim_opt(ticket.obf_psk);
     profile.control_url = trim_opt(ticket.control_url);

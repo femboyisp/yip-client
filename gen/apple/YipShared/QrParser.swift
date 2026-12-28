@@ -11,6 +11,7 @@ public struct ParsedTicket: Equatable {
     public let cert: String?
     public let roots: String?
     public let localPrivate: String?
+    public let localPqSeed: String?
     public let memberSignPrivate: String?
     public let obfPsk: String?
     public let controlUrl: String?
@@ -27,6 +28,7 @@ public struct ParsedTicket: Equatable {
         cert: String? = nil,
         roots: String? = nil,
         localPrivate: String? = nil,
+        localPqSeed: String? = nil,
         memberSignPrivate: String? = nil,
         obfPsk: String? = nil,
         controlUrl: String? = nil,
@@ -42,6 +44,7 @@ public struct ParsedTicket: Equatable {
         self.cert = cert
         self.roots = roots
         self.localPrivate = localPrivate
+        self.localPqSeed = localPqSeed
         self.memberSignPrivate = memberSignPrivate
         self.obfPsk = obfPsk
         self.controlUrl = controlUrl
@@ -60,6 +63,7 @@ public struct ParsedTicket: Equatable {
             cert: cert,
             roots: roots,
             localPrivate: localPrivate,
+            localPqSeed: localPqSeed,
             memberSignPrivate: memberSignPrivate,
             obfPsk: obfPsk,
             controlUrl: controlUrl,
@@ -322,6 +326,7 @@ public final class QrParser {
                 cert: trimStr(["cert", "member_cert_hex"]),
                 roots: trimStr(["roots", "roots_hex"]),
                 localPrivate: trimStr(["local_private", "local_private_hex", "localPrivate"]),
+                localPqSeed: trimStr(["local_pq_seed", "local_pq_seed_hex", "localPqSeed"]),
                 memberSignPrivate: trimStr(["member_sign_private", "member_sign_private_hex", "memberSignPrivate"]),
                 obfPsk: trimStr(["obf_psk", "obf_psk_hex", "obfPsk"]),
                 controlUrl: trimStr(["control_url", "controlUrl"]),

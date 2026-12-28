@@ -1,4 +1,4 @@
-# yip Client User & CLI Guide (v0.2.1)
+# yip Client User & CLI Guide (v0.3.0)
 
 A comprehensive guide for configuring, running, and managing the `yip-client` desktop application, mobile clients, and command-line interfaces within the [yipmesh.tech](https://yipmesh.tech) ecosystem.
 
@@ -10,12 +10,12 @@ A comprehensive guide for configuring, running, and managing the `yip-client` de
 
 The client application operates across desktop (Linux, macOS, Windows via Tauri v2 and Svelte 5) and mobile (Android VpnService, iOS NetworkExtension via `CYipCore` and JNI bindings) platforms, communicating with the local `yipd` network daemon over an asynchronous UNIX domain socket IPC interface.
 
-### Key Capabilities in v0.2.1
+### Key Capabilities in v0.3.0
 
 - **Post-Quantum Hybrid Key Exchange**: Default **ML-KEM-768** (FIPS 203 Level 3, AES-192 equivalent) key encapsulation combined with classical **X25519** ECDH and **Ed25519** authentication. Also supports **ML-KEM-1024** (Level 5, AES-256 equivalent) and **ML-KEM-512** (Level 1, AES-128 equivalent).
 - **Proactive Cauchy Reed-Solomon FEC**: In-flight packet reconstruction in Galois Field $GF(2^8)$ in under 117 nanoseconds. Eliminates TCP window collapse on lossy links, sustaining multi-gigabit throughput where traditional VPNs stall.
 - **Self-Certifying IPv6 Addressing**: Deterministic `fd00:7969:70...` overlay addresses generated via BLAKE3 hashes over cryptographic public keys.
-- **Ecosystem Integration**: Native interoperability with the [yipmesh.tech](https://yipmesh.tech) cloud control plane, automated one-line join scripts, and rendezvous discovery relays (`rendezvous.yipmesh.tech:51820`).
+- **Ecosystem Integration**: Native interoperability with the [yipmesh.tech](https://yipmesh.tech) cloud control plane, automated one-line join scripts, and rendezvous discovery relays (`rendezvous.yipmesh.tech:4444`).
 - **Parallel Crypto Worker Pool**: Multi-core worker scaling for parallel packet encryption, decapsulation, and FEC operations.
 - **Strict Zero-Emoji UI**: High-density monospace telemetry, OLED black (`#000000`), deep card surfaces (`#060606`), and glowing neon orange (`#ff6600`) visual design with zero Unicode emojis.
 
@@ -30,7 +30,7 @@ All official cloud services, automated installers, web dashboards, documentation
 
 - **Official Web Platform**: [https://yipmesh.tech](https://yipmesh.tech)
 - **Automated Linux Installer**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh`
-- **Default Public Rendezvous Relay**: `rendezvous.yipmesh.tech:51820`
+- **Default Public Rendezvous Relay**: `rendezvous.yipmesh.tech:4444`
 - **Cloud Ticket Join Command**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <token>`
 
 ---
@@ -48,7 +48,7 @@ Every session handshake combines:
 
 ### Supported KEM Parameter Sets
 
-| Parameter Set | Security Category | Encapsulation Key | Decapsulation Key | Ciphertext Size | Default in v0.2.1 |
+| Parameter Set | Security Category | Encapsulation Key | Decapsulation Key | Ciphertext Size | Default in v0.3.0 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **ML-KEM-768** | NIST Level 3 (AES-192) | 1,184 bytes | 2,400 bytes | 1,088 bytes | **Yes (Recommended)** |
 | **ML-KEM-1024** | NIST Level 5 (AES-256) | 1,568 bytes | 3,168 bytes | 1,568 bytes | No (Maximum security) |
@@ -56,7 +56,7 @@ Every session handshake combines:
 
 ### On-Demand Rekeying
 
-yipd runs every handshake and rekey. An admin (root or yipd's own user) can ask it to rekey a peer now with the `trigger_rekey` control command (`yipctl` in femboyisp/yip). The app has no handshake of its own.
+yipd runs every handshake and rekey. An admin (root or yipd's own user) can ask it to rekey a peer now with the `trigger_rekey` control command (`yipctl` in femboyisp/yip). The desktop app has no handshake of its own; the mobile engine runs its own.
 
 ---
 
@@ -101,13 +101,13 @@ Pre-built Debian packages and AppImages are compiled for each release:
 
 ```bash
 # Debian / Ubuntu (.deb)
-sudo dpkg -i target/release/bundle/deb/yip_0.2.1_amd64.deb
+sudo dpkg -i target/release/bundle/deb/yip_0.3.0_amd64.deb
 # Or install via apt:
-sudo apt-get install ./target/release/bundle/deb/yip_0.2.1_amd64.deb
+sudo apt-get install ./target/release/bundle/deb/yip_0.3.0_amd64.deb
 
 # Standalone Portable AppImage
-chmod +x target/release/bundle/appimage/yip_0.2.1_amd64.AppImage
-./target/release/bundle/appimage/yip_0.2.1_amd64.AppImage
+chmod +x target/release/bundle/appimage/yip_0.3.0_amd64.AppImage
+./target/release/bundle/appimage/yip_0.3.0_amd64.AppImage
 ```
 
 ### 5.2 Building from Source
@@ -382,7 +382,7 @@ curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <ticket
 3. In the enrollment dialog:
    - Enter your network name (e.g., `prod-mesh`).
    - Enter the Network ID or paste your enrollment ticket.
-   - Specify the rendezvous endpoint (default: `rendezvous.yipmesh.tech:51820`).
+   - Specify the rendezvous endpoint (default: `rendezvous.yipmesh.tech:4444`).
    - Select routing mode (`MeshOnly`, `ExitNode`, or `SplitTunnel`).
    - Select default KEM algorithm (`ML-KEM-768`).
 4. Click `Save Network` to atomically persist the profile and store secrets in the OS keyring.
@@ -463,7 +463,7 @@ echo '{"cmd":"status"}' | nc -U /run/yipd/yip.sock
 Verify that `active_kem` reports `ML-KEM-768 (FIPS 203)`.
 
 #### Q: Where do rendezvous queries connect?
-**A**: All rendezvous and discovery requests route through `rendezvous.yipmesh.tech:51820` (never `yip.network`).
+**A**: All rendezvous and discovery requests route through `rendezvous.yipmesh.tech:4444` (never `yip.network`).
 
 ---
 

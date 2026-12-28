@@ -1,4 +1,4 @@
-# Development & Verification Guide: yip (v0.2.1)
+# Development & Verification Guide: yip (v0.3.0)
 
 This guide covers building, running, and verifying the `yip` desktop, mobile, and core components locally.
 
@@ -74,7 +74,7 @@ YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) npm run tauri dev
 ```
 
 ### 2.5 Against a stock `yipd` (end to end)
-`scripts/netns-yipd-e2e.sh` runs two yipd, built from the yip commit yip-core pins, in their own network namespaces. It checks that traffic crosses the tunnel, then runs `src-tauri/tests/yipd_e2e.rs` as you, with your group given the read role:
+`scripts/netns-yipd-e2e.sh` runs two released yipd in their own network namespaces. It checks that traffic crosses the tunnel, then runs `src-tauri/tests/yipd_e2e.rs` as you, with your group given the read role:
 - the app attaches, sees the node and its peer's traffic, and streams telemetry
 - it rides out a yipd restart
 - it gets typed refusals for operate and admin commands
@@ -82,9 +82,7 @@ YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) npm run tauri dev
 - with the socket closed to you, it reports the `yip` group fix
 
 ```bash
-cargo install --locked --git https://github.com/femboyisp/yip.git \
-  --rev "$(grep -o 'rev = "[0-9a-f]*"' crates/yip-core/Cargo.toml | head -1 | cut -d'"' -f2)" \
-  yipd --root ~/.cache/yipd-e2e
+cargo install --locked yipd --version 0.3.0 --root ~/.cache/yipd-e2e
 YIPD_BIN=~/.cache/yipd-e2e/bin/yipd scripts/netns-yipd-e2e.sh   # asks for sudo
 ```
 
@@ -149,7 +147,7 @@ print("Zero-emoji compliance verified.")
 
 ---
 
-## 4. Desktop Packaging & Bundling (v0.2.1)
+## 4. Desktop Packaging & Bundling (v0.3.0)
 
 Build official Linux desktop packages directly from the repository:
 
@@ -158,17 +156,17 @@ Build official Linux desktop packages directly from the repository:
 npm run package:deb
 ```
 Outputs installable `.deb` bundle at:
-`target/release/bundle/deb/yip_0.2.1_amd64.deb` with automatic desktop launcher entry (`/usr/share/applications/yip.desktop`) and hicolor icon sets.
+`target/release/bundle/deb/yip_0.3.0_amd64.deb` with automatic desktop launcher entry (`/usr/share/applications/yip.desktop`) and hicolor icon sets.
 
 ### 4.2 Portable AppImage (`.AppImage`)
 ```bash
 npm run package:appimage
 ```
 Outputs standalone single-file binary at:
-`target/release/bundle/appimage/yip_0.2.1_amd64.AppImage`.
+`target/release/bundle/appimage/yip_0.3.0_amd64.AppImage`.
 
 ### 4.3 Automated GitHub Releases
-Cutting a version tag (e.g., `git tag v0.2.1 && git push origin v0.2.1`) automatically triggers `.github/workflows/release.yml`, executing full test and coverage gates before building and publishing `.deb`, `.AppImage`, and `.tar.gz` release artifacts with automated SHA-256 checksums to GitHub Releases.
+Cutting a version tag (e.g., `git tag v0.3.0 && git push origin v0.3.0`) automatically triggers `.github/workflows/release.yml`, executing full test and coverage gates before building and publishing `.deb`, `.AppImage`, and `.tar.gz` release artifacts with automated SHA-256 checksums to GitHub Releases.
 
 ---
 

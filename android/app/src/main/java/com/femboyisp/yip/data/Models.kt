@@ -157,6 +157,7 @@ data class Profile(
     val memberCertHex: String = "",
     val rootsHex: String = "",
     val localPrivateHex: String = "",
+    val localPqSeedHex: String = "",
     val memberSignPrivateHex: String = "",
     val obfPskHex: String = "",
     val controlUrl: String = "",

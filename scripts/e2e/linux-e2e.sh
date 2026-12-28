@@ -21,7 +21,7 @@
 #   YIPD_BIN    yipd binary to use (runit mode)
 #   YIPD_NEW    yipd to upgrade to (default: a copy of the installed one)
 #   YIPD_MIXED_NEW  optional, space-separated: yipd builds that do not handshake
-#               with the installed one (yip main against v0.2.1). For each, A
+#               with the installed one (0.3.0 against 0.2.1). For each, A
 #               is upgraded to it while B stays: first without
 #               --accept-peer-loss (refused before anything changes, exit 4,
 #               or rolled back when the versions do not show the break), then
@@ -166,6 +166,8 @@ cp "$TARGET" "$B_BIN"
 KA=$("$TARGET" --genkey)
 KB=$("$TARGET" --genkey)
 key() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+# yipd before 0.3.0 has no such key, and its config no such line.
+pq_seed() { printf '%s\n' "$1" | sed -n '/^local_pq_seed=/p'; }
 A_PRIV=$(key "$KA" private)
 B_PRIV=$(key "$KB" private)
 A_OVL=$("$TARGET" --addr "$(key "$KA" public)")
@@ -175,6 +177,7 @@ umask 077
 cat > "$A_CONF" <<EOF
 local_private=$A_PRIV
 local_public=$(key "$KA" public)
+$(pq_seed "$KA")
 listen=0.0.0.0:$PORT
 device=$A_DEV
 control_socket=$A_SOCK
@@ -187,6 +190,7 @@ EOF
 cat > "$WORK/b.conf" <<EOF
 local_private=$B_PRIV
 local_public=$(key "$KB" public)
+$(pq_seed "$KB")
 listen=$B_IP:$PORT
 device=$B_DEV
 control_socket=$WORK/b.sock
@@ -402,8 +406,8 @@ mixed_pass() { # n binary
         grep -q "Nothing was changed" "$WORK/mixed$n-plain.err" || fail "mixed $n.1: refusal does not say nothing changed"
         result="refused before any change"
     else
-        # The versions do not show the break (yip main 78beba6 still calls
-        # itself 0.2.1): the health check finds B missing and rolls back.
+        # The versions do not show the break (a build from between the
+        # two releases still calls itself 0.2.1): the health check finds B missing and rolls back.
         [ "$rc" = 2 ] || fail "mixed $n.1: yipc exited $rc, expected 2 (rolled back)"
         grep -q '"result": "rolled_back"' "$WORK/mixed$n-plain.json" || fail "mixed $n.1: no rollback recorded"
         grep -q "peers not re-established" "$WORK/mixed$n-plain.json" || fail "mixed $n.1: rollback not for the missing peer"
