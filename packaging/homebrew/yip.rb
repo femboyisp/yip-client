@@ -1,5 +1,5 @@
 cask "yip" do
-  version "0.2.1"
+  version "0.3.0"
   sha256 :no_check
 
   url "https://github.com/femboyisp/yip-client/releases/download/v#{version}/YIP-#{version}-macos-universal.dmg"

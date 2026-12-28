@@ -58,6 +58,15 @@ fn status_ok() -> String {
         mesh_ipv4: Some("10.42.0.1".into()),
         relays: Vec::new(),
         netmap_key: None,
+        nat: None,
+        exits: Vec::new(),
+        routes_not_installed: Vec::new(),
+        route_warnings: Vec::new(),
+        device_name: None,
+        network_name: None,
+        dns_suffix: None,
+        dns_enabled: None,
+        dns_served: None,
     })
     .unwrap()
 }

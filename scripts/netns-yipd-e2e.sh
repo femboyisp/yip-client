@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The desktop app against a stock yipd, end to end (#52).
 #
-# Two yipd (built from yip main) run in their own network namespaces,
+# Two released yipd run in their own network namespaces,
 # joined by a veth pair. The script checks that traffic crosses the
 # tunnel, then runs src-tauri/tests/yipd_e2e.rs as the invoking user:
 #   1. the app attaches to yipd A over its control socket (read role via
@@ -15,9 +15,8 @@
 #
 # Usage (from the repo root, as a normal user with sudo):
 #   YIPD_BIN=/path/to/yipd scripts/netns-yipd-e2e.sh
-# Build yipd from the same yip rev yip-core pins, e.g.
-#   cargo install --locked --git https://github.com/femboyisp/yip.git \
-#     --rev <rev from crates/yip-core/Cargo.toml> yipd --root ~/.cache/yipd-e2e
+# Use the yipd release yip-core's crates come from, e.g.
+#   cargo install --locked yipd --version 0.3.0 --root ~/.cache/yipd-e2e
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -82,6 +81,7 @@ conf() { # name self-gen peer-gen listen peer-endpoint
     cat >"$WORK/$1.conf" <<EOF
 local_private=$(key private "$2")
 local_public=$(key public "$2")
+local_pq_seed=$(key local_pq_seed "$2")
 listen=$4:51821
 device=yip0
 device_kind=tun

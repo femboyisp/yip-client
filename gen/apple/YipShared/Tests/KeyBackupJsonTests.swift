@@ -13,6 +13,7 @@ final class KeyBackupJsonTests: XCTestCase {
         cert: "bb",
         roots: "cc",
         localPrivate: String(repeating: "11", count: 32),
+        localPqSeed: String(repeating: "44", count: 64),
         memberSignPrivate: String(repeating: "22", count: 32),
         obfPsk: String(repeating: "33", count: 32),
         controlUrl: "https://ctl.example",
@@ -37,6 +38,7 @@ final class KeyBackupJsonTests: XCTestCase {
         let native = KeyBackupJson.toNative(bare)
         XCTAssertNil(native["overlay_ip"])
         XCTAssertNil(native["local_private"])
+        XCTAssertNil(native["local_pq_seed"])
         XCTAssertEqual(try KeyBackupJson.fromNative(native), bare)
     }
 

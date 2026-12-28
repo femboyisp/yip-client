@@ -1,4 +1,4 @@
-# Architecture & Design Specification: yip (v0.2.1)
+# Architecture & Design Specification: yip (v0.3.0)
 
 This document outlines the architecture, cryptographic foundations, FEC datapath, IPC protocol, and component relationships of the `yip` application and client ecosystem.
 
@@ -36,7 +36,7 @@ flowchart TD
     subgraph Daemon ["Network Daemon (yipd / MockYipd)"]
         Sock["/run/yipd/yip.sock (Windows: \\.\pipe\yipd)"]
         Datapath["PQC Encapsulation + RS-FEC + TUN/TAP"]
-        Relay["Rendezvous Client (rendezvous.yipmesh.tech:51820)"]
+        Relay["Rendezvous Client (rendezvous.yipmesh.tech:4444)"]
     end
 
     UI <-->|"Tauri IPC (invoke)"| IPC_Handlers
@@ -76,7 +76,7 @@ Standardized under NIST FIPS 203:
 Every handshake combines:
 - Classical X25519 ECDH shared secret (32 bytes).
 - ML-KEM post-quantum shared secret (32 bytes).
-- Total hybrid secret material: 64 bytes, mixed by `yip-crypto` (`yipd` runs every handshake; yip-core has no handshake of its own).
+- Total hybrid secret material: 64 bytes, mixed by `yip-crypto` (on the desktop `yipd` runs every handshake; the mobile engine runs its own, with the same crates).
 - Derivation function: derived through BLAKE3 into ChaCha20-Poly1305 symmetric session keys.
 
 ### 2.4 BLAKE3 Self-Certifying IPv6 Overlay Addressing
@@ -199,7 +199,7 @@ Profiles are persisted via `ProfileStore` in `~/.config/yip/profiles.json`.
 
 All cloud infrastructure, coordination services, and automated installation scripts operate under `yipmesh.tech` (not `yip.network`):
 - **Web Platform**: [https://yipmesh.tech](https://yipmesh.tech)
-- **Rendezvous Relays**: `rendezvous.yipmesh.tech:51820`
+- **Rendezvous Relays**: `rendezvous.yipmesh.tech:4444`
 - **Cloud Ticket Provisioning**: Single-round threshold enrollment tickets generated via `https://yipmesh.tech/api/mesh/ticket`.
 - **One-Line Shell Join**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <token>`
 

@@ -69,11 +69,7 @@ fn normalize_telemetry_frame(
     let rtt_samples: Vec<f64> = frame
         .peers
         .as_ref()
-        .map(|list| {
-            list.iter()
-                .filter_map(|p| p.rtt_ms.map(|v| v as f64))
-                .collect()
-        })
+        .map(|list| list.iter().filter_map(|p| p.rtt_ms).collect())
         .unwrap_or_default();
     let avg_rtt_ms = (!rtt_samples.is_empty()).then(|| {
         ((rtt_samples.iter().sum::<f64>() / rtt_samples.len() as f64) * 10.0).round() / 10.0
@@ -115,7 +111,7 @@ fn frame_peers(
                 name: yip_core::ipc::key_peer_name(&p.public_key),
                 id: yip_core::certificate::hex_encode(&p.public_key),
                 ip: p.node_addr.to_string(),
-                rtt_ms: p.rtt_ms.map(f64::from),
+                rtt_ms: p.rtt_ms,
                 rx_bytes: Some(p.rx_bytes),
                 tx_bytes: Some(p.tx_bytes),
                 direct,
@@ -652,6 +648,6 @@ mod tests {
         assert_eq!(rate(frame_json(2, 1, None)), None);
         let (frame, ratio) = telemetry_frame_from_json(frame_json(0, 0, None)).unwrap();
         assert_eq!(ratio, None);
-        assert_eq!(frame.snapshot.fec.recovery_rate_ratio, 0.0);
+        assert_eq!(frame.snapshot.fec.recovery_rate_ratio, None);
     }
 }

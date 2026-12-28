@@ -601,6 +601,11 @@ pub struct Profile {
     pub roots_hex: Option<String>,
     #[serde(default)]
     pub local_private_hex: Option<String>,
+    /// The device's ML-KEM seed (64 bytes), as yipd's `local_pq_seed`.
+    /// Never made up for a profile that lacks one: its peers know the key
+    /// derived from `local_private_hex`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_pq_seed_hex: Option<String>,
     #[serde(default)]
     pub member_sign_private_hex: Option<String>,
     #[serde(default)]
@@ -749,6 +754,7 @@ impl Profile {
             member_cert_hex: None,
             roots_hex: None,
             local_private_hex: None,
+            local_pq_seed_hex: None,
             member_sign_private_hex: None,
             obf_psk_hex: None,
             control_url: None,

@@ -45,6 +45,9 @@ pub struct NativeProfile {
     pub roots: Option<String>,
     #[serde(default)]
     pub local_private: Option<String>,
+    /// Absent in a backup of a device enrolled before it had one.
+    #[serde(default)]
+    pub local_pq_seed: Option<String>,
     #[serde(default)]
     pub member_sign_private: Option<String>,
     #[serde(default)]
@@ -76,6 +79,7 @@ impl Drop for NativeProfile {
     fn drop(&mut self) {
         for s in [
             &mut self.local_private,
+            &mut self.local_pq_seed,
             &mut self.member_sign_private,
             &mut self.obf_psk,
             &mut self.control_ticket,
@@ -120,6 +124,7 @@ impl NativeProfile {
         p.member_cert_hex = non_empty(&self.cert);
         p.roots_hex = non_empty(&self.roots);
         p.local_private_hex = non_empty(&self.local_private);
+        p.local_pq_seed_hex = non_empty(&self.local_pq_seed);
         p.member_sign_private_hex = non_empty(&self.member_sign_private);
         p.obf_psk_hex = non_empty(&self.obf_psk);
         p.control_url = non_empty(&self.control_url);
@@ -147,6 +152,7 @@ impl NativeProfile {
             cert: p.member_cert_hex.clone(),
             roots: p.roots_hex.clone(),
             local_private: p.local_private_hex.clone(),
+            local_pq_seed: p.local_pq_seed_hex.clone(),
             member_sign_private: p.member_sign_private_hex.clone(),
             obf_psk: p.obf_psk_hex.clone(),
             control_url: p.control_url.clone(),

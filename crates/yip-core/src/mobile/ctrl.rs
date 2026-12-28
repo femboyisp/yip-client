@@ -38,6 +38,8 @@ const MAX_CTRL_BODY_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone)]
 pub struct DeviceKeys {
     pub local_private: [u8; 32],
+    /// ML-KEM seed behind `pq_public_key`, as yipd's `local_pq_seed`.
+    pub local_pq_seed: [u8; 64],
     pub local_public: [u8; 32],
     pub pq_public_key: Vec<u8>,
     pub sign_private: [u8; 32],
@@ -47,6 +49,7 @@ pub struct DeviceKeys {
 impl Drop for DeviceKeys {
     fn drop(&mut self) {
         self.local_private.fill(0);
+        self.local_pq_seed.fill(0);
         self.sign_private.fill(0);
     }
 }
@@ -65,13 +68,17 @@ impl DeviceKeys {
     /// Generates a brand-new X25519, ML-KEM-768, and Ed25519 identity using OS CSPRNG.
     pub fn generate() -> Result<Self, String> {
         let kp = yip_crypto::generate_keypair();
-        let (pq_ek, _) =
-            yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let pq_seed = yip_crypto::generate_pq_seed();
+        let (pq_ek, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            &pq_seed,
+        );
         let mut sign_private = [0u8; 32];
         getrandom::fill(&mut sign_private).map_err(|e| format!("os rng failed: {e}"))?;
         let signing = SigningKey::from_bytes(&sign_private);
         Ok(Self {
             local_private: kp.private,
+            local_pq_seed: *pq_seed,
             local_public: kp.public,
             pq_public_key: pq_ek.as_bytes().to_vec(),
             sign_private,
@@ -696,6 +703,7 @@ mod tests {
 
         // Trailing delta without newline before 0\r\n\r\n
         let d = NetmapDelta {
+            dns: None,
             rev: 7,
             full_snapshot: false,
             self_ipv4: None,

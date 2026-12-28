@@ -214,7 +214,7 @@ jobs:
           APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-0.2.1}"
+          VERSION="${VERSION:-0.3.0}"
           if [[ -n "${APPLE_NOTARY_KEY_BASE64}" ]]; then
             printf '%s' "${APPLE_NOTARY_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/AuthKey.p8"
             export APPLE_NOTARY_KEY_PATH="${RUNNER_TEMP}/AuthKey.p8"

@@ -21,6 +21,7 @@ class KeyBackupJsonTest {
         memberCertHex = "bb",
         rootsHex = "cc",
         localPrivateHex = "11".repeat(32),
+        localPqSeedHex = "44".repeat(64),
         memberSignPrivateHex = "22".repeat(32),
         obfPskHex = "33".repeat(32),
         controlUrl = "https://ctl.example",
@@ -37,6 +38,7 @@ class KeyBackupJsonTest {
         assertFalse(native.has("control_node_id"))
         assertEquals("node-7", native.getString("directory_node_id"))
         assertEquals("11".repeat(32), native.getString("local_private"))
+        assertEquals("44".repeat(64), native.getString("local_pq_seed"))
         // Through a string, as it crosses the JNI boundary.
         val back = KeyBackupJson.fromNative(JSONObject(native.toString()))
         assertEquals(profile, back)
@@ -48,6 +50,7 @@ class KeyBackupJsonTest {
         val native = KeyBackupJson.toNative(bare)
         assertFalse(native.has("overlay_ip"))
         assertFalse(native.has("local_private"))
+        assertFalse(native.has("local_pq_seed"))
         native.put("endpoint", JSONObject.NULL)
         assertEquals(bare, KeyBackupJson.fromNative(native))
     }

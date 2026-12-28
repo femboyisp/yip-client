@@ -81,6 +81,7 @@ pub fn profile_for_ui(p: &Profile) -> ProfileForUi {
     let mut profile = p.clone();
     for secret in [
         &mut profile.local_private_hex,
+        &mut profile.local_pq_seed_hex,
         &mut profile.member_sign_private_hex,
         &mut profile.obf_psk_hex,
         &mut profile.control_ticket,
@@ -97,6 +98,7 @@ pub fn profile_for_ui(p: &Profile) -> ProfileForUi {
 /// stored ones (none for a new profile), and the stored backup status.
 fn keep_stored_secrets(incoming: &mut Profile, stored: Option<&Profile>) {
     incoming.local_private_hex = stored.and_then(|p| p.local_private_hex.clone());
+    incoming.local_pq_seed_hex = stored.and_then(|p| p.local_pq_seed_hex.clone());
     incoming.member_sign_private_hex = stored.and_then(|p| p.member_sign_private_hex.clone());
     incoming.obf_psk_hex = stored.and_then(|p| p.obf_psk_hex.clone());
     incoming.control_ticket = stored.and_then(|p| p.control_ticket.clone());

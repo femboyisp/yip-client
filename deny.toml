@@ -1,5 +1,9 @@
 [advisories]
 yanked = "deny"
+ignore = [
+    # bincode is unmaintained; yip-obf's maybenot pulls it in (as in yip itself)
+    "RUSTSEC-2025-0141",
+]
 
 [licenses]
 allow = [
@@ -24,4 +28,3 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/femboyisp/yip.git"]

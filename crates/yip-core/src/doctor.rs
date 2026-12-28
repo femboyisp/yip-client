@@ -442,6 +442,9 @@ mod tests {
 
     // Distinct, recognisable secrets: one per secret field.
     const LOCAL_PRIVATE: &str = "a1a1a1a1b2b2b2b2c3c3c3c3d4d4d4d4e5e5e5e5f6f6f6f6a7a7a7a7b8b8b8b8";
+    // 128 hex characters, as `local_pq_seed` has.
+    const PQ_SEED: &str = "3c4d5e6f3c4d5e6f3c4d5e6f3c4d5e6f3c4d5e6f3c4d5e6f3c4d5e6f3c4d5e6f\
+                           7a8b9cad7a8b9cad7a8b9cad7a8b9cad7a8b9cad7a8b9cad7a8b9cad7a8b9cad";
     const MEMBER_SIGN: &str = "0101010102020202030303030404040405050505060606060707070708080808";
     const OBF_PSK: &str = "9f9f9f9f8e8e8e8e7d7d7d7d6c6c6c6c5b5b5b5b4a4a4a4a3939393928282828";
     const CONTROL_TICKET: &str = "yt1-TicketSecretValue-Zx9Qw8Er7Ty6";
@@ -453,6 +456,8 @@ mod tests {
     const MNEMONIC: &str =
         "abandon ability able about above absent absorb abstract absurd abuse access accident";
     const PROFILE_LOCAL: &str = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+    const PROFILE_SEED: &str = "4b5c6d7e4b5c6d7e4b5c6d7e4b5c6d7e4b5c6d7e4b5c6d7e4b5c6d7e4b5c6d7e\
+                                8f9aabbc8f9aabbc8f9aabbc8f9aabbc8f9aabbc8f9aabbc8f9aabbc8f9aabbc";
     const PROFILE_MEMBER: &str = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321";
     const PROFILE_PSK: &str = "00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff";
     const PROFILE_TICKET: &str = "ProfileTicket-SECRET-4242-abcd";
@@ -464,6 +469,7 @@ mod tests {
     fn all_secrets() -> Vec<&'static str> {
         vec![
             LOCAL_PRIVATE,
+            PQ_SEED,
             MEMBER_SIGN,
             OBF_PSK,
             CONTROL_TICKET,
@@ -474,6 +480,7 @@ mod tests {
             UNKNOWN,
             MNEMONIC,
             PROFILE_LOCAL,
+            PROFILE_SEED,
             PROFILE_MEMBER,
             PROFILE_PSK,
             PROFILE_TICKET,
@@ -485,6 +492,7 @@ mod tests {
         format!(
             "# node A\n# local_private={LOCAL_PRIVATE}\n\
              local_private={LOCAL_PRIVATE}\n\
+             local_pq_seed={PQ_SEED}\n\
              local_public=c0b221a5986e7d279d9c39040a1db1721ee57f5febb2f6be4a661aa1076e9e8a\n\
              listen={UNDERLAY_IP}:443\n\
              device=yip0\n\
@@ -508,6 +516,7 @@ mod tests {
                 "id": "p1", "name": "home", "network_id": "net",
                 "endpoint": format!("{PEER_IP}:443"),
                 "local_private_hex": PROFILE_LOCAL,
+                "local_pq_seed_hex": PROFILE_SEED,
                 "member_sign_private_hex": PROFILE_MEMBER,
                 "obf_psk_hex": PROFILE_PSK,
                 "control_ticket": PROFILE_TICKET,

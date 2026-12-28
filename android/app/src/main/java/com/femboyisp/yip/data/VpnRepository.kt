@@ -188,6 +188,9 @@ class VpnRepository(
                 if (profile.localPrivateHex.isNotBlank()) {
                     put("local_private", profile.localPrivateHex)
                 }
+                if (profile.localPqSeedHex.isNotBlank()) {
+                    put("local_pq_seed", profile.localPqSeedHex)
+                }
                 if (profile.memberSignPrivateHex.isNotBlank()) {
                     put("member_sign_private", profile.memberSignPrivateHex)
                 }
@@ -439,6 +442,7 @@ class VpnRepository(
                 if (p.memberCertHex.isNotBlank()) put("memberCertHex", p.memberCertHex)
                 if (p.rootsHex.isNotBlank()) put("rootsHex", p.rootsHex)
                 if (p.localPrivateHex.isNotBlank()) put("localPrivateHex", p.localPrivateHex)
+                if (p.localPqSeedHex.isNotBlank()) put("localPqSeedHex", p.localPqSeedHex)
                 if (p.memberSignPrivateHex.isNotBlank()) put("memberSignPrivateHex", p.memberSignPrivateHex)
                 if (p.obfPskHex.isNotBlank()) put("obfPskHex", p.obfPskHex)
                 if (p.controlUrl.isNotBlank()) put("controlUrl", p.controlUrl)
@@ -559,6 +563,7 @@ class VpnRepository(
                         memberCertHex = obj.optString("memberCertHex", ""),
                         rootsHex = obj.optString("rootsHex", ""),
                         localPrivateHex = obj.optString("localPrivateHex", ""),
+                        localPqSeedHex = obj.optString("localPqSeedHex", ""),
                         memberSignPrivateHex = obj.optString("memberSignPrivateHex", ""),
                         obfPskHex = obj.optString("obfPskHex", ""),
                         controlUrl = obj.optString("controlUrl", ""),

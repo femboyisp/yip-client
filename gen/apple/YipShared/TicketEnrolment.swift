@@ -69,6 +69,7 @@ public enum TicketEnrolment {
             cert: ticket.cert,
             roots: ticket.roots,
             localPrivate: ticket.localPrivate,
+            localPqSeed: ticket.localPqSeed,
             memberSignPrivate: ticket.memberSignPrivate,
             obfPsk: ticket.obfPsk,
             controlUrl: ticket.controlUrl,

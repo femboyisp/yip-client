@@ -1845,16 +1845,64 @@ async fn test_mobile_tunnel_engine_register_signed_and_peer_record_verification(
         fake_rdv.recv_from(&mut buf),
     )
     .await
-    .expect("timed out waiting for RegisterSigned")
+    .expect("timed out waiting for RegChallengeReq")
     .unwrap();
-    let reg = decode(&buf[..n]).expect("decode initial registration");
-    match reg {
-        RendezvousMessage::RegisterSigned { record } => {
+    assert!(matches!(
+        decode(&buf[..n]),
+        Some(RendezvousMessage::RegChallengeReq)
+    ));
+    let (relay_id, nonce) = ([0x61u8; 32], [0x62u8; 16]);
+    let mut challenge = Vec::new();
+    encode(
+        &RendezvousMessage::RegChallenge {
+            relay_id,
+            transport: yip_rendezvous::REG_TRANSPORT_UDP,
+            nonce,
+        },
+        &mut challenge,
+    );
+    // The second one was not asked for.
+    fake_rdv.send_to(&challenge, client_addr).await.unwrap();
+    fake_rdv.send_to(&challenge, client_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fake_rdv.recv_from(&mut buf),
+    )
+    .await
+    .expect("timed out waiting for RegisterSignedV2")
+    .unwrap();
+    match decode(&buf[..n]).expect("decode registration") {
+        RendezvousMessage::RegisterSignedV2 {
+            record,
+            relay_id: r,
+            transport,
+            nonce: c,
+            reg_sig,
+        } => {
             assert_eq!(record.node_id, derive_node_id(&local_pub));
             assert!(record.seq > 0);
+            assert_eq!((r, c), (relay_id, nonce));
+            assert!(yip_rendezvous::verify_reg_v2(
+                &record.cert.member_sign_pubkey,
+                &relay_id,
+                transport,
+                &nonce,
+                &record.node_id,
+                record.seq,
+                &reg_sig,
+            ));
         }
-        other => panic!("expected RegisterSigned, got {other:?}"),
+        other => panic!("expected RegisterSignedV2, got {other:?}"),
     }
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            fake_rdv.recv_from(&mut buf)
+        )
+        .await
+        .is_err(),
+        "one answer per challenge asked for"
+    );
 
     // Unsigned PeerInfo (record: None) must be rejected when ca_public is configured
     let rogue_addr: std::net::SocketAddr = "203.0.113.99:5555".parse().unwrap();
@@ -1875,9 +1923,15 @@ async fn test_mobile_tunnel_engine_register_signed_and_peer_record_verification(
 
     // Valid signed PeerInfo must be accepted
     let valid_addr: std::net::SocketAddr = "198.51.100.77:4444".parse().unwrap();
-    let peer_reg = build_register_signed(&peer_identity, vec![valid_addr], now_secs * 1000);
+    let peer_reg = build_register_signed(
+        &peer_identity,
+        vec![valid_addr],
+        now_secs * 1000,
+        &relay_id,
+        &nonce,
+    );
     let peer_record = match peer_reg {
-        RendezvousMessage::RegisterSigned { record } => record,
+        RendezvousMessage::RegisterSignedV2 { record, .. } => *record,
         _ => unreachable!(),
     };
     let mut signed_info = Vec::new();
@@ -1970,9 +2024,14 @@ async fn test_mobile_tunnel_engine_wire_session_and_blind_relay() {
     remote_prefix.copy_from_slice(&remote_node[..8]);
     handle.attach_wire_session(remote_prefix, initiator_ws);
 
-    let sealed_inbound = responder_ws
-        .seal_frame(b"\x60\x00\x00\x00relay-hello")
-        .unwrap();
+    // A bare frame begins with a random byte: not one of a handshake packet.
+    let sealed_inbound = std::iter::repeat_with(|| {
+        responder_ws
+            .seal_frame(b"\x60\x00\x00\x00relay-hello")
+            .unwrap()
+    })
+    .find(|frame| frame[0] > 11)
+    .unwrap();
     let mut deliver_buf = Vec::new();
     encode(
         &RendezvousMessage::RelayDeliver {
@@ -2116,11 +2175,11 @@ async fn test_signed_mesh_fail_closed_peer_info_punch_hint_and_relay_deliver() {
         fake_rdv.recv_from(&mut buf),
     )
     .await
-    .expect("timeout waiting for RegisterSigned")
+    .expect("timeout waiting for RegChallengeReq")
     .unwrap();
     assert!(matches!(
         decode(&buf[..n]),
-        Some(RendezvousMessage::RegisterSigned { .. })
+        Some(RendezvousMessage::RegChallengeReq)
     ));
 
     let unknown_node = [0x99u8; 16];
@@ -2216,6 +2275,7 @@ async fn test_two_mobile_engines_complete_direct_pqnoise_ik_handshake_and_exchan
 
     // Teach A about B and B about A (pre-session static-key allowlist in non-CA mode).
     handle_a.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 1,
         full_snapshot: true,
         self_ipv4: None,
@@ -2239,6 +2299,7 @@ async fn test_two_mobile_engines_complete_direct_pqnoise_ik_handshake_and_exchan
         relays: None,
     });
     handle_b.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 1,
         full_snapshot: true,
         self_ipv4: None,
@@ -2448,6 +2509,7 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
     let remote_cert = sign_cert(remote_kp.public, remote_sign_pub);
     let remote_node = yip_membership::node_id(&remote_kp.public);
     handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 1,
         full_snapshot: true,
         self_ipv4: None,
@@ -2569,8 +2631,9 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
         .unwrap();
     assert_eq!(delivered, b"\x60\x00\x00\x00relayed-ca-pqnoise");
 
-    // 3. Regression check (#4): replaying the exact same HandshakeInit must be rejected by TAI64N gate!
-    let prev_replays = handle.stats().replay_drops;
+    // 3. The same Init again (its answer may have been lost) gets the same answer: no
+    // second session, and nothing new for whoever replays it.
+    let peers_before = handle.stats().peers;
     deliver_buf.clear();
     encode(
         &RendezvousMessage::RelayDeliver {
@@ -2580,19 +2643,115 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
         &mut deliver_buf,
     );
     relay.send_to(&deliver_buf, client_addr).await.unwrap();
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(120),
-            relay.recv_from(&mut rbuf)
-        )
+    let (rn, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        relay.recv_from(&mut rbuf),
+    )
+    .await
+    .expect("timeout waiting for the repeated HandshakeResp")
+    .unwrap();
+    match decode(&rbuf[..rn]).expect("decode RelaySend") {
+        RendezvousMessage::RelaySend { dst, payload, .. } => {
+            assert_eq!(dst, remote_node);
+            assert_eq!(payload, resp_payload, "a repeated Init got a new answer");
+        }
+        other => panic!("expected the same HandshakeResp, got {other:?}"),
+    }
+    assert_eq!(handle.stats().peers.len(), peers_before.len());
+    // The session it had goes on.
+    let sealed = remote_sess
+        .seal_yipd_data(b"\x60\x00\x00\x00after-the-replay")
+        .unwrap();
+    deliver_buf.clear();
+    encode(
+        &RendezvousMessage::RelayDeliver {
+            src: remote_node,
+            payload: sealed,
+        },
+        &mut deliver_buf,
+    );
+    relay.send_to(&deliver_buf, client_addr).await.unwrap();
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl.recv_outbound())
         .await
-        .is_err(),
-        "replayed HandshakeInit must not trigger a second HandshakeResp"
-    );
+        .expect("timeout waiting for data after the replay")
+        .unwrap();
+    assert_eq!(delivered, b"\x60\x00\x00\x00after-the-replay");
+
+    // 4. A new Init is answered, but its session takes over only once the peer
+    // uses it.
+    let (pending, init_dgs) = WireHandshake::start_initiator(
+        &remote_kp.private,
+        &handle.local_public_key(),
+        handle.local_pq_ek(),
+        &remote_cert,
+        3,
+    )
+    .unwrap();
+    let deliver = |payload: Vec<u8>| {
+        let mut buf = Vec::new();
+        encode(
+            &RendezvousMessage::RelayDeliver {
+                src: remote_node,
+                payload,
+            },
+            &mut buf,
+        );
+        buf
+    };
+    // The next message of the phone to the peer, past what it asks the relay.
+    async fn next_to_peer(relay: &tokio::net::UdpSocket) -> Vec<u8> {
+        let mut buf = [0u8; 4096];
+        loop {
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), relay.recv_from(&mut buf))
+                    .await
+                    .expect("timeout waiting for the phone")
+                    .unwrap();
+            if let Some(RendezvousMessage::RelaySend { payload, .. }) = decode(&buf[..n]) {
+                return payload;
+            }
+        }
+    }
+    for dg in &init_dgs {
+        relay
+            .send_to(&deliver(dg.clone()), client_addr)
+            .await
+            .unwrap();
+    }
+    let mut resp = next_to_peer(&relay).await;
+    while resp[0] != 1 {
+        resp = next_to_peer(&relay).await; // an empty answer to the data above
+    }
+    let (mut newer, _) = pending.complete_initiator(&resp).unwrap();
+    // An IPv6 packet to the peer's address, for it to have a route.
+    let mut to_peer = vec![0u8; 48];
+    to_peer[0] = 0x60;
+    to_peer[5] = 8;
+    to_peer[24..40].copy_from_slice(&"fd00::99".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    ctrl.send_inbound(&to_peer).await.unwrap();
+    let mut dg = next_to_peer(&relay).await;
+    while remote_sess
+        .open_yipd(&dg)
+        .is_ok_and(|i| i == yip_core::mobile::session::Inbound::Packet(Vec::new()))
+    {
+        dg = next_to_peer(&relay).await;
+    }
     assert!(
-        handle.stats().replay_drops > prev_replays,
-        "replayed HandshakeInit must increment replay_drops"
+        newer.open_yipd(&dg).is_err(),
+        "moved before the peer used it"
     );
+    let used = newer
+        .seal_yipd_data(b"\x60\x00\x00\x00first-on-it")
+        .unwrap();
+    relay.send_to(&deliver(used), client_addr).await.unwrap();
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl.recv_outbound())
+        .await
+        .expect("timeout waiting for data on the new session")
+        .unwrap();
+    assert_eq!(delivered, b"\x60\x00\x00\x00first-on-it");
+    ctrl.send_inbound(&to_peer).await.unwrap();
+    let dg = next_to_peer(&relay).await;
+    assert!(newer.open_yipd(&dg).is_ok(), "stayed on the old session");
 
     handle.stop();
 }
@@ -2641,6 +2800,7 @@ async fn test_ipv6_underlay_netmap_lpm_routing_and_split_tunnel_filtering() {
         let (v4_ek, _) =
             yip_crypto::derive_pq_keypair(&v4_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
         v6_handle.apply_netmap_delta(NetmapDelta {
+            dns: None,
             rev: 1,
             full_snapshot: true,
             self_ipv4: None,
@@ -2727,6 +2887,7 @@ async fn test_ipv6_underlay_netmap_lpm_routing_and_split_tunnel_filtering() {
         yip_crypto::derive_pq_keypair(&kp_b.private, yip_crypto::PqKemAlgorithm::MlKem768);
 
     handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 1,
         full_snapshot: true,
         self_ipv4: Some("100.64.0.1/32".into()),
@@ -3205,6 +3366,7 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
     let mesh_kp = yip_crypto::generate_keypair();
     let mesh_cert = issue_cert(&ca_priv, mesh_kp.public, [0x74u8; 32]);
     cli_handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 1,
         full_snapshot: true,
         self_ipv4: Some("10.0.0.9/32".into()),
@@ -3398,4 +3560,88 @@ fn ticket_network_ids_are_validated() {
     )
     .unwrap_err();
     assert!(err.contains("Invalid network ID"), "{err}");
+}
+
+#[test]
+fn a_ticket_carries_the_ml_kem_seed_into_the_profile() {
+    let seed = "5a".repeat(64);
+    let ticket = |extra: &str| {
+        format!(r#"{{"v":1,"name":"home","network_id":"net","route_mode":"MeshOnly"{extra}}}"#)
+    };
+    let import = |json: &str| -> serde_json::Value {
+        serde_json::from_str(&yip_core::mobile::parse_mobile_ticket(json).unwrap()).unwrap()
+    };
+    let with = import(&ticket(&format!(r#","local_pq_seed":"{seed}""#)));
+    assert_eq!(with["local_pq_seed_hex"], seed.as_str());
+    // None is made up for a ticket without one.
+    assert!(import(&ticket("")).get("local_pq_seed_hex").is_none());
+}
+
+/// The app reads the stats while the engine updates its peers: neither waits
+/// for the other forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_stats_does_not_block_the_engine() {
+    use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+    let (channel, _ctrl) = MockPacketChannel::pair(8);
+    let engine = MobileTunnelEngine::new(
+        Box::new(channel),
+        EgressProtector::new(None),
+        MobileConfig {
+            network_id: "0123456789abcdef0123456789abcdef".into(),
+            keepalive_interval_secs: 0,
+            ..MobileConfig::default()
+        },
+        Vec::new(),
+    )
+    .unwrap();
+    let handle = std::sync::Arc::new(engine.start());
+    let public = yip_crypto::generate_keypair().public;
+    let delta = |rev| NetmapDelta {
+        dns: None,
+        rev,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: "peer".into(),
+            public_key: public.iter().map(|b| format!("{b:02x}")).collect(),
+            sign_pubkey: "66".repeat(32),
+            pq_public_key: None,
+            name: None,
+            ipv4: None,
+            ipv6: "fd00::99/128".into(),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            endpoint: Some("127.0.0.1:9".into()),
+            cert_hex: None,
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    for _ in 0..2 {
+        let (handle, done) = (handle.clone(), done.clone());
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < end {
+                let _ = handle.stats();
+            }
+            let _ = done.send(());
+        });
+    }
+    for rev in 1..3000 {
+        handle.apply_netmap_delta(delta(rev));
+        if rev % 100 == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    for _ in 0..2 {
+        let limit = std::time::Duration::from_secs(10);
+        let read = tokio::task::block_in_place(|| finished.recv_timeout(limit));
+        assert!(read.is_ok(), "stats() and the engine wait for each other");
+    }
+    handle.stop();
 }

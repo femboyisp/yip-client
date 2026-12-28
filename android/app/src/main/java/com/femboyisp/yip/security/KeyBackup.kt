@@ -33,6 +33,7 @@ object KeyBackupJson {
         putIfNotBlank("cert", p.memberCertHex)
         putIfNotBlank("roots", p.rootsHex)
         putIfNotBlank("local_private", p.localPrivateHex)
+        putIfNotBlank("local_pq_seed", p.localPqSeedHex)
         putIfNotBlank("member_sign_private", p.memberSignPrivateHex)
         putIfNotBlank("obf_psk", p.obfPskHex)
         putIfNotBlank("control_url", p.controlUrl)
@@ -61,6 +62,7 @@ object KeyBackupJson {
             memberCertHex = o.str("cert"),
             rootsHex = o.str("roots"),
             localPrivateHex = o.str("local_private"),
+            localPqSeedHex = o.str("local_pq_seed"),
             memberSignPrivateHex = o.str("member_sign_private"),
             obfPskHex = o.str("obf_psk"),
             controlUrl = o.str("control_url"),

@@ -2,8 +2,27 @@
 
 ## Unreleased
 
+This version speaks the yip 0.3.0 protocol. A phone on it does not connect to
+yipd 0.2.x, and one on an older build does not connect to yipd 0.3.0: update
+the whole mesh.
+
 ### Added
 
+- Mobile: meshes with an obfuscation key (`obf_psk`). The phone took the key
+  from a profile or ticket but sent plain packets, so it could not join such
+  a mesh. An invalid key now stops the tunnel from starting.
+- Mobile: a peer that does not answer directly is reached over the relay, and
+  the session moves back to the direct path once that works. If neither
+  answers, the next handshake starts at the peer's known address again.
+- Mobile: a session whose data stays unanswered for 15 seconds is replaced by
+  a new one, as in yipd. After yipd restarted, the phone had to be
+  reconnected by hand.
+- Mobile: a device has its own ML-KEM seed (`local_pq_seed`), as in yipd
+  0.3.0. Tickets, profiles and key backups carry it, and it is redacted like
+  the other keys. A profile made without one keeps working as before.
+- Tests of the phone engine against the released yipd, yip-rendezvous and
+  yip-ctrl: direct, obfuscated and relayed sessions, rekeys, moving to
+  another address, and enrolment. CI runs them.
 - Linux: a kill switch card in the desktop app, backed by the `yip-netguard`
   helper. While it is armed nothing leaves outside the yip tunnel, even if
   yipd stops; it survives reboots and firewall reloads. Two settings, both
@@ -18,6 +37,8 @@
 
 ### Fixed
 
+- Mobile: the tunnel could stop for good when the app read its status at the
+  moment the engine updated its peers.
 - Desktop: the peer list loads again with yipd 0.3.0. A peer that has both
   an operator alias and a resolved name (yip #508) made the whole list fail
   with "duplicate field `name`". The alias is shown first, then yipd's
@@ -102,6 +123,14 @@
 
 ### Changed
 
+- All yip crates come from crates.io at 0.3.0 instead of a git revision, and
+  the app's version is 0.3.0.
+- Mobile: the engine follows yipd 0.3.0's handshake (sender timestamps, the
+  header check, cookies under load, large handshakes in parts), registers
+  with relays by answering their challenge, and follows a peer to a new
+  address only once that address has answered.
+- CI installs and upgrades the released yip 0.3.0 package, and checks the
+  upgrade of a mixed mesh from 0.2.1 to it.
 - Desktop: connecting to a profile, or editing its split rules, pushes that
   profile's split-tunnel rules to yipd, replacing split rules set with the
   yipd CLI (#110).

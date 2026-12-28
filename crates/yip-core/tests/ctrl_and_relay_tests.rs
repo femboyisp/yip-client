@@ -56,6 +56,7 @@ fn key_free_ctrl_ticket_uri_parses_without_private_keys() {
     // Ensure Debug impls redact all secret fields.
     let cfg = MobileConfig {
         local_private: "super-secret-local".into(),
+        local_pq_seed: "super-secret-seed".into(),
         member_sign_private: "super-secret-member".into(),
         obf_psk: "super-secret-psk".into(),
         control_sign_private: "super-secret-ctrl".into(),
@@ -78,6 +79,7 @@ fn key_free_ctrl_ticket_uri_parses_without_private_keys() {
         cert: None,
         roots: None,
         local_private: Some("priv-secret".into()),
+        local_pq_seed: Some("seed-secret".into()),
         member_sign_private: Some("sign-secret".into()),
         obf_psk: Some("psk-secret".into()),
         control_url: Some("http://127.0.0.1:8080".into()),
@@ -317,6 +319,7 @@ async fn enroll_with_controller_sends_public_keys_only_and_syncs_deltas() {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
                 let _ = stream.write_all(hdr.as_bytes()).await;
                 let delta = NetmapDelta {
+                    dns: None,
                     rev: 2,
                     full_snapshot: true,
                     self_ipv4: Some("10.42.0.2/16".into()),
@@ -500,6 +503,7 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
 
     // Controller moves the network to Relay C via NetmapDelta -> Relay C immediately receives Register!
     handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 10,
         full_snapshot: false,
         self_ipv4: None,
@@ -547,6 +551,7 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
 
     // Keepalive delta is a no-op.
     handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 11,
         full_snapshot: false,
         self_ipv4: None,
@@ -559,6 +564,7 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
 
     // Authoritative full_snapshot adds peer1 + peer2 and prunes earlier unverified peers.
     handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 12,
         full_snapshot: true,
         self_ipv4: None,
@@ -628,6 +634,7 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
 
     // Next full_snapshot keeps only peer1 -> peer2 must be pruned!
     handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 13,
         full_snapshot: true,
         self_ipv4: None,
@@ -644,6 +651,7 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
 
     // Incremental remove_peers removes peer1.
     handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 14,
         full_snapshot: false,
         self_ipv4: None,
@@ -689,6 +697,7 @@ async fn engine_auto_ctrl_sync_and_keepalive_dual_probe() {
                     .await;
             } else if first.starts_with("GET ") {
                 let ka = NetmapDelta {
+                    dns: None,
                     rev: 1,
                     full_snapshot: false,
                     self_ipv4: None,
@@ -699,6 +708,7 @@ async fn engine_auto_ctrl_sync_and_keepalive_dual_probe() {
                     relays: None,
                 };
                 let snap = NetmapDelta {
+                    dns: None,
                     rev: 2,
                     full_snapshot: true,
                     self_ipv4: None,
@@ -857,6 +867,7 @@ async fn engine_ca_netmap_cert_verification_and_shared_relay_forwarding() {
     let valid_node = yip_membership::node_id(&valid_peer.local_public);
 
     handle.apply_netmap_delta(NetmapDelta {
+        dns: None,
         rev: 1,
         full_snapshot: true,
         self_ipv4: None,
@@ -1186,6 +1197,7 @@ async fn engine_relay_migration_re_looks_up_known_peers_and_fires_probe_timer() 
     // First delta populates known_peer_nodes with a peer.
     let peer_pub = "42".repeat(32);
     let delta1 = NetmapDelta {
+        dns: None,
         rev: 1,
         full_snapshot: false,
         self_ipv4: None,
@@ -1213,6 +1225,7 @@ async fn engine_relay_migration_re_looks_up_known_peers_and_fires_probe_timer() 
 
     // Second delta migrates relays to [relay_b, relay_c] -> re-looks up known_peer_nodes on both!
     let delta2 = NetmapDelta {
+        dns: None,
         rev: 2,
         full_snapshot: false,
         self_ipv4: None,
