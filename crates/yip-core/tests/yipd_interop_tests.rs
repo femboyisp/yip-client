@@ -23,6 +23,8 @@ use tokio::net::UdpSocket;
 use yip_core::certificate::hex_encode;
 use yip_core::mobile::channel::{EgressProtector, MockPacketChannel, MockPacketController};
 use yip_core::mobile::ctrl::enroll_with_controller;
+use yip_core::mobile::handshake::WireHandshake;
+use yip_core::mobile::rendezvous::{decode, encode, RendezvousMessage};
 use yip_core::mobile::{MobileConfig, MobileTunnelEngine, MobileTunnelHandle};
 use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
 
@@ -991,4 +993,86 @@ async fn the_phone_returns_to_the_known_address_after_the_relay() {
     let took = until_phone_reaches(&phone, &b, &sock, Duration::from_secs(30)).await;
     eprintln!("phone reached yipd after {took:?}");
     until_yipd_reaches(&mut phone, &sock, SOON).await;
+}
+
+/// yipd comes back at another address, which the controller reports.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs yipd and a network namespace"]
+async fn the_phone_follows_yipd_restarted_at_another_address() {
+    let (a, b) = (Keys::new(), Keys::new());
+    let phone = Phone::new(a.clone(), |_| ());
+    let listen = free_port();
+    phone.knows(b.as_ctrl_peer(Some(listen)));
+    // yipd does not know where the phone is.
+    let peer = format!(
+        "[peer]\npublic_key={}\npq_public_key={}\n",
+        a.public, a.pq_public
+    );
+    let yipd = Yipd::start(&b, &format!("listen={listen}\n{peer}"), &[]).await;
+    let sock = app_socket(&b).await;
+    until_phone_reaches(&phone, &b, &sock, SOON).await;
+    drop((yipd, sock));
+    let moved = free_port();
+    assert_ne!(moved, listen);
+    phone.knows(b.as_ctrl_peer(Some(moved)));
+    let _yipd = Yipd::start(&b, &format!("listen={moved}\n{peer}"), &[]).await;
+    let sock = app_socket(&b).await;
+    let took = until_phone_reaches(&phone, &b, &sock, Duration::from_secs(40)).await;
+    eprintln!("phone reached yipd at its new address after {took:?}");
+}
+
+/// The peer came over the relay, which then goes away: the phone tries the
+/// address it knows.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes most of a minute"]
+async fn the_phone_leaves_a_dead_relay_for_the_known_address() {
+    let key = |hex: &str| {
+        let byte = |i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        std::array::from_fn::<u8, 32, _>(byte)
+    };
+    ip(&["link", "set", "lo", "up"]);
+    let (a, b) = (Keys::new(), Keys::new());
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let direct = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let phone = Phone::new(a.clone(), |c| c.endpoint = relay_addr);
+    phone.knows(b.as_ctrl_peer(Some(direct.local_addr().unwrap())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (pending, init) = WireHandshake::start_initiator(
+        &key(&b.private),
+        &phone.handle.local_public_key(),
+        phone.handle.local_pq_ek(),
+        b"",
+        1,
+    )
+    .unwrap();
+    for payload in init {
+        let mut buf = Vec::new();
+        encode(
+            &RendezvousMessage::RelayDeliver {
+                src: yip_membership::node_id(&key(&b.public)),
+                payload,
+            },
+            &mut buf,
+        );
+        relay.send_to(&buf, phone.addr()).await.unwrap();
+    }
+    let mut buf = [0u8; 4096];
+    let answer = loop {
+        let got = tokio::time::timeout(SOON, relay.recv_from(&mut buf)).await;
+        let (n, _) = got.expect("no answer over the relay").unwrap();
+        if let Some(RendezvousMessage::RelaySend { payload, .. }) = decode(&buf[..n]) {
+            break payload;
+        }
+    };
+    pending.complete_initiator(&answer).unwrap();
+    // From here on nobody answers.
+    let start = Instant::now();
+    while direct.try_recv(&mut buf).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(60), "never tried it");
+        phone.send(&b, b"anybody").await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(buf[0], 0, "a handshake");
+    eprintln!("phone tried the address after {:?}", start.elapsed());
 }

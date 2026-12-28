@@ -2024,9 +2024,14 @@ async fn test_mobile_tunnel_engine_wire_session_and_blind_relay() {
     remote_prefix.copy_from_slice(&remote_node[..8]);
     handle.attach_wire_session(remote_prefix, initiator_ws);
 
-    let sealed_inbound = responder_ws
-        .seal_frame(b"\x60\x00\x00\x00relay-hello")
-        .unwrap();
+    // A bare frame begins with a random byte: not one of a handshake packet.
+    let sealed_inbound = std::iter::repeat_with(|| {
+        responder_ws
+            .seal_frame(b"\x60\x00\x00\x00relay-hello")
+            .unwrap()
+    })
+    .find(|frame| frame[0] > 11)
+    .unwrap();
     let mut deliver_buf = Vec::new();
     encode(
         &RendezvousMessage::RelayDeliver {
@@ -3570,4 +3575,73 @@ fn a_ticket_carries_the_ml_kem_seed_into_the_profile() {
     assert_eq!(with["local_pq_seed_hex"], seed.as_str());
     // None is made up for a ticket without one.
     assert!(import(&ticket("")).get("local_pq_seed_hex").is_none());
+}
+
+/// The app reads the stats while the engine updates its peers: neither waits
+/// for the other forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_stats_does_not_block_the_engine() {
+    use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+    let (channel, _ctrl) = MockPacketChannel::pair(8);
+    let engine = MobileTunnelEngine::new(
+        Box::new(channel),
+        EgressProtector::new(None),
+        MobileConfig {
+            network_id: "0123456789abcdef0123456789abcdef".into(),
+            keepalive_interval_secs: 0,
+            ..MobileConfig::default()
+        },
+        Vec::new(),
+    )
+    .unwrap();
+    let handle = std::sync::Arc::new(engine.start());
+    let public = yip_crypto::generate_keypair().public;
+    let delta = |rev| NetmapDelta {
+        dns: None,
+        rev,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: "peer".into(),
+            public_key: public.iter().map(|b| format!("{b:02x}")).collect(),
+            sign_pubkey: "66".repeat(32),
+            pq_public_key: None,
+            name: None,
+            ipv4: None,
+            ipv6: "fd00::99/128".into(),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            endpoint: Some("127.0.0.1:9".into()),
+            cert_hex: None,
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    for _ in 0..2 {
+        let (handle, done) = (handle.clone(), done.clone());
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < end {
+                let _ = handle.stats();
+            }
+            let _ = done.send(());
+        });
+    }
+    for rev in 1..3000 {
+        handle.apply_netmap_delta(delta(rev));
+        if rev % 100 == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    for _ in 0..2 {
+        let limit = std::time::Duration::from_secs(10);
+        let read = tokio::task::block_in_place(|| finished.recv_timeout(limit));
+        assert!(read.is_ok(), "stats() and the engine wait for each other");
+    }
+    handle.stop();
 }

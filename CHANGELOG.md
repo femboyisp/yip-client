@@ -37,6 +37,8 @@ the whole mesh.
 
 ### Fixed
 
+- Mobile: the tunnel could stop for good when the app read its status at the
+  moment the engine updated its peers.
 - Desktop: the peer list loads again with yipd 0.3.0. A peer that has both
   an operator alias and a resolved name (yip #508) made the whole list fail
   with "duplicate field `name`". The alias is shown first, then yipd's
