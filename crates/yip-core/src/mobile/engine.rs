@@ -722,12 +722,25 @@ fn begin_handshake(
     Some(dgs)
 }
 
-/// Handles an inbound `HandshakeFrag`, `HandshakeInit`, or `HandshakeResp` datagram
-/// (from direct UDP or `RelayDeliver`). Returns:
-/// - `Ok(Some(reply_datagrams))` if a `HandshakeInit` was accepted, or a responder asked for its
-///   Init again with a cookie, and datagrams should be sent back
-/// - `Ok(None)` if the datagram was a handshake/fragment packet that was handled (or dropped)
-/// - `Err(())` if the datagram is NOT a handshake packet and should continue to data processing.
+/// A direct reply uses the network envelope for handshake flights and
+/// the newly installed session's envelope for the first Data packet.
+/// A relay wraps either one in a single outer network envelope.
+enum HandshakeReply {
+    Flight(Vec<Vec<u8>>),
+    Confirmation { packet: Vec<u8>, key: ObfKey },
+}
+
+impl HandshakeReply {
+    fn into_relay_payloads(self) -> Vec<Vec<u8>> {
+        match self {
+            Self::Flight(packets) => packets,
+            Self::Confirmation { packet, .. } => vec![packet],
+        }
+    }
+}
+
+/// Handles a handshake datagram or fragment from direct UDP or RelayDeliver.
+/// Return a reply if one is due, or `Err(())` to continue to data processing.
 #[allow(clippy::too_many_arguments)]
 fn handle_inbound_handshake_datagram(
     raw: &[u8],
@@ -744,7 +757,7 @@ fn handle_inbound_handshake_datagram(
     stats: &Arc<MobileStatsInner>,
     reassembler: &mut HandshakeReassembler,
     hs_msg_id: &mut u32,
-) -> Result<Option<Vec<Vec<u8>>>, ()> {
+) -> Result<Option<HandshakeReply>, ()> {
     if raw.is_empty() {
         return Err(());
     }
@@ -794,7 +807,7 @@ fn handle_inbound_handshake_datagram(
         };
         pending.init_dgs.clone_from(&dgs);
         pending.last_sent_at = Instant::now();
-        return Ok(Some(dgs));
+        return Ok(Some(HandshakeReply::Flight(dgs)));
     }
 
     if pkt[0] == YipPacketType::HandshakeInit as u8 {
@@ -819,7 +832,9 @@ fn handle_inbound_handshake_datagram(
                     None => src_addr == answered.src,
                 };
                 let smaller = super::handshake::reply_fits(&answered.answer, pkt.len());
-                return Ok((from_peer && smaller).then(|| answered.answer.clone()));
+                return Ok(
+                    (from_peer && smaller).then(|| HandshakeReply::Flight(answered.answer.clone()))
+                );
             }
         }
         *hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
@@ -904,7 +919,7 @@ fn handle_inbound_handshake_datagram(
         stats
             .rx_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
-        return Ok(Some(outcome.response_datagrams));
+        return Ok(Some(HandshakeReply::Flight(outcome.response_datagrams)));
     }
 
     if pkt[0] == YipPacketType::HandshakeResp as u8 {
@@ -951,13 +966,18 @@ fn handle_inbound_handshake_datagram(
                         use_handshake_path(&mut p_guard, pid, entry, src_addr, true);
                         // The responder keeps the old session until the first
                         // packet of the new one: an empty one, if need be.
-                        let confirm = session.seal_yipd_data(&[]).ok();
+                        let confirm = session.seal_yipd_data(&[]).ok().map(|packet| {
+                            HandshakeReply::Confirmation {
+                                packet,
+                                key: session.obf_key(),
+                            }
+                        });
                         install_session(entry, session);
                         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
                         stats
                             .rx_bytes
                             .fetch_add(raw.len() as u64, Ordering::Relaxed);
-                        return Ok(confirm.map(|c| vec![c]));
+                        return Ok(confirm);
                     }
                 }
                 Err((returned_hs, _)) => {
@@ -1437,6 +1457,19 @@ impl WireSocket {
     ) -> std::io::Result<usize> {
         let session = session.or_else(|| self.session_keys(dst).0.first().copied());
         self.send(self.obf.wrap_peer(session, dg), dst).await
+    }
+
+    async fn send_direct_reply(&self, reply: HandshakeReply, dst: SocketAddr) {
+        match reply {
+            HandshakeReply::Flight(packets) => {
+                for dg in packets {
+                    self.count(self.send(self.obf.wrap_reply(&dg, false), dst).await);
+                }
+            }
+            HandshakeReply::Confirmation { packet, key } => {
+                self.count(self.to_peer(&packet, dst, Some(key)).await);
+            }
+        }
     }
 
     /// The sessions' obfuscation keys, those of peers at `addr` first, and how
@@ -2783,29 +2816,10 @@ impl MobileTunnelEngine {
                                                     &mut hs_reassembler,
                                                     &mut hs_msg_id,
                                                 ) {
-                                                    Ok(Some(resp_dgs)) => {
-                                                        for dg in resp_dgs {
-                                                            let mut relay_buf =
-                                                                Vec::with_capacity(dg.len() + 32);
-                                                            rendezvous::encode(
-                                                                &RendezvousMessage::RelaySend {
-                                                                    src: local_node_id,
-                                                                    dst: src,
-                                                                    payload: dg,
-                                                                },
-                                                                &mut relay_buf,
-                                                            );
-                                                            if let Ok(sent) = wire.send(wire.obf.wrap_reply(&relay_buf, true), src_addr)
-                                                            .await
-                                                            {
-                                                                stats
-                                                                    .tx_packets
-                                                                    .fetch_add(1, Ordering::Relaxed);
-                                                                stats.tx_bytes.fetch_add(
-                                                                    sent as u64,
-                                                                    Ordering::Relaxed,
-                                                                );
-                                                            }
+                                                    Ok(Some(reply)) => {
+                                                        for dg in reply.into_relay_payloads() {
+                                                            let buf = relay_wrapped(local_node_id, src, dg);
+                                                            wire.count(wire.send(wire.obf.wrap_reply(&buf, true), src_addr).await);
                                                         }
                                                     }
                                                     Ok(None) => {}
@@ -2885,18 +2899,7 @@ impl MobileTunnelEngine {
                                     &mut hs_reassembler,
                                     &mut hs_msg_id,
                                 ) {
-                                    Ok(Some(resp_dgs)) => {
-                                        for dg in resp_dgs {
-                                            if let Ok(sent) =
-                                                wire.send(wire.obf.wrap_reply(&dg, false), src_addr).await
-                                            {
-                                                stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                                                stats
-                                                    .tx_bytes
-                                                    .fetch_add(sent as u64, Ordering::Relaxed);
-                                            }
-                                        }
-                                    }
+                                    Ok(Some(reply)) => wire.send_direct_reply(reply, src_addr).await,
                                     Ok(None) => {}
                                     Err(()) => {
                                         let inbound = process_inbound_peer_datagram(
@@ -3295,6 +3298,94 @@ impl MobileTunnelHandle {
 #[cfg(test)]
 mod rendezvous_helper_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_obfuscated_rekey_confirms_without_application_traffic() {
+        let responder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = responder.local_addr().unwrap();
+        let (ours, theirs) = (generate_keypair(), generate_keypair());
+        let peer_id = [7; 8];
+        let mut rt = PeerRuntimeState {
+            remote_static_pub: Some(theirs.public),
+            remote_pq_ek: Some(local_encaps_key(&theirs.private, None)),
+            ..Default::default()
+        };
+        let old = YipWireSession::from_transport_keys(1, [1; 32], [2; 32], &[3; 32]);
+        install_session(&mut rt, old);
+        let mut msg_id = 0;
+        let init =
+            begin_handshake(&mut rt, &ours.private, &[], &mut msg_id, endpoint, None).unwrap();
+        let mut reassembler = HandshakeReassembler::new();
+        let init = init
+            .iter()
+            .find_map(|dg| reassembler.process_datagram(dg).unwrap())
+            .unwrap();
+        let mut answer = WireHandshake::respond(
+            LocalStatic {
+                private: &theirs.private,
+                pq_seed: None,
+            },
+            &init,
+            &[],
+            2,
+        )
+        .unwrap();
+        let wire = WireSocket {
+            sock: Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            is_v6: false,
+            obf: Obfuscation::from_config(&"aa".repeat(32)).unwrap(),
+            peers: Arc::new(RwLock::new(vec![MobilePeer {
+                peer_id,
+                endpoint,
+                ..Default::default()
+            }])),
+            peer_runtime: Arc::new(RwLock::new(HashMap::from([(peer_id, rt)]))),
+            stats: Arc::default(),
+        };
+        for dg in answer.response_datagrams {
+            if let Some(reply) = handle_inbound_handshake_datagram(
+                &dg,
+                Some(endpoint),
+                None,
+                LocalStatic {
+                    private: &ours.private,
+                    pq_seed: None,
+                },
+                &ours.public,
+                &Mac1Key::new(&ours.public),
+                &[],
+                &None,
+                &[0; TAI64N_LEN],
+                &wire.peers,
+                &wire.peer_runtime,
+                &wire.stats,
+                &mut reassembler,
+                &mut msg_id,
+            )
+            .unwrap()
+            {
+                wire.send_direct_reply(reply, endpoint).await;
+            }
+        }
+        assert_eq!(
+            wire.peer_runtime.read().unwrap()[&peer_id].session_generation,
+            2
+        );
+        assert_eq!(wire.stats.tx_packets.load(Ordering::Relaxed), 1);
+        let mut buf = [0; 1500];
+        let len = tokio::time::timeout(Duration::from_secs(2), responder.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let key = answer.session.obf_key();
+        let (kind, body) = yip_obf::deobfuscate(&key, &buf[..len]).expect("new session envelope");
+        assert_eq!(kind, PACKET_TYPE_DATA);
+        let packet = [&[kind][..], &body].concat();
+        assert_eq!(
+            answer.session.open_yipd(&packet).unwrap(),
+            Inbound::Packet(Vec::new())
+        );
+    }
 
     #[test]
     fn resolve_rendezvous_endpoint_handles_literals_names_and_garbage() {

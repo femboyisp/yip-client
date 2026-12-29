@@ -224,7 +224,9 @@ fn parse_init_payload_for<'a>(
         INIT_FORM_PADDED => {
             let (length, padded) = field.split_first_chunk::<2>()?;
             let len = usize::from(u16::from_be_bytes(*length));
-            if !(1..=MAX_INIT_CERT_LEN).contains(&len)
+            // A root retry may pad an empty certificate so a member's
+            // response fits. The width and every padding byte still count.
+            if len > MAX_INIT_CERT_LEN
                 || !kems
                     .iter()
                     .any(|&kem| padded.len() == padded_cert_len(kem, len))
@@ -497,23 +499,23 @@ impl WireHandshake {
         }
     }
 
-    /// Convenience for short payloads. Padded certificates overlap the
-    /// next KEM's length range, so network callers use [`Self::respond_with_kem`].
+    /// Respond with the mobile default, ML-KEM-768. The length of a
+    /// padded membership Init does not identify its parameter set.
+    /// Callers configured for ML-KEM-512 or ML-KEM-1024 must pass it
+    /// explicitly to [`Self::respond_with_kem`].
     pub fn respond(
         local: LocalStatic<'_>,
         init_pkt: &[u8],
         own_cert_bytes: &[u8],
         msg_id: u32,
     ) -> Result<ResponderHandshakeOutcome, YipError> {
-        let kem = [
-            PqKemAlgorithm::MlKem1024,
+        Self::respond_with_kem(
+            local,
+            init_pkt,
+            own_cert_bytes,
             PqKemAlgorithm::MlKem768,
-            PqKemAlgorithm::MlKem512,
-        ]
-        .into_iter()
-        .find(|kem| init_pkt.len() >= min_init_len(*kem))
-        .ok_or_else(|| YipError::Crypto("HandshakeInit too short".into()))?;
-        Self::respond_with_kem(local, init_pkt, own_cert_bytes, kem, msg_id)
+            msg_id,
+        )
     }
 
     /// Complete the responder side with an explicit [`PqKemAlgorithm`].
@@ -857,8 +859,14 @@ mod tests {
             .all(|f| f[0] == YipPacketType::HandshakeFrag as u8));
 
         let full_init = reassemble(&init_frags);
-        let outcome = WireHandshake::respond(only_private(&resp_kp.private), &full_init, b"", 100)
-            .expect("respond to reassembled ML-KEM-1024");
+        let outcome = WireHandshake::respond_with_kem(
+            only_private(&resp_kp.private),
+            &full_init,
+            b"",
+            PqKemAlgorithm::MlKem1024,
+            100,
+        )
+        .expect("respond to reassembled ML-KEM-1024");
         assert_eq!(outcome.peer_cert_bytes, vec![0xAB; 256]);
 
         assert_eq!(outcome.response_datagrams.len(), 2);
@@ -881,10 +889,67 @@ mod tests {
         assert_eq!(init.len(), 2);
         let init = reassemble(&init);
         let outcome =
-            WireHandshake::respond(only_private(&resp_kp.private), &init, b"", 2).unwrap();
+            WireHandshake::respond_with_kem(only_private(&resp_kp.private), &init, b"", kem, 2)
+                .unwrap();
         let response = reassemble(&outcome.response_datagrams);
         assert_eq!(response.len(), 1 + kem.flight_2_base_len());
         assert!(pending.complete_initiator(&response).is_ok());
+    }
+
+    #[test]
+    fn padded_members_use_the_configured_suite_even_when_lengths_overlap() {
+        use PqKemAlgorithm::{MlKem1024, MlKem512, MlKem768};
+        let (initiator, responder) = (generate_keypair(), generate_keypair());
+        let local = only_private(&responder.private);
+        for kem in [MlKem512, MlKem768, MlKem1024] {
+            let (ek, _) = derive_pq_keypair(&responder.private, kem);
+            for len in [1, 1350, MAX_INIT_CERT_LEN] {
+                let cert = vec![0xab; len];
+                let (pending, packets) = WireHandshake::start_initiator(
+                    &initiator.private,
+                    &responder.public,
+                    &ek,
+                    &cert,
+                    1,
+                )
+                .unwrap();
+                let init = reassemble(&packets);
+                let outcome = if kem == MlKem768 {
+                    assert!(init.len() >= min_init_len(MlKem1024));
+                    WireHandshake::respond(local, &init, &[], 2)
+                } else {
+                    assert!(WireHandshake::respond(local, &init, &[], 2).is_err());
+                    WireHandshake::respond_with_kem(local, &init, &[], kem, 2)
+                }
+                .unwrap();
+                assert_eq!(outcome.peer_cert_bytes, cert);
+                pending
+                    .complete_initiator(&reassemble(&outcome.response_datagrams))
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_padded_root_retry_needs_the_exact_width_and_zero_padding() {
+        use PqKemAlgorithm::{MlKem1024, MlKem512, MlKem768};
+        for kem in [MlKem512, MlKem768, MlKem1024] {
+            let mut frame = vec![INIT_FORM_PADDED];
+            frame.extend_from_slice(&now_tai64n());
+            frame.extend_from_slice(&0u16.to_be_bytes());
+            frame.resize(frame.len() + padded_cert_len(kem, 0), 0);
+            for configured in [MlKem512, MlKem768, MlKem1024] {
+                assert_eq!(
+                    parse_init_payload_for(&frame, &[configured]).map(|(_, cert)| cert.len()),
+                    (kem == configured).then_some(0)
+                );
+            }
+            frame.push(0);
+            assert!(parse_init_payload_for(&frame, &[kem]).is_none());
+            frame.pop();
+            *frame.last_mut().unwrap() = 1;
+            assert!(parse_init_payload_for(&frame, &[kem]).is_none());
+        }
     }
 
     #[test]
