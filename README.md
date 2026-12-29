@@ -7,7 +7,7 @@
 
 Official **desktop and mobile client applications** for the **[yip](https://github.com/femboyisp/yip)** post-quantum mesh VPN 
 
-- **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Talks to the local `yipd` service over its versioned control socket (`/run/yipd/yip.sock`, or `\\.\pipe\yipd` on Windows), using yip's own crates. yipd runs the tunnel; the app shows its state, peers, and live telemetry.
+- **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Talks to the local `yipd` service over its versioned control socket (`/run/yipd/yip.sock`, or `\\.\pipe\yipd` on Windows), using yip's own crates. yipd runs the tunnel; the app shows its state, peers, and live telemetry. yipd 0.3.0 runs only on Linux, so the macOS and Windows apps can't connect to anything yet.
 - **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment, `yip-rendezvous` peer discovery, mesh-only routing, and configurable DNS.
 
 For the underlying VPN daemon (`yipd`), FEC engine, AF_XDP datapath, and benchmarks, see **[femboyisp/yip](https://github.com/femboyisp/yip)**.
@@ -112,12 +112,17 @@ printf '%s\n' '{"cmd":"hello","min_version":1,"max_version":1}' '{"cmd":"status"
 ```text
 yip-client/
 ├── crates/
+│   ├── yip-conf/              # yipd configuration file parser
+│   ├── yip-netguard/          # Linux helper: kill switch and mesh DNS
+│   ├── yip-ops/               # yipc: safe yipd upgrades and the doctor bundle
 │   └── yip-core/              # Shared core: yipd control client (desktop), tunnel state machine, devices, mobile engine and FFI/JNI
 ├── src-tauri/                 # Tauri v2 desktop backend & system tray
 ├── ui/                        # Desktop frontend (Svelte 5 + Tailwind CSS + Playwright E2E)
 ├── android/                   # Native Android Kotlin/Compose app + YipVpnService
 ├── gen/
 │   └── apple/                 # Native iOS SwiftUI app (YipApp), YipPacketTunnel, and YipShared
+├── packaging/                 # Linux and macOS packages
+├── scripts/                   # Build and test scripts
 └── docs/                      # Client guides, architecture specs, and validation docs
 ```
 

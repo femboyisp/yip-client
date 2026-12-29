@@ -8,14 +8,14 @@ A comprehensive guide for configuring, running, and managing the `yip-client` de
 
 `yip` is a high-performance, post-quantum mesh VPN client. Designed as a modern, direct successor to traditional VPN protocols like WireGuard, `yip` repairs much of the packet loss on real internet connections with forward error correction (FEC), and adds NIST FIPS 203 post-quantum cryptography to every handshake.
 
-The client application operates across desktop (Linux, macOS, Windows via Tauri v2 and Svelte 5) and mobile (Android VpnService, iOS NetworkExtension via `CYipCore` and JNI bindings) platforms, communicating with the local `yipd` network daemon over an asynchronous UNIX domain socket IPC interface.
+The desktop app (Tauri v2 and Svelte 5) shows and controls the `yipd` service on the same computer, over its control socket. yipd 0.3.0 runs only on Linux, so the macOS and Windows desktop apps have no yipd to talk to yet. The phone apps (Android `VpnService`, iOS `NetworkExtension`) don't use yipd: they run their own engine, built from `yip-core`.
 
 ### Key Capabilities in v0.3.0
 
 - **Post-Quantum Hybrid Key Exchange**: ML-KEM-768 (FIPS 203) combined with X25519, with Ed25519-signed membership certificates. yipd can also use ML-KEM-1024 or ML-KEM-512 (`kem` in its configuration).
 - **Forward Error Correction**: yipd sends Reed-Solomon parity, so many lost packets are rebuilt without being sent again. Phones read it, but don't send it yet.
 - **Self-Certifying IPv6 Addressing**: each node's `fd..` mesh address is derived from its public key.
-- **Ecosystem Integration**: Native interoperability with the [yipmesh.tech](https://yipmesh.tech) cloud control plane, automated one-line join scripts, and rendezvous discovery relays (`rendezvous.yipmesh.tech:4444`).
+- **yipmesh.tech**: networks from [yipmesh.tech](https://yipmesh.tech), a Linux installer for yipd, and a public rendezvous relay (`rendezvous.yipmesh.tech:4444`).
 - **Strict Zero-Emoji UI**: High-density monospace telemetry, OLED black (`#000000`), deep card surfaces (`#060606`), and glowing neon orange (`#ff6600`) visual design with zero Unicode emojis.
 
 ---
@@ -30,7 +30,6 @@ All official cloud services, automated installers, web dashboards, documentation
 - **Official Web Platform**: [https://yipmesh.tech](https://yipmesh.tech)
 - **Automated Linux Installer**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh`
 - **Default Public Rendezvous Relay**: `rendezvous.yipmesh.tech:4444`
-- **Cloud Ticket Join Command**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <token>`
 
 ---
 
@@ -134,7 +133,7 @@ YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) ./target/release/yip-app
 YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) npm run tauri dev
 ```
 
-### Mode C: Production with Live `yipd` Daemon
+### Mode C: Production with Live `yipd` Daemon (Linux)
 When connecting to real mesh nodes or the [yipmesh.tech](https://yipmesh.tech) cloud:
 
 ```bash
@@ -200,15 +199,15 @@ Network profiles are persisted atomically to `~/.config/yip/profiles.json`.
    - Desktop: yipd does the routing, and choosing this mode changes nothing in yipd. For a full tunnel, give the exit peer both default routes in yipd's configuration: see [exit routes](https://github.com/femboyisp/yip/blob/main/docs/02-configuration.md#exit-routes-full-tunnel).
    - Phones: the mode is hidden, and a saved profile that asks for it connects mesh-only.
 3. **`SplitTunnel`**:
-   - Desktop: the split tunnel card sends its rules to yipd, which **blocks** traffic; it does not send it around the tunnel (femboyisp/yip#559). `Exclude` blocks traffic to the listed CIDRs, and `Include` blocks everything outside them. Domain and app rules are saved but not applied.
+   - Desktop: the split tunnel card sends its rules to yipd, which **blocks** traffic; it does not send it around the tunnel (femboyisp/yip#559). yipd only sees traffic that is routed into the tunnel. Of that, `Exclude` blocks what goes to the listed CIDRs, and `Include` blocks everything outside them except the peers' own mesh addresses. Other internet traffic is not affected, so this is not a kill switch. Domain and app rules are saved but not applied.
    - Phones: same routes as `MeshOnly` for now.
 
 ### DAITA Traffic Analysis Defense
 
-DAITA (Defense Against AI-guided Traffic Analysis) makes traffic patterns harder to recognise, at the cost of extra data. It is a yipd setting, shown on the desktop app's DAITA card; the phone engine does not have it.
+DAITA (Defense Against AI-guided Traffic Analysis) makes traffic patterns harder to recognise, at the cost of extra data. It is a yipd setting, shown on the desktop app's DAITA card. yipd needs `obf_psk` and the plain UDP transport for it, and refuses it otherwise. Phones show a DAITA card too, but their engine does not have it, so it has no effect there.
 - **`off`**: no padding.
-- **`low`, `balanced`**: pads packets to 256, 512, 1024 or 1420 bytes, with cover packets every 500 ms.
-- **`max`, `paranoid`**: pads to 512 or 1420 bytes, with cover packets every 150 ms.
+- **`low`, `balanced`**: pads packets to 256, 512, 1024 or 1420 bytes, with cover packets every 500 ms and up to 2 ms of added delay.
+- **`max`, `paranoid`**: pads to 512 or 1420 bytes, with cover packets every 150 ms and up to 4 ms of added delay.
 
 ---
 
@@ -234,10 +233,11 @@ earlier test build armed for an exit node is re-armed without the exit node:
 it keeps blocking everything outside the tunnel, and the service log says so.
 
 - **Arm and disarm** it on the kill switch card. Members of the `yip` group
-  can arm it without a password, but only while yipd's tunnel is up. Without
+  logged in at this computer can arm it without a password, but only while
+  yipd's tunnel is up. Without
   the tunnel, arming would take the computer offline, so the card offers
-  **Arm with administrator password** instead. Disarming never needs a
-  password.
+  **Arm with administrator password** instead. They can disarm it without a password
+  at any time; anyone else needs an administrator password.
 - **It stays armed** across reboots and firewall reloads until you disarm
   it. The `yip-netguard` systemd service restores it at boot and re-arms it
   when it disappears: at once when nftables reports the change, otherwise
@@ -346,17 +346,21 @@ From a shell, the same is `yip-netguard killswitch arm --tunnel yip0
 
 ## 9. Enrolling in Networks via yipmesh.tech
 
-### One-Line Cloud Enrollment
+### Setting up a Linux computer
 
-Users enrolling in a managed mesh can join instantly using an enrollment ticket token:
+yipd reads its whole configuration, including the network certificate, from `/etc/yip/yipd.conf`. There is no command that joins with a ticket.
 
-```bash
-curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <ticket-token>
-```
+1. Install yip: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh`
+2. Generate a `yipd.conf` on [yipmesh.tech/cloud](https://yipmesh.tech/cloud) and install it:
+
+   ```bash
+   sudo install -m 0600 yipd.conf /etc/yip/yipd.conf
+   ```
+3. Start yipd: `sudo systemctl enable --now yipd`
 
 ### Adding a network in the desktop app
 
-yipd joins the network its own configuration names. Adding a network to the app does not configure yipd (#115): enrol the computer with the command above, then add the network to the app to follow it.
+yipd joins the network its own configuration names. Adding a network to the app does not configure yipd (#115): set up yipd as above, then add the network to the app to follow it.
 
 - **`+ Join Network`**: enter a name and the network ID. The endpoint and overlay address are optional.
 - **Import a ticket**: paste a `yip://join?ticket=...` link. The app shows what the ticket holds before it adds it as a new network, with its keys, in `profiles.json`.
@@ -433,9 +437,9 @@ To develop without root, run the mock daemon as in Mode B.
 #### Q: How do I verify post-quantum hybrid negotiation?
 **A**: Ask yipd, as a member of `yip-operators` or root:
 ```bash
-yipctl crypto status
+yipctl crypto status --json
 ```
-It lists each peer session with its key exchange. The app shows `unknown` when yipd does not report it.
+`cipher_suite` names each session's key exchange. The app shows `unknown` when yipd does not report it.
 
 #### Q: Where do rendezvous queries connect?
 **A**: All rendezvous and discovery requests route through `rendezvous.yipmesh.tech:4444` (never `yip.network`).

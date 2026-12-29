@@ -156,7 +156,7 @@ Build official Linux desktop packages directly from the repository:
 ./packaging/linux/stage-helper.sh   # builds the yip-netguard helper the package contains
 npm run package:deb
 ```
-Writes the `yip-client` package to `target/release/bundle/deb/`, with automatic desktop launcher entry (`/usr/share/applications/yip.desktop`) and hicolor icon sets.
+Writes the `yip-client` package to `target/release/bundle/deb/`, with automatic desktop launcher entry (`/usr/share/applications/yip-client.desktop`) and hicolor icon sets.
 
 ### 4.2 Portable AppImage (`.AppImage`)
 ```bash
@@ -165,7 +165,7 @@ npm run package:appimage
 Writes a single-file binary to `target/release/bundle/appimage/`.
 
 ### 4.3 Automated GitHub Releases
-Cutting a version tag (e.g., `git tag v0.3.0 && git push origin v0.3.0`) automatically triggers `.github/workflows/release.yml`, executing full test and coverage gates before building and publishing `.deb`, `.AppImage`, and `.tar.gz` release artifacts with automated SHA-256 checksums to GitHub Releases.
+Cutting a version tag (e.g., `git tag v0.3.0 && git push origin v0.3.0`) automatically triggers `.github/workflows/release.yml`, which runs the Rust checks, tests and coverage gate and the frontend tests, then publishes `.deb`, `.rpm`, `.AppImage` and `.tar.gz` files with SHA-256 checksums, and a macOS `.dmg`, to GitHub Releases. It does not run the network, Android, iOS or Windows jobs of the normal CI: check that those passed on the commit before tagging.
 
 ---
 
@@ -173,6 +173,6 @@ Cutting a version tag (e.g., `git tag v0.3.0 && git push origin v0.3.0`) automat
 
 - **Canonical Domain**: [https://yipmesh.tech](https://yipmesh.tech) (NOT `yip.network`)
 - **Default Rendezvous Endpoint**: `rendezvous.yipmesh.tech:4444`
-- **One-Line Join Script**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <token>`
+- **yipd Installer (Linux)**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh`
 - **User & CLI Guide**: See [`docs/client-guide.md`](client-guide.md)
 - **Architecture Specification**: See [`docs/architecture.md`](architecture.md)

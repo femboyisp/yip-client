@@ -134,7 +134,7 @@ Profiles are persisted via `ProfileStore` in `~/.config/yip/profiles.json`.
 - **Routing Modes**:
   - `MeshOnly` (default): only mesh traffic goes through the tunnel.
   - `ExitNode` (alias `FullExitNode`) and `SplitTunnel`: see [what they do today](client-guide.md#routing-modes).
-- **DAITA (desktop, through yipd's `set_daita_config`)**:
+- **DAITA (desktop, through yipd's `set_daita_config`; needs `obf_psk` and plain UDP)**:
   - `off`: no padding or cover packets.
   - `low`, `balanced`: pads to 256, 512, 1024 or 1420 bytes; cover packets every 500 ms.
   - `max`, `paranoid`: pads to 512 or 1420 bytes; cover packets every 150 ms.
@@ -149,8 +149,7 @@ Profiles are persisted via `ProfileStore` in `~/.config/yip/profiles.json`.
 All cloud infrastructure, coordination services, and automated installation scripts operate under `yipmesh.tech` (not `yip.network`):
 - **Web Platform**: [https://yipmesh.tech](https://yipmesh.tech)
 - **Rendezvous Relays**: `rendezvous.yipmesh.tech:4444`
-- **Cloud Ticket Provisioning**: Single-round threshold enrollment tickets generated via `https://yipmesh.tech/api/mesh/ticket`.
-- **One-Line Shell Join**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <token>`
+- **Setting up yipd**: see [Enrolling in Networks](client-guide.md#9-enrolling-in-networks-via-yipmeshtech).
 
 ---
 
