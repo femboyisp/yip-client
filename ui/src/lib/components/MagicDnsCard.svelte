@@ -96,7 +96,8 @@
     let stale = false;
     getDnsConfig(profile?.id)
       .then((loaded) => {
-        if (!stale) config = loaded;
+        // mDNS is saved on the profile itself too: keep it.
+        if (!stale) config = { ...loaded, mdns_enabled: profile?.mdns_enabled ?? loaded.mdns_enabled };
       })
       .catch((e) => console.warn('Failed to load DNS config:', e));
     return () => {

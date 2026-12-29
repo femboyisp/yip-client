@@ -2097,6 +2097,7 @@ let mockDnsConfig: MagicDnsConfig = {
   ],
   doh_provider: 'Cloudflare',
   route_all_dns: true,
+  mdns_enabled: false,
   records: [],
 };
 const defaultMockDnsConfig: MagicDnsConfig = { ...mockDnsConfig };
@@ -2118,6 +2119,8 @@ export async function updateDnsConfig(
   mockDnsConfig = { ...config };
   const prof = mockProfiles.find((p) => p.id === profileId) ?? mockProfiles[0];
   prof.magic_dns = { ...config };
+  // As yip-core does.
+  if (config.mdns_enabled !== undefined) prof.mdns_enabled = config.mdns_enabled;
   return { ...prof };
 }
 

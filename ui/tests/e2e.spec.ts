@@ -844,6 +844,15 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('FEC DISABLED')).toBeVisible();
   });
 
+  test('27d. Changing a DNS setting keeps mDNS on', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'MDNS OFF' }).click();
+    await expect(page.getByRole('button', { name: 'MDNS ON' })).toBeVisible();
+    await page.getByRole('button', { name: 'ROUTE ALL DNS: ON' }).click();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'MDNS ON' })).toBeVisible();
+  });
+
   test('27c. Saved networks that cannot be read are reported', async ({ page }) => {
     await page.goto('/');
     await expect(page.getByTestId('profiles-unreadable')).toHaveCount(0);

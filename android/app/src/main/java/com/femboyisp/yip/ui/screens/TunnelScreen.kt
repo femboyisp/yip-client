@@ -396,7 +396,7 @@ fun TunnelScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    repository.setAsideUnreadableProfiles()
+                    repository.startOverUnreadableProfiles()
                     confirmStartOver = false
                 }) { Text("Start over", color = NeonOrange) }
             },

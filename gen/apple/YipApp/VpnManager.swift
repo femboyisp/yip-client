@@ -884,11 +884,12 @@ public final class VpnManager: ObservableObject {
         let vault = KeychainVault(accessGroup: appGroup)
         let stores = [UserDefaults(suiteName: appGroup) ?? .standard, .standard]
         do {
-            if let data = try vault.loadSecret(key: "enrolled_profiles") ?? legacyProfiles(stores) {
-                let aside = "enrolled_profiles_unreadable_\(Int(Date().timeIntervalSince1970))"
-                try vault.saveSecret(key: aside, secretData: data)
+            let stored = try vault.loadSecret(key: "enrolled_profiles")
+            let aside = "enrolled_profiles_unreadable_\(Int(Date().timeIntervalSince1970))"
+            for (index, data) in (stored.map { [$0] } ?? legacyProfiles(stores)).enumerated() {
+                try vault.saveSecret(key: "\(aside)_\(index)", secretData: data)
             }
-            if try vault.loadSecret(key: "enrolled_profiles") != nil {
+            if stored != nil {
                 try vault.deleteSecretIfExists(key: "enrolled_profiles")
             } else {
                 vault.removePlaintextCopies(of: ["enrolled_profiles"], from: stores)
@@ -900,8 +901,8 @@ public final class VpnManager: ObservableObject {
         loadPersistedProfiles()
     }
 
-    private func legacyProfiles(_ stores: [UserDefaults]) -> Data? {
-        stores.lazy.compactMap { $0.data(forKey: "enrolled_profiles") }.first
+    private func legacyProfiles(_ stores: [UserDefaults]) -> [Data] {
+        stores.compactMap { $0.data(forKey: "enrolled_profiles") }
     }
 
     private func loadPersistedProfiles() {
@@ -922,7 +923,11 @@ public final class VpnManager: ObservableObject {
             markProfilesUnreadable(error, damaged: false)
             return
         }
-        let data = stored ?? legacyProfiles(stores)
+        // Of two plaintext copies, the first readable one.
+        let legacy = legacyProfiles(stores)
+        let data = stored
+            ?? legacy.first { (try? JSONDecoder().decode([Profile].self, from: $0)) != nil }
+            ?? legacy.first
         var loaded: [Profile] = []
         if let data {
             do {

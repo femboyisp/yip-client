@@ -75,6 +75,7 @@ internal fun keystoreStatusFor(enclave: SecurityEnclaveType, keyAlias: String): 
 object KeystoreVault {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "yip_mesh_pq_root_key"
+    private const val ALIAS_PREF = "vault_key_alias"
     private const val PREFS_NAME = "yip_secure_vault"
     private const val ENCRYPTED_MNEMONIC_KEY = "enc_mnemonic"
     private const val IV_KEY = "enc_mnemonic_iv"
@@ -109,7 +110,7 @@ object KeystoreVault {
         val enclave = try {
             ensureHardwareKey(context)
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val key = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            val key = keyStore.getKey(keyAlias(context), null) as? SecretKey
             if (key == null) {
                 SecurityEnclaveType.UNKNOWN
             } else {
@@ -126,14 +127,14 @@ object KeystoreVault {
             android.util.Log.w("KeystoreVault", "Could not inspect keystore key: ${e.message}")
             SecurityEnclaveType.UNKNOWN
         }
-        return keystoreStatusFor(enclave, KEY_ALIAS)
+        return keystoreStatusFor(enclave, keyAlias(context))
     }
 
     @Synchronized
     fun ensureHardwareKey(context: Context): Boolean {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (keyStore.containsAlias(KEY_ALIAS)) {
+            if (keyStore.containsAlias(keyAlias(context))) {
                 return true
             }
             // Never replace the key while networks encrypted with it are
@@ -146,7 +147,7 @@ object KeystoreVault {
             )
 
             val builder = KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                keyAlias(context),
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -227,7 +228,7 @@ object KeystoreVault {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         ensureHardwareKey(context)
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+        val secretKey = keyStore.getKey(keyAlias(context), null) as? SecretKey
             ?: throw IllegalStateException("Hardware keystore secret key unavailable for key $key")
 
         try {
@@ -258,7 +259,15 @@ object KeystoreVault {
     fun hasSecureString(context: Context, key: String): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).contains("enc_${key}")
 
-    /** Moves the stored value of `key` out of the way, still encrypted. */
+    /** The Keystore name of the vault key; see [setAside]. */
+    private fun keyAlias(context: Context): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(ALIAS_PREF, null) ?: KEY_ALIAS
+
+    /**
+     * Moves the stored value of `key` out of the way, still encrypted. If the
+     * Keystore says the vault key is missing, new values get a key under a new
+     * name, so the old one is not replaced should it turn up again.
+     */
     @Synchronized
     fun setAside(context: Context, key: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -267,6 +276,10 @@ object KeystoreVault {
         for (part in listOf("enc_", "iv_")) {
             prefs.getString(part + key, null)?.let { editor.putString(part + aside, it) }
             editor.remove(part + key)
+        }
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (!keyStore.containsAlias(keyAlias(context))) {
+            editor.putString(ALIAS_PREF, "${KEY_ALIAS}_${System.currentTimeMillis()}")
         }
         check(editor.commit()) { "Could not set the stored networks aside" }
     }
@@ -280,7 +293,7 @@ object KeystoreVault {
         if (encBase64 != null && ivBase64 != null) {
             try {
                 val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                val secretKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+                val secretKey = keyStore.getKey(keyAlias(context), null) as? SecretKey
                 if (secretKey != null) {
                     val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
                     val iv = android.util.Base64.decode(ivBase64, android.util.Base64.NO_WRAP)

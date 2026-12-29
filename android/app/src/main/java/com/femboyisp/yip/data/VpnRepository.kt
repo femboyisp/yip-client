@@ -62,14 +62,20 @@ class VpnRepository(
     val profilesUnreadable: StateFlow<String?> = _profilesUnreadable.asStateFlow()
 
     /** Reads the stored profiles again after a failed read. */
-    fun retryLoadingProfiles() = ensureLoaded()
+    fun retryLoadingProfiles() {
+        scope.launch(Dispatchers.IO) { ensureLoaded() }
+    }
 
     /**
      * Starts with an empty list after a failed read, once the user confirmed
      * it. The unreadable data is kept under another name, not deleted.
      */
+    fun startOverUnreadableProfiles() {
+        scope.launch(Dispatchers.IO) { setAsideUnreadableProfiles() }
+    }
+
     @Synchronized
-    fun setAsideUnreadableProfiles() {
+    private fun setAsideUnreadableProfiles() {
         val ctx = appContext ?: return
         ensureLoaded()
         if (_profilesUnreadable.value == null) return
@@ -506,6 +512,7 @@ class VpnRepository(
                 ctx, "active_profile_id", activeId ?: NO_ACTIVE_PROFILE, sync
             )
             persistedGeneration = generation
+            _saveError.value = null
             return true
         }
     }
@@ -520,7 +527,6 @@ class VpnRepository(
         scope.launch(Dispatchers.IO) {
             try {
                 persist(ctx, generation, currentProfiles, activeId, sync = false)
-                _saveError.value = null
             } catch (e: Exception) {
                 _saveError.value = "Your networks could not be saved: ${e.message}"
                 Log.e("VpnRepository", "Failed to persist profiles: ${e.message}", e)
