@@ -32,8 +32,7 @@ the whole mesh.
   Kill Switch" in the client guide, including what it can't let through
   yet (TLS peers without a fixed address, relays and controllers given by
   name) and what it does not cover. While it is armed the internet is
-  blocked; it can't be armed for an exit node until a yip release lets
-  yipd mark its own traffic.
+  blocked; it can't be armed for an exit node yet.
 
 ### Fixed
 
@@ -54,6 +53,11 @@ the whole mesh.
 - Desktop: a network whose removal can't be saved stays in the list.
 - Desktop: the DNS and FEC cards show and save the settings of the selected
   network. After a switch they could save the last network's.
+- Docs: removed a benchmark table and speed claims that no measurement backs,
+  and link to yip's published benchmarks instead. Corrected what the guides
+  say about key storage, routing modes, FEC on phones, control commands,
+  addresses, packages and Windows. Removed a test that simulated FEC without
+  running any yip code.
 - Mobile: the tunnel could stop for good when the app read its status at the
   moment the engine updated its peers.
 - Desktop: the peer list loads again with yipd 0.3.0. A peer that has both
