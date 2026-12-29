@@ -43,7 +43,7 @@ Runs the production desktop application with embedded HTML/CSS/JS frontend asset
 ```bash
 # Build frontend assets and release binary
 npm --prefix ui run build
-cargo build --release --package yip-app
+cargo build --release --package yip-app --features tauri/custom-protocol
 
 # Run desktop app
 ./target/release/yip-app
@@ -103,7 +103,7 @@ Measure line test coverage on `crates/yip-core`:
 ```bash
 cargo llvm-cov --package yip-core
 ```
-*(Currently maintains **97.09%** line coverage across crypto, IPC, profile, and telemetry modules).*
+CI fails below 90% (`--fail-under-lines 90`).
 
 ### 3.3 Formatting & Linting
 Enforce strict formatting, clippy rules with zero warnings, and Svelte type-checking:
@@ -153,17 +153,16 @@ Build official Linux desktop packages directly from the repository:
 
 ### 4.1 Debian / Ubuntu (`.deb`)
 ```bash
+./packaging/linux/stage-helper.sh   # builds the yip-netguard helper the package contains
 npm run package:deb
 ```
-Outputs installable `.deb` bundle at:
-`target/release/bundle/deb/yip_0.3.0_amd64.deb` with automatic desktop launcher entry (`/usr/share/applications/yip.desktop`) and hicolor icon sets.
+Writes the `yip-client` package to `target/release/bundle/deb/`, with automatic desktop launcher entry (`/usr/share/applications/yip.desktop`) and hicolor icon sets.
 
 ### 4.2 Portable AppImage (`.AppImage`)
 ```bash
 npm run package:appimage
 ```
-Outputs standalone single-file binary at:
-`target/release/bundle/appimage/yip_0.3.0_amd64.AppImage`.
+Writes a single-file binary to `target/release/bundle/appimage/`.
 
 ### 4.3 Automated GitHub Releases
 Cutting a version tag (e.g., `git tag v0.3.0 && git push origin v0.3.0`) automatically triggers `.github/workflows/release.yml`, executing full test and coverage gates before building and publishing `.deb`, `.AppImage`, and `.tar.gz` release artifacts with automated SHA-256 checksums to GitHub Releases.

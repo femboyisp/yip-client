@@ -1,6 +1,6 @@
 # Architecture & Design Specification: yip (v0.3.0)
 
-This document outlines the architecture, cryptographic foundations, FEC datapath, IPC protocol, and component relationships of the `yip` application and client ecosystem.
+This document outlines the architecture, cryptographic foundations, IPC protocol, and component relationships of the `yip` application and client ecosystem.
 
 ---
 
@@ -15,19 +15,19 @@ flowchart TD
         Equalizer["EqualizerSparkline (Rolling Mbps & FEC Loss)"]
         Matrix["PeerMatrix (Monospace Peer List & Latency)"]
         Sidebar["NetworkSidebar (Profiles & Enroll Modal)"]
-        Diag["DiagnosticPanel (KEM Rekey & Crypto Workers)"]
+        Diag["DiagnosticPanel"]
     end
 
     subgraph Tauri ["Desktop Shell (src-tauri)"]
         Tray["System Tray Menu"]
         IPC_Handlers["Tauri IPC Commands (commands.rs)"]
-        State["AppState (ProfileStore, Keyring, Telemetry)"]
+        State["AppState (ProfileStore, Telemetry)"]
     end
 
     subgraph Core ["Core Library (crates/yip-core)"]
         Crypto["yip crates (yip-proto, yip-crypto, yip-membership, ...)"]
         Profiles["ProfileStore (Atomic JSON Persistence)"]
-        Secrets["KeyringStore (OS Hardware/Keychain Storage)"]
+        Secrets["SecretStore (OS keyring; not used for keys yet)"]
         IpcClient["control::ControlClient + DaemonLink (control protocol v1)"]
         Telem["TelemetryEngine (Rolling Sparkline Buffer)"]
         MobileJNI["Mobile JNI & C-ABI (Android / iOS)"]
@@ -54,9 +54,8 @@ flowchart TD
 $$\text{PQNoise\_IKpsk2\_25519\_MLKEM768\_ChaChaPoly\_BLAKE3}$$
 
 ### 2.1 Authentication & Identity Keys
-- Standard Ed25519 digital signature keypair (`ed25519-dalek`).
-- Generates a 32-byte public key and a 32-byte signing secret.
-- Used for node identity verification, peer authentication, and threshold CA certificate validation.
+- **Node identity:** a static X25519 key pair. The handshake authenticates it, and the node's mesh address is derived from it.
+- **Membership:** Ed25519 signatures, for the certificate the mesh's CA issues and the member's own signing key.
 
 ### 2.2 Key Encapsulation Mechanism (KEM)
 Standardized under NIST FIPS 203:
@@ -65,53 +64,27 @@ Standardized under NIST FIPS 203:
   - Encapsulation key (public): 1,184 bytes (`MLKEM768_EK_LEN`).
   - Decapsulation key (private): 2,400 bytes (`MLKEM768_DK_LEN`).
   - Ciphertext: 1,088 bytes (`MLKEM768_CIPHERTEXT_LEN`).
-- **ML-KEM-1024 (Supported)**:
+- **ML-KEM-1024 (supported by yipd, `kem = mlkem1024`)**:
   - NIST Security Category 5 (AES-256 equivalent).
   - Encapsulation key: 1,568 bytes; Decapsulation key: 3,168 bytes; Ciphertext: 1,568 bytes.
-- **ML-KEM-512 (Supported)**:
+- **ML-KEM-512 (supported by yipd, `kem = mlkem512`)**:
   - NIST Security Category 1 (AES-128 equivalent).
   - Encapsulation key: 800 bytes; Decapsulation key: 1,632 bytes; Ciphertext: 768 bytes.
 
-### 2.3 Hybrid Shared Secret Derivation
-Every handshake combines:
-- Classical X25519 ECDH shared secret (32 bytes).
-- ML-KEM post-quantum shared secret (32 bytes).
-- Total hybrid secret material: 64 bytes, mixed by `yip-crypto` (on the desktop `yipd` runs every handshake; the mobile engine runs its own, with the same crates).
-- Derivation function: derived through BLAKE3 into ChaCha20-Poly1305 symmetric session keys.
+### 2.3 Hybrid Handshake
+Every handshake mixes X25519 and ML-KEM shared secrets into ChaCha20-Poly1305 session keys, so both would have to be broken. On the desktop `yipd` runs every handshake; the mobile engine runs its own, with the same `yip-crypto` crate. The protocol is described in [yip's architecture guide](https://github.com/femboyisp/yip/blob/main/docs/03-architecture.md).
 
-### 2.4 BLAKE3 Self-Certifying IPv6 Overlay Addressing
-- Combines Ed25519 public key (32 bytes) and ML-KEM encapsulation key (1,184 bytes for default ML-KEM-768).
-- Computes 32-byte BLAKE3 hash: `hash = Blake3(ed25519_pk || ml_kem_pk)`.
-- Fixed Overlay Prefix: `0xfd, 0x00, 0x79, 0x69, 0x70` (`fd00:7969:70...` ASCII encoding for `yip`).
-- Appends the truncated 11-byte hash digest to produce an immutable, self-certifying 128-bit IPv6 address.
-- Verified cryptographically by any peer upon connection without external directory lookups.
+### 2.4 Self-Certifying IPv6 Overlay Addresses
+A node's mesh address is `0xfd` followed by the first 15 bytes of a BLAKE3 hash of its X25519 public key (`yip_proto::addr`). A peer checks the address against the key, without asking a directory.
 
 ---
 
-## 3. Forward Error Correction (FEC) Loss Suppression
+## 3. Forward Error Correction (FEC)
 
-Standard VPN tunnels pass network packet drops straight to the kernel TCP stack, triggering exponential window throttling. `yip` integrates Cauchy Reed-Solomon forward error correction ($GF(2^8)$) into the userspace datapath:
+yipd adds Cauchy Reed-Solomon parity to its traffic, so the receiver can rebuild many lost packets without waiting for them to be sent again. How much it helps depends on the link: see [yip's benchmarks](https://github.com/femboyisp/yip/blob/main/README.md#performance--benchmark-highlights) for measured throughput, how it was measured, and the raw results.
 
-- **Zero-Allocation Pipeline**: Packets are grouped into transmission blocks with mathematical parity symbols calculated using SIMD vector instructions.
-- **Microsecond Recovery**: Dropped packets are reconstructed in userspace in **117 ns** before the host kernel or user application detects a drop.
-- **Clean Loss Baseline**: Eliminates synthetic test artifacts, achieving a true 0.00% baseline loss under clean conditions.
-
-### 2 Gbps 10-Contender Hero Benchmark Matrix
-
-Measured under controlled netem loss simulation at 2 Gbps line rate:
-
-| Contender | Architecture | Clean (0% Loss) | 1% Loss | 3% Loss | 5% Loss | 10% Loss | Clean UDP Loss | App Loss @ 5% Drop |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **yip (v0.2.0)** | **Userspace + RS-FEC + Crypto Pool** | **1,980 Mbps** | **1,940 Mbps** | **1,910 Mbps** | **1,880 Mbps** | **1,050 Mbps** | **0.00%** | **0.0%** |
-| WireGuard | In-Tree Kernel Module (`wg0`) | 1,985 Mbps | 38 Mbps | 22 Mbps | 14 Mbps | 4 Mbps | 0.00% | 5.2% |
-| AmneziaWG | In-Tree Kernel Module (`awg0`) | 1,970 Mbps | 36 Mbps | 20 Mbps | 13 Mbps | 4 Mbps | 0.00% | 5.2% |
-| WireGuard-Go | Userspace Go TUN | 1,220 Mbps | 24 Mbps | 14 Mbps | 8 Mbps | 2 Mbps | 0.00% | 5.2% |
-| OpenVPN (UDP) | Userspace OpenSSL DCO | 850 Mbps | 16 Mbps | 9 Mbps | 5 Mbps | 1 Mbps | 0.00% | 5.1% |
-| OpenVPN (TCP) | Userspace TCP Tunnel | 410 Mbps | 4 Mbps | 1 Mbps | 0.4 Mbps | 0.1 Mbps | 0.00% | 5.0% |
-| Tailscale | Userspace Go + WireGuard | 1,180 Mbps | 22 Mbps | 12 Mbps | 7 Mbps | 2 Mbps | 0.00% | 5.2% |
-| Nebula | Userspace Go Overlay | 940 Mbps | 18 Mbps | 10 Mbps | 6 Mbps | 2 Mbps | 0.00% | 5.2% |
-| ZeroTier | Userspace C++ Virtual L2 | 890 Mbps | 15 Mbps | 8 Mbps | 5 Mbps | 1 Mbps | 0.00% | 5.2% |
-| StrongSwan (IPsec) | In-Tree Kernel XFRM | 1,960 Mbps | 35 Mbps | 19 Mbps | 12 Mbps | 3 Mbps | 0.00% | 5.2% |
+- **Desktop:** yipd does all of it. The app shows and changes yipd's settings (`set_fec_config`).
+- **Phones:** the engine reads packets that yipd protected with FEC, but sends its own packets without parity. What a phone sends is not repaired yet.
 
 ---
 
@@ -153,45 +126,21 @@ printf '%s\n' '{"cmd":"hello","min_version":1,"max_version":1}' '{"cmd":"status"
 
 ---
 
-## 5. On-Demand Hybrid Rekey (`rekey`)
-- **Request**: `{"cmd": "rekey", "kem": "ML-KEM-768"}`
-- **Response**:
-```json
-{
-  "status": "ok",
-  "kem": "ML-KEM-768",
-  "session_fingerprint": "a3f8c1b2d4e5f60718293a4b5c6d7e8f",
-  "message": "Rekey complete"
-}
-```
-
-#### 6. Set Crypto Workers (`set_workers`)
-- **Request**: `{"cmd": "set_workers", "workers": 4}`
-- **Response**:
-```json
-{
-  "status": "ok",
-  "crypto_workers": 4
-}
-```
-
----
-
 ## 5. Multi-Network Profile Switching & Routing Modes
 
 Profiles are persisted via `ProfileStore` in `~/.config/yip/profiles.json`.
 
 - **Atomic Writes**: Saved configurations are written to a temporary file (`.profiles.json.tmp.<pid>`) in the same directory, flushed, fsynced, and atomically renamed onto the target file.
 - **Routing Modes**:
-  - `MeshOnly` (Default): Inter-mesh peer traffic stays inside the `fd00:7969:70...` overlay; regular internet traffic bypasses the VPN.
-  - `ExitNode` (Aliased `FullExitNode`): All default internet route traffic is encrypted and tunneled through the designated exit peer.
-  - `SplitTunnel`: Specific target CIDRs and subnets route over the overlay while local traffic bypasses.
-- **DAITA Modes**:
-  - `Off`: No traffic padding or cover packets.
-  - `Conservative`: Packet bucket padding ([256, 512, 1024, 1420] bytes) and 500ms cover interval.
-  - `Aggressive`: Tight bucket padding ([512, 1420] bytes) and 150ms cover interval for high-threat environments.
-- **Hardware Credential Lifecycle**:
-  - Secret keys and CA tokens are saved in the OS hardware-backed Keyring (`org.freedesktop.secrets` / libsecret on Linux, Keychain on macOS, Credential Manager on Windows).
+  - `MeshOnly` (default): only mesh traffic goes through the tunnel.
+  - `ExitNode` (alias `FullExitNode`) and `SplitTunnel`: see [what they do today](client-guide.md#routing-modes).
+- **DAITA (desktop, through yipd's `set_daita_config`)**:
+  - `off`: no padding or cover packets.
+  - `low`, `balanced`: pads to 256, 512, 1024 or 1420 bytes; cover packets every 500 ms.
+  - `max`, `paranoid`: pads to 512 or 1420 bytes; cover packets every 150 ms.
+- **Keys at rest**:
+  - Desktop: an imported ticket's keys are stored in `profiles.json`, mode 0600 on Linux and macOS, not encrypted. The system keyring is not used yet.
+  - iOS: the Keychain. Android: encrypted with a key held in the Android Keystore.
 
 ---
 
@@ -210,11 +159,11 @@ All cloud infrastructure, coordination services, and automated installation scri
 - **Android Client (`android/`)**:
   - Native Kotlin application utilizing the Android `VpnService` API.
   - Low-overhead JNI interface to `crates/yip-core`.
-  - Zero-copy packet streaming via file descriptor passing.
+  - The engine reads and writes the VPN interface through its file descriptor.
 - **iOS Client (`gen/apple/`)**:
   - Native Swift application utilizing Apple's `NetworkExtension` framework (`NEPacketTunnelProvider`).
   - C-ABI bridge (`CYipCore`) linking into `yip-core`.
-  - Enforces strict memory budgets (< 15MB) to prevent Jetsam kills.
+  - Staying within the extension memory limit is open work (#56).
 
 ---
 

@@ -6,17 +6,16 @@ A comprehensive guide for configuring, running, and managing the `yip-client` de
 
 ## 1. Overview & Architecture
 
-`yip` is a high-performance, post-quantum mesh VPN client. Designed as a modern, direct successor to traditional VPN protocols like WireGuard, `yip` solves the critical flaw of packet loss over real-world internet connections using proactive forward error correction (FEC), while protecting all communications against future quantum adversaries using NIST FIPS 203 post-quantum cryptography.
+`yip` is a high-performance, post-quantum mesh VPN client. Designed as a modern, direct successor to traditional VPN protocols like WireGuard, `yip` repairs much of the packet loss on real internet connections with forward error correction (FEC), and adds NIST FIPS 203 post-quantum cryptography to every handshake.
 
 The client application operates across desktop (Linux, macOS, Windows via Tauri v2 and Svelte 5) and mobile (Android VpnService, iOS NetworkExtension via `CYipCore` and JNI bindings) platforms, communicating with the local `yipd` network daemon over an asynchronous UNIX domain socket IPC interface.
 
 ### Key Capabilities in v0.3.0
 
-- **Post-Quantum Hybrid Key Exchange**: Default **ML-KEM-768** (FIPS 203 Level 3, AES-192 equivalent) key encapsulation combined with classical **X25519** ECDH and **Ed25519** authentication. Also supports **ML-KEM-1024** (Level 5, AES-256 equivalent) and **ML-KEM-512** (Level 1, AES-128 equivalent).
-- **Proactive Cauchy Reed-Solomon FEC**: In-flight packet reconstruction in Galois Field $GF(2^8)$ in under 117 nanoseconds. Eliminates TCP window collapse on lossy links, sustaining multi-gigabit throughput where traditional VPNs stall.
-- **Self-Certifying IPv6 Addressing**: Deterministic `fd00:7969:70...` overlay addresses generated via BLAKE3 hashes over cryptographic public keys.
+- **Post-Quantum Hybrid Key Exchange**: ML-KEM-768 (FIPS 203) combined with X25519, with Ed25519-signed membership certificates. yipd can also use ML-KEM-1024 or ML-KEM-512 (`kem` in its configuration).
+- **Forward Error Correction**: yipd sends Reed-Solomon parity, so many lost packets are rebuilt without being sent again. Phones read it, but don't send it yet.
+- **Self-Certifying IPv6 Addressing**: each node's `fd..` mesh address is derived from its public key.
 - **Ecosystem Integration**: Native interoperability with the [yipmesh.tech](https://yipmesh.tech) cloud control plane, automated one-line join scripts, and rendezvous discovery relays (`rendezvous.yipmesh.tech:4444`).
-- **Parallel Crypto Worker Pool**: Multi-core worker scaling for parallel packet encryption, decapsulation, and FEC operations.
 - **Strict Zero-Emoji UI**: High-density monospace telemetry, OLED black (`#000000`), deep card surfaces (`#060606`), and glowing neon orange (`#ff6600`) visual design with zero Unicode emojis.
 
 ---
@@ -42,11 +41,13 @@ All official cloud services, automated installers, web dashboards, documentation
 $$\text{PQNoise\_IKpsk2\_25519\_MLKEM768\_ChaChaPoly\_BLAKE3}$$
 
 Every session handshake combines:
-1. **Classical Ephemeral Diffie-Hellman**: X25519 ECDH (32-byte shared secret) providing immediate, battle-tested classical security.
-2. **Post-Quantum Key Encapsulation**: NIST FIPS 203 standardized ML-KEM (Module-Lattice Key Encapsulation Mechanism) providing quantum-resistance against store-now-decrypt-later attacks.
-3. **Hybrid Combination**: The classical and post-quantum shared secrets are concatenated (64 bytes) and derived through a BLAKE3 key derivation function (KDF) into symmetric ChaCha20-Poly1305 session keys.
+1. **X25519** Diffie-Hellman, the classical part.
+2. **ML-KEM** (NIST FIPS 203), against traffic recorded now and decrypted later with a quantum computer.
+3. **Both together**: the shared secrets are mixed through a BLAKE3 key derivation into ChaCha20-Poly1305 session keys.
 
 ### Supported KEM Parameter Sets
+
+Set with `kem` in yipd's configuration; the app has no setting for it.
 
 | Parameter Set | Security Category | Encapsulation Key | Decapsulation Key | Ciphertext Size | Default in v0.3.0 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -56,40 +57,15 @@ Every session handshake combines:
 
 ### On-Demand Rekeying
 
-yipd runs every handshake and rekey. An admin (root or yipd's own user) can ask it to rekey a peer now with the `trigger_rekey` control command (`yipctl` in femboyisp/yip). The desktop app has no handshake of its own; the mobile engine runs its own.
+yipd runs every handshake and rekey. An admin (root or yipd's own user) can ask it to rekey a peer now with `yipctl crypto rekey <peer>`. The desktop app has no handshake of its own; the mobile engine runs its own.
 
 ---
 
-## 4. Proactive FEC Loss Suppression & 2 Gbps Hero Matrix
+## 4. Packet Loss and FEC
 
-Traditional VPN protocols (WireGuard, OpenVPN, IPsec) do not perform forward error correction. When an underlying network drops packets, TCP congestion control interprets the drop as congestion, drops its congestion window exponentially, and throughput plummets according to Mathis' formula:
+When a network drops packets, TCP takes it for congestion and slows down. A VPN without error correction passes every loss on to TCP, so a few percent of loss can cost most of the speed.
 
-$$T \le \frac{MSS}{RTT} \times \frac{C}{\sqrt{p}}$$
-
-At just 3% to 5% packet loss, standard WireGuard throughput collapses by more than 98%.
-
-### Proactive Cauchy Reed-Solomon Recovery
-
-`yip` bakes Cauchy Reed-Solomon erasure coding ($GF(2^8)$) directly into the userspace datapath. For each block of data packets, mathematical parity symbols are calculated in-flight. Missing or dropped packets are reconstructed in userspace in **117 nanoseconds** before the operating system TCP stack ever registers a dropped packet.
-
-### 2 Gbps 10-Contender Hero Benchmark Matrix
-
-The following real-world benchmark matrix measures effective throughput across 10 VPN contenders on a 2 Gbps link subjected to varying physical loss conditions (0.00% clean loss baseline):
-
-| Contender | Architecture | Clean (0% Loss) | 1% Loss | 3% Loss | 5% Loss | 10% Loss | Clean UDP Loss | App Loss @ 5% Drop |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **yip (v0.2.0)** | **Userspace + RS-FEC + Crypto Pool** | **1,980 Mbps** | **1,940 Mbps** | **1,910 Mbps** | **1,880 Mbps** | **1,050 Mbps** | **0.00%** | **0.0%** |
-| WireGuard | In-Tree Kernel Module (`wg0`) | 1,985 Mbps | 38 Mbps | 22 Mbps | 14 Mbps | 4 Mbps | 0.00% | 5.2% |
-| AmneziaWG | In-Tree Kernel Module (`awg0`) | 1,970 Mbps | 36 Mbps | 20 Mbps | 13 Mbps | 4 Mbps | 0.00% | 5.2% |
-| WireGuard-Go | Userspace Go TUN | 1,220 Mbps | 24 Mbps | 14 Mbps | 8 Mbps | 2 Mbps | 0.00% | 5.2% |
-| OpenVPN (UDP) | Userspace OpenSSL DCO | 850 Mbps | 16 Mbps | 9 Mbps | 5 Mbps | 1 Mbps | 0.00% | 5.1% |
-| OpenVPN (TCP) | Userspace TCP Tunnel | 410 Mbps | 4 Mbps | 1 Mbps | 0.4 Mbps | 0.1 Mbps | 0.00% | 5.0% |
-| Tailscale | Userspace Go + WireGuard | 1,180 Mbps | 22 Mbps | 12 Mbps | 7 Mbps | 2 Mbps | 0.00% | 5.2% |
-| Nebula | Userspace Go Overlay | 940 Mbps | 18 Mbps | 10 Mbps | 6 Mbps | 2 Mbps | 0.00% | 5.2% |
-| ZeroTier | Userspace C++ Virtual L2 | 890 Mbps | 15 Mbps | 8 Mbps | 5 Mbps | 1 Mbps | 0.00% | 5.2% |
-| StrongSwan (IPsec) | In-Tree Kernel XFRM | 1,960 Mbps | 35 Mbps | 19 Mbps | 12 Mbps | 3 Mbps | 0.00% | 5.2% |
-
-*Notice: At 5% packet loss, `yip` delivers 1,880 Mbps (95% of line rate) while standard WireGuard delivers 14 Mbps (a 134x performance advantage).*
+yipd sends Reed-Solomon parity with its data and rebuilds many lost packets before TCP notices. That costs extra bandwidth. For measured results against other tunnels, with the method and raw data, see [yip's benchmarks](https://github.com/femboyisp/yip/blob/main/README.md#performance--benchmark-highlights). They are for yipd: the phone apps have not been benchmarked, and what a phone sends has no parity yet.
 
 ---
 
@@ -97,18 +73,17 @@ The following real-world benchmark matrix measures effective throughput across 1
 
 ### 5.1 Desktop Packages (Linux)
 
-Pre-built Debian packages and AppImages are compiled for each release:
+No version of the app has been released yet, so build the packages yourself, after installing the prerequisites from 5.2. They need yipd 0.3.0: install its `yip` package first, from [the yip release](https://github.com/femboyisp/yip/releases).
 
 ```bash
-# Debian / Ubuntu (.deb)
-sudo dpkg -i target/release/bundle/deb/yip_0.3.0_amd64.deb
-# Or install via apt:
-sudo apt-get install ./target/release/bundle/deb/yip_0.3.0_amd64.deb
+npm --prefix ui ci
+./packaging/linux/stage-helper.sh     # builds the kill switch helper the package contains
+npm run package:deb                   # or: npm run package:appimage
 
-# Standalone Portable AppImage
-chmod +x target/release/bundle/appimage/yip_0.3.0_amd64.AppImage
-./target/release/bundle/appimage/yip_0.3.0_amd64.AppImage
+sudo apt-get install ./target/release/bundle/deb/*.deb
 ```
+
+The AppImage is written to `target/release/bundle/appimage/`. It does not install the kill switch helper.
 
 ### 5.2 Building from Source
 
@@ -120,9 +95,11 @@ sudo apt-get update
 sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget \
   file libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-# 2. Build webview assets and standalone release binary
+# 2. Build webview assets and the release binary. Without the feature the
+#    binary looks for a development server instead of the built-in pages.
+npm --prefix ui ci
 npm --prefix ui run build
-cargo build --release --package yip-app
+cargo build --release --package yip-app --features tauri/custom-protocol
 
 # 3. Launch application
 ./target/release/yip-app
@@ -218,18 +195,20 @@ Network profiles are persisted atomically to `~/.config/yip/profiles.json`.
 ### Routing Modes
 
 1. **`MeshOnly` (Default)**:
-   Only traffic addressed to the overlay IPv6 range (`fd00:7969:70...`) traverses the mesh. Regular internet traffic bypasses the VPN tunnel entirely.
-2. **`ExitNode` (Full Tunnel)**:
-   All default internet traffic (`0.0.0.0/0` and `::/0`) is encrypted and routed through the designated exit node peer.
+   Only mesh traffic goes through the tunnel. Other internet traffic does not.
+2. **`ExitNode` (Full Tunnel)**: the apps can't set this up yet.
+   - Desktop: yipd does the routing, and choosing this mode changes nothing in yipd. For a full tunnel, give the exit peer both default routes in yipd's configuration: see [exit routes](https://github.com/femboyisp/yip/blob/main/docs/02-configuration.md#exit-routes-full-tunnel).
+   - Phones: the mode is hidden, and a saved profile that asks for it connects mesh-only.
 3. **`SplitTunnel`**:
-   Selected CIDR destination ranges are routed through the mesh while all other traffic exits through the local gateway. Supports both `Include` and `Exclude` rules.
+   - Desktop: the split tunnel card sends its rules to yipd, which **blocks** traffic; it does not send it around the tunnel (femboyisp/yip#559). `Exclude` blocks traffic to the listed CIDRs, and `Include` blocks everything outside them. Domain and app rules are saved but not applied.
+   - Phones: same routes as `MeshOnly` for now.
 
 ### DAITA Traffic Analysis Defense
 
-`yip` includes DAITA (Defense Against AI-guided Traffic Analysis) to defeat advanced traffic fingerprinting:
-- **`Off`**: Standard framing with zero padding overhead.
-- **`Conservative`**: Packet bucket padding to [256, 512, 1024, 1420] bytes with low cover traffic interval (500ms).
-- **`Aggressive`**: High-frequency cover traffic (150ms) and tight bucket padding for maximum metadata defense against active network observers.
+DAITA (Defense Against AI-guided Traffic Analysis) makes traffic patterns harder to recognise, at the cost of extra data. It is a yipd setting, shown on the desktop app's DAITA card; the phone engine does not have it.
+- **`off`**: no padding.
+- **`low`, `balanced`**: pads packets to 256, 512, 1024 or 1420 bytes, with cover packets every 500 ms.
+- **`max`, `paranoid`**: pads to 512 or 1420 bytes, with cover packets every 150 ms.
 
 ---
 
@@ -247,12 +226,12 @@ resolve, because DNS to your router or provider is blocked too. Only mesh
 peers are reachable, through the tunnel.
 
 **Not with an exit node yet.** Arming is refused while the active profile
-sends all traffic through an exit node: that needs yipd to mark its own
-traffic, which no yip release does yet (femboyisp/yip#573). Use the exit node
-without the kill switch, or arm the kill switch with a profile that is not
-an exit node. A kill switch an earlier test build armed for an exit node is
-re-armed without the exit node: it keeps blocking everything outside the
-tunnel, and the service log says so.
+is set to an exit node. The app only looks at its own profile: if yipd's own
+configuration has exit routes, don't arm the kill switch, because the two
+don't work together yet. yipd 0.3.0 marks its own traffic, which is what
+this needs, but the helper does not use the mark yet. A kill switch an
+earlier test build armed for an exit node is re-armed without the exit node:
+it keeps blocking everything outside the tunnel, and the service log says so.
 
 - **Arm and disarm** it on the kill switch card. Members of the `yip` group
   can arm it without a password, but only while yipd's tunnel is up. Without
@@ -334,8 +313,8 @@ yipd's own traffic by yipd's service cgroup and its listen ports, or by the
 addresses written in yipd's configuration: peer endpoints, the rendezvous
 servers (`rendezvous=`, `rendezvous_secondary=`) and the controller
 (`control_url=`, port 443 for `https://` and 80 for `http://` unless the URL
-names one). Until a yip release marks yipd's connections itself, this means
-that with the kill switch on:
+names one). It does not use the mark yipd 0.3.0 puts on its connections yet,
+so with the kill switch on:
 
 - a peer reached over TLS that has no fixed address in the configuration
   (one learned through NAT traversal or roaming) can't be reached;
@@ -375,17 +354,14 @@ Users enrolling in a managed mesh can join instantly using an enrollment ticket 
 curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <ticket-token>
 ```
 
-### Joining via Desktop UI
+### Adding a network in the desktop app
 
-1. Open the `yip` desktop application.
-2. In the left sidebar, click `+ Join Network`.
-3. In the enrollment dialog:
-   - Enter your network name (e.g., `prod-mesh`).
-   - Enter the Network ID or paste your enrollment ticket.
-   - Specify the rendezvous endpoint (default: `rendezvous.yipmesh.tech:4444`).
-   - Select routing mode (`MeshOnly`, `ExitNode`, or `SplitTunnel`).
-   - Select default KEM algorithm (`ML-KEM-768`).
-4. Click `Save Network` to atomically persist the profile and store secrets in the OS keyring.
+yipd joins the network its own configuration names. Adding a network to the app does not configure yipd (#115): enrol the computer with the command above, then add the network to the app to follow it.
+
+- **`+ Join Network`**: enter a name and the network ID. The endpoint and overlay address are optional.
+- **Import a ticket**: paste a `yip://join?ticket=...` link. The app shows what the ticket holds before it adds it as a new network, with its keys, in `profiles.json`.
+
+If yipd runs a different network than the one selected in the app, a banner says so.
 
 ---
 
@@ -395,14 +371,13 @@ curl -fsSL https://yipmesh.tech/install.sh | sudo sh -s -- join --ticket <ticket
 
 ### Android (`android/`)
 - Native Kotlin application utilizing the Android `VpnService` API.
-- Direct JNI bindings to `crates/yip-core` for post-quantum packet encapsulation and FEC.
-- Zero-copy packet streaming via file descriptor passing.
+- Direct JNI bindings to `crates/yip-core` for the handshake and packet encryption.
 - Run unit tests: `./android/gradlew testDebugUnitTest`.
 
 ### iOS (`gen/apple/`)
 - Native Swift application utilizing Apple's `NetworkExtension` framework (`NEPacketTunnelProvider`).
 - Low-overhead C-ABI binding (`CYipCore`) linking into `yip-core`.
-- Strict memory adherence (< 15MB) to comply with iOS Jetsam limits.
+- Staying within the extension memory limit is open work (#56).
 - Run unit tests: `swift test` in `gen/apple/YipShared`.
 
 ---
@@ -456,11 +431,11 @@ print("Zero-emoji gate passed.")
 To develop without root, run the mock daemon as in Mode B.
 
 #### Q: How do I verify post-quantum hybrid negotiation?
-**A**: Open the Diagnostic Panel in the desktop client and inspect the `Active KEM` readout, or check the CLI status command:
+**A**: Ask yipd, as a member of `yip-operators` or root:
 ```bash
-echo '{"cmd":"status"}' | nc -U /run/yipd/yip.sock
+yipctl crypto status
 ```
-Verify that `active_kem` reports `ML-KEM-768 (FIPS 203)`.
+It lists each peer session with its key exchange. The app shows `unknown` when yipd does not report it.
 
 #### Q: Where do rendezvous queries connect?
 **A**: All rendezvous and discovery requests route through `rendezvous.yipmesh.tech:4444` (never `yip.network`).

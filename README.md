@@ -8,7 +8,7 @@
 Official **desktop and mobile client applications** for the **[yip](https://github.com/femboyisp/yip)** post-quantum mesh VPN 
 
 - **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Talks to the local `yipd` service over its versioned control socket (`/run/yipd/yip.sock`, or `\\.\pipe\yipd` on Windows), using yip's own crates. yipd runs the tunnel; the app shows its state, peers, and live telemetry.
-- **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment, `yip-rendezvous` peer discovery, `MeshOnly` / `SplitTunnel` routing, and configurable DNS.
+- **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment, `yip-rendezvous` peer discovery, mesh-only routing, and configurable DNS.
 
 For the underlying VPN daemon (`yipd`), FEC engine, AF_XDP datapath, and benchmarks, see **[femboyisp/yip](https://github.com/femboyisp/yip)**.
 
@@ -16,13 +16,13 @@ For the underlying VPN daemon (`yipd`), FEC engine, AF_XDP datapath, and benchma
 
 ## Client Features
 
-- **Desktop Control Plane UI**: Manage `yipd` connections, inspect peer RTT/endpoints/PQ handshake status, toggle DAITA traffic shaping and split tunneling, and view rolling throughput/latency sparklines.
+- **Desktop Control Plane UI**: Manage `yipd` connections, inspect peer RTT/endpoints/PQ handshake status, set yipd's DAITA traffic shaping and split rules, and view rolling throughput/latency sparklines.
 - **Native iOS & Android VPN Clients**:
   - **iOS**: `YipApp` + `YipPacketTunnel` (`NEPacketTunnelProvider`) with `libyip_core.a` static FFI and App Group Keychain vault.
   - **Android**: Jetpack Compose app + `YipVpnService` with `libyip_core.so` JNI bridge and Android Keystore persistence.
 - **QR Code & Manual Profile Management**: Scan `yip://join?ticket=...` QR tickets from `yipmesh.tech/cloud`, or add, edit, switch, and remove profiles directly in the app.
-- **Tunneling Modes & Custom DNS**: `MeshOnly` (`fd00::/8`, the default) and `SplitTunnel`, with configurable DNS servers. `ExitNode` (Full Tunnel) is hidden until an exit gateway exists (femboyisp/yip#298); saved profiles that ask for it connect mesh-only.
-- **Hardware-Backed Key Storage**: Stores identity material in the OS Keychain / Keystore / Keyring.
+- **Routing & Custom DNS**: mesh-only routing (`MeshOnly`), with configurable DNS servers. `SplitTunnel` on a phone routes the same as `MeshOnly` for now. The apps can't set up a full tunnel yet: phones hide `ExitNode` and connect mesh-only, and on the desktop exit routes are set in yipd's own configuration. See [routing modes](docs/client-guide.md#routing-modes).
+- **Key Storage**: phones keep keys in the iOS Keychain or under an Android Keystore key. The desktop app keeps the keys of imported tickets in `~/.config/yip/profiles.json`, readable only by you (mode 0600 on Linux and macOS) and not encrypted; it does not use the system keyring yet. yipd keeps its own keys in its own configuration.
 - **Strict OLED Design System**: Pitch black (`#000000`), elevated card surfaces (`#060606`), neon orange accents (`#ff6600`), monospace telemetry, and zero emojis.
 
 ---
@@ -55,7 +55,7 @@ YIP_SOCKET=~/.yip/yipd.sock YIP_DAEMON_UID=$(id -u) npm --prefix ui run tauri de
 ```bash
 sudo systemctl start yipd
 sudo usermod -aG yip $USER   # read access to the control socket; log out and back in
-cargo run -p yip-app
+npm --prefix ui run tauri dev
 ```
 
 ### 3. Mobile Clients (iOS & Android)
