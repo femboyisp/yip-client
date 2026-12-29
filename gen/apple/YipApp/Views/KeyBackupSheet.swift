@@ -214,6 +214,7 @@ struct KeyBackupSheet: View {
                 SecretField(title: "Recovery phrase", text: $retyped)
                 SecretField(title: "Extra passphrase, if set", text: $retypedPass, hidden: true)
                 button("OPEN BACKUP", enabled: !retyped.isEmpty) {
+                    vpn.retryLoadingProfiles()
                     let (text, ph, pass, profiles) = (backupText, retyped, retypedPass, vpn.profiles)
                     run {
                         let pv = try KeyBackup.preview(backup: text, phrase: ph, passphrase: pass, profiles: profiles)

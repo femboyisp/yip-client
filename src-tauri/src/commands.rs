@@ -1259,10 +1259,13 @@ impl AppState {
     }
 
     pub fn delete_profile_inner(&self, profile_id: &str) -> Result<bool, String> {
-        let _ = self.keyring.delete_secret(profile_id);
         let mut store = self.profiles.lock().map_err(|e| e.to_string())?;
-        let removed = store.remove(profile_id).map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
+        let mut next = store.clone();
+        let removed = next.remove(profile_id).map_err(|e| e.to_string())?;
+        next.save().map_err(|e| e.to_string())?;
+        *store = next;
+        // Only once the profile is gone for good.
+        let _ = self.keyring.delete_secret(profile_id);
         Ok(removed)
     }
 
@@ -2146,6 +2149,13 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileForUi>, String> {
     state.list_profiles_for_ui_inner()
+}
+
+/// Why the saved networks couldn't be read, if so. Nothing is saved then.
+#[tauri::command]
+pub fn profiles_unreadable(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let store = state.profiles.lock().map_err(|e| e.to_string())?;
+    Ok(store.unreadable().map(str::to_string))
 }
 
 #[tauri::command]

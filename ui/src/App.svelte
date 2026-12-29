@@ -3,6 +3,7 @@
   import {
     getStatus,
     listProfiles,
+    profilesUnreadable,
     connectProfile,
     getSplitPushWarning,
     getActiveProfileId,
@@ -129,6 +130,8 @@
   // Set when the selected profile is for another network than yipd runs.
   let networkWarning = $state<string | null>(null);
   let switchError = $state<string | null>(null);
+  // Why the saved networks couldn't be read: the list is empty, not lost.
+  let unreadableProfiles = $state<string | null>(null);
 
   // Every profile switch goes through here: a failure (yipd down, or yipd
   // refusing the split rules) is shown, and the caller still refreshes.
@@ -330,6 +333,7 @@
 
     async function init() {
       try {
+        unreadableProfiles = await profilesUnreadable();
         const loadedProfiles = await listProfiles();
         profiles = loadedProfiles;
         // Start on the profile the tray and yipd use, not the first listed.
@@ -499,6 +503,16 @@
       </div>
     {/if}
 
+    {#if unreadableProfiles}
+      <div
+        role="alert"
+        data-testid="profiles-unreadable"
+        class="px-6 py-2 bg-red-950/40 border-b border-red-700 text-[11px] font-mono font-bold text-red-300"
+      >
+        {unreadableProfiles}
+      </div>
+    {/if}
+
     {#if networkWarning}
       <div
         role="status"
@@ -626,11 +640,14 @@
       />
 
       <!-- 7. Reed-Solomon Forward Error Correction (FEC) Redundancy & Loss Simulator -->
-      <FecDefenseCard
-        {activeProfile}
-        fecCounters={telemetry.fec_counters}
-        onupdate={handleUpdateFec}
-      />
+      <!-- A new card per network: its settings never carry over. -->
+      {#key activeProfile?.id}
+        <FecDefenseCard
+          {activeProfile}
+          fecCounters={telemetry.fec_counters}
+          onupdate={handleUpdateFec}
+        />
+      {/key}
 
       <!-- 8. Interactive Peer Topology Visualizer & RTT Heatmap Graph -->
       <PeerTopologyVisualizer
@@ -641,10 +658,13 @@
       <NatTraversalCard />
 
       <!-- 10. MagicDNS Overlay Splitter & Encrypted DoH/DoT Resolver -->
-      <MagicDnsCard
-        {activeProfile}
-        onupdate={handleUpdateDns}
-      />
+      <!-- A new card per network: its settings never carry over. -->
+      {#key activeProfile?.id}
+        <MagicDnsCard
+          {activeProfile}
+          onupdate={handleUpdateDns}
+        />
+      {/key}
 
       <!-- 11. BIP-39 Seed Phrase Backup & Hardware Key Recovery Wizard -->
       <MnemonicWizardCard

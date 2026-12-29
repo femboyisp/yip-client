@@ -35,6 +35,12 @@ public final class VpnManager: ObservableObject {
     @Published public var proxyEndpoint: String = "127.0.0.1:1080"
     @Published public var connectionMode: ConnectionMode = .auto
     @Published public var lastError: String?
+    /// Why the stored profiles couldn't be read, nil if they were. Nothing is
+    /// added or saved over them then.
+    @Published public private(set) var profilesUnreadable: String?
+    /// The stored profiles were read but are damaged, so trying again can't
+    /// help: `setAsideDamagedProfiles` can.
+    @Published public private(set) var profilesDamaged = false
 
     // Active profiles matching Android architecture
     @Published public var profiles: [Profile] = []
@@ -716,6 +722,8 @@ public final class VpnManager: ObservableObject {
     }
 
     private func addEnrolledProfile(_ profile: Profile) -> Result<Void, EnrolError> {
+        if profilesUnreadable != nil { loadPersistedProfiles() }
+        if let why = profilesUnreadable { return .failure(.profilesUnreadable(why)) }
         switch TicketEnrolment.adding(profile, to: self.profiles) {
         case .success(let updated):
             self.profiles = updated
@@ -727,6 +735,7 @@ public final class VpnManager: ObservableObject {
     }
 
     public func updateProfile(_ profile: Profile) {
+        guard profilesUnreadable == nil else { return }
         if let idx = self.profiles.firstIndex(where: { $0.id == profile.id }) {
             self.profiles[idx] = profile
         } else {
@@ -769,26 +778,26 @@ public final class VpnManager: ObservableObject {
     }
 
     private func savePersistedProfiles() {
+        guard profilesUnreadable == nil else { return }
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(self.profiles) else { return }
-
-        // Remove any legacy plaintext profile copies from UserDefaults (#80).
-        if let groupDefaults = UserDefaults(suiteName: appGroup) {
-            groupDefaults.removeObject(forKey: "enrolled_profiles")
-            groupDefaults.removeObject(forKey: "active_profile_id")
-        }
-        UserDefaults.standard.removeObject(forKey: "enrolled_profiles")
-        UserDefaults.standard.removeObject(forKey: "active_profile_id")
 
         let activeId = self.activeProfile?.id
         let profileIds = self.profiles.map(\.id)
         let group = self.appGroup
         let log = self.log
-        keychainQueue.async {
+        keychainQueue.async { [weak self] in
             let vault = KeychainVault(accessGroup: group)
             do {
                 try vault.saveSecret(key: "enrolled_profiles", secretData: data)
+                // Stored: remove any legacy plaintext copies (#80).
+                vault.removePlaintextCopies(
+                    of: ["enrolled_profiles", "active_profile_id"],
+                    from: [UserDefaults(suiteName: group) ?? .standard, .standard]
+                )
             } catch {
+                let message = "Your networks could not be saved: \(error.localizedDescription)"
+                Task { @MainActor in self?.lastError = message }
                 os_log("YIP failed to save enrolled_profiles to Keychain: %{public}@", log: log, type: .error, error.localizedDescription)
             }
             // "No active profile" is stored too, so the next start does not
@@ -818,6 +827,7 @@ public final class VpnManager: ObservableObject {
     /// changed. Never switches profile. Returns true when the replaced
     /// profile is the connected one, so it needs a reconnect.
     public func saveRestoredProfile(snapshot: [Profile], profile: Profile) throws -> Bool {
+        if let why = profilesUnreadable { throw KeyBackupError(why) }
         guard self.profiles == snapshot else {
             throw KeyBackupError("Your profiles changed while restoring. Open the backup again.")
         }
@@ -853,50 +863,98 @@ public final class VpnManager: ObservableObject {
         return needsReconnect
     }
 
+    private func markProfilesUnreadable(_ error: Error, damaged: Bool) {
+        profilesDamaged = damaged
+        profilesUnreadable = "Your saved networks can't be read (\(error.localizedDescription)). "
+            + "They are left as they are, and nothing can be added or changed. "
+            + (damaged
+                ? "The saved data is damaged. You can start over and restore your key backup."
+                : "Unlock the device and try again.")
+    }
+
+    /// Reads the stored profiles again after a failed read.
+    public func retryLoadingProfiles() {
+        if profilesUnreadable != nil { loadPersistedProfiles() }
+    }
+
+    /// Starts with an empty list when the stored profiles are damaged, once
+    /// the user confirmed it. The damaged data is kept under another name.
+    public func setAsideDamagedProfiles() {
+        guard profilesDamaged else { return }
+        let vault = KeychainVault(accessGroup: appGroup)
+        let stores = [UserDefaults(suiteName: appGroup) ?? .standard, .standard]
+        do {
+            let stored = try vault.loadSecret(key: "enrolled_profiles")
+            let aside = "enrolled_profiles_unreadable_\(Int(Date().timeIntervalSince1970))"
+            for (index, data) in (stored.map { [$0] } ?? legacyProfiles(stores)).enumerated() {
+                try vault.saveSecret(key: "\(aside)_\(index)", secretData: data)
+            }
+            if stored != nil {
+                try vault.deleteSecretIfExists(key: "enrolled_profiles")
+            } else {
+                vault.removePlaintextCopies(of: ["enrolled_profiles"], from: stores)
+            }
+        } catch {
+            lastError = "Your saved networks could not be set aside: \(error.localizedDescription)"
+            return
+        }
+        loadPersistedProfiles()
+    }
+
+    private func legacyProfiles(_ stores: [UserDefaults]) -> [Data] {
+        stores.compactMap { $0.data(forKey: "enrolled_profiles") }
+    }
+
     private func loadPersistedProfiles() {
         let userDefaults = UserDefaults(suiteName: appGroup) ?? UserDefaults.standard
         if let savedDns = userDefaults.string(forKey: "dns_servers"), !savedDns.isEmpty {
             self.settings.dnsServers = savedDns
         }
 
-        // Load profiles from Keychain first (#80); migrate & wipe any legacy UserDefaults copy.
+        // Load profiles from Keychain first (#80); migrate any legacy UserDefaults copy.
         let vault = KeychainVault(accessGroup: appGroup)
-        var data = try? vault.loadSecret(key: "enrolled_profiles")
-        var activeId = try? vault.loadSecretString(key: "active_profile_id")
-
-        if data != nil {
-            // Upgrading installs that already have Keychain entries must still wipe plaintext UserDefaults.
-            userDefaults.removeObject(forKey: "enrolled_profiles")
-            UserDefaults.standard.removeObject(forKey: "enrolled_profiles")
-        } else if let legacyData = userDefaults.data(forKey: "enrolled_profiles") ?? UserDefaults.standard.data(forKey: "enrolled_profiles") {
-            data = legacyData
-            do {
-                try vault.saveSecret(key: "enrolled_profiles", secretData: legacyData)
-                userDefaults.removeObject(forKey: "enrolled_profiles")
-                UserDefaults.standard.removeObject(forKey: "enrolled_profiles")
-            } catch {
-                os_log("YIP Keychain migration failed for enrolled_profiles: %{public}@", log: self.log, type: .error, error.localizedDescription)
-            }
-        }
-
-        if activeId != nil {
-            userDefaults.removeObject(forKey: "active_profile_id")
-            UserDefaults.standard.removeObject(forKey: "active_profile_id")
-        } else if let legacyActiveId = userDefaults.string(forKey: "active_profile_id") ?? UserDefaults.standard.string(forKey: "active_profile_id") {
-            activeId = legacyActiveId
-            do {
-                try vault.saveSecretString(key: "active_profile_id", secretString: legacyActiveId)
-                userDefaults.removeObject(forKey: "active_profile_id")
-                UserDefaults.standard.removeObject(forKey: "active_profile_id")
-            } catch {
-                os_log("YIP Keychain migration failed for active_profile_id: %{public}@", log: self.log, type: .error, error.localizedDescription)
-            }
-        }
-
-        guard let profileData = data,
-              let loaded = try? JSONDecoder().decode([Profile].self, from: profileData) else {
+        let stores = [userDefaults, UserDefaults.standard]
+        let stored: Data?
+        var activeId: String?
+        do {
+            stored = try vault.loadSecret(key: "enrolled_profiles")
+            activeId = try vault.loadSecretString(key: "active_profile_id")
+        } catch {
+            markProfilesUnreadable(error, damaged: false)
             return
         }
+        // Of two plaintext copies, the first readable one.
+        let legacy = legacyProfiles(stores)
+        let data = stored
+            ?? legacy.first { (try? JSONDecoder().decode([Profile].self, from: $0)) != nil }
+            ?? legacy.first
+        var loaded: [Profile] = []
+        if let data {
+            do {
+                loaded = try JSONDecoder().decode([Profile].self, from: data)
+            } catch {
+                markProfilesUnreadable(error, damaged: true)
+                return
+            }
+        }
+        profilesUnreadable = nil
+        profilesDamaged = false
+
+        // The plaintext copies go only once the Keychain holds readable data.
+        let legacyActiveId = stores.lazy.compactMap { $0.string(forKey: "active_profile_id") }.first
+        do {
+            if stored == nil, let data {
+                try vault.saveSecret(key: "enrolled_profiles", secretData: data)
+            }
+            if activeId == nil, let legacyActiveId {
+                activeId = legacyActiveId
+                try vault.saveSecretString(key: "active_profile_id", secretString: legacyActiveId)
+            }
+            vault.removePlaintextCopies(of: ["enrolled_profiles", "active_profile_id"], from: stores)
+        } catch {
+            os_log("YIP Keychain migration failed: %{public}@", log: self.log, type: .error, error.localizedDescription)
+        }
+        guard data != nil else { return }
 
         self.profiles = loaded
         // Only the stored active profile; never the first one by default.

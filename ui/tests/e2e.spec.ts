@@ -826,6 +826,44 @@ test.describe('YIP Client E2E Lifecycle', () => {
     await expect(page.getByText('443 (DoH) / 853 (DoT)')).toHaveCount(0);
   });
 
+  test('27b. DNS and FEC settings stay with their network', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'ROUTE ALL DNS: ON' }).click();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: /DISABLED 0% OVR Zero parity/i }).click();
+    await expect(page.getByText('FEC DISABLED')).toBeVisible();
+
+    // The other network has neither setting saved: it shows the defaults.
+    await page.getByRole('button', { name: /lab-quantum-net/i }).click();
+    await expect(page.getByText('NET: lab-pqc-net')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS: ON' })).toBeVisible();
+    await expect(page.getByText('FEC DISABLED')).toHaveCount(0);
+
+    await page.getByRole('button', { name: /femboy-mesh/i }).first().click();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS', exact: true })).toBeVisible();
+    await expect(page.getByText('FEC DISABLED')).toBeVisible();
+  });
+
+  test('27d. Changing a DNS setting keeps mDNS on', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'MDNS OFF' }).click();
+    await expect(page.getByRole('button', { name: 'MDNS ON' })).toBeVisible();
+    await page.getByRole('button', { name: 'ROUTE ALL DNS: ON' }).click();
+    await expect(page.getByRole('button', { name: 'ROUTE ALL DNS', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'MDNS ON' })).toBeVisible();
+  });
+
+  test('27c. Saved networks that cannot be read are reported', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByTestId('profiles-unreadable')).toHaveCount(0);
+    await page.addInitScript(() => {
+      (window as unknown as { __YIP_PREVIEW_PROFILES_UNREADABLE__?: string }).__YIP_PREVIEW_PROFILES_UNREADABLE__ =
+        "The saved networks can't be read";
+    });
+    await page.reload();
+    await expect(page.getByTestId('profiles-unreadable')).toContainText("can't be read");
+  });
+
   test('28. Key backup: phrase seals the keys into a file, verified with the phrase typed again, restored after a preview', async ({ page }) => {
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     await page.goto('/');

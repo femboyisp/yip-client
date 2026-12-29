@@ -166,6 +166,28 @@ data class Profile(
     val relays: List<String> = emptyList()
 )
 
+/**
+ * What the profile editor saves: `existing` with the edited fields, so its
+ * keys, certificate and relays stay. A new profile gets a random id.
+ */
+fun editedProfile(
+    existing: Profile?,
+    name: String,
+    networkId: String,
+    overlayIp: String,
+    endpoint: String,
+    routeMode: RouteMode
+): Profile {
+    val base = existing ?: Profile(com.femboyisp.yip.qr.TicketEnrolment.randomProfileId(), name, networkId, overlayIp)
+    return base.copy(
+        name = name,
+        networkId = networkId,
+        overlayIp = overlayIp,
+        endpoint = endpoint,
+        routeMode = routeMode
+    )
+}
+
 enum class DaitaMode(val label: String, val description: String) {
     OFF(
         label = "Off",

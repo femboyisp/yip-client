@@ -33,11 +33,15 @@ public struct TicketPreview: Equatable, Identifiable {
 /// Why an enrolled profile was not added.
 public enum EnrolError: LocalizedError, Equatable {
     case idExists
+    /// The stored profiles couldn't be read; the text says so.
+    case profilesUnreadable(String)
 
     public var errorDescription: String? {
         switch self {
         case .idExists:
             return "A profile with this id already exists. It was not replaced."
+        case .profilesUnreadable(let why):
+            return why
         }
     }
 }

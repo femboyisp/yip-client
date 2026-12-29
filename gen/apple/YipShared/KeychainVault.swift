@@ -68,6 +68,12 @@ public final class KeychainVault {
     /// Optional explicit flag to force in-memory storage (e.g. in test suites or unentitled environments).
     public var useInMemoryStore: Bool = false
 
+    /// errSecMissingEntitlement: an unsigned build or test runner, for which
+    /// the Keychain can never hold anything. Only then is memory used. Any
+    /// other failure (a locked device, say) is thrown: the stored items are
+    /// still there.
+    private static let missingEntitlement: OSStatus = -34018
+
     private static let lock = NSLock()
     private static var inMemoryStore: [String: [String: Data]] = [:]
 
@@ -130,7 +136,7 @@ public final class KeychainVault {
     // MARK: - Public Secret Operations
 
     /// Saves a secret to the Keychain.
-    /// Deletes any existing item for `key` before inserting the new entry.
+    /// An existing item is updated in place, so a failure leaves it as it was.
     ///
     /// - Parameters:
     ///   - key: Identifier / account key for the secret.
@@ -143,20 +149,16 @@ public final class KeychainVault {
         }
 
 #if canImport(Security)
-        // Delete any existing item for this key to prevent duplicate item errors
-        do {
-            try deleteSecret(key: key)
-        } catch KeychainError.itemNotFound {
-            // Expected when saving for the first time
+        let attributes: [String: Any] = [
+            kSecValueData as String: secretData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        var status = SecItemUpdate(baseQuery(for: key) as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            let query = baseQuery(for: key).merging(attributes) { _, new in new }
+            status = SecItemAdd(query as CFDictionary, nil)
         }
-
-        var query = baseQuery(for: key)
-        query[kSecValueData as String] = secretData
-        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-
-        let status = SecItemAdd(query as CFDictionary, nil)
-        if status == -34018 || status == -25293 || status == -25308 {
-            // Unentitled CLI / test runner environment fallback
+        if status == Self.missingEntitlement {
             useInMemoryStore = true
             saveToInMemoryStore(key: key, data: secretData)
             return
@@ -187,7 +189,7 @@ public final class KeychainVault {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
 
-        if status == -34018 || status == -25293 || status == -25308 {
+        if status == Self.missingEntitlement {
             useInMemoryStore = true
             return loadFromInMemoryStore(key: key)
         }
@@ -223,7 +225,7 @@ public final class KeychainVault {
         let query = baseQuery(for: key)
         let status = SecItemDelete(query as CFDictionary)
 
-        if status == -34018 || status == -25293 || status == -25308 {
+        if status == Self.missingEntitlement {
             useInMemoryStore = true
             try deleteFromInMemoryStore(key: key)
             return
@@ -256,7 +258,7 @@ public final class KeychainVault {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         let status = SecItemCopyMatching(query as CFDictionary, nil)
-        if status == -34018 || status == -25293 || status == -25308 {
+        if status == Self.missingEntitlement {
             useInMemoryStore = true
             return hasInInMemoryStore(key: key)
         }
@@ -264,6 +266,16 @@ public final class KeychainVault {
 #else
         return hasInInMemoryStore(key: key)
 #endif
+    }
+
+    /// Removes the plaintext copies older versions kept in `stores` (#80).
+    /// Call it after the values were read from or saved to this vault. A
+    /// vault in memory keeps them: they are the only lasting copy then.
+    public func removePlaintextCopies(of keys: [String], from stores: [UserDefaults]) {
+        guard !useInMemoryStore else { return }
+        for store in stores {
+            for key in keys { store.removeObject(forKey: key) }
+        }
     }
 
     /// Deletes a secret if present, ignoring item not found.

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import {
     formatRtt,
     getDnsConfig,
@@ -86,26 +85,24 @@
     }
   }
 
-  async function loadConfig() {
-    try {
-      if (activeProfile?.magic_dns) {
-        config = { ...activeProfile.magic_dns };
-      } else {
-        config = await getDnsConfig(activeProfile?.id);
-      }
-    } catch (e) {
-      console.warn('Failed to load DNS config:', e);
-    }
-  }
-
-  onMount(() => {
-    loadConfig();
-  });
-
+  // A profile without saved DNS settings (one just restored, say) shows the
+  // defaults, not what the card showed before.
   $effect(() => {
-    if (activeProfile?.magic_dns) {
-      config = { ...activeProfile.magic_dns };
+    const profile = activeProfile;
+    if (profile?.magic_dns) {
+      config = { ...profile.magic_dns };
+      return;
     }
+    let stale = false;
+    getDnsConfig(profile?.id)
+      .then((loaded) => {
+        // mDNS is saved on the profile itself too: keep it.
+        if (!stale) config = { ...loaded, mdns_enabled: profile?.mdns_enabled ?? loaded.mdns_enabled };
+      })
+      .catch((e) => console.warn('Failed to load DNS config:', e));
+    return () => {
+      stale = true;
+    };
   });
 
   async function persistConfig(updated: MagicDnsConfig) {

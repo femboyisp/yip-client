@@ -791,6 +791,8 @@ struct ProfileData {
 pub struct ProfileStore {
     path: PathBuf,
     data: ProfileData,
+    /// Why the file at `path` couldn't be read. It is never overwritten then.
+    unreadable: Option<String>,
 }
 
 /// Create `path`, which must not exist yet, owner-only (0600 on Unix).
@@ -865,7 +867,26 @@ impl ProfileStore {
         Self {
             path,
             data: ProfileData::default(),
+            unreadable: None,
         }
+    }
+
+    /// [`Self::load`] for the app's start: if the file is there but can't be
+    /// read, the store is empty, [`Self::unreadable`] says why, and
+    /// [`Self::save`] refuses, so the file and its keys stay as they are.
+    pub fn open(path: PathBuf) -> Self {
+        Self::load(path.clone()).unwrap_or_else(|e| Self {
+            unreadable: Some(format!(
+                "The saved networks in {} can't be read ({e}). The file is left as it is, \
+                 and nothing can be saved. Repair or move the file, then restart the app.",
+                path.display()
+            )),
+            ..Self::new(path)
+        })
+    }
+
+    pub fn unreadable(&self) -> Option<&str> {
+        self.unreadable.as_deref()
     }
 
     pub fn path(&self) -> &Path {
@@ -873,7 +894,8 @@ impl ProfileStore {
     }
 
     pub fn load(path: PathBuf) -> Result<Self, YipError> {
-        if !path.exists() {
+        // Only a file that is certainly missing means "no networks yet".
+        if !path.try_exists()? {
             return Ok(Self::new(path));
         }
         // profiles.json holds private keys: tighten a file an older build
@@ -884,10 +906,17 @@ impl ProfileStore {
         let content = fs::read_to_string(&path)?;
         let data: ProfileData = serde_json::from_str(&content)
             .map_err(|e| YipError::Profile(format!("JSON parse error: {e}")))?;
-        Ok(Self { path, data })
+        Ok(Self {
+            path,
+            data,
+            unreadable: None,
+        })
     }
 
     pub fn save(&self) -> Result<(), YipError> {
+        if let Some(why) = &self.unreadable {
+            return Err(YipError::Profile(why.clone()));
+        }
         let parent = self.path.parent().unwrap_or_else(|| Path::new(""));
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;

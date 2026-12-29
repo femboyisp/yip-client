@@ -50,9 +50,48 @@ class VpnRepository(
     @Synchronized
     private fun ensureLoaded() {
         if (loaded || appContext == null) return
-        loaded = true
-        loadPersistedProfiles()
+        // Stored profiles that couldn't be read are tried again on the next
+        // call. Until then nothing is added or saved over them.
+        loaded = loadPersistedProfiles()
+        _profilesUnreadable.value = if (loaded) null else PROFILES_UNREADABLE
     }
+
+    private val _profilesUnreadable = MutableStateFlow<String?>(null)
+
+    /** Why the stored profiles couldn't be read, null if they were. */
+    val profilesUnreadable: StateFlow<String?> = _profilesUnreadable.asStateFlow()
+
+    /** Reads the stored profiles again after a failed read. */
+    fun retryLoadingProfiles() {
+        scope.launch(Dispatchers.IO) { ensureLoaded() }
+    }
+
+    /**
+     * Starts with an empty list after a failed read, once the user confirmed
+     * it. The unreadable data is kept under another name, not deleted.
+     */
+    fun startOverUnreadableProfiles() {
+        scope.launch(Dispatchers.IO) { setAsideUnreadableProfiles() }
+    }
+
+    @Synchronized
+    private fun setAsideUnreadableProfiles() {
+        val ctx = appContext ?: return
+        ensureLoaded()
+        if (_profilesUnreadable.value == null) return
+        try {
+            com.femboyisp.yip.security.KeystoreVault.setAside(ctx, "enrolled_profiles")
+        } catch (e: Exception) {
+            _saveError.value = "Your saved networks could not be set aside: ${e.message}"
+            return
+        }
+        ensureLoaded()
+    }
+
+    private val _saveError = MutableStateFlow<String?>(null)
+
+    /** Why the last save of the profiles failed, null if it worked. */
+    val saveError: StateFlow<String?> = _saveError.asStateFlow()
 
     private val initialProfiles = emptyList<Profile>()
     private val initialPeers = emptyList<PeerInfo>()
@@ -371,6 +410,7 @@ class VpnRepository(
     @Synchronized
     fun enrollProfile(profile: Profile): EnrolResult {
         ensureLoaded()
+        _profilesUnreadable.value?.let { return EnrolResult.Refused(it) }
         if (_profiles.value.any { it.id == profile.id }) {
             return EnrolResult.Refused(
                 "A profile with this id already exists. It was not replaced."
@@ -386,6 +426,7 @@ class VpnRepository(
     @Synchronized
     fun updateProfile(profile: Profile) {
         ensureLoaded()
+        if (_profilesUnreadable.value != null) return
         val current = _profiles.value
         val updated = if (current.any { it.id == profile.id }) {
             current.map { if (it.id == profile.id) profile else it }
@@ -428,7 +469,7 @@ class VpnRepository(
     private var persistGeneration = 0L
     private var persistedGeneration = 0L
 
-    private fun profilesJson(list: List<Profile>): String {
+    internal fun profilesJson(list: List<Profile>): String {
         val array = org.json.JSONArray()
         for (p in list) {
             val obj = JSONObject().apply {
@@ -462,6 +503,7 @@ class VpnRepository(
     /** Returns false when a newer save already wrote, so this one was skipped. */
     private fun persist(ctx: Context, generation: Long, list: List<Profile>, activeId: String?, sync: Boolean): Boolean {
         synchronized(persistLock) {
+            check(_profilesUnreadable.value == null) { PROFILES_UNREADABLE }
             if (generation < persistedGeneration) return false
             com.femboyisp.yip.security.KeystoreVault.saveSecureString(ctx, "enrolled_profiles", profilesJson(list), sync)
             // "No active profile" is stored too (as NO_ACTIVE_PROFILE), so the
@@ -470,6 +512,7 @@ class VpnRepository(
                 ctx, "active_profile_id", activeId ?: NO_ACTIVE_PROFILE, sync
             )
             persistedGeneration = generation
+            _saveError.value = null
             return true
         }
     }
@@ -485,6 +528,7 @@ class VpnRepository(
             try {
                 persist(ctx, generation, currentProfiles, activeId, sync = false)
             } catch (e: Exception) {
+                _saveError.value = "Your networks could not be saved: ${e.message}"
                 Log.e("VpnRepository", "Failed to persist profiles: ${e.message}", e)
             }
         }
@@ -538,49 +582,17 @@ class VpnRepository(
     // Every change to the profile list or the active profile holds this
     // object's lock, so a restore (#114) can't race another change.
     @Synchronized
-    private fun loadPersistedProfiles() {
-        val ctx = appContext ?: return
+    private fun loadPersistedProfiles(): Boolean {
+        val ctx = appContext ?: return true
         val savedDns = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "dns_servers")
         if (!savedDns.isNullOrBlank()) {
             _settings.value = _settings.value.copy(dnsServers = savedDns)
         }
-        val profilesJson = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "enrolled_profiles") ?: return
+        val profilesJson = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "enrolled_profiles")
+            ?: return !com.femboyisp.yip.security.KeystoreVault.hasSecureString(ctx, "enrolled_profiles")
         val activeId = com.femboyisp.yip.security.KeystoreVault.loadSecureString(ctx, "active_profile_id")
         try {
-            val array = org.json.JSONArray(profilesJson)
-            val list = mutableListOf<Profile>()
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                list.add(
-                    Profile(
-                        id = obj.getString("id"),
-                        name = obj.getString("name"),
-                        networkId = obj.getString("networkId"),
-                        overlayIp = obj.getString("overlayIp"),
-                        endpoint = obj.optString("endpoint", ""),
-                        routeMode = RouteMode.from(obj.optString("routeMode", "MeshOnly")),
-                        caPublic = obj.optString("caPublic", ""),
-                        memberCertHex = obj.optString("memberCertHex", ""),
-                        rootsHex = obj.optString("rootsHex", ""),
-                        localPrivateHex = obj.optString("localPrivateHex", ""),
-                        localPqSeedHex = obj.optString("localPqSeedHex", ""),
-                        memberSignPrivateHex = obj.optString("memberSignPrivateHex", ""),
-                        obfPskHex = obj.optString("obfPskHex", ""),
-                        controlUrl = obj.optString("controlUrl", ""),
-                        controlTicket = obj.optString("controlTicket", ""),
-                        nodeId = obj.optString("nodeId", ""),
-                        relays = buildList {
-                            val arr = obj.optJSONArray("relays")
-                            if (arr != null) {
-                                for (j in 0 until arr.length()) {
-                                    val r = arr.optString(j, "").trim()
-                                    if (r.isNotEmpty()) add(r)
-                                }
-                            }
-                        }
-                    )
-                )
-            }
+            val list = profilesFromJson(profilesJson)
             _profiles.value = list
             val active = storedActiveProfile(list, activeId)
             if (active != null) {
@@ -593,7 +605,9 @@ class VpnRepository(
             showStoredAddress()
         } catch (e: Exception) {
             Log.w("VpnRepository", "Failed to deserialize enrolled profiles: ${e.message}")
+            return false
         }
+        return true
     }
 
     fun enrollProfile(
@@ -674,6 +688,49 @@ class VpnRepository(
 sealed class EnrolResult {
     data class Added(val profile: Profile) : EnrolResult()
     data class Refused(val reason: String) : EnrolResult()
+}
+
+internal const val PROFILES_UNREADABLE =
+    "Your saved networks can't be read right now. They are left as they are, and nothing can be added or changed. " +
+        "Try again, or restart the phone. If that doesn't help, start over and restore your key backup."
+
+/** The stored profiles; throws if the text is damaged. */
+internal fun profilesFromJson(json: String): List<Profile> {
+    val array = org.json.JSONArray(json)
+    val list = mutableListOf<Profile>()
+    for (i in 0 until array.length()) {
+        val obj = array.getJSONObject(i)
+        list.add(
+            Profile(
+                id = obj.getString("id"),
+                name = obj.getString("name"),
+                networkId = obj.getString("networkId"),
+                overlayIp = obj.getString("overlayIp"),
+                endpoint = obj.optString("endpoint", ""),
+                routeMode = RouteMode.from(obj.optString("routeMode", "MeshOnly")),
+                caPublic = obj.optString("caPublic", ""),
+                memberCertHex = obj.optString("memberCertHex", ""),
+                rootsHex = obj.optString("rootsHex", ""),
+                localPrivateHex = obj.optString("localPrivateHex", ""),
+                localPqSeedHex = obj.optString("localPqSeedHex", ""),
+                memberSignPrivateHex = obj.optString("memberSignPrivateHex", ""),
+                obfPskHex = obj.optString("obfPskHex", ""),
+                controlUrl = obj.optString("controlUrl", ""),
+                controlTicket = obj.optString("controlTicket", ""),
+                nodeId = obj.optString("nodeId", ""),
+                relays = buildList {
+                    val arr = obj.optJSONArray("relays")
+                    if (arr != null) {
+                        for (j in 0 until arr.length()) {
+                            val r = arr.optString(j, "").trim()
+                            if (r.isNotEmpty()) add(r)
+                        }
+                    }
+                }
+            )
+        )
+    }
+    return list
 }
 
 /** Stored as the active profile id when no profile is active. */

@@ -246,6 +246,27 @@ public struct TunnelDirectorySession {
 }
 
 extension Profile {
+    /// What the profile editor saves: `existing` with the edited fields, so
+    /// its keys, certificate and relays stay. A new profile gets a random id.
+    public static func edited(
+        _ existing: Profile?,
+        name: String,
+        networkId: String,
+        overlayIp: String,
+        endpoint: String,
+        routeMode: RouteMode
+    ) -> Profile {
+        var profile = existing ?? Profile(
+            id: TicketEnrolment.randomProfileId(), name: name, networkId: networkId, overlayIp: overlayIp
+        )
+        profile.name = name
+        profile.networkId = networkId
+        profile.overlayIp = overlayIp
+        profile.endpoint = endpoint
+        profile.routeMode = routeMode
+        return profile
+    }
+
     /// True only for networks issued by yipmesh.tech. yipmesh.tech gives each
     /// network its own CA, so there is no fixed root key to match: a network
     /// with a control URL (yip-ctrl) is yipmesh-issued only if that URL is a

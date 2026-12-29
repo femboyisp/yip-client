@@ -37,6 +37,23 @@ final class KeychainVaultTests: XCTestCase {
         XCTAssertFalse(vault.hasSecret(key: key))
     }
 
+    func testPlaintextCopiesStayWhileTheVaultIsOnlyInMemory() throws {
+        let suite = "test.yip.plaintext.\(UUID().uuidString)"
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        store.set("networks", forKey: "enrolled_profiles")
+        store.set("dns", forKey: "dns_servers")
+
+        KeychainVault(accessGroup: "test.group.femboyisp.yip", useInMemoryStore: true)
+            .removePlaintextCopies(of: ["enrolled_profiles"], from: [store])
+        XCTAssertEqual(store.string(forKey: "enrolled_profiles"), "networks")
+
+        KeychainVault(accessGroup: "test.group.femboyisp.yip")
+            .removePlaintextCopies(of: ["enrolled_profiles"], from: [store])
+        XCTAssertNil(store.string(forKey: "enrolled_profiles"))
+        XCTAssertEqual(store.string(forKey: "dns_servers"), "dns")
+    }
+
     func testDeleteNonexistentSecretThrowsItemNotFound() {
         let vault = KeychainVault(accessGroup: "test.group.femboyisp.yip", useInMemoryStore: true)
         let key = "definitely_nonexistent_key_9999"

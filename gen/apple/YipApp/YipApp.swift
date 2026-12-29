@@ -4,6 +4,7 @@ import YipShared
 @main
 public struct YipApp: App {
     @StateObject private var vpnManager = VpnManager.shared
+    @Environment(\.scenePhase) private var scenePhase
     /// A yip:// link waiting for the user's decision. Nothing is stored and
     /// the active profile is not touched until they confirm.
     @State private var links = PendingLinkGate()
@@ -40,6 +41,10 @@ public struct YipApp: App {
                     .id(preview.id)
                     .padding(16)
                     .presentationDetents([.large])
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    // The Keychain may have been locked when the app started.
+                    if phase == .active { vpnManager.retryLoadingProfiles() }
                 }
                 .onChange(of: links.shown?.id) { _, id in
                     vpnManager.linkPreviewOpen = id != nil
