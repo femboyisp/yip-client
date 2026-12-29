@@ -208,6 +208,15 @@ fn frame_init_payload_for(
 
 /// Split a plain Init. The authenticated form must agree with the outer type.
 pub fn parse_init_payload(payload: &[u8]) -> Option<([u8; TAI64N_LEN], &[u8])> {
+    use PqKemAlgorithm::{MlKem1024, MlKem512, MlKem768};
+    parse_init_payload_for(payload, &[MlKem512, MlKem768, MlKem1024])
+}
+
+/// Network callers require the exact padding width for their configured KEM.
+fn parse_init_payload_for<'a>(
+    payload: &'a [u8],
+    kems: &[PqKemAlgorithm],
+) -> Option<([u8; TAI64N_LEN], &'a [u8])> {
     let (&form, rest) = payload.split_first()?;
     let (ts, field) = rest.split_first_chunk::<TAI64N_LEN>()?;
     match form {
@@ -216,13 +225,9 @@ pub fn parse_init_payload(payload: &[u8]) -> Option<([u8; TAI64N_LEN], &[u8])> {
             let (length, padded) = field.split_first_chunk::<2>()?;
             let len = usize::from(u16::from_be_bytes(*length));
             if !(1..=MAX_INIT_CERT_LEN).contains(&len)
-                || ![
-                    PqKemAlgorithm::MlKem512,
-                    PqKemAlgorithm::MlKem768,
-                    PqKemAlgorithm::MlKem1024,
-                ]
-                .into_iter()
-                .any(|kem| padded.len() == padded_cert_len(kem, len))
+                || !kems
+                    .iter()
+                    .any(|&kem| padded.len() == padded_cert_len(kem, len))
                 || padded[len..].iter().any(|&b| b != 0)
             {
                 return None;
@@ -545,11 +550,9 @@ impl WireHandshake {
         let init_payload = handshake
             .read_message(msg1)
             .map_err(|e| YipError::Crypto(format!("PQNoise read msg1 failed: {e}")))?;
-        let (peer_tai64n, peer_cert_slice) =
-            parse_init_payload(&init_payload).ok_or_else(|| {
-                YipError::Crypto(
-                    "HandshakeInit payload has no plain form and timestamp".to_string(),
-                )
+        let (peer_tai64n, peer_cert_slice) = parse_init_payload_for(&init_payload, &[kem])
+            .ok_or_else(|| {
+                YipError::Crypto("invalid HandshakeInit payload or certificate padding".to_string())
             })?;
         let peer_cert_bytes = peer_cert_slice.to_vec();
 
@@ -890,6 +893,12 @@ mod tests {
             let cert_offset = 1 + TAI64N_LEN;
             assert_eq!(plain.len(), cert_offset + 2 + size);
             assert_eq!(parse_init_payload(&plain).unwrap().1, b"abc");
+            for configured in [MlKem512, MlKem768, MlKem1024] {
+                assert_eq!(
+                    parse_init_payload_for(&plain, &[configured]).is_some(),
+                    kem == configured
+                );
+            }
             let echo = frame_init_payload_for(kem, Some(&cookie), b"abc").unwrap();
             assert_eq!(echo[0], INIT_FORM_COOKIE_PADDED);
             let (got_cookie, field) = echo[cert_offset..].split_at(cookie.len());

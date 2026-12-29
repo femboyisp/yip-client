@@ -77,14 +77,12 @@ if [[ -n ${YIP_BIN_DIR:-} ]]; then
     [[ -x "$tests" ]]
     cases=$("$tests" --list --ignored --format terse | sed -n 's/: test$//p')
     [[ -n $cases ]]
-    while IFS= read -r name; do
-        timeout 170s unshare --user --map-root-user --net --mount --propagation private \
-            --pid --fork --mount-proc bash -ec '
-                [[ $$ == 1 && $EUID == 0 && $(ip link show | grep -c "^[0-9]") == 1 ]]
-                mount -t tmpfs tmpfs /run
-                mkdir /run/home
-                export HOME=/run/home TMPDIR=/run TOKIO_WORKER_THREADS=1
-                exec "$1" --exact "$2" --ignored --test-threads=1
-            ' bash "$tests" "$name"
-    done <<< "$cases"
+    xargs -d '\n' -n1 -P4 timeout 170s unshare --user --map-root-user --net --mount --propagation private \
+        --pid --fork --mount-proc bash -ec '
+            [[ $$ == 1 && $EUID == 0 && $(ip link show | grep -c "^[0-9]") == 1 ]]
+            mount -t tmpfs tmpfs /run
+            mkdir /run/home
+            export HOME=/run/home TMPDIR=/run TOKIO_WORKER_THREADS=1
+            exec "$1" --exact "$2" --ignored --test-threads=1
+        ' bash "$tests" <<< "$cases"
 fi
