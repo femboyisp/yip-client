@@ -28,7 +28,7 @@ All official cloud services, automated installers, web dashboards, documentation
 > The canonical domain is `yipmesh.tech` (and subdomains such as `rendezvous.yipmesh.tech`). Do not use the legacy `yip.network` domain for any endpoints, configuration parameters, or coordination services.
 
 - **Official Web Platform**: [https://yipmesh.tech](https://yipmesh.tech)
-- **Automated Linux Installer**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh`
+- **yipd Installer (Linux servers)**: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh`. For a computer that runs the desktop app, install the `yip` package instead ([5.1](#51-desktop-packages-linux)): it also sets up the `yip` group and `yipctl`.
 - **Default Public Rendezvous Relay**: `rendezvous.yipmesh.tech:4444`
 
 ---
@@ -350,13 +350,13 @@ From a shell, the same is `yip-netguard killswitch arm --tunnel yip0
 
 yipd reads its whole configuration, including the network certificate, from `/etc/yip/yipd.conf`. There is no command that joins with a ticket.
 
-1. Install yip: `curl -fsSL https://yipmesh.tech/install.sh | sudo sh`
+1. Install the `yip` 0.3.0 package from [the yip release](https://github.com/femboyisp/yip/releases). It also creates the `yip` group and the `yipctl` command, which the app and this guide use.
 2. Generate a `yipd.conf` on [yipmesh.tech/cloud](https://yipmesh.tech/cloud) and install it:
 
    ```bash
    sudo install -m 0600 yipd.conf /etc/yip/yipd.conf
    ```
-3. Start yipd: `sudo systemctl enable --now yipd`
+3. Start yipd: `sudo systemctl enable --now yipd` (with systemd; on Void, enable its runit service)
 
 ### Adding a network in the desktop app
 
