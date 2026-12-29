@@ -634,3 +634,29 @@ fn test_profiles_json_is_owner_only() {
     store.save().unwrap();
     assert_eq!(mode(&path), 0o600);
 }
+
+#[test]
+fn an_unreadable_file_is_reported_and_never_overwritten() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("profiles.json");
+    let new = ProfileStore::open(path.clone());
+    assert!(new.unreadable().is_none());
+    new.save().unwrap();
+    assert!(ProfileStore::open(path.clone()).unreadable().is_none());
+
+    for broken in [&b"{\"profiles\": [{\"id\": \"home\""[..], b"\xff\xfe"] {
+        fs::write(&path, broken).unwrap();
+        let mut store = ProfileStore::open(path.clone());
+        let why = store.unreadable().unwrap().to_string();
+        assert!(why.contains(path.to_str().unwrap()), "{why}");
+        store
+            .add(Profile::new(
+                "new".into(),
+                "net".into(),
+                RouteMode::MeshOnly,
+            ))
+            .unwrap();
+        assert!(store.save().is_err());
+        assert_eq!(fs::read(&path).unwrap(), broken);
+    }
+}

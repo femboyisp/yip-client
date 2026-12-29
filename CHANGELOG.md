@@ -37,6 +37,16 @@ the whole mesh.
 
 ### Fixed
 
+- Android, iOS and macOS: editing a profile keeps its keys, certificate,
+  relays and controller. Saving an edit erased them.
+- All apps: saved networks that can't be read are left as they are, and the
+  app says so and saves nothing over them. The list came up empty before, and
+  the next change replaced it. The desktop app also wrote its new list to
+  whatever folder it was started in.
+- iOS and macOS: a failed Keychain write no longer deletes the stored item
+  first, and a locked Keychain is an error, not a silent switch to memory.
+- Desktop: the DNS and FEC cards show and save the settings of the selected
+  network. After a switch they could save the last network's.
 - Mobile: the tunnel could stop for good when the app read its status at the
   moment the engine updated its peers.
 - Desktop: the peer list loads again with yipd 0.3.0. A peer that has both

@@ -35,6 +35,9 @@ public final class VpnManager: ObservableObject {
     @Published public var proxyEndpoint: String = "127.0.0.1:1080"
     @Published public var connectionMode: ConnectionMode = .auto
     @Published public var lastError: String?
+    /// Why the stored profiles couldn't be read, nil if they were. Nothing is
+    /// added or saved over them then.
+    @Published public private(set) var profilesUnreadable: String?
 
     // Active profiles matching Android architecture
     @Published public var profiles: [Profile] = []
@@ -716,6 +719,8 @@ public final class VpnManager: ObservableObject {
     }
 
     private func addEnrolledProfile(_ profile: Profile) -> Result<Void, EnrolError> {
+        if profilesUnreadable != nil { loadPersistedProfiles() }
+        if let why = profilesUnreadable { return .failure(.profilesUnreadable(why)) }
         switch TicketEnrolment.adding(profile, to: self.profiles) {
         case .success(let updated):
             self.profiles = updated
@@ -727,6 +732,7 @@ public final class VpnManager: ObservableObject {
     }
 
     public func updateProfile(_ profile: Profile) {
+        guard profilesUnreadable == nil else { return }
         if let idx = self.profiles.firstIndex(where: { $0.id == profile.id }) {
             self.profiles[idx] = profile
         } else {
@@ -769,26 +775,28 @@ public final class VpnManager: ObservableObject {
     }
 
     private func savePersistedProfiles() {
+        guard profilesUnreadable == nil else { return }
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(self.profiles) else { return }
-
-        // Remove any legacy plaintext profile copies from UserDefaults (#80).
-        if let groupDefaults = UserDefaults(suiteName: appGroup) {
-            groupDefaults.removeObject(forKey: "enrolled_profiles")
-            groupDefaults.removeObject(forKey: "active_profile_id")
-        }
-        UserDefaults.standard.removeObject(forKey: "enrolled_profiles")
-        UserDefaults.standard.removeObject(forKey: "active_profile_id")
 
         let activeId = self.activeProfile?.id
         let profileIds = self.profiles.map(\.id)
         let group = self.appGroup
         let log = self.log
-        keychainQueue.async {
+        keychainQueue.async { [weak self] in
             let vault = KeychainVault(accessGroup: group)
             do {
                 try vault.saveSecret(key: "enrolled_profiles", secretData: data)
+                // Stored: remove any legacy plaintext copies (#80).
+                if !vault.useInMemoryStore {
+                    for defaults in [UserDefaults(suiteName: group), UserDefaults.standard] {
+                        defaults?.removeObject(forKey: "enrolled_profiles")
+                        defaults?.removeObject(forKey: "active_profile_id")
+                    }
+                }
             } catch {
+                let message = "Your networks could not be saved: \(error.localizedDescription)"
+                Task { @MainActor in self?.lastError = message }
                 os_log("YIP failed to save enrolled_profiles to Keychain: %{public}@", log: log, type: .error, error.localizedDescription)
             }
             // "No active profile" is stored too, so the next start does not
@@ -818,6 +826,7 @@ public final class VpnManager: ObservableObject {
     /// changed. Never switches profile. Returns true when the replaced
     /// profile is the connected one, so it needs a reconnect.
     public func saveRestoredProfile(snapshot: [Profile], profile: Profile) throws -> Bool {
+        if let why = profilesUnreadable { throw KeyBackupError(why) }
         guard self.profiles == snapshot else {
             throw KeyBackupError("Your profiles changed while restoring. Open the backup again.")
         }
@@ -853,6 +862,12 @@ public final class VpnManager: ObservableObject {
         return needsReconnect
     }
 
+    private func markProfilesUnreadable(_ error: Error) {
+        profilesUnreadable = "Your saved networks can't be read right now (\(error.localizedDescription)). "
+            + "They are left as they are, and nothing can be added or changed. "
+            + "Unlock or restart the device and open the app again."
+    }
+
     private func loadPersistedProfiles() {
         let userDefaults = UserDefaults(suiteName: appGroup) ?? UserDefaults.standard
         if let savedDns = userDefaults.string(forKey: "dns_servers"), !savedDns.isEmpty {
@@ -861,7 +876,13 @@ public final class VpnManager: ObservableObject {
 
         // Load profiles from Keychain first (#80); migrate & wipe any legacy UserDefaults copy.
         let vault = KeychainVault(accessGroup: appGroup)
-        var data = try? vault.loadSecret(key: "enrolled_profiles")
+        var data: Data?
+        do {
+            data = try vault.loadSecret(key: "enrolled_profiles")
+        } catch {
+            markProfilesUnreadable(error)
+            return
+        }
         var activeId = try? vault.loadSecretString(key: "active_profile_id")
 
         if data != nil {
@@ -893,10 +914,17 @@ public final class VpnManager: ObservableObject {
             }
         }
 
-        guard let profileData = data,
-              let loaded = try? JSONDecoder().decode([Profile].self, from: profileData) else {
-            return
+        var loaded: [Profile] = []
+        if let data {
+            do {
+                loaded = try JSONDecoder().decode([Profile].self, from: data)
+            } catch {
+                markProfilesUnreadable(error)
+                return
+            }
         }
+        profilesUnreadable = nil
+        guard data != nil else { return }
 
         self.profiles = loaded
         // Only the stored active profile; never the first one by default.

@@ -98,6 +98,7 @@ fun TunnelScreen(
     val activeProfile by repository.activeProfile.collectAsStateWithLifecycle()
     val profiles by repository.profiles.collectAsStateWithLifecycle()
     val tunnelProfileId by repository.tunnelProfileId.collectAsStateWithLifecycle()
+    val profilesUnreadable by repository.profilesUnreadable.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -253,6 +254,15 @@ fun TunnelScreen(
         }
 
         Spacer(modifier = Modifier.height(24.dp))
+
+        profilesUnreadable?.let { why ->
+            Text(
+                text = why,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFFEF4444),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+            )
+        }
 
         // The tunnel keeps the profile it was started with.
         tunnelNotice(vpnState.status, profiles.firstOrNull { it.id == tunnelProfileId }, activeProfile)?.let { notice ->
@@ -686,8 +696,8 @@ private fun ProfileEditorDialog(
                     val cleanIp = overlayIp.trim()
                     if (cleanNet.isNotEmpty() && cleanIp.isNotEmpty()) {
                         onSave(
-                            Profile(
-                                id = existing?.id ?: "prof-${System.currentTimeMillis()}",
+                            com.femboyisp.yip.data.editedProfile(
+                                existing = existing,
                                 name = name.trim().ifEmpty { cleanNet },
                                 networkId = cleanNet,
                                 overlayIp = cleanIp,

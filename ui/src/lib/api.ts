@@ -1188,6 +1188,20 @@ export async function listProfiles(): Promise<Profile[]> {
   return [...mockProfiles];
 }
 
+/**
+ * Why the saved networks couldn't be read, or null. Nothing is saved then.
+ * Browser preview only: set `window.__YIP_PREVIEW_PROFILES_UNREADABLE__` to a
+ * message (E2E suite).
+ */
+export async function profilesUnreadable(): Promise<string | null> {
+  if (isTauriEnvironment()) {
+    return await invoke<string | null>('profiles_unreadable');
+  }
+  return (
+    (window as unknown as { __YIP_PREVIEW_PROFILES_UNREADABLE__?: string }).__YIP_PREVIEW_PROFILES_UNREADABLE__ ?? null
+  );
+}
+
 /** Add a new profile; an existing id is refused (adding never replaces). */
 export async function addProfile(profile: Profile): Promise<void> {
   if (isTauriEnvironment()) {
@@ -2085,12 +2099,13 @@ let mockDnsConfig: MagicDnsConfig = {
   route_all_dns: true,
   records: [],
 };
+const defaultMockDnsConfig: MagicDnsConfig = { ...mockDnsConfig };
 
 export async function getDnsConfig(profileId?: string): Promise<MagicDnsConfig> {
   if (isTauriEnvironment()) {
     return await invoke<MagicDnsConfig>('get_dns_config', { profileId });
   }
-  return { ...mockDnsConfig };
+  return { ...(mockProfiles.find((p) => p.id === profileId)?.magic_dns ?? defaultMockDnsConfig) };
 }
 
 export async function updateDnsConfig(

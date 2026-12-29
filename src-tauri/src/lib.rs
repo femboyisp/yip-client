@@ -203,8 +203,7 @@ pub fn run() {
 
     let state = AppState::new(
         IpcClient::new(socket_path),
-        ProfileStore::load(profile_path)
-            .unwrap_or_else(|_| ProfileStore::new(PathBuf::from("profiles.json"))),
+        ProfileStore::open(profile_path),
         TelemetryEngine::new(30),
         keyring,
     );
@@ -323,6 +322,7 @@ pub fn run() {
             commands::connect_profile,
             commands::disconnect,
             commands::list_profiles,
+            commands::profiles_unreadable,
             commands::save_profile,
             commands::delete_profile,
             commands::list_peers,

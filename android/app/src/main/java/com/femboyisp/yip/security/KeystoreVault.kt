@@ -251,6 +251,10 @@ object KeystoreVault {
         }
     }
 
+    /** Whether a value is stored for `key`, readable or not. */
+    fun hasSecureString(context: Context, key: String): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).contains("enc_${key}")
+
     @Synchronized
     fun loadSecureString(context: Context, key: String): String? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

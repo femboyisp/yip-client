@@ -168,6 +168,36 @@ class VpnRepositoryTest {
     }
 
     @Test
+    fun testEditingAProfileKeepsItsKeys() {
+        val stored = Profile(
+            "p1", "Home", "net-1", "fd00::1/64", "192.0.2.1:51820", RouteMode.MESH_ONLY,
+            caPublic = "01", memberCertHex = "02", rootsHex = "03", localPrivateHex = "04",
+            localPqSeedHex = "05", memberSignPrivateHex = "06", obfPskHex = "07",
+            controlUrl = "https://ctrl.example", controlTicket = "08", nodeId = "09",
+            relays = listOf("192.0.2.2:4444")
+        )
+        val edited = editedProfile(stored, "Work", "net-2", "fd00::2/64", "192.0.2.3:1", RouteMode.SPLIT_TUNNEL)
+        assertEquals(
+            stored.copy(
+                name = "Work", networkId = "net-2", overlayIp = "fd00::2/64",
+                endpoint = "192.0.2.3:1", routeMode = RouteMode.SPLIT_TUNNEL
+            ),
+            edited
+        )
+        assertEquals("p1", edited.id)
+        // Every field survives being stored, and damaged text is an error,
+        // not an empty list.
+        val json = VpnRepository().profilesJson(listOf(edited))
+        assertEquals(listOf(edited), profilesFromJson(json))
+        org.junit.Assert.assertThrows(org.json.JSONException::class.java) {
+            profilesFromJson(json.dropLast(5))
+        }
+        val made = editedProfile(null, "New", "net-3", "fd00::3/64", "", RouteMode.MESH_ONLY)
+        assertEquals("New", made.name)
+        assertTrue(made.id.isNotBlank())
+    }
+
+    @Test
     fun testEnrolNeverReplacesAndNeverSwitches() {
         val repo = VpnRepository()
         val a = Profile("p1", "Profile 1", "net-1", "fd00::1/64", localPrivateHex = "aa".repeat(32))

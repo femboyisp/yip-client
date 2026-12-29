@@ -2148,6 +2148,13 @@ pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileForUi>, St
     state.list_profiles_for_ui_inner()
 }
 
+/// Why the saved networks couldn't be read, if so. Nothing is saved then.
+#[tauri::command]
+pub fn profiles_unreadable(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let store = state.profiles.lock().map_err(|e| e.to_string())?;
+    Ok(store.unreadable().map(str::to_string))
+}
+
 #[tauri::command]
 pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<(), String> {
     state.save_profile_from_ui_inner(profile)

@@ -3,6 +3,29 @@ import XCTest
 
 final class ModelsTests: XCTestCase {
 
+    func testEditingAProfileKeepsItsKeys() {
+        let stored = Profile(
+            id: "p1", name: "Home", networkId: "net-1", overlayIp: "fd00::1/64", endpoint: "192.0.2.1:51820",
+            caPublic: "01", cert: "02", roots: "03", localPrivate: "04", localPqSeed: "05",
+            memberSignPrivate: "06", obfPsk: "07", controlUrl: "https://ctrl.example", controlTicket: "08",
+            controlNodeId: "09", directoryNodeId: "10", relays: ["192.0.2.2:4444"]
+        )
+        var expected = stored
+        expected.name = "Work"
+        expected.networkId = "net-2"
+        expected.overlayIp = "fd00::2/64"
+        expected.endpoint = "192.0.2.3:1"
+        expected.routeMode = .splitTunnel
+        let edited = Profile.edited(
+            stored, name: "Work", networkId: "net-2", overlayIp: "fd00::2/64",
+            endpoint: "192.0.2.3:1", routeMode: .splitTunnel
+        )
+        XCTAssertEqual(edited, expected)
+        XCTAssertFalse(Profile.edited(
+            nil, name: "New", networkId: "net-3", overlayIp: "fd00::3/64", endpoint: "", routeMode: .meshOnly
+        ).id.isEmpty)
+    }
+
     func testProfileInitialization() {
         let profile = Profile(
             id: "prof-test-1",

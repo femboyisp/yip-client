@@ -68,6 +68,10 @@ public struct TunnelView: View {
                         proxyBanner
                     }
 
+                    if let why = vpn.profilesUnreadable {
+                        errorBanner(why)
+                    }
+
                     if let err = vpn.lastError {
                         errorBanner(err)
                     }
@@ -758,8 +762,8 @@ private struct ProfileEditorSheet: View {
                             let cleanIp = overlayIp.trimmingCharacters(in: .whitespacesAndNewlines)
                             let cleanEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !cleanNet.isEmpty, !cleanIp.isEmpty else { return }
-                            let profile = Profile(
-                                id: existing?.id ?? "prof-\(Int(Date().timeIntervalSince1970 * 1000))",
+                            let profile = Profile.edited(
+                                existing,
                                 name: cleanName.isEmpty ? cleanNet : cleanName,
                                 networkId: cleanNet,
                                 overlayIp: cleanIp,
