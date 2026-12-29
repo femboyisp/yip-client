@@ -55,6 +55,7 @@ PY
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
 cargo +1.100 metadata --format-version 1 >/dev/null
 cargo +1.100 test --locked -p daemon-probe --test cross
+cargo +1.100 test --locked -p yip-core --test crypto_tests
 cargo +1.100 test --locked -p yip-core --test yipd_interop_tests --no-run
 cargo +1.100 clippy --locked -p yip-core --lib --test mobile_tests --test yipd_interop_tests -- -D warnings
 # The engine tests need UDP loopback, including IPv6. Only configure the

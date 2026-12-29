@@ -50,16 +50,16 @@ fn test_kem_algorithm_metadata_and_serde() {
 
     assert_eq!(
         PROTOCOL_NAME,
-        b"PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3"
+        b"PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3_v3"
     );
     assert_eq!(PROTOCOL_NAME_MLKEM768, PROTOCOL_NAME);
     assert_eq!(
         PROTOCOL_NAME_MLKEM512,
-        b"PQNoise_IKpsk2_25519_MLKEM512_ChaChaPoly_BLAKE3"
+        b"PQNoise_IKpsk2_25519_MLKEM512_ChaChaPoly_BLAKE3_v3"
     );
     assert_eq!(
         PROTOCOL_NAME_MLKEM1024,
-        b"PQNoise_IKpsk2_25519_MLKEM1024_ChaChaPoly_BLAKE3"
+        b"PQNoise_IKpsk2_25519_MLKEM1024_ChaChaPoly_BLAKE3_v3"
     );
 
     for algo in [
