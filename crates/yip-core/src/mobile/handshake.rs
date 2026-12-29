@@ -528,7 +528,7 @@ impl WireHandshake {
         msg_id: u32,
     ) -> Result<ResponderHandshakeOutcome, YipError> {
         if init_pkt.len() < min_init_len(kem)
-            || init_pkt.first() != Some(&(YipPacketType::HandshakeInit as u8))
+            || YipPacketType::from_byte(init_pkt[0]) != Some(YipPacketType::HandshakeInit)
         {
             return Err(YipError::Crypto(
                 "expected HandshakeInit packet".to_string(),
@@ -784,7 +784,10 @@ mod tests {
         assert!(format!("{pending:?}").contains("WireHandshake"));
         assert_eq!(init_dgs.len(), 3);
         let init = reassemble(&init_dgs);
-        assert_eq!(init[0], YipPacketType::HandshakeInit as u8);
+        assert_eq!(
+            YipPacketType::from_byte(init[0]),
+            Some(YipPacketType::HandshakeInit)
+        );
 
         let outcome = WireHandshake::respond_with_kem(
             only_private(&resp_kp.private),

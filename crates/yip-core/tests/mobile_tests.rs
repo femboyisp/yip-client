@@ -2583,11 +2583,17 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
                 };
                 assert_eq!(dst, remote_node);
                 assert!(payload.len() <= MAX_HANDSHAKE_DATAGRAM_LEN);
-                if rekey && payload.first() == Some(&(YipPacketType::Data as u8)) {
+                if rekey
+                    && payload.first().copied().and_then(YipPacketType::from_byte)
+                        == Some(YipPacketType::Data)
+                {
                     continue; // an empty answer to the data above
                 }
                 if let Some(reply) = reassembler.process_datagram(&payload).unwrap() {
-                    assert_eq!(reply[0], YipPacketType::HandshakeResp as u8);
+                    assert_eq!(
+                        YipPacketType::from_byte(reply[0]),
+                        Some(YipPacketType::HandshakeResp)
+                    );
                     assert!(reply.len() > MAX_HANDSHAKE_DATAGRAM_LEN);
                     return reply;
                 }
@@ -2751,7 +2757,10 @@ async fn expect_init(sock: &tokio::net::UdpSocket, responder: &[u8; 32], route: 
                 .process_datagram_from(Some(src), &buf[..n])
                 .unwrap()
             {
-                assert_eq!(init[0], YipPacketType::HandshakeInit as u8);
+                assert_eq!(
+                    YipPacketType::from_byte(init[0]),
+                    Some(YipPacketType::HandshakeInit)
+                );
                 assert!(init.len() >= yip_crypto::FLIGHT_1_BASE_LEN);
                 assert!(init_mac1_ok(&Mac1Key::new(responder), &init), "{route}");
                 return;
