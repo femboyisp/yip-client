@@ -18,23 +18,22 @@
 
   let { activeProfile, fecCounters, onupdate }: Props = $props();
 
-  let config = $state<FecConfig>({
+  const defaultConfig: FecConfig = {
     mode: 'Adaptive',
     redundancy_pct: 12,
     data_shards: 10,
     parity_shards: 2,
     adaptive_scaling: true,
     max_burst_recovery: 2,
-  });
+  };
+  let config = $state<FecConfig>({ ...defaultConfig });
 
   let simulation = $state<FecSimulationResult | null>(null);
   let selectedDropPattern = $state<'none' | 'light' | 'dual' | 'burst'>('dual');
   let saving = $state(false);
 
   $effect(() => {
-    if (activeProfile?.fec_config) {
-      config = { ...activeProfile.fec_config };
-    }
+    config = { ...(activeProfile?.fec_config ?? defaultConfig) };
   });
 
   async function applyPreset(mode: FecMode) {

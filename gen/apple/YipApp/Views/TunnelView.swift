@@ -14,6 +14,7 @@ public struct TunnelView: View {
     @State private var editingProfile: Profile? = nil
     /// The profile the running tunnel uses, waiting for "remove and disconnect".
     @State private var confirmRemoval: Profile? = nil
+    @State private var confirmStartOver = false
     @State private var copiedToast = false
     @State private var glowPhase = false
 
@@ -70,6 +71,19 @@ public struct TunnelView: View {
 
                     if let why = vpn.profilesUnreadable {
                         errorBanner(why)
+                        if vpn.profilesDamaged {
+                            Button("Start over") { confirmStartOver = true }
+                                .foregroundColor(.neonOrange)
+                                .alert("Start with an empty list?", isPresented: $confirmStartOver) {
+                                    Button("Start over", role: .destructive) { vpn.setAsideDamagedProfiles() }
+                                    Button("Cancel", role: .cancel) {}
+                                } message: {
+                                    Text("Your saved networks and their keys won't be shown again, and this can't be undone in the app. Add them again with new tickets or restore your key backup.")
+                                }
+                        } else {
+                            Button("Try again") { vpn.retryLoadingProfiles() }
+                                .foregroundColor(.neonOrange)
+                        }
                     }
 
                     if let err = vpn.lastError {

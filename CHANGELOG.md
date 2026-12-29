@@ -43,8 +43,15 @@ the whole mesh.
   app says so and saves nothing over them. The list came up empty before, and
   the next change replaced it. The desktop app also wrote its new list to
   whatever folder it was started in.
+  On the phones and the Mac you can try again, or start with an empty list if
+  the data is damaged for good.
+- Android: a new vault key is never made while networks encrypted with the old
+  one are stored, and a failed save is shown.
+- iOS and macOS: old plaintext copies are removed only once the Keychain holds
+  the networks.
 - iOS and macOS: a failed Keychain write no longer deletes the stored item
   first, and a locked Keychain is an error, not a silent switch to memory.
+- Desktop: a network whose removal can't be saved stays in the list.
 - Desktop: the DNS and FEC cards show and save the settings of the selected
   network. After a switch they could save the last network's.
 - Mobile: the tunnel could stop for good when the app read its status at the

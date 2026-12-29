@@ -99,12 +99,14 @@ fun TunnelScreen(
     val profiles by repository.profiles.collectAsStateWithLifecycle()
     val tunnelProfileId by repository.tunnelProfileId.collectAsStateWithLifecycle()
     val profilesUnreadable by repository.profilesUnreadable.collectAsStateWithLifecycle()
+    val saveError by repository.saveError.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     var showProfileSheet by remember { mutableStateOf(false) }
     // The profile the running tunnel uses, waiting for "remove and disconnect".
     var confirmRemoval by remember { mutableStateOf<Profile?>(null) }
+    var confirmStartOver by remember { mutableStateOf(false) }
     var showProfileEditor by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<Profile?>(null) }
     val sheetState = rememberModalBottomSheetState()
@@ -255,13 +257,23 @@ fun TunnelScreen(
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        profilesUnreadable?.let { why ->
+        for (why in listOfNotNull(profilesUnreadable, saveError)) {
             Text(
                 text = why,
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFFEF4444),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
             )
+        }
+        if (profilesUnreadable != null) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                TextButton(onClick = { repository.retryLoadingProfiles() }) {
+                    Text("Try again", color = NeonOrange)
+                }
+                TextButton(onClick = { confirmStartOver = true }) {
+                    Text("Start over", color = TextSecondary)
+                }
+            }
         }
 
         // The tunnel keeps the profile it was started with.
@@ -367,6 +379,29 @@ fun TunnelScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmRemoval = null }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
+    if (confirmStartOver) {
+        AlertDialog(
+            onDismissRequest = { confirmStartOver = false },
+            containerColor = SurfaceCard,
+            title = { Text("Start with an empty list?", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Your saved networks and their keys won't be shown again, and this can't be undone in the app. Add them again with new tickets or restore your key backup.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    repository.setAsideUnreadableProfiles()
+                    confirmStartOver = false
+                }) { Text("Start over", color = NeonOrange) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStartOver = false }) { Text("Cancel", color = TextSecondary) }
             }
         )
     }

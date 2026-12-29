@@ -61,6 +61,32 @@ class VpnRepository(
     /** Why the stored profiles couldn't be read, null if they were. */
     val profilesUnreadable: StateFlow<String?> = _profilesUnreadable.asStateFlow()
 
+    /** Reads the stored profiles again after a failed read. */
+    fun retryLoadingProfiles() = ensureLoaded()
+
+    /**
+     * Starts with an empty list after a failed read, once the user confirmed
+     * it. The unreadable data is kept under another name, not deleted.
+     */
+    @Synchronized
+    fun setAsideUnreadableProfiles() {
+        val ctx = appContext ?: return
+        ensureLoaded()
+        if (_profilesUnreadable.value == null) return
+        try {
+            com.femboyisp.yip.security.KeystoreVault.setAside(ctx, "enrolled_profiles")
+        } catch (e: Exception) {
+            _saveError.value = "Your saved networks could not be set aside: ${e.message}"
+            return
+        }
+        ensureLoaded()
+    }
+
+    private val _saveError = MutableStateFlow<String?>(null)
+
+    /** Why the last save of the profiles failed, null if it worked. */
+    val saveError: StateFlow<String?> = _saveError.asStateFlow()
+
     private val initialProfiles = emptyList<Profile>()
     private val initialPeers = emptyList<PeerInfo>()
 
@@ -494,7 +520,9 @@ class VpnRepository(
         scope.launch(Dispatchers.IO) {
             try {
                 persist(ctx, generation, currentProfiles, activeId, sync = false)
+                _saveError.value = null
             } catch (e: Exception) {
+                _saveError.value = "Your networks could not be saved: ${e.message}"
                 Log.e("VpnRepository", "Failed to persist profiles: ${e.message}", e)
             }
         }
@@ -658,7 +686,7 @@ sealed class EnrolResult {
 
 internal const val PROFILES_UNREADABLE =
     "Your saved networks can't be read right now. They are left as they are, and nothing can be added or changed. " +
-        "Restart the phone and open the app again."
+        "Try again, or restart the phone. If that doesn't help, start over and restore your key backup."
 
 /** The stored profiles; throws if the text is damaged. */
 internal fun profilesFromJson(json: String): List<Profile> {

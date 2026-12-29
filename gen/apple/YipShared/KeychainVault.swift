@@ -268,6 +268,16 @@ public final class KeychainVault {
 #endif
     }
 
+    /// Removes the plaintext copies older versions kept in `stores` (#80).
+    /// Call it after the values were read from or saved to this vault. A
+    /// vault in memory keeps them: they are the only lasting copy then.
+    public func removePlaintextCopies(of keys: [String], from stores: [UserDefaults]) {
+        guard !useInMemoryStore else { return }
+        for store in stores {
+            for key in keys { store.removeObject(forKey: key) }
+        }
+    }
+
     /// Deletes a secret if present, ignoring item not found.
     ///
     /// - Parameter key: Identifier / account key for the secret to delete.

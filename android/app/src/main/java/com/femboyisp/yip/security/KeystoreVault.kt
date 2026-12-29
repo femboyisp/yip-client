@@ -136,6 +136,9 @@ object KeystoreVault {
             if (keyStore.containsAlias(KEY_ALIAS)) {
                 return true
             }
+            // Never replace the key while networks encrypted with it are
+            // stored: a new key could never decrypt them.
+            if (hasSecureString(context, "enrolled_profiles")) return false
 
             val keyGenerator = KeyGenerator.getInstance(
                 KeyProperties.KEY_ALGORITHM_AES,
@@ -254,6 +257,19 @@ object KeystoreVault {
     /** Whether a value is stored for `key`, readable or not. */
     fun hasSecureString(context: Context, key: String): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).contains("enc_${key}")
+
+    /** Moves the stored value of `key` out of the way, still encrypted. */
+    @Synchronized
+    fun setAside(context: Context, key: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val aside = "${key}_unreadable_${System.currentTimeMillis()}"
+        val editor = prefs.edit()
+        for (part in listOf("enc_", "iv_")) {
+            prefs.getString(part + key, null)?.let { editor.putString(part + aside, it) }
+            editor.remove(part + key)
+        }
+        check(editor.commit()) { "Could not set the stored networks aside" }
+    }
 
     @Synchronized
     fun loadSecureString(context: Context, key: String): String? {
