@@ -1,4 +1,4 @@
-//! The phone engine against a released yipd, over real UDP and a real TUN
+//! The phone engine against a matching yipd, over real UDP and a real TUN
 //! device on yipd's side.
 //!
 //! Needs root in a network namespace of its own and the yip binaries, so the

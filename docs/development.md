@@ -116,8 +116,10 @@ binaries. Each test gets its own network and mount namespaces.
 YIP_BIN_DIR=/path/to/yip/target/release scripts/e2e/handshake-v3.sh /path/to/yip
 ```
 
-Before merging, point every yip dependency and the phone CI binaries at
-the same v3 revision or release. Plan a coordinated mesh upgrade.
+The temporary git pins and the phone CI binaries must use the same
+revision. When v3 ships, update the yip dependencies and the phone test
+binaries together and remove the git allowlist entry from `deny.toml`.
+Desktop package and upgrade tests continue to use released packages.
 
 ---
 

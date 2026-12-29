@@ -142,7 +142,7 @@ jobs:
       - name: Install test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y nftables socat jq
+          sudo apt-get install -y nftables socat jq cmake clang libclang-dev pkg-config
 
       - name: Download and verify the yip packages
         env:
@@ -158,11 +158,46 @@ jobs:
           dirname "$(find "$PWD/yip-bin" -type f -name yipd -not -path "*/contrib/*")" > yip-bin/dir
           "$(cat yip-bin/dir)/yipd" --version
 
-      - name: Run the phone engine against the released yipd
+      # Until the v3 release, test phones against the same revision as
+      # yip-core. Keep using the released packages for the upgrade tests.
+      - name: Read the phone protocol revision
+        id: protocol
+        run: |
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import re, tomllib
+          repo = "https://github.com/femboyisp/yip.git"
+          with open("crates/yip-core/Cargo.toml", "rb") as f:
+              core = tomllib.load(f)
+          deps = core["dependencies"].copy()
+          for target in core["target"].values():
+              deps.update(target.get("dependencies", {}))
+          rev = deps["yip-crypto"]["rev"]
+          if not re.fullmatch("[0-9a-f]{40}", rev):
+              raise SystemExit("expected the full yip revision")
+          for name, dep in deps.items():
+              if name.startswith("yip-") and name != "yip-conf":
+                  if dep.get("git") != repo or dep.get("rev") != rev:
+                      raise SystemExit(f"{name} must use the same yip revision")
+          print("rev=" + rev)
+          PYTHON
+
+      - name: Checkout the matching yip daemon
+        uses: actions/checkout@v4
+        with:
+          repository: femboyisp/yip
+          ref: ${{ steps.protocol.outputs.rev }}
+          path: phone-yip
+          persist-credentials: false
+
+      - name: Build the matching yip binaries
+        working-directory: phone-yip
+        run: cargo build --release --locked -p yipd -p yip-ca -p yip-ctrl -p yip-rendezvous-bin
+
+      - name: Run the phone engine against the matching yipd
         run: |
           cargo test -p yip-core --test yipd_interop_tests --locked --no-run --message-format=json \
             | jq -r 'select(.executable and .target.name == "yipd_interop_tests").executable' > yip-bin/test
-          bin="$(cat yip-bin/test)"; dir="$(cat yip-bin/dir)"
+          bin="$(cat yip-bin/test)"; dir="$PWD/phone-yip/target/release"
           # Each test in a network namespace of its own, so they run at once.
           pids=()
           for t in $("$bin" --list --ignored --format terse | sed -n 's/: test$//p'); do

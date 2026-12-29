@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-//! The network's obfuscation envelope (`obf_psk`), as yipd 0.3.0 applies it.
+//! The network's obfuscation envelope (`obf_psk`), as applied by yipd.
 //!
 //! With a key set, no datagram leaves without an envelope and none without one
 //! is taken in:

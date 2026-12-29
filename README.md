@@ -1,6 +1,6 @@
 # yip-client
 
-[![Core Protocol](https://img.shields.io/badge/yip%20protocol-v0.3.0-ff6600.svg)](https://github.com/femboyisp/yip)
+[![Core Protocol](https://img.shields.io/badge/mobile%20handshake-v3-ff6600.svg)](https://github.com/femboyisp/yip)
 [![CI](https://github.com/femboyisp/yip-client/actions/workflows/ci.yml/badge.svg)](https://github.com/femboyisp/yip-client/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-2021%20%7C%201.89+-ff6600.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
@@ -9,6 +9,12 @@ Official **desktop and mobile client applications** for the **[yip](https://gith
 
 - **Desktop App (Linux, macOS, Windows)**: Built with Tauri v2, Svelte 5, and `yip-core`. Talks to the local `yipd` service over its versioned control socket (`/run/yipd/yip.sock`, or `\\.\pipe\yipd` on Windows), using yip's own crates. yipd runs the tunnel; the app shows its state, peers, and live telemetry. yipd 0.3.0 runs only on Linux, so the macOS and Windows apps can't connect to anything yet.
 - **Mobile Apps (iOS & Android)**: Native SwiftUI (`NEPacketTunnelProvider`) and Kotlin/Jetpack Compose (`VpnService`) clients powered by `yip-core` over C-ABI and JNI, supporting QR enrollment, `yip-rendezvous` peer discovery, mesh-only routing, and configurable DNS.
+
+**Mobile compatibility** — This branch uses [handshake v3](https://github.com/femboyisp/yip/issues/620).
+The phone and its mesh peers need matching v3 builds. A phone running this
+branch cannot establish a tunnel with a v0.3.0 peer. Coordinate the upgrade
+across each mesh. The desktop app uses the handshake of its local daemon.
+See the [interoperability checks](docs/development.md#26-mobile-handshake-v3-with-a-matching-yip-checkout).
 
 For the underlying VPN daemon (`yipd`), FEC engine, AF_XDP datapath, and benchmarks, see **[femboyisp/yip](https://github.com/femboyisp/yip)**.
 
