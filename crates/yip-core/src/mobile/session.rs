@@ -165,7 +165,7 @@ impl YipWireSession {
             responder.static_pub,
             responder.pq_ek,
             psk,
-            &[],
+            yip_crypto::HANDSHAKE_PROLOGUE,
         )
         .map_err(|e| YipError::Crypto(format!("PQNoise init failed: {e}")))?;
 
@@ -174,11 +174,11 @@ impl YipWireSession {
             responder.static_priv,
             responder.pq_ek,
             psk,
-            &[],
+            yip_crypto::HANDSHAKE_PROLOGUE,
         )
         .map_err(|e| YipError::Crypto(format!("PQNoise responder init failed: {e}")))?;
 
-        let mut flight1 = [0u8; 2048];
+        let mut flight1 = vec![0u8; algo.flight_1_base_len()];
         let f1_len = init_hs
             .write_message_1(&[], &mut flight1)
             .map_err(|e| YipError::Crypto(format!("PQNoise flight 1 failed: {e}")))?;
@@ -188,7 +188,7 @@ impl YipWireSession {
             .read_message_1(&flight1[..f1_len], responder.pq_dk, &mut p1)
             .map_err(|e| YipError::Crypto(format!("PQNoise read flight 1 failed: {e}")))?;
 
-        let mut flight2 = [0u8; 256];
+        let mut flight2 = vec![0u8; algo.flight_2_base_len()];
         let f2_len = resp_hs
             .write_message_2(&[], &mut flight2)
             .map_err(|e| YipError::Crypto(format!("PQNoise flight 2 failed: {e}")))?;

@@ -86,6 +86,39 @@ cargo install --locked yipd --version 0.3.0 --root ~/.cache/yipd-e2e
 YIPD_BIN=~/.cache/yipd-e2e/bin/yipd scripts/netns-yipd-e2e.sh   # asks for sudo
 ```
 
+### 2.6 Mobile handshake v3 with a matching yip checkout
+
+The phone and daemon must agree on the handshake revision. The v0.3.0
+release cannot join a v3 mesh. For [yip issue 620](https://github.com/femboyisp/yip/issues/620),
+use a trusted yip checkout containing the v3 handshake and its padded
+membership frames. On Linux with Rust 1.100, Clippy, Python 3, iproute2
+and unprivileged user and network namespaces enabled, run
+
+```bash
+scripts/e2e/handshake-v3.sh /path/to/yip
+```
+
+The script creates a temporary Cargo workspace, uses the local yip crates
+and imports the daemon handshake code. It leaves both lockfiles unchanged.
+Set `CARGO_NET_OFFLINE=true` if dependencies are cached. With a memory-backed
+`/tmp`, set `TMPDIR` to a writable directory on disk if space is tight.
+
+The checks cover both initiator roles, ML-KEM-512/768/1024, fragmented
+flights in reverse order, cookie retries, delayed replies, encrypted control
+frames and replay rejection. The mobile engine tests run over private
+loopback and include signed membership, relay and rekey checks. The script
+also compiles the Linux TUN tests. To run them, install jq and nftables,
+check that `/dev/net/tun` is available and set `YIP_BIN_DIR` to the absolute
+path containing matching `yipd`, `yip-rendezvous`, `yip-ca` and `yip-ctrl`
+binaries. Each test gets its own network and mount namespaces.
+
+```bash
+YIP_BIN_DIR=/path/to/yip/target/release scripts/e2e/handshake-v3.sh /path/to/yip
+```
+
+Before merging, point every yip dependency and the phone CI binaries at
+the same v3 revision or release. Plan a coordinated mesh upgrade.
+
 ---
 
 ## 3. Testing & Quality Gates

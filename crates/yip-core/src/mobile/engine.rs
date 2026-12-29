@@ -799,7 +799,9 @@ fn handle_inbound_handshake_datagram(
 
     if pkt[0] == YipPacketType::HandshakeInit as u8 {
         // Nothing is spent on an Init from someone who does not know our key.
-        if !init_mac1_ok(mac1_key, pkt) {
+        if pkt.len() < super::handshake::min_init_len(PqKemAlgorithm::MlKem768)
+            || !init_mac1_ok(mac1_key, pkt)
+        {
             return Ok(None);
         }
         // The peer repeats an Init whose answer got lost: the same answer again.
@@ -816,7 +818,8 @@ fn handle_inbound_handshake_datagram(
                     Some(src) => node == Some(src),
                     None => src_addr == answered.src,
                 };
-                return Ok(from_peer.then(|| answered.answer.clone()));
+                let smaller = super::handshake::reply_fits(&answered.answer, pkt.len());
+                return Ok((from_peer && smaller).then(|| answered.answer.clone()));
             }
         }
         *hs_msg_id = hs_msg_id.wrapping_add(1).max(1);
@@ -905,7 +908,7 @@ fn handle_inbound_handshake_datagram(
     }
 
     if pkt[0] == YipPacketType::HandshakeResp as u8 {
-        if pkt.len() < 1 + yip_crypto::FLIGHT_2_BASE_LEN {
+        if pkt.len() < 1 + PqKemAlgorithm::MlKem512.flight_2_base_len() {
             return Ok(None);
         }
         // Strict peer matching only — never steal another peer's pending_handshake on unknown src.
@@ -1400,8 +1403,8 @@ fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
     addr
 }
 
-/// The engine's UDP socket. Everything it sends goes through [`Self::to_relay`]
-/// or [`Self::to_peer`], which add the network's obfuscation.
+/// The engine's UDP socket. Outbound datagrams pass through the network's
+/// obfuscation before [`Self::send`].
 struct WireSocket {
     sock: Arc<tokio::net::UdpSocket>,
     is_v6: bool,
@@ -2792,7 +2795,7 @@ impl MobileTunnelEngine {
                                                                 },
                                                                 &mut relay_buf,
                                                             );
-                                                            if let Ok(sent) = wire.to_relay(&relay_buf, src_addr)
+                                                            if let Ok(sent) = wire.send(wire.obf.wrap_reply(&relay_buf, true), src_addr)
                                                             .await
                                                             {
                                                                 stats
@@ -2885,7 +2888,7 @@ impl MobileTunnelEngine {
                                     Ok(Some(resp_dgs)) => {
                                         for dg in resp_dgs {
                                             if let Ok(sent) =
-                                                wire.to_peer(&dg, src_addr, None).await
+                                                wire.send(wire.obf.wrap_reply(&dg, false), src_addr).await
                                             {
                                                 stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                                 stats
