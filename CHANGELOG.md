@@ -19,9 +19,9 @@ A phone on this version cannot connect to yipd 0.3.0 or older.
 - Mobile: a device has its own ML-KEM seed (`local_pq_seed`), as in yipd
   0.3.0. Tickets, profiles and key backups carry it, and it is redacted like
   the other keys. A profile made without one keeps working as before.
-- Tests of the phone engine against the released yipd, yip-rendezvous and
-  yip-ctrl: direct, obfuscated and relayed sessions, rekeys, moving to
-  another address, and enrolment. CI runs them.
+- CI tests the phone engine against matching builds of yipd, yip-rendezvous,
+  yip-ca and yip-ctrl. It covers direct, obfuscated and relayed sessions,
+  rekeys, moving to another address and enrolment.
 - Linux: a kill switch card in the desktop app, backed by the `yip-netguard`
   helper. While it is armed nothing leaves outside the yip tunnel, even if
   yipd stops; it survives reboots and firewall reloads. Two settings, both

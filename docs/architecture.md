@@ -49,9 +49,12 @@ flowchart TD
 
 ## 2. Post-Quantum Cryptography Architecture
 
-`yip` implements a hybrid post-quantum cryptographic identity model:
+The phone engine uses handshake v3. Its default protocol name is
+`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3_v3`.
 
-$$\text{PQNoise\_IKpsk2\_25519\_MLKEM768\_ChaChaPoly\_BLAKE3}$$
+Upgrade phones and mesh peers together. A phone on this branch cannot
+connect to a peer running yipd 0.3.0. The desktop app uses the handshake
+of its local daemon. See the [interoperability checks](development.md#26-mobile-handshake-v3-with-a-matching-yip-checkout).
 
 ### 2.1 Authentication & Identity Keys
 - **Node identity:** a static X25519 key pair. The handshake authenticates it, and the node's mesh address is derived from it.
