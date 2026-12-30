@@ -1029,7 +1029,7 @@ while True:
 /// Sends to destinations the kill switch must block, every 20 ms, and
 /// counts its rounds in argv[1].
 const GENERATOR: &str = r#"
-import socket, sys, time
+import os, socket, sys, time
 targets = [("10.234.0.9", 9999), ("2001:db8:34::9", 9999), ("fd34::9", 9999), ("10.234.0.9", 4501)]
 n = 0
 while True:
@@ -1050,8 +1050,10 @@ while True:
     finally:
         t.close()
     n += 1
-    with open(sys.argv[1], "w") as f:
+    # Replaced in one step: a reader must never see the file while it is empty.
+    with open(sys.argv[1] + ".new", "w") as f:
         f.write(str(n))
+    os.replace(sys.argv[1] + ".new", sys.argv[1])
     time.sleep(0.02)
 "#;
 
@@ -1405,8 +1407,7 @@ fn routed_lab(rp: &str) {
     spawn_yipd(&mut cleanup);
     std::thread::sleep(Duration::from_millis(1500));
     let before = ticks_now();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(ticks_now() > before, "the generator kept sending");
+    wait_for("the generator to keep sending", || ticks_now() > before);
     let _ = generator.kill();
     let _ = generator.wait();
     assert_eq!(
