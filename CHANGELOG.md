@@ -2,9 +2,8 @@
 
 ## Unreleased
 
-This version speaks the yip 0.3.0 protocol. A phone on it does not connect to
-yipd 0.2.x, and one on an older build does not connect to yipd 0.3.0: update
-the whole mesh.
+Mobile now requires handshake v3. Upgrade phones and mesh peers together.
+A phone on this version cannot connect to yipd 0.3.0 or older.
 
 ### Added
 
@@ -20,9 +19,9 @@ the whole mesh.
 - Mobile: a device has its own ML-KEM seed (`local_pq_seed`), as in yipd
   0.3.0. Tickets, profiles and key backups carry it, and it is redacted like
   the other keys. A profile made without one keeps working as before.
-- Tests of the phone engine against the released yipd, yip-rendezvous and
-  yip-ctrl: direct, obfuscated and relayed sessions, rekeys, moving to
-  another address, and enrolment. CI runs them.
+- CI tests the phone engine against matching builds of yipd, yip-rendezvous,
+  yip-ca and yip-ctrl. It covers direct, obfuscated and relayed sessions,
+  rekeys, moving to another address and enrolment.
 - Linux: a kill switch card in the desktop app, backed by the `yip-netguard`
   helper. While it is armed nothing leaves outside the yip tunnel, even if
   yipd stops; it survives reboots and firewall reloads. Two settings, both
@@ -146,12 +145,14 @@ the whole mesh.
 
 ### Changed
 
-- All yip crates come from crates.io at 0.3.0 instead of a git revision, and
-  the app's version is 0.3.0.
-- Mobile: the engine follows yipd 0.3.0's handshake (sender timestamps, the
-  header check, cookies under load, large handshakes in parts), registers
-  with relays by answering their challenge, and follows a peer to a new
-  address only once that address has answered.
+- The mobile engine and its CI daemon use the same pinned yip revision
+  until the v3 release. `WireHandshake::respond` uses the mobile default
+  ML-KEM-768. For ML-KEM-512 or ML-KEM-1024, use `respond_with_kem`
+  because padded requests overlap in size.
+- Mobile confirms a direct rekey on an obfuscated connection even when
+  there is no application traffic. The engine follows a peer to a new
+  address only once that address has answered and registers with relays
+  by answering their challenge.
 - CI installs and upgrades the released yip 0.3.0 package, and checks the
   upgrade of a mixed mesh from 0.2.1 to it.
 - Desktop: connecting to a profile, or editing its split rules, pushes that

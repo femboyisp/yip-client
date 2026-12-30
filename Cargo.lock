@@ -5060,8 +5060,7 @@ dependencies = [
 [[package]]
 name = "yip-crypto"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d2098691060196459a138ded8f120b0a18832ae0095cf173887c6195a2875ca"
+source = "git+https://github.com/femboyisp/yip.git?rev=48ba48fbec1a0b739d97e25df63632a0d8665879#48ba48fbec1a0b739d97e25df63632a0d8665879"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -5076,8 +5075,7 @@ dependencies = [
 [[package]]
 name = "yip-device"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58f7819178e75a5908f88ab795a5a6e8efd73452178a85680dcee2a60dfab1c9"
+source = "git+https://github.com/femboyisp/yip.git?rev=48ba48fbec1a0b739d97e25df63632a0d8665879#48ba48fbec1a0b739d97e25df63632a0d8665879"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -5086,8 +5084,7 @@ dependencies = [
 [[package]]
 name = "yip-membership"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b396d6b7bb39e65d98486dbefad38361153bfff7e6efc2ad2dfc78d4da5f749a"
+source = "git+https://github.com/femboyisp/yip.git?rev=48ba48fbec1a0b739d97e25df63632a0d8665879#48ba48fbec1a0b739d97e25df63632a0d8665879"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -5110,8 +5107,7 @@ dependencies = [
 [[package]]
 name = "yip-obf"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c37b44e0ce84893ffd064bb33daa89213481981c50b214baf6108daa1475d1f5"
+source = "git+https://github.com/femboyisp/yip.git?rev=48ba48fbec1a0b739d97e25df63632a0d8665879#48ba48fbec1a0b739d97e25df63632a0d8665879"
 dependencies = [
  "blake3",
  "enum-map",
@@ -5135,8 +5131,7 @@ dependencies = [
 [[package]]
 name = "yip-proto"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32d0deb26a257b2b521af867e159c8187e2e73791b6f5677f8d39acd2f289f2a"
+source = "git+https://github.com/femboyisp/yip.git?rev=48ba48fbec1a0b739d97e25df63632a0d8665879#48ba48fbec1a0b739d97e25df63632a0d8665879"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -5148,8 +5143,7 @@ dependencies = [
 [[package]]
 name = "yip-rendezvous"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5571953e3ae5a8eafc3b90e0fe711877ac834b71620326ff5767d698d306f50"
+source = "git+https://github.com/femboyisp/yip.git?rev=48ba48fbec1a0b739d97e25df63632a0d8665879#48ba48fbec1a0b739d97e25df63632a0d8665879"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -5162,8 +5156,7 @@ dependencies = [
 [[package]]
 name = "yip-transport"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfa98bf82cac210407d3fbef87c575bb174c6517a377a6cb4746bd1c098cd9ba"
+source = "git+https://github.com/femboyisp/yip.git?rev=48ba48fbec1a0b739d97e25df63632a0d8665879#48ba48fbec1a0b739d97e25df63632a0d8665879"
 dependencies = [
  "rustc-hash",
  "zeroize",
@@ -5172,8 +5165,7 @@ dependencies = [
 [[package]]
 name = "yip-wire"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f050d35e7f64e52b22e9ff02bf9622d74eee2c1bee239c0c104121b9a38a22fd"
+source = "git+https://github.com/femboyisp/yip.git?rev=48ba48fbec1a0b739d97e25df63632a0d8665879#48ba48fbec1a0b739d97e25df63632a0d8665879"
 dependencies = [
  "siphasher",
  "subtle",

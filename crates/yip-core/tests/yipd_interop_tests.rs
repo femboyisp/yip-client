@@ -1,4 +1,4 @@
-//! The phone engine against a released yipd, over real UDP and a real TUN
+//! The phone engine against a matching yipd, over real UDP and a real TUN
 //! device on yipd's side.
 //!
 //! Needs root in a network namespace of its own and the yip binaries, so the
@@ -1038,6 +1038,8 @@ async fn the_phone_leaves_a_dead_relay_for_the_known_address() {
     let phone = Phone::new(a.clone(), |c| c.endpoint = relay_addr);
     phone.knows(b.as_ctrl_peer(Some(direct.local_addr().unwrap())));
     tokio::time::sleep(Duration::from_millis(200)).await;
+    let peer_public = key(&b.public);
+    let peer_node = yip_membership::node_id(&peer_public);
     let (pending, init) = WireHandshake::start_initiator(
         &key(&b.private),
         &phone.handle.local_public_key(),
@@ -1050,7 +1052,7 @@ async fn the_phone_leaves_a_dead_relay_for_the_known_address() {
         let mut buf = Vec::new();
         encode(
             &RendezvousMessage::RelayDeliver {
-                src: yip_membership::node_id(&key(&b.public)),
+                src: peer_node,
                 payload,
             },
             &mut buf,
@@ -1058,21 +1060,44 @@ async fn the_phone_leaves_a_dead_relay_for_the_known_address() {
         relay.send_to(&buf, phone.addr()).await.unwrap();
     }
     let mut buf = [0u8; 4096];
-    let answer = loop {
-        let got = tokio::time::timeout(SOON, relay.recv_from(&mut buf)).await;
-        let (n, _) = got.expect("no answer over the relay").unwrap();
-        if let Some(RendezvousMessage::RelaySend { payload, .. }) = decode(&buf[..n]) {
-            break payload;
+    let answer = tokio::time::timeout(SOON, async {
+        let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
+        loop {
+            let (n, from) = relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(from, phone.addr());
+            if let Some(RendezvousMessage::RelaySend { dst, payload, .. }) = decode(&buf[..n]) {
+                assert_eq!(dst, peer_node);
+                if let Some(answer) = reassembler.process_datagram(&payload).unwrap() {
+                    return answer;
+                }
+            }
         }
-    };
+    })
+    .await
+    .expect("no complete answer over the relay");
     pending.complete_initiator(&answer).unwrap();
-    // From here on nobody answers.
+    // From here on nobody answers. Wait for the whole direct Init, even
+    // when the fragments arrive in different polling intervals.
     let start = Instant::now();
-    while direct.try_recv(&mut buf).is_err() {
+    let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
+    let init = 'wait: loop {
         assert!(start.elapsed() < Duration::from_secs(60), "never tried it");
+        while let Ok((n, from)) = direct.try_recv_from(&mut buf) {
+            assert_eq!(from, phone.addr());
+            if let Some(init) = reassembler
+                .process_datagram_from(Some(from), &buf[..n])
+                .unwrap()
+            {
+                break 'wait init;
+            }
+        }
         phone.send(&b, b"anybody").await;
         tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert_eq!(buf[0], 0, "a handshake");
+    };
+    assert_eq!(init[0], 0, "a handshake");
+    assert!(yip_core::mobile::handshake::init_mac1_ok(
+        &yip_crypto::cookie::Mac1Key::new(&peer_public),
+        &init,
+    ));
     eprintln!("phone tried the address after {:?}", start.elapsed());
 }

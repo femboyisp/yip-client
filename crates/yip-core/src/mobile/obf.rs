@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-//! The network's obfuscation envelope (`obf_psk`), as yipd 0.3.0 applies it.
+//! The network's obfuscation envelope (`obf_psk`), as applied by yipd.
 //!
 //! With a key set, no datagram leaves without an envelope and none without one
 //! is taken in:
@@ -14,14 +14,14 @@
 
 use crate::errors::YipError;
 use crate::mobile::ctrl::hex_decode_32;
+use crate::mobile::handshake::{MTU_BUDGET, REPLY_PAD_LIMIT};
 use std::borrow::Cow;
 use yip_obf::{JUNK_TYPE, MIN_ENVELOPE, RDV_TYPE};
 use zeroize::Zeroize;
 
 pub type ObfKey = [u8; 16];
 
-/// Largest wrapped datagram, and most padding on a session's datagram: yipd's.
-const MTU_BUDGET: usize = 1420;
+/// Maximum padding on a session datagram.
 const DATA_PAD_MAX: usize = 64;
 
 /// Handshake datagrams: Init, Resp, Frag, Cookie and InitCookie.
@@ -35,12 +35,16 @@ fn is_session_type(ptype: u8) -> bool {
 }
 
 fn random_pad(ptype: u8, body: usize) -> usize {
-    let room = MTU_BUDGET.saturating_sub(body + MIN_ENVELOPE);
-    let max = if is_handshake_type(ptype) || ptype == RDV_TYPE {
-        room
+    let limit = if is_handshake_type(ptype) || ptype == RDV_TYPE {
+        MTU_BUDGET
     } else {
-        room.min(DATA_PAD_MAX)
+        DATA_PAD_MAX
     };
+    padding_up_to(body, limit)
+}
+
+fn padding_up_to(body: usize, limit: usize) -> usize {
+    let max = MTU_BUDGET.saturating_sub(body + MIN_ENVELOPE).min(limit);
     let mut r = [0u8; 4];
     // Without randomness the padding is only guessable; the envelope's own
     // nonce comes from `yip_obf`.
@@ -75,6 +79,22 @@ impl Obfuscation {
 
     pub fn is_on(&self) -> bool {
         self.0.is_some()
+    }
+
+    /// Handshake replies use the network key. Bound padding per fragment
+    /// so the whole flight stays within the budget checked by `reply_fits`.
+    pub(super) fn wrap_reply<'a>(&self, msg: &'a [u8], relayed: bool) -> Option<Cow<'a, [u8]>> {
+        let Some(key) = self.0 else {
+            return Some(msg.into());
+        };
+        let (ptype, body) = if relayed {
+            (RDV_TYPE, msg)
+        } else {
+            let (&ptype, body) = msg.split_first()?;
+            (ptype, body)
+        };
+        let pad = padding_up_to(body.len(), REPLY_PAD_LIMIT);
+        yip_obf::obfuscate(&key, ptype, body, pad).map(Cow::Owned)
     }
 
     /// `msg`, an encoded relay message, as it goes on the wire.
@@ -171,6 +191,20 @@ mod tests {
             Some((vec![2, 7].into(), None))
         );
         assert_eq!(off.unwrap_relay(&[9, 9]), Some(Cow::from(vec![9, 9])));
+    }
+
+    #[test]
+    fn handshake_reply_padding_is_bounded_on_both_paths() {
+        let o = on();
+        let msg = [5u8, 1, 2, 3];
+        for _ in 0..128 {
+            let direct = o.wrap_reply(&msg, false).unwrap();
+            assert!(direct.len() <= msg.len() - 1 + MIN_ENVELOPE + REPLY_PAD_LIMIT);
+            assert_eq!(o.unwrap_peer(&[], 0, &direct).unwrap().0.as_ref(), msg);
+            let relay = o.wrap_reply(&msg, true).unwrap();
+            assert!(relay.len() <= msg.len() + MIN_ENVELOPE + REPLY_PAD_LIMIT);
+            assert_eq!(o.unwrap_relay(&relay).unwrap().as_ref(), msg);
+        }
     }
 
     #[test]

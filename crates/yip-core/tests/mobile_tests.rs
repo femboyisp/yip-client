@@ -2433,10 +2433,11 @@ async fn test_two_mobile_engines_complete_direct_pqnoise_ik_handshake_and_exchan
 async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check() {
     use ed25519_dalek::{Signer, SigningKey};
     use yip_core::mobile::engine::PQ_STATE_PQNOISE;
-    use yip_core::mobile::handshake::WireHandshake;
+    use yip_core::mobile::handshake::{WireHandshake, YipPacketType, MAX_HANDSHAKE_DATAGRAM_LEN};
     use yip_core::mobile::rendezvous::{decode, encode, RendezvousMessage};
     use yip_membership::cert::{cert_signing_body, Cert};
     use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+    use yip_wire::fragment::HandshakeReassembler;
 
     let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let ca_priv = [0x44u8; 32];
@@ -2445,13 +2446,17 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
         0xef,
     ];
-    let sign_cert = |member_pub: [u8; 32], sign_pub: [u8; 32]| -> Vec<u8> {
+    // Including the real ML-KEM key in the certificate exercises fragmentation
+    // of the responder's flight as well as the initiator's.
+    let sign_cert = |member: &yip_crypto::Keypair, sign_pub: [u8; 32]| -> Vec<u8> {
+        let (ek, _) =
+            yip_crypto::derive_pq_keypair(&member.private, yip_crypto::PqKemAlgorithm::MlKem768);
         let mut c = Cert {
             version: 1,
             network_id: net_bytes,
-            member_pubkey: member_pub,
+            member_pubkey: member.public,
             member_sign_pubkey: sign_pub,
-            tags: Vec::new(),
+            tags: vec![(yip_membership::TAG_PQ_ENCAPS_KEY, ek.as_bytes().to_vec())],
             not_before: 0,
             not_after: u64::MAX / 2,
             ca_sig: [0u8; 64],
@@ -2471,7 +2476,7 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
     let local_sign_pub = SigningKey::from_bytes(&local_sign_priv)
         .verifying_key()
         .to_bytes();
-    let local_cert = sign_cert(local_kp.public, local_sign_pub);
+    let local_cert = sign_cert(&local_kp, local_sign_pub);
 
     let (ch, mut ctrl) = MockPacketChannel::pair(16);
     let engine = MobileTunnelEngine::with_bind_addr_str(
@@ -2506,7 +2511,7 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
     // Add remote peer via NetmapDelta with valid CA cert (port 0 -> relay-only).
     let remote_kp = yip_crypto::generate_keypair();
     let remote_sign_pub = [0x66u8; 32];
-    let remote_cert = sign_cert(remote_kp.public, remote_sign_pub);
+    let remote_cert = sign_cert(&remote_kp, remote_sign_pub);
     let remote_node = yip_membership::node_id(&remote_kp.public);
     handle.apply_netmap_delta(NetmapDelta {
         dns: None,
@@ -2541,33 +2546,87 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
     )
     .await;
 
-    // 1. Forged HandshakeInit (empty cert in CA-backed mesh) via RelayDeliver must be rejected!
-    let (_bad_pending, bad_init_dgs) = WireHandshake::start_initiator(
-        &remote_kp.private,
-        &handle.local_public_key(),
-        handle.local_pq_ek(),
-        b"", // missing cert -> fail closed!
-        1,
-    )
-    .unwrap();
-    let mut deliver_buf = Vec::new();
-    encode(
-        &RendezvousMessage::RelayDeliver {
-            src: remote_node,
-            payload: bad_init_dgs[0].clone(),
-        },
-        &mut deliver_buf,
-    );
-    relay.send_to(&deliver_buf, client_addr).await.unwrap();
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(120),
-            relay.recv_from(&mut rbuf)
-        )
+    let deliver = |payload: Vec<u8>| {
+        let mut buf = Vec::new();
+        encode(
+            &RendezvousMessage::RelayDeliver {
+                src: remote_node,
+                payload,
+            },
+            &mut buf,
+        );
+        buf
+    };
+    let send_init = async |dgs: &[Vec<u8>]| {
+        assert!(dgs.len() > 1, "a v3 Init must fragment");
+        for dg in dgs {
+            assert!(dg.len() <= MAX_HANDSHAKE_DATAGRAM_LEN);
+            relay
+                .send_to(&deliver(dg.clone()), client_addr)
+                .await
+                .unwrap();
+        }
+    };
+    let receive_response = async |rekey: bool| {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut reassembler = HandshakeReassembler::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let (n, sender) = relay.recv_from(&mut buf).await.unwrap();
+                assert_eq!(sender, client_addr);
+                let msg = decode(&buf[..n]).expect("decode relay message");
+                let RendezvousMessage::RelaySend { dst, payload, .. } = msg else {
+                    if rekey {
+                        continue; // the phone can also ask the relay for a peer
+                    }
+                    panic!("expected RelaySend(HandshakeResp), got {msg:?}");
+                };
+                assert_eq!(dst, remote_node);
+                assert!(payload.len() <= MAX_HANDSHAKE_DATAGRAM_LEN);
+                if rekey
+                    && payload.first().copied().and_then(YipPacketType::from_byte)
+                        == Some(YipPacketType::Data)
+                {
+                    continue; // an empty answer to the data above
+                }
+                if let Some(reply) = reassembler.process_datagram(&payload).unwrap() {
+                    assert_eq!(
+                        YipPacketType::from_byte(reply[0]),
+                        Some(YipPacketType::HandshakeResp)
+                    );
+                    assert!(reply.len() > MAX_HANDSHAKE_DATAGRAM_LEN);
+                    return reply;
+                }
+            }
+        })
         .await
-        .is_err(),
-        "forged/uncertified HandshakeInit must not receive a HandshakeResp"
-    );
+        .expect("timeout waiting for a complete relayed HandshakeResp")
+    };
+
+    // 1. Deliver every fragment, including for the rejected cases. A bad
+    // signature keeps the same request size as a valid certificate.
+    let mut invalid_cert = remote_cert.clone();
+    *invalid_cert.last_mut().unwrap() ^= 1;
+    for (msg_id, cert) in [(1, &[][..]), (2, invalid_cert.as_slice())] {
+        let (_pending, dgs) = WireHandshake::start_initiator(
+            &remote_kp.private,
+            &handle.local_public_key(),
+            handle.local_pq_ek(),
+            cert,
+            msg_id,
+        )
+        .unwrap();
+        send_init(&dgs).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(120),
+                relay.recv_from(&mut rbuf)
+            )
+            .await
+            .is_err(),
+            "forged/uncertified HandshakeInit must not receive a HandshakeResp"
+        );
+    }
 
     // 2. Valid HandshakeInit with CA-signed remote_cert via RelayDeliver -> engine replies with HandshakeResp via RelaySend!
     let (remote_pending, good_init_dgs) = WireHandshake::start_initiator(
@@ -2575,33 +2634,11 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
         &handle.local_public_key(),
         handle.local_pq_ek(),
         &remote_cert,
-        2,
+        3,
     )
     .unwrap();
-    deliver_buf.clear();
-    encode(
-        &RendezvousMessage::RelayDeliver {
-            src: remote_node,
-            payload: good_init_dgs[0].clone(),
-        },
-        &mut deliver_buf,
-    );
-    relay.send_to(&deliver_buf, client_addr).await.unwrap();
-
-    let (rn, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        relay.recv_from(&mut rbuf),
-    )
-    .await
-    .expect("timeout waiting for relayed HandshakeResp")
-    .unwrap();
-    let resp_payload = match decode(&rbuf[..rn]).expect("decode RelaySend") {
-        RendezvousMessage::RelaySend { dst, payload, .. } => {
-            assert_eq!(dst, remote_node);
-            payload
-        }
-        other => panic!("expected RelaySend(HandshakeResp), got {other:?}"),
-    };
+    send_init(&good_init_dgs).await;
+    let resp_payload = receive_response(false).await;
     let (mut remote_sess, engine_cert_reply) = remote_pending
         .complete_initiator(&resp_payload)
         .expect("remote completes relayed handshake");
@@ -2616,15 +2653,7 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
     let sealed = remote_sess
         .seal_yipd_data(b"\x60\x00\x00\x00relayed-ca-pqnoise")
         .unwrap();
-    deliver_buf.clear();
-    encode(
-        &RendezvousMessage::RelayDeliver {
-            src: remote_node,
-            payload: sealed,
-        },
-        &mut deliver_buf,
-    );
-    relay.send_to(&deliver_buf, client_addr).await.unwrap();
+    relay.send_to(&deliver(sealed), client_addr).await.unwrap();
     let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl.recv_outbound())
         .await
         .expect("timeout waiting for relayed PQNoise data")
@@ -2634,43 +2663,18 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
     // 3. The same Init again (its answer may have been lost) gets the same answer: no
     // second session, and nothing new for whoever replays it.
     let peers_before = handle.stats().peers;
-    deliver_buf.clear();
-    encode(
-        &RendezvousMessage::RelayDeliver {
-            src: remote_node,
-            payload: good_init_dgs[0].clone(),
-        },
-        &mut deliver_buf,
+    send_init(&good_init_dgs).await;
+    assert_eq!(
+        receive_response(false).await,
+        resp_payload,
+        "a repeated Init got a new answer"
     );
-    relay.send_to(&deliver_buf, client_addr).await.unwrap();
-    let (rn, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        relay.recv_from(&mut rbuf),
-    )
-    .await
-    .expect("timeout waiting for the repeated HandshakeResp")
-    .unwrap();
-    match decode(&rbuf[..rn]).expect("decode RelaySend") {
-        RendezvousMessage::RelaySend { dst, payload, .. } => {
-            assert_eq!(dst, remote_node);
-            assert_eq!(payload, resp_payload, "a repeated Init got a new answer");
-        }
-        other => panic!("expected the same HandshakeResp, got {other:?}"),
-    }
     assert_eq!(handle.stats().peers.len(), peers_before.len());
     // The session it had goes on.
     let sealed = remote_sess
         .seal_yipd_data(b"\x60\x00\x00\x00after-the-replay")
         .unwrap();
-    deliver_buf.clear();
-    encode(
-        &RendezvousMessage::RelayDeliver {
-            src: remote_node,
-            payload: sealed,
-        },
-        &mut deliver_buf,
-    );
-    relay.send_to(&deliver_buf, client_addr).await.unwrap();
+    relay.send_to(&deliver(sealed), client_addr).await.unwrap();
     let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl.recv_outbound())
         .await
         .expect("timeout waiting for data after the replay")
@@ -2684,20 +2688,9 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
         &handle.local_public_key(),
         handle.local_pq_ek(),
         &remote_cert,
-        3,
+        4,
     )
     .unwrap();
-    let deliver = |payload: Vec<u8>| {
-        let mut buf = Vec::new();
-        encode(
-            &RendezvousMessage::RelayDeliver {
-                src: remote_node,
-                payload,
-            },
-            &mut buf,
-        );
-        buf
-    };
     // The next message of the phone to the peer, past what it asks the relay.
     async fn next_to_peer(relay: &tokio::net::UdpSocket) -> Vec<u8> {
         let mut buf = [0u8; 4096];
@@ -2712,16 +2705,8 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
             }
         }
     }
-    for dg in &init_dgs {
-        relay
-            .send_to(&deliver(dg.clone()), client_addr)
-            .await
-            .unwrap();
-    }
-    let mut resp = next_to_peer(&relay).await;
-    while resp[0] != 1 {
-        resp = next_to_peer(&relay).await; // an empty answer to the data above
-    }
+    send_init(&init_dgs).await;
+    let resp = receive_response(true).await;
     let (mut newer, _) = pending.complete_initiator(&resp).unwrap();
     // An IPv6 packet to the peer's address, for it to have a route.
     let mut to_peer = vec![0u8; 48];
@@ -2754,6 +2739,36 @@ async fn test_relayed_pqnoise_ik_handshake_over_relay_deliver_and_ca_cert_check(
     assert!(newer.open_yipd(&dg).is_ok(), "stayed on the old session");
 
     handle.stop();
+}
+
+/// A route is usable when the intended peer receives a complete Init.
+async fn expect_init(sock: &tokio::net::UdpSocket, responder: &[u8; 32], route: &str) {
+    use yip_core::mobile::handshake::{init_mac1_ok, YipPacketType, MAX_HANDSHAKE_DATAGRAM_LEN};
+    use yip_crypto::cookie::Mac1Key;
+    use yip_wire::fragment::HandshakeReassembler;
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut reassembler = HandshakeReassembler::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+            assert!(n <= MAX_HANDSHAKE_DATAGRAM_LEN);
+            if let Some(init) = reassembler
+                .process_datagram_from(Some(src), &buf[..n])
+                .unwrap()
+            {
+                assert_eq!(
+                    YipPacketType::from_byte(init[0]),
+                    Some(YipPacketType::HandshakeInit)
+                );
+                assert!(init.len() >= yip_crypto::FLIGHT_1_BASE_LEN);
+                assert!(init_mac1_ok(&Mac1Key::new(responder), &init), "{route}");
+                return;
+            }
+        }
+    })
+    .await
+    .expect(route);
 }
 
 #[tokio::test]
@@ -2843,15 +2858,12 @@ async fn test_ipv6_underlay_netmap_lpm_routing_and_split_tunnel_filtering() {
         v4_pkt[0] = 0x45;
         v4_pkt[16..20].copy_from_slice(&[100, 64, 0, 99]);
         ctrl_v6.send_inbound(&v4_pkt).await.unwrap();
-        let (nv4, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            v4_peer_sock.recv_from(&mut rbuf),
+        expect_init(
+            &v4_peer_sock,
+            &v4_kp.public,
+            "dual-stack [::]:0 socket must reach IPv4 peer via IPv4-mapped IPv6",
         )
-        .await
-        .expect("dual-stack [::]:0 socket must reach IPv4 peer via IPv4-mapped IPv6")
-        .unwrap();
-        assert_eq!(rbuf[0], 0);
-        assert!(nv4 > 1000);
+        .await;
         v6_handle.stop();
     }
 
@@ -2960,27 +2972,11 @@ async fn test_ipv6_underlay_netmap_lpm_routing_and_split_tunnel_filtering() {
 
     // 10.1.2.55 matches /24 on peer-b (more specific than /8 on peer-a) -> HandshakeInit goes to sock_b!
     ctrl.send_inbound(&make_v4([10, 1, 2, 55])).await.unwrap();
-    let (nb, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        sock_b.recv_from(&mut rbuf),
-    )
-    .await
-    .expect("LPM /24 packet must route to peer-b")
-    .unwrap();
-    assert_eq!(rbuf[0], 0); // HandshakeInit
-    assert!(nb > 1000);
+    expect_init(&sock_b, &kp_b.public, "LPM /24 packet must route to peer-b").await;
 
     // 10.9.9.9 matches /8 on peer-a -> HandshakeInit goes to sock_a!
     ctrl.send_inbound(&make_v4([10, 9, 9, 9])).await.unwrap();
-    let (na, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        sock_a.recv_from(&mut rbuf),
-    )
-    .await
-    .expect("LPM /8 packet must route to peer-a")
-    .unwrap();
-    assert_eq!(rbuf[0], 0); // HandshakeInit
-    assert!(na > 1000);
+    expect_init(&sock_a, &kp_a.public, "LPM /8 packet must route to peer-a").await;
 
     handle.stop();
 }
@@ -3394,16 +3390,12 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
     // Mesh destination fd00::55 routes to mesh_sock (LPM /128 beats exit gateway /0).
     let mesh_pkt = make_v6("fd00::55".parse().unwrap(), b"mesh-direct");
     cli_ctrl.send_inbound(&mesh_pkt).await.unwrap();
-    let mut rbuf = [0u8; 4096];
-    let (nm, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        mesh_sock.recv_from(&mut rbuf),
+    expect_init(
+        &mesh_sock,
+        &mesh_kp.public,
+        "mesh /128 must route to mesh peer instead of exit gateway",
     )
-    .await
-    .expect("mesh /128 must route to mesh peer instead of exit gateway")
-    .unwrap();
-    assert_eq!(rbuf[0], 0); // HandshakeInit
-    assert!(nm > 1000);
+    .await;
 
     // Trigger rekey_all() and verify active exit session rotates to generation 3 with a fresh conn_tag.
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;

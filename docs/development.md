@@ -86,6 +86,43 @@ cargo install --locked yipd --version 0.3.0 --root ~/.cache/yipd-e2e
 YIPD_BIN=~/.cache/yipd-e2e/bin/yipd scripts/netns-yipd-e2e.sh   # asks for sudo
 ```
 
+### 2.6 Mobile handshake v3 with a matching yip checkout
+
+The phone and daemon must agree on the handshake revision. The v0.3.0
+release cannot join a v3 mesh. For [yip issue 620](https://github.com/femboyisp/yip/issues/620),
+use a trusted yip checkout containing the v3 handshake and its padded
+membership frames. On Linux with Rust 1.100, Clippy, Python 3, iproute2
+and unprivileged user and network namespaces enabled, run
+
+```bash
+scripts/e2e/handshake-v3.sh /path/to/yip
+```
+
+The script creates a temporary Cargo workspace, uses the local yip crates
+and imports the daemon handshake code. It leaves both lockfiles unchanged.
+Set `CARGO_NET_OFFLINE=true` if dependencies are cached. With a memory-backed
+`/tmp`, set `TMPDIR` to a writable directory on disk if space is tight.
+
+The checks cover both initiator roles, ML-KEM-512/768/1024, fragmented
+flights in reverse order, padded root retries, cookie retries, delayed replies,
+encrypted control frames and replay rejection. The mobile engine tests run over
+private loopback and include signed membership, relay delivery and idle rekeys
+on obfuscated connections. The padded root cases exercise framing only.
+A signed mobile mesh still requires a valid peer certificate. The script
+also compiles the Linux TUN tests. To run them, install jq and nftables,
+check that `/dev/net/tun` is available and set `YIP_BIN_DIR` to the absolute
+path containing matching `yipd`, `yip-rendezvous`, `yip-ca` and `yip-ctrl`
+binaries. Each test gets its own network and mount namespaces.
+
+```bash
+YIP_BIN_DIR=/path/to/yip/target/release scripts/e2e/handshake-v3.sh /path/to/yip
+```
+
+The temporary git pins and the phone CI binaries must use the same
+revision. When v3 ships, update the yip dependencies and the phone test
+binaries together and remove the git allowlist entry from `deny.toml`.
+Desktop package and upgrade tests continue to use released packages.
+
 ---
 
 ## 3. Testing & Quality Gates

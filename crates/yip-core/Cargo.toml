@@ -29,17 +29,19 @@ socket2 = "0.6"
 flate2 = "1.1"
 regex = "1.13"
 yip-conf = { path = "../yip-conf" }
-yip-crypto = "0.3.0"
-yip-membership = "0.3.0"
-yip-obf = "0.3.0"
-yip-proto = "0.3.0"
-yip-rendezvous = "0.3.0"
-yip-transport = "0.3.0"
-yip-wire = "0.3.0"
+# Temporary until the handshake v3 release. Move all eight crates and the
+# phone CI job together, then remove the yip source from deny.toml.
+yip-crypto = { git = "https://github.com/femboyisp/yip.git", rev = "48ba48fbec1a0b739d97e25df63632a0d8665879" }
+yip-membership = { git = "https://github.com/femboyisp/yip.git", rev = "48ba48fbec1a0b739d97e25df63632a0d8665879" }
+yip-obf = { git = "https://github.com/femboyisp/yip.git", rev = "48ba48fbec1a0b739d97e25df63632a0d8665879" }
+yip-proto = { git = "https://github.com/femboyisp/yip.git", rev = "48ba48fbec1a0b739d97e25df63632a0d8665879" }
+yip-rendezvous = { git = "https://github.com/femboyisp/yip.git", rev = "48ba48fbec1a0b739d97e25df63632a0d8665879" }
+yip-transport = { git = "https://github.com/femboyisp/yip.git", rev = "48ba48fbec1a0b739d97e25df63632a0d8665879" }
+yip-wire = { git = "https://github.com/femboyisp/yip.git", rev = "48ba48fbec1a0b739d97e25df63632a0d8665879" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux TUN, the same code yipd uses (device::LinuxTun).
-yip-device = "0.3.0"
+yip-device = { git = "https://github.com/femboyisp/yip.git", rev = "48ba48fbec1a0b739d97e25df63632a0d8665879" }
 
 [target.'cfg(windows)'.dependencies]
 # Wintun adapter sessions (device::WintunDevice).

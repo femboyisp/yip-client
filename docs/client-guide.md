@@ -35,9 +35,12 @@ All official cloud services, automated installers, web dashboards, documentation
 
 ## 3. Post-Quantum Cryptography & ML-KEM-768
 
-`yip` implements the hybrid post-quantum noise protocol:
+The phone engine uses handshake v3. Its default protocol name is
+`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3_v3`.
 
-$$\text{PQNoise\_IKpsk2\_25519\_MLKEM768\_ChaChaPoly\_BLAKE3}$$
+Upgrade phones and mesh peers together. A phone on this branch cannot
+connect to a peer running yipd 0.3.0. The desktop app uses the handshake
+of its local daemon. See the [interoperability checks](development.md#26-mobile-handshake-v3-with-a-matching-yip-checkout).
 
 Every session handshake combines:
 1. **X25519** Diffie-Hellman, the classical part.
