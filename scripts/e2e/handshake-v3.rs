@@ -80,12 +80,16 @@ fn initiate_from_mobile(kem: Kem, cert: &[u8]) {
     exchange(mobile, daemon);
 }
 
-fn initiate_from_daemon(kem: Kem, cert: &[u8]) {
+fn initiate_from_daemon(kem: Kem, cert: &[u8], response_cert: &[u8]) {
     let m = generate_keypair();
     let d = generate_keypair();
     let seed = generate_pq_seed();
     let (pk, _) = generate_pq_keypair_from_seed_for_algo(kem, &seed);
-    let payload = handshake::frame_member_init_payload(kem, cert, None);
+    let payload = if cert.is_empty() && !response_cert.is_empty() {
+        handshake::frame_padded_init_payload(kem, cert, None)
+    } else {
+        handshake::frame_member_init_payload(kem, cert, None)
+    };
     let (pending, request) = HandshakeState::start_initiator_with_kem_and_pq_ek(
         &d.private,
         &m.public,
@@ -105,13 +109,13 @@ fn initiate_from_daemon(kem: Kem, cert: &[u8]) {
         private: &m.private,
         pq_seed: Some(&seed),
     };
-    let result = WireHandshake::respond_with_kem(local, &request, cert, kem, 3).unwrap();
+    let result = WireHandshake::respond_with_kem(local, &request, response_cert, kem, 3).unwrap();
     assert_eq!(result.remote_static_pub, d.public);
     assert_eq!(result.peer_cert_bytes, cert);
     let response = assemble(&result.response_datagrams);
     assert!(response.len() < request.len());
     let (daemon, cert_received) = pending.read_response(&response).unwrap();
-    assert_eq!(cert_received, cert);
+    assert_eq!(cert_received, response_cert);
     exchange(result.session, daemon);
 }
 
@@ -125,7 +129,14 @@ fn mobile_plain_inits() {
 #[test]
 fn daemon_plain_inits() {
     for kem in KEMS {
-        initiate_from_daemon(kem, b"")
+        initiate_from_daemon(kem, b"", b"")
+    }
+}
+
+#[test]
+fn daemon_padded_root_retry_allows_a_full_member_response() {
+    for kem in KEMS {
+        initiate_from_daemon(kem, b"", &[0x34; 2048]);
     }
 }
 
@@ -142,7 +153,8 @@ fn mobile_membership_inits() {
 fn daemon_membership_inits() {
     for kem in KEMS {
         for size in [2, 1350, 2048] {
-            initiate_from_daemon(kem, &vec![0x34; size])
+            let cert = vec![0x34; size];
+            initiate_from_daemon(kem, &cert, &cert)
         }
     }
 }

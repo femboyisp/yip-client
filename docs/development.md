@@ -104,9 +104,11 @@ Set `CARGO_NET_OFFLINE=true` if dependencies are cached. With a memory-backed
 `/tmp`, set `TMPDIR` to a writable directory on disk if space is tight.
 
 The checks cover both initiator roles, ML-KEM-512/768/1024, fragmented
-flights in reverse order, cookie retries, delayed replies, encrypted control
-frames and replay rejection. The mobile engine tests run over private
-loopback and include signed membership, relay and rekey checks. The script
+flights in reverse order, padded root retries, cookie retries, delayed replies,
+encrypted control frames and replay rejection. The mobile engine tests run over
+private loopback and include signed membership, relay delivery and idle rekeys
+on obfuscated connections. The padded root cases exercise framing only.
+A signed mobile mesh still requires a valid peer certificate. The script
 also compiles the Linux TUN tests. To run them, install jq and nftables,
 check that `/dev/net/tun` is available and set `YIP_BIN_DIR` to the absolute
 path containing matching `yipd`, `yip-rendezvous`, `yip-ca` and `yip-ctrl`
