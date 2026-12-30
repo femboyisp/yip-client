@@ -36,6 +36,8 @@ the whole mesh.
 
 ### Fixed
 
+- Linux: `zbus` is updated to 6.10.0 (RUSTSEC-2026-0740). With older versions
+  one D-Bus message could cut the program off from D-Bus or use up its memory.
 - Android, iOS and macOS: editing a profile keeps its keys, certificate,
   relays and controller. Saving an edit erased them.
 - All apps: saved networks that can't be read are left as they are, and the
