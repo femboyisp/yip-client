@@ -91,8 +91,7 @@ class YipVpnService : VpnService() {
     /** Whether the app and the notification show a running tunnel. Guarded by this. */
     private var shown = false
 
-    /** The last start the system delivered. */
-    @Volatile
+    /** The last start the system delivered. Guarded by this. */
     private var lastStartId = 0
 
     /** The config the running tunnel was started with; only used on [control]. */
@@ -112,7 +111,6 @@ class YipVpnService : VpnService() {
     fun protectSocket(socketFd: Int): Boolean = protect(socketFd)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastStartId = startId
         if (intent != null) {
             when (intent.action) {
                 ACTION_DISCONNECT -> {
@@ -124,11 +122,12 @@ class YipVpnService : VpnService() {
                     val configJson = intent.getStringExtra(EXTRA_CONFIG_JSON)
                     if (configJson.isNullOrBlank()) {
                         Log.e(TAG, "Config JSON missing from intent, aborting cleanly")
+                        synchronized(this) { lastStartId = startId }
                         abortWithError("Configuration missing")
                         return START_NOT_STICKY
                     }
                     Log.i(TAG, "Handling ACTION_CONNECT request")
-                    connect(configJson)
+                    connect(configJson, startId)
                     // After the system kills the service it starts it with
                     // this intent again: without one there is no config.
                     return START_REDELIVER_INTENT
@@ -200,9 +199,12 @@ class YipVpnService : VpnService() {
         stopSelf(lastStartId)
     }
 
-    private fun connect(configJson: String) {
+    private fun connect(configJson: String, startId: Int) {
         // First, so that an older start that fails now does not end this one.
-        val id = synchronized(this) { request.incrementAndGet() }
+        val id = synchronized(this) {
+            lastStartId = startId
+            request.incrementAndGet()
+        }
         // The system allows only a few seconds until this.
         createNotificationChannel()
         try {

@@ -41,9 +41,9 @@ the whole mesh.
   so a peer with the address yip derives from its key was out of reach. Routes
   to new peers are added while connected, without a new handshake.
 - Mobile: with several peers, each packet goes to the peer with its address.
-- Mobile: in a mesh without a CA, the phone connects only to peers from its
-  profile, the controller, or a lookup. A yipd that lists the phone as a
-  static peer needs one of these on the phone's side too.
+- Mobile: in a mesh without a CA, the phone connects only to its exit
+  gateway and to peers from the controller or a lookup. A yipd that lists the
+  phone as a static peer can't connect to it without one of these.
 - Mobile: in a mesh with a CA, a member the phone did not know yet can connect
   to it over the relay. The phone asks the relay for that member's record.
 - Mobile: the relay is no longer listed and counted as a peer.
