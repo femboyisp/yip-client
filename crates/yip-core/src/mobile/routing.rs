@@ -8,6 +8,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use yip_proto::ctrl::CtrlPeer;
 use yip_proto::{extract_ip_dst, ip_matches_cidr, parse_cidr};
 
+/// The source address of a raw IPv4 or IPv6 packet.
+pub fn extract_ip_src(pkt: &[u8]) -> Option<IpAddr> {
+    match pkt.first()? >> 4 {
+        4 => {
+            let src: [u8; 4] = pkt.get(12..16)?.try_into().ok()?;
+            Some(IpAddr::from(src))
+        }
+        6 => {
+            let src: [u8; 16] = pkt.get(8..24)?.try_into().ok()?;
+            Some(IpAddr::from(src))
+        }
+        _ => None,
+    }
+}
+
 fn canonical_net(net: IpAddr, prefix: u8) -> IpAddr {
     match net {
         IpAddr::V4(v4) => {
@@ -217,6 +232,19 @@ impl NetmapRoutingTable {
 
     pub fn is_empty(&self) -> bool {
         self.routes_by_peer.is_empty()
+    }
+
+    /// Whether any peer has a route of this family.
+    pub fn has_routes(&self, ipv4: bool) -> bool {
+        self.routes_by_peer
+            .values()
+            .flatten()
+            .any(|e| e.net.is_ipv4() == ipv4)
+    }
+
+    /// Whether `ip` is an address the controller gave this device.
+    pub fn is_self(&self, ip: IpAddr) -> bool {
+        [self.self_v4_addr, self.self_v6_addr].contains(&Some(ip))
     }
 
     /// Looks up the peer owning the longest matching CIDR prefix for `dst`.

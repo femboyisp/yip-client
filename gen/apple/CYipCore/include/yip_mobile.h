@@ -11,7 +11,9 @@ extern "C" {
 #define YIP_MOBILE_DEFAULT_MTU 1380
 
 /**
- * Opaque handle representing an active mobile VPN tunnel instance.
+ * Opaque handle representing an active mobile VPN tunnel instance. It is a
+ * number, not an address: never read through it. Calls with a handle that was
+ * destroyed fail and do nothing.
  */
 typedef struct YipMobileHandle YipMobileHandle;
 

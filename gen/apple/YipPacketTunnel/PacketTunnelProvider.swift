@@ -27,6 +27,12 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
     private let inboundQueue = DispatchQueue(label: "com.femboyisp.yip.inbound", qos: .userInteractive)
     private let inboundQueueKey = DispatchSpecificKey<Void>()
 
+    /// Keeps the system's routes up to date with the peers the engine knows.
+    private let routeQueue = DispatchQueue(label: "com.femboyisp.yip.routes", qos: .utility)
+    private var routeTimer: DispatchSourceTimer?
+    /// The peer routes in use. Only touched on `routeQueue`.
+    private var routedPeers: Set<String> = []
+
     override init() {
         super.init()
         inboundQueue.setSpecific(key: inboundQueueKey, value: ())
@@ -87,12 +93,6 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         let requestedRouteMode = ((parsedConfig["route_mode"] as? String) ?? "mesh").lowercased()
-        let mtu = (parsedConfig["mtu"] as? Int) ?? 1380
-        let effectiveMtu = (mtu > 0) ? mtu : 1380
-
-        // 3. Configure Network Settings
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-        settings.mtu = NSNumber(value: effectiveMtu)
 
         // No exit gateway exists yet (femboyisp/yip#298). A stored config that
         // still asks for Full Tunnel would send all traffic into the tunnel
@@ -107,39 +107,9 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
-        let cleanOverlayIpv6 = overlayIpv6.components(separatedBy: "/").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? overlayIpv6
-        let ipv6 = NEIPv6Settings(addresses: [cleanOverlayIpv6], networkPrefixLengths: [128])
-        // Avoid hijacking all of fd00::/8 ULA space (#87): route only the node's /128,
-        // the legacy fd00:7969:70::/48 mesh prefix when applicable, and explicit routes_v6.
-        var routes: [NEIPv6Route] = [NEIPv6Route(destinationAddress: cleanOverlayIpv6, networkPrefixLength: 128)]
-        if cleanOverlayIpv6.lowercased().hasPrefix("fd00:7969:70:") || cleanOverlayIpv6.lowercased().hasPrefix("fd00:7969:0070:") {
-            routes.append(NEIPv6Route(destinationAddress: "fd00:7969:70::", networkPrefixLength: 48))
-        }
-        if let extraV6 = parsedConfig["routes_v6"] as? [String] {
-            for raw in extraV6 {
-                let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/", maxSplits: 1)
-                guard parts.count == 2,
-                      let prefix = Int(parts[1]),
-                      prefix > 8 && prefix <= 128 else { continue }
-                let dest = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if dest.contains(":") {
-                    routes.append(NEIPv6Route(destinationAddress: dest, networkPrefixLength: NSNumber(value: prefix)))
-                }
-            }
-        }
-        ipv6.includedRoutes = routes
-        settings.ipv6Settings = ipv6
-
-        let configuredDns = (parsedConfig["dns_servers"] as? [String])?
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty } ?? []
-        let dnsServers = !configuredDns.isEmpty
-            ? configuredDns
-            : ["fd00:7969:70::53"]
-        let dnsSettings = NEDNSSettings(servers: dnsServers)
-        dnsSettings.searchDomains = ["yip", "femboy"]
-        dnsSettings.matchDomains = ["yip", "femboy"]
-        settings.dnsSettings = dnsSettings
+        // 3. Configure Network Settings
+        let config = parsedConfig
+        let settings = Self.networkSettings(config: config, overlayIpv6: overlayIpv6, peerRoutes: [])
 
         // 4. Apply Network Settings and launch native tunnel
         setTunnelNetworkSettings(settings) { [weak self] error in
@@ -191,15 +161,112 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             self.tunnelHandle = validHandle
             self.isRunning = true
             self.startPacketPump()
+            self.startRouteUpdates(config: config, overlayIpv6: overlayIpv6)
 
             os_log("YIP PacketTunnelProvider successfully started", log: self.log, type: .info)
             completionHandler(nil)
         }
     }
 
+    /// The tunnel's addresses, routes and DNS, with a route to each given peer.
+    private static func networkSettings(
+        config parsedConfig: [String: Any],
+        overlayIpv6: String,
+        peerRoutes: Set<String>
+    ) -> NEPacketTunnelNetworkSettings {
+        let mtu = (parsedConfig["mtu"] as? Int) ?? 1380
+        let effectiveMtu = (mtu > 0) ? mtu : 1380
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        settings.mtu = NSNumber(value: effectiveMtu)
+
+        let cleanOverlayIpv6 = overlayIpv6.components(separatedBy: "/").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? overlayIpv6
+        let ipv6 = NEIPv6Settings(addresses: [cleanOverlayIpv6], networkPrefixLengths: [128])
+        // Avoid hijacking all of fd00::/8 ULA space (#87): route only the node's /128,
+        // the legacy fd00:7969:70::/48 mesh prefix when applicable, and explicit routes_v6.
+        var routes: [NEIPv6Route] = [NEIPv6Route(destinationAddress: cleanOverlayIpv6, networkPrefixLength: 128)]
+        if cleanOverlayIpv6.lowercased().hasPrefix("fd00:7969:70:") || cleanOverlayIpv6.lowercased().hasPrefix("fd00:7969:0070:") {
+            routes.append(NEIPv6Route(destinationAddress: "fd00:7969:70::", networkPrefixLength: 48))
+        }
+        if let extraV6 = parsedConfig["routes_v6"] as? [String] {
+            for raw in extraV6 {
+                let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/", maxSplits: 1)
+                guard parts.count == 2,
+                      let prefix = Int(parts[1]),
+                      prefix > 8 && prefix <= 128 else { continue }
+                let dest = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if dest.contains(":") {
+                    routes.append(NEIPv6Route(destinationAddress: dest, networkPrefixLength: NSNumber(value: prefix)))
+                }
+            }
+        }
+        for peer in peerRoutes.sorted() {
+            guard peer.hasSuffix("/128") else { continue }
+            routes.append(NEIPv6Route(destinationAddress: String(peer.dropLast(4)), networkPrefixLength: 128))
+        }
+        ipv6.includedRoutes = routes
+        settings.ipv6Settings = ipv6
+
+        let configuredDns = (parsedConfig["dns_servers"] as? [String])?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty } ?? []
+        let dnsServers = !configuredDns.isEmpty
+            ? configuredDns
+            : ["fd00:7969:70::53"]
+        let dnsSettings = NEDNSSettings(servers: dnsServers)
+        dnsSettings.searchDomains = ["yip", "femboy"]
+        dnsSettings.matchDomains = ["yip", "femboy"]
+        settings.dnsSettings = dnsSettings
+        return settings
+    }
+
+    // MARK: - Peer Routes
+
+    private func startRouteUpdates(config: [String: Any], overlayIpv6: String) {
+        let timer = DispatchSource.makeTimerSource(queue: routeQueue)
+        timer.schedule(deadline: .now() + 1, repeating: 5)
+        timer.setEventHandler { [weak self] in
+            self?.updatePeerRoutes(config: config, overlayIpv6: overlayIpv6)
+        }
+        routeQueue.async { [weak self] in
+            self?.routedPeers = []
+            self?.routeTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func stopRouteUpdates() {
+        routeQueue.async { [weak self] in
+            self?.routeTimer?.cancel()
+            self?.routeTimer = nil
+        }
+    }
+
+    /// Adds routes to newly found peers. Routes are only added: the engine
+    /// drops packets to a peer that is gone.
+    private func updatePeerRoutes(config: [String: Any], overlayIpv6: String) {
+        guard isRunning, let handle = tunnelHandle,
+              let statsPtr = yip_mobile_tunnel_get_stats(handle) else { return }
+        let stats = String(cString: statsPtr)
+        yip_mobile_tunnel_free_string(statsPtr)
+        guard let object = try? JSONSerialization.jsonObject(with: Data(stats.utf8)) as? [String: Any],
+              let known = object["peer_routes"] as? [String] else { return }
+        let wanted = routedPeers.union(known)
+        guard wanted != routedPeers else { return }
+        let settings = Self.networkSettings(config: config, overlayIpv6: overlayIpv6, peerRoutes: wanted)
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            guard let self = self else { return }
+            if let error = error {
+                os_log("Failed to update peer routes: %{public}@", log: self.log, type: .error, error.localizedDescription)
+                return
+            }
+            self.routeQueue.async { self.routedPeers.formUnion(wanted) }
+        }
+    }
+
     public override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         os_log("Stopping YIP tunnel with reason: %{public}ld", log: log, type: .info, reason.rawValue)
         isRunning = false
+        stopRouteUpdates()
 
         let cleanup = { [weak self] in
             guard let self = self else { return }

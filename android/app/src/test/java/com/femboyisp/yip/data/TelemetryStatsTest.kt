@@ -198,4 +198,17 @@ class TelemetryStatsTest {
         assertTrue("below 1 ms is measured", peer.copy(rttMs = 0.0).rttMeasured)
         org.junit.Assert.assertFalse(peer.copy(alias = null, nameUnverified = false).nameUnverified)
     }
+
+    @Test
+    fun peerRoutesKeepOnlyHostRoutes() {
+        val routes = org.json.JSONArray(listOf("fd12::1/128", " fd12::2/128 ", "fd00::/8", "", "fd12::1/128"))
+        assertEquals(setOf("fd12::1/128", "fd12::2/128"), parsePeerRoutes(routes))
+        assertTrue(parsePeerRoutes(null).isEmpty())
+    }
+
+    @Test
+    fun aKnownPeersAddressGetsARoute() {
+        val routes = MeshRoutes.forOverlay("fd34::5/64", listOf("fd12::1/128"))
+        assertEquals(listOf("fd34::5" to 128, "fd12::1" to 128), routes)
+    }
 }

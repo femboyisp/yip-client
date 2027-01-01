@@ -36,6 +36,20 @@ the whole mesh.
 
 ### Fixed
 
+- Android and iOS: traffic to a peer's own mesh address goes into the tunnel.
+  The phone had routes only to itself and to addresses in `fd00:7969:70::/48`,
+  so a peer with the address yip derives from its key was out of reach. Routes
+  to new peers are added while connected, without a new handshake.
+- Mobile: packets are matched to peers by the same address rules as in yipd.
+- Mobile: in a mesh with a CA, a member the phone did not know yet can connect
+  to it over the relay. The phone asks the relay for that member's record.
+- Mobile: the relay is no longer listed and counted as a peer.
+- Android: connecting no longer blocks the app while relay names are looked
+  up, and a disconnect takes effect at once.
+- Android: the tunnel starts again with its profile after the system stopped
+  the service. The app now tells Android that it does not support the
+  always-on VPN setting, which left the phone without a connection.
+- Android and iOS: starting and stopping the tunnel is more robust.
 - Linux: `zbus` is updated to 6.10.0 (RUSTSEC-2026-0740). With older versions
   one D-Bus message could cut the program off from D-Bus or use up its memory.
 - Android, iOS and macOS: editing a profile keeps its keys, certificate,
