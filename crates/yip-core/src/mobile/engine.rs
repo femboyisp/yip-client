@@ -755,6 +755,7 @@ fn handle_inbound_handshake_datagram(
     mac1_key: &Mac1Key,
     own_cert_bytes: &[u8],
     signed_identity: &Option<rendezvous::SignedRendezvousIdentity>,
+    removed_nodes: &HashSet<NodeId>,
     boot_floor_ts: &[u8; TAI64N_LEN],
     peers: &Arc<RwLock<Vec<MobilePeer>>>,
     peer_runtime: &Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
@@ -856,6 +857,9 @@ fn handle_inbound_handshake_datagram(
             return Ok(None);
         }
         let peer_node = yip_membership::node_id(&outcome.remote_static_pub);
+        if removed_nodes.contains(&peer_node) {
+            return Ok(None);
+        }
         // Verify relay envelope source matches the authenticated Noise static key.
         if let Some(relay_src) = relay_src_node {
             if relay_src != peer_node {
@@ -1299,8 +1303,9 @@ fn process_inbound_peer_datagram(
 }
 
 /// The peer a packet from the apps goes to, by yipd's rules: whoever has the
-/// destination address, else whoever a route names. Without a CA and without
-/// routes, a lone peer gets everything. Anything else goes nowhere.
+/// destination address, else whoever a route names. A lone peer gets the rest
+/// of a family without routes, but IPv6 only in a mesh without a CA. Anything
+/// else goes nowhere.
 fn peer_for_packet(
     pkt: &[u8],
     peers: &[MobilePeer],
@@ -1316,7 +1321,12 @@ fn peer_for_packet(
     if let Some(id) = owner.or_else(|| dst.and_then(|ip| routes.lookup_ip(ip))) {
         return peers.iter().position(|p| p.peer_id == id);
     }
-    (!has_ca && routes.is_empty() && peers.len() == 1).then_some(0)
+    let lone_gets_it = match dst {
+        Some(IpAddr::V6(_)) => !has_ca && !routes.has_routes(false),
+        Some(IpAddr::V4(_)) => !routes.has_routes(true),
+        None => true,
+    };
+    (peers.len() == 1 && lone_gets_it).then_some(0)
 }
 
 /// The peer whose key `addr` is derived from.
@@ -1327,8 +1337,9 @@ fn address_owner(runtime: &HashMap<[u8; 8], PeerRuntimeState>, addr: Ipv6Addr) -
         .map(|(id, _)| *id)
 }
 
-/// Whether a packet that came from `peer` may have its source address, by
-/// yipd's rules.
+/// Whether a packet that came from `peer` may have its source address. An
+/// IPv6 address nobody here is known to have is taken only from a lone peer in
+/// a mesh without a CA; yipd is less strict there.
 fn source_fits_peer(
     pkt: &[u8],
     peer: [u8; 8],
@@ -1336,6 +1347,7 @@ fn source_fits_peer(
     peer_count: usize,
     runtime: &HashMap<[u8; 8], PeerRuntimeState>,
     routes: &NetmapRoutingTable,
+    has_ca: bool,
 ) -> bool {
     let Some(src) = extract_ip_src(pkt) else {
         return true;
@@ -1359,7 +1371,7 @@ fn source_fits_peer(
             if let Some(owner) = address_owner(runtime, v6) {
                 return owner == peer;
             }
-            if !routes.has_routes(false) {
+            if !has_ca && peer_count == 1 && !routes.has_routes(false) {
                 return true;
             }
         }
@@ -1579,15 +1591,23 @@ impl WireSocket {
 
 /// How long until a relay is asked about the same unknown sender again.
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5);
-/// Unknown senders asked about within that time.
+/// Unknown senders each relay is asked about within that time.
 const MAX_ASKED_SENDERS: usize = 16;
 
-fn may_ask_about(asked: &mut HashMap<NodeId, Instant>, sender: NodeId, now: Instant) -> bool {
+/// Whether to ask `relay` about `sender`. Each relay has a limit of its own, so
+/// that one can't use up another's.
+fn may_ask_about(
+    asked: &mut HashMap<(SocketAddr, NodeId), Instant>,
+    relay: SocketAddr,
+    sender: NodeId,
+    now: Instant,
+) -> bool {
     asked.retain(|_, at| now.saturating_duration_since(*at) < ASK_AGAIN_AFTER);
-    if asked.len() >= MAX_ASKED_SENDERS || asked.contains_key(&sender) {
+    let at_relay = asked.keys().filter(|(r, _)| *r == relay).count();
+    if at_relay >= MAX_ASKED_SENDERS || asked.contains_key(&(relay, sender)) {
         return false;
     }
-    asked.insert(sender, now);
+    asked.insert((relay, sender), now);
     true
 }
 
@@ -1938,14 +1958,34 @@ impl MobileTunnelEngine {
                 pq_seed: local_pq_seed.as_deref(),
             };
             let mac1_key = Mac1Key::new(&local_public);
+            // Only a peer already listed here may be moved or relayed by a relay.
+            let is_known = |node: &NodeId| {
+                peer_runtime
+                    .read()
+                    .expect("peer runtime lock")
+                    .get(&node[..8])
+                    .is_some_and(|rt| rt.full_node_id == Some(*node))
+            };
+            // Nodes the controller took out of the mesh. Their certificates may
+            // still be valid, so they stay out until it lists them again.
+            let mut removed_nodes: HashSet<NodeId> = HashSet::new();
             // Senders a relay was asked about, and when.
-            let mut asked_senders: HashMap<NodeId, Instant> = HashMap::new();
+            let mut asked_senders: HashMap<(SocketAddr, NodeId), Instant> = HashMap::new();
             let may_deliver = |peer: [u8; 8], pkt: &[u8]| {
                 // Locked in this order everywhere: peers, runtime state, routes.
                 let p_guard = peers.read().expect("peers lock");
                 let rt_guard = peer_runtime.read().expect("peer runtime lock");
                 let routes = routing_table.read().expect("routing table lock");
-                source_fits_peer(pkt, peer, &own_addrs, p_guard.len(), &rt_guard, &routes)
+                let has_ca = signed_identity.is_some();
+                source_fits_peer(
+                    pkt,
+                    peer,
+                    &own_addrs,
+                    p_guard.len(),
+                    &rt_guard,
+                    &routes,
+                    has_ca,
+                )
             };
             // Relays asked for a registration challenge: when, and how often.
             let mut challenged_relays: HashMap<SocketAddr, (Instant, u8)> = HashMap::new();
@@ -2373,6 +2413,7 @@ impl MobileTunnelEngine {
                             pid.copy_from_slice(&node[..8]);
                             snapshot_keep_ids.insert(pid);
                             snapshot_keep_nodes.insert(node);
+                            removed_nodes.remove(&node);
                             if !known_peer_nodes.contains(&node) {
                                 known_peer_nodes.push(node);
                             }
@@ -2424,10 +2465,13 @@ impl MobileTunnelEngine {
                                 p_guard.retain(|p| snapshot_keep_ids.contains(&p.peer_id));
                                 stats.active_peers.store(p_guard.len(), Ordering::Relaxed);
                             }
-                            peer_runtime
-                                .write()
-                                .expect("peer runtime lock")
-                                .retain(|pid, _| snapshot_keep_ids.contains(pid));
+                            peer_runtime.write().expect("peer runtime lock").retain(|pid, rt| {
+                                let keep = snapshot_keep_ids.contains(pid);
+                                if !keep {
+                                    removed_nodes.extend(rt.full_node_id);
+                                }
+                                keep
+                            });
                             routing_table
                                 .write()
                                 .expect("routing table lock")
@@ -2440,6 +2484,7 @@ impl MobileTunnelEngine {
                                 let mut pid = [0u8; 8];
                                 pid.copy_from_slice(&node[..8]);
                                 known_peer_nodes.retain(|n| *n != node);
+                                removed_nodes.insert(node);
                                 {
                                     let mut p_guard = peers.write().expect("peers lock");
                                     p_guard.retain(|p| p.peer_id != pid);
@@ -2724,6 +2769,7 @@ impl MobileTunnelEngine {
                                                 }
                                                 // Fail-closed (#83): a signed identity MUST have non-empty ca_pubkeys
                                                 // and a verified peer record — never trust peers when ca_public is empty.
+                                                // Without a CA, only a node that was asked about.
                                                 let trusted = if let Some(ref id) = signed_identity {
                                                     if id.ca_pubkeys.is_empty() {
                                                         false
@@ -2742,13 +2788,13 @@ impl MobileTunnelEngine {
                                                         })
                                                     }
                                                 } else {
-                                                    true
+                                                    known_peer_nodes.contains(&node) || is_known(&node)
                                                 };
                                                 // The record must be that of the node asked about.
                                                 let names_node = record.as_ref().is_none_or(|rec| {
                                                     yip_membership::node_id(&rec.cert.member_pubkey) == node
                                                 });
-                                                if !trusted || !names_node {
+                                                if !trusted || !names_node || removed_nodes.contains(&node) {
                                                     continue;
                                                 }
                                                 upsert_rendezvous_peer(
@@ -2777,19 +2823,7 @@ impl MobileTunnelEngine {
                                             RendezvousMessage::PunchHint { node, reflexive } => {
                                                 // In CA-backed meshes (#83), ignore unauthenticated
                                                 // PunchHints for peers not already verified.
-                                                let peer_known = if signed_identity.is_some() {
-                                                    let mut pid = [0u8; 8];
-                                                    pid.copy_from_slice(&node[..8]);
-                                                    peer_runtime
-                                                        .read()
-                                                        .expect("peer runtime lock")
-                                                        .get(&pid)
-                                                        .is_some_and(|rt| {
-                                                            rt.full_node_id == Some(node)
-                                                        })
-                                                } else {
-                                                    true
-                                                };
+                                                let peer_known = is_known(&node);
                                                 if !peer_known {
                                                     continue;
                                                 }
@@ -2811,19 +2845,8 @@ impl MobileTunnelEngine {
                                                 }
                                             }
                                             RendezvousMessage::RelayDeliver { src, payload } => {
-                                                let peer_known = if signed_identity.is_some() {
-                                                    let mut pid = [0u8; 8];
-                                                    pid.copy_from_slice(&src[..8]);
-                                                    peer_runtime
-                                                        .read()
-                                                        .expect("peer runtime lock")
-                                                        .get(&pid)
-                                                        .is_some_and(|rt| {
-                                                            rt.full_node_id == Some(src)
-                                                        })
-                                                } else {
-                                                    true
-                                                };
+                                                let asked = signed_identity.is_none() && known_peer_nodes.contains(&src);
+                                                let peer_known = asked || is_known(&src);
                                                 if !peer_known {
                                                     // A handshake from a member not known here yet: the
                                                     // relay has its record, and the sender tries again.
@@ -2835,8 +2858,11 @@ impl MobileTunnelEngine {
                                                         ]
                                                         .contains(t)
                                                     });
-                                                    if starts && src != local_node_id
-                                                        && may_ask_about(&mut asked_senders, src, now)
+                                                    if signed_identity.is_some()
+                                                        && starts
+                                                        && src != local_node_id
+                                                        && !removed_nodes.contains(&src)
+                                                        && may_ask_about(&mut asked_senders, src_addr, src, now)
                                                     {
                                                         let mut buf = Vec::with_capacity(24);
                                                         rendezvous::encode(
@@ -2876,6 +2902,7 @@ impl MobileTunnelEngine {
                                                     &mac1_key,
                                                     &own_cert_bytes,
                                                     &signed_identity,
+                                                    &removed_nodes,
                                                     &boot_floor_ts,
                                                     &peers,
                                                     &peer_runtime,
@@ -2980,6 +3007,7 @@ impl MobileTunnelEngine {
                                     &mac1_key,
                                     &own_cert_bytes,
                                     &signed_identity,
+                                    &removed_nodes,
                                     &boot_floor_ts,
                                     &peers,
                                     &peer_runtime,
@@ -3467,6 +3495,52 @@ mod rendezvous_helper_tests {
         v4[0] = 0x45;
         v4[24] = 0xfd;
         assert!(!is_mesh_overlay_packet(&v4));
+    }
+
+    #[test]
+    fn each_relay_is_asked_about_a_few_unknown_senders_at_a_time() {
+        let (a, b) = (
+            "192.0.2.1:1".parse().unwrap(),
+            "192.0.2.2:1".parse().unwrap(),
+        );
+        let mut asked = HashMap::new();
+        let t = Instant::now();
+        for i in 0..MAX_ASKED_SENDERS as u8 {
+            assert!(may_ask_about(&mut asked, a, [i; 16], t));
+            assert!(!may_ask_about(&mut asked, a, [i; 16], t));
+        }
+        assert!(!may_ask_about(&mut asked, a, [99; 16], t));
+        assert!(may_ask_about(&mut asked, b, [0; 16], t), "another relay");
+        assert!(!may_ask_about(
+            &mut asked,
+            a,
+            [0; 16],
+            t + ASK_AGAIN_AFTER / 2
+        ));
+        assert!(may_ask_about(&mut asked, a, [0; 16], t + ASK_AGAIN_AFTER));
+    }
+
+    #[test]
+    fn a_lone_peer_gets_a_family_without_routes() {
+        let peers = [MobilePeer::new([1; 8], VIA_RELAY, [0; 32])];
+        let mut v4 = vec![0u8; 20];
+        v4[0] = 0x45;
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        let none = NetmapRoutingTable::new();
+        let sent =
+            |pkt: &[u8], has_ca| peer_for_packet(pkt, &peers, &HashMap::new(), &none, has_ca);
+        assert_eq!(sent(&v4, true), Some(0));
+        assert_eq!(sent(&v6, true), None);
+        assert_eq!(sent(&v6, false), Some(0));
+        let two = [
+            peers[0].clone(),
+            MobilePeer::new([2; 8], VIA_RELAY, [0; 32]),
+        ];
+        assert_eq!(
+            peer_for_packet(&v4, &two, &HashMap::new(), &none, false),
+            None
+        );
     }
 
     #[test]

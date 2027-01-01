@@ -88,6 +88,9 @@ class YipVpnService : VpnService() {
     @Volatile
     private var tunnelHandle: Long = 0L
 
+    /** Whether the app and the notification show a running tunnel. Guarded by this. */
+    private var shown = false
+
     /** The config the running tunnel was started with; only used on [control]. */
     private var activeConfig: JSONObject? = null
 
@@ -161,7 +164,18 @@ class YipVpnService : VpnService() {
         }
     }
 
-    private fun abortWithError(message: String) {
+    /** Ends the service after a failed start, unless a newer request replaced it. */
+    private fun abortWithError(message: String, id: Int = request.get()) {
+        synchronized(this) {
+            if (outdated(id)) {
+                Log.w(TAG, "An outdated start failed: $message")
+                return
+            }
+            abortNow(message)
+        }
+    }
+
+    private fun abortNow(message: String) {
         Log.e(TAG, "Aborting VPN service: $message")
         createNotificationChannel()
         val notif = buildNotification("Connection Failed", message)
@@ -188,7 +202,7 @@ class YipVpnService : VpnService() {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to enter the foreground: ${t.message}")
         }
-        val id = request.incrementAndGet()
+        val id = synchronized(this) { request.incrementAndGet() }
         control.execute { startRequested(configJson, id) }
     }
 
@@ -200,26 +214,26 @@ class YipVpnService : VpnService() {
         teardownTunnel()
 
         if (configJson.isBlank()) {
-            abortWithError("Config JSON is blank")
+            abortWithError("Config JSON is blank", id)
             return
         }
 
         val parsedConfig = try {
             JSONObject(configJson)
         } catch (e: Exception) {
-            abortWithError("Failed to parse config JSON: ${e.message}")
+            abortWithError("Failed to parse config JSON: ${e.message}", id)
             return
         }
 
         val overlayIpv6 = parsedConfig.optString("overlay_ipv6").takeIf { it.isNotBlank() }
         if (overlayIpv6 == null) {
-            abortWithError("overlay_ipv6 is missing from config")
+            abortWithError("overlay_ipv6 is missing from config", id)
             return
         }
 
         val networkId = parsedConfig.optString("network_id").takeIf { it.isNotBlank() }
         if (networkId == null) {
-            abortWithError("network_id is missing from config")
+            abortWithError("network_id is missing from config", id)
             return
         }
 
@@ -230,12 +244,12 @@ class YipVpnService : VpnService() {
             Log.e(TAG, "Failed to establish VPN interface: ${e.message}", e)
             // Reports the disconnect too, so the app does not stay in
             // "connecting" with the tunnel's profile id.
-            abortWithError("Failed to establish VPN interface: ${e.message}")
+            abortWithError("Failed to establish VPN interface: ${e.message}", id)
             return
         }
 
         if (pfd == null) {
-            abortWithError("VpnService.Builder.establish() returned null")
+            abortWithError("VpnService.Builder.establish() returned null", id)
             return
         }
 
@@ -253,8 +267,7 @@ class YipVpnService : VpnService() {
         }
 
         if (handle == 0L) {
-            if (outdated(id)) return
-            abortWithError("The tunnel could not be started")
+            abortWithError("The tunnel could not be started", id)
             return
         }
 
@@ -263,8 +276,9 @@ class YipVpnService : VpnService() {
         Log.i(TAG, "YIP mobile tunnel started successfully with handle $handle")
 
         // Not after a disconnect has already been shown.
-        val shown = synchronized(this) {
+        val current = synchronized(this) {
             if (!outdated(id)) {
+                shown = true
                 runningProfileId = tunnelProfileIdFromConfig(configJson)
                 com.femboyisp.yip.data.VpnRepository.current.onTunnelConnected(
                     overlayIpv6,
@@ -274,7 +288,7 @@ class YipVpnService : VpnService() {
             }
             !outdated(id)
         }
-        if (!shown) {
+        if (!current) {
             teardownTunnel()
             return
         }
@@ -404,6 +418,7 @@ class YipVpnService : VpnService() {
         // Shown at once; a start under way notices and stops by itself.
         synchronized(this) {
             request.incrementAndGet()
+            shown = false
             runningProfileId = null
             com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
         }
@@ -546,7 +561,10 @@ class YipVpnService : VpnService() {
 
         val updatedNotification = buildNotification(throughputText, pqcStatusText)
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        notificationManager?.notify(NOTIFICATION_ID, updatedNotification)
+        synchronized(this) {
+            // Not again after a disconnect removed it.
+            if (shown) notificationManager?.notify(NOTIFICATION_ID, updatedNotification)
+        }
 
         val rxPackets = statsObj.optLong("rx_packets", 0L)
         val replayDrops = statsObj.optLong("replay_drops", 0L)
@@ -573,15 +591,17 @@ class YipVpnService : VpnService() {
 
         // A tick still running after the tunnel stopped must not refill the
         // peer list that teardown cleared.
-        if (tunnelHandle != handle) return
-        com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
-            downMbps = rxMbps,
-            upMbps = txMbps,
-            rttMs = liveRttMs,
-            rxPackets = rxPackets,
-            replayDrops = replayDrops,
-            peersList = peersList
-        )
+        synchronized(this) {
+            if (!shown || tunnelHandle != handle) return
+            com.femboyisp.yip.data.VpnRepository.current.updateTelemetryFromStats(
+                downMbps = rxMbps,
+                upMbps = txMbps,
+                rttMs = liveRttMs,
+                rxPackets = rxPackets,
+                replayDrops = replayDrops,
+                peersList = peersList
+            )
+        }
     }
 
     private fun formatRate(bytesPerSec: Long): String {

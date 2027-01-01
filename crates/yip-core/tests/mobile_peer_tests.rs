@@ -136,7 +136,7 @@ async fn packets_go_to_the_peer_that_has_the_address() {
 
 #[tokio::test]
 async fn a_lone_peer_without_routes_gets_every_packet() {
-    let phone = Node::start();
+    let mut phone = Node::start();
     let mut a = Node::start();
     a.knows(&[&phone]).await;
     phone.knows(&[&a]).await;
@@ -144,6 +144,9 @@ async fn a_lone_peer_without_routes_gets_every_packet() {
     let pkt = packet(phone.addr, "fd00:7969:70::9".parse().unwrap(), b"assigned");
     phone.apps.send_inbound(&pkt).await.unwrap();
     a.arrives(&pkt).await;
+    let back = packet("fd00:7969:70::9".parse().unwrap(), phone.addr, b"back");
+    a.apps.send_inbound(&back).await.unwrap();
+    phone.arrives(&back).await;
 }
 
 #[tokio::test]
@@ -164,17 +167,16 @@ async fn packets_keep_the_source_address_of_their_sender() {
         "ff02::1".parse().unwrap(),
         "::1".parse().unwrap(),
         "::ffff:10.0.0.1".parse().unwrap(),
+        "fd34::1".parse().unwrap(), // nobody known here
     ];
     for src in refused {
         let pkt = packet(src, phone.addr, b"refused");
         a.apps.send_inbound(&pkt).await.unwrap();
     }
     phone.nothing_arrives().await;
-    for src in [a.addr, "fd34::1".parse().unwrap()] {
-        let pkt = packet(src, phone.addr, b"taken");
-        a.apps.send_inbound(&pkt).await.unwrap();
-        phone.arrives(&pkt).await;
-    }
+    let pkt = packet(a.addr, phone.addr, b"taken");
+    a.apps.send_inbound(&pkt).await.unwrap();
+    phone.arrives(&pkt).await;
 }
 
 #[tokio::test]

@@ -490,6 +490,8 @@ async fn engine_dual_registers_on_relay_pair_and_migrates_on_netmap_delta() {
         },
         &mut info_buf,
     );
+    handle.lookup_peers(vec![remote_node]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     relay_b.send_to(&info_buf, client_addr).await.unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(

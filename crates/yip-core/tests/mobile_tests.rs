@@ -1525,8 +1525,32 @@ async fn test_mobile_tunnel_engine_rendezvous_register_and_peer_info() {
         RendezvousMessage::Register { counter: 1, .. }
     ));
 
+    // An answer about a node nobody asked for, a hint and a relayed packet from
+    // it add no peer.
+    for msg in [
+        RendezvousMessage::PeerInfo {
+            node: [0x77; 16],
+            reflexive: "127.0.0.1:55554".parse().unwrap(),
+            record: None,
+        },
+        RendezvousMessage::PunchHint {
+            node: [0x77; 16],
+            reflexive: "127.0.0.1:55554".parse().unwrap(),
+        },
+        RendezvousMessage::RelayDeliver {
+            src: [0x77; 16],
+            payload: vec![0; 64],
+        },
+    ] {
+        let mut buf = Vec::new();
+        encode(&msg, &mut buf);
+        rdv_sock.send_to(&buf, client_addr).await.unwrap();
+    }
+
     // Send a PeerInfo discovery response back to the mobile engine
     let discovered_node = [0x99u8; 16];
+    handle.lookup_peers(vec![discovered_node]);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let peer_addr: std::net::SocketAddr = "127.0.0.1:55555".parse().unwrap();
     let mut resp_buf = Vec::new();
     encode(
@@ -2030,6 +2054,64 @@ async fn test_mobile_tunnel_engine_register_signed_and_peer_record_verification(
         [format!("{}/128", yip_membership::node_addr(&peer_pub))]
     );
 
+    // The controller removes the member: neither its record nor its handshake
+    // brings it back.
+    let delta = |upsert_peers, remove_peers| yip_proto::ctrl::NetmapDelta {
+        dns: None,
+        rev: 1,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers,
+        remove_peers,
+        keepalive: false,
+        relays: None,
+    };
+    let known = |want: bool| {
+        let handle = handle.clone();
+        async move {
+            for _ in 0..100 {
+                if handle.peer_endpoint(&peer_prefix).is_some() == want {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        }
+    };
+    handle.apply_netmap_delta(delta(Vec::new(), vec![encode_hex(&peer_pub)]));
+    assert!(known(false).await);
+    fake_rdv.send_to(&signed_info, client_addr).await.unwrap();
+    fake_rdv.send_to(&relayed, client_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            fake_rdv.recv_from(&mut buf)
+        )
+        .await
+        .is_err(),
+        "the relay is not asked about a removed member"
+    );
+    assert!(handle.peer_endpoint(&peer_prefix).is_none());
+
+    // Listed again, it is back.
+    let listed = yip_proto::ctrl::CtrlPeer {
+        node_id: String::new(),
+        public_key: encode_hex(&peer_pub),
+        sign_pubkey: "00".repeat(32),
+        pq_public_key: None,
+        name: None,
+        ipv4: None,
+        ipv6: String::new(),
+        routes_v4: Vec::new(),
+        routes_v6: Vec::new(),
+        endpoint: Some(valid_addr.to_string()),
+        cert_hex: Some(peer_cert_hex.clone()),
+        online: true,
+    };
+    handle.apply_netmap_delta(delta(vec![listed], Vec::new()));
+    assert!(known(true).await);
+
     handle.stop();
 }
 
@@ -2098,6 +2180,18 @@ async fn test_mobile_tunnel_engine_wire_session_and_blind_relay() {
     let mut remote_prefix = [0u8; 8];
     remote_prefix.copy_from_slice(&remote_node[..8]);
     handle.attach_wire_session(remote_prefix, initiator_ws);
+    handle.lookup_peers(vec![remote_node]);
+    let (n, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fake_rdv.recv_from(&mut buf),
+    )
+    .await
+    .expect("timed out waiting for Lookup")
+    .unwrap();
+    assert_eq!(
+        decode(&buf[..n]),
+        Some(RendezvousMessage::Lookup { node: remote_node })
+    );
 
     // A bare frame begins with a random byte: not one of a handshake packet.
     let sealed_inbound = std::iter::repeat_with(|| {
@@ -3238,9 +3332,10 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
         p.extend_from_slice(payload);
         p
     };
-    let make_v6 = |dst: std::net::Ipv6Addr, payload: &[u8]| {
+    let make_v6 = |src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr, payload: &[u8]| {
         let mut p = vec![0u8; 40];
         p[0] = 0x60;
+        p[8..24].copy_from_slice(&src.octets());
         p[24..40].copy_from_slice(&dst.octets());
         p.extend_from_slice(payload);
         p
@@ -3306,6 +3401,7 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
         .to_bytes();
     let cli_cert = issue_cert(&ca_priv, cli_kp.public, cli_sign_pub);
     let cli_node = yip_membership::node_id(&cli_kp.public);
+    let internet: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
     let cli_addr = yip_membership::node_addr(&cli_kp.public);
     let mut cli_pid = [0u8; 8];
     cli_pid.copy_from_slice(&cli_node[..8]);
@@ -3376,7 +3472,7 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
         .expect("exit v4 payload");
     assert_eq!(gw_rx_v4, v4_req);
 
-    let v6_req = make_v6("2606:4700:4700::1111".parse().unwrap(), b"exit-v6-gen1");
+    let v6_req = make_v6(cli_addr, internet, b"exit-v6-gen1");
     cli_ctrl.send_inbound(&v6_req).await.unwrap();
     let gw_rx_v6 = tokio::time::timeout(std::time::Duration::from_secs(2), gw_ctrl.recv_outbound())
         .await
@@ -3385,7 +3481,7 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
     assert_eq!(gw_rx_v6, v6_req);
 
     // Gateway sends encrypted return traffic back to client over the same per-session keys.
-    let v4_resp = make_v6(cli_addr, b"exit-reply-gen1");
+    let v4_resp = make_v6(internet, cli_addr, b"exit-reply-gen1");
     gw_ctrl.send_inbound(&v4_resp).await.unwrap();
     let cli_rx = tokio::time::timeout(std::time::Duration::from_secs(2), cli_ctrl.recv_outbound())
         .await
@@ -3432,7 +3528,7 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
             .expect("post-rekey v4 payload");
     assert_eq!(gw_rx_gen2, v4_gen2);
 
-    let v4_reply_gen2 = make_v6(cli_addr, b"exit-reply-gen2-rotated");
+    let v4_reply_gen2 = make_v6(internet, cli_addr, b"exit-reply-gen2-rotated");
     gw_ctrl.send_inbound(&v4_reply_gen2).await.unwrap();
     let cli_rx_gen2 =
         tokio::time::timeout(std::time::Duration::from_secs(2), cli_ctrl.recv_outbound())
@@ -3472,7 +3568,7 @@ async fn test_exit_gateway_cert_authenticated_handshake_rejection_and_rekey() {
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
     // Mesh destination fd00::55 routes to mesh_sock (LPM /128 beats exit gateway /0).
-    let mesh_pkt = make_v6("fd00::55".parse().unwrap(), b"mesh-direct");
+    let mesh_pkt = make_v6(cli_addr, "fd00::55".parse().unwrap(), b"mesh-direct");
     cli_ctrl.send_inbound(&mesh_pkt).await.unwrap();
     let mut rbuf = [0u8; 4096];
     let (nm, _) = tokio::time::timeout(
