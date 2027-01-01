@@ -2372,6 +2372,14 @@ impl MobileTunnelEngine {
                             if node == local_node_id {
                                 continue;
                             }
+                            let mut pid = [0u8; 8];
+                            pid.copy_from_slice(&node[..8]);
+                            // Listed, so not removed, even if its certificate has not
+                            // reached the controller yet. What the phone knows about it
+                            // then comes from its own record or handshake.
+                            snapshot_keep_ids.insert(pid);
+                            snapshot_keep_nodes.insert(node);
+                            removed_nodes.remove(&node);
                             // Extract optional cert + PQ encapsulation key for real PQNoise IK handshakes (#52, #74).
                             let decoded_cert = peer
                                 .cert_hex
@@ -2409,11 +2417,6 @@ impl MobileTunnelEngine {
                                         .as_ref()
                                         .and_then(|c| c.pq_encaps_key().map(|k| k.to_vec()))
                                 });
-                            let mut pid = [0u8; 8];
-                            pid.copy_from_slice(&node[..8]);
-                            snapshot_keep_ids.insert(pid);
-                            snapshot_keep_nodes.insert(node);
-                            removed_nodes.remove(&node);
                             if !known_peer_nodes.contains(&node) {
                                 known_peer_nodes.push(node);
                             }

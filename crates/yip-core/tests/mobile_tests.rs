@@ -2109,7 +2109,34 @@ async fn test_mobile_tunnel_engine_register_signed_and_peer_record_verification(
         cert_hex: Some(peer_cert_hex.clone()),
         online: true,
     };
-    handle.apply_netmap_delta(delta(vec![listed], Vec::new()));
+    handle.apply_netmap_delta(delta(vec![listed.clone()], Vec::new()));
+    assert!(known(true).await);
+
+    // A snapshot that lists it without a certificate keeps it.
+    let snapshot = |peers| yip_proto::ctrl::NetmapDelta {
+        full_snapshot: true,
+        ..delta(peers, Vec::new())
+    };
+    let uncertified = yip_proto::ctrl::CtrlPeer {
+        cert_hex: None,
+        ..listed
+    };
+    handle.apply_netmap_delta(snapshot(vec![uncertified.clone()]));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(handle.peer_endpoint(&peer_prefix).is_some());
+
+    // One without it removes it, and its record does not bring it back.
+    handle.apply_netmap_delta(snapshot(Vec::new()));
+    assert!(known(false).await);
+    fake_rdv.send_to(&signed_info, client_addr).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(handle.peer_endpoint(&peer_prefix).is_none());
+
+    // Listed without a certificate, it comes back with its own record.
+    handle.apply_netmap_delta(delta(vec![uncertified], Vec::new()));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(handle.peer_endpoint(&peer_prefix).is_none());
+    fake_rdv.send_to(&signed_info, client_addr).await.unwrap();
     assert!(known(true).await);
 
     handle.stop();

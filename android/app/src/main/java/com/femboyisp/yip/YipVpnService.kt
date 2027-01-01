@@ -91,6 +91,10 @@ class YipVpnService : VpnService() {
     /** Whether the app and the notification show a running tunnel. Guarded by this. */
     private var shown = false
 
+    /** The last start the system delivered. */
+    @Volatile
+    private var lastStartId = 0
+
     /** The config the running tunnel was started with; only used on [control]. */
     private var activeConfig: JSONObject? = null
 
@@ -108,6 +112,7 @@ class YipVpnService : VpnService() {
     fun protectSocket(socketFd: Int): Boolean = protect(socketFd)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         if (intent != null) {
             when (intent.action) {
                 ACTION_DISCONNECT -> {
@@ -191,10 +196,13 @@ class YipVpnService : VpnService() {
             Log.w(TAG, "Failed starting/stopping foreground on abort: ${t.message}")
         }
         com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
-        stopSelf()
+        // Does nothing if a newer start is on its way.
+        stopSelf(lastStartId)
     }
 
     private fun connect(configJson: String) {
+        // First, so that an older start that fails now does not end this one.
+        val id = synchronized(this) { request.incrementAndGet() }
         // The system allows only a few seconds until this.
         createNotificationChannel()
         try {
@@ -202,7 +210,6 @@ class YipVpnService : VpnService() {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to enter the foreground: ${t.message}")
         }
-        val id = synchronized(this) { request.incrementAndGet() }
         control.execute { startRequested(configJson, id) }
     }
 
