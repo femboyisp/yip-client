@@ -37,7 +37,8 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Watches the phone's own network while a tunnel runs. Both are only
     /// touched on `routeQueue`.
     private var pathMonitor: NWPathMonitor?
-    /// The interfaces and gateways last in use, nil before the first report.
+    /// The interface and gateways last in use: nil before the first report,
+    /// empty without a network.
     private var usedPath: String?
 
     override init() {
@@ -259,9 +260,14 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startNetworkWatch() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self = self, path.status == .satisfied else { return }
-            // `.other` includes the tunnel's own interface.
-            let used = path.availableInterfaces.filter { $0.type != .other }.map { $0.name }
+            guard let self = self else { return }
+            guard path.status == .satisfied else {
+                // Whatever comes next is a change, even the same network.
+                self.usedPath = ""
+                return
+            }
+            // The preferred one comes first. `.other` includes the tunnel's own.
+            let used = path.availableInterfaces.filter { $0.type != .other }.prefix(1).map { $0.name }
                 + path.gateways.map { "\($0)" }
             let description = used.joined(separator: " ")
             let changed = self.usedPath != nil && self.usedPath != description
@@ -271,9 +277,7 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         routeQueue.async { [weak self] in
             guard let self = self else { return }
             self.pathMonitor?.cancel()
-            // A tunnel started without a network has relays to look up: then
-            // the first report is a change already.
-            self.usedPath = monitor.currentPath.status == .satisfied ? nil : ""
+            self.usedPath = nil
             self.pathMonitor = monitor
             monitor.start(queue: self.routeQueue)
         }
@@ -287,8 +291,9 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func reportNetworkChange() {
-        // The handle is released on this queue.
-        inboundQueue.async { [weak self] in
+        // Not on `inboundQueue`: the receive loop keeps that one until the
+        // stop. The core ignores a handle that was released meanwhile.
+        routeQueue.async { [weak self] in
             guard let self = self, self.isRunning, let handle = self.tunnelHandle else { return }
             os_log("The network changed", log: self.log, type: .info)
             yip_mobile_tunnel_network_changed(handle)

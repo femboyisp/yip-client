@@ -47,6 +47,8 @@ the whole mesh.
   minutes, and the peer list says when that was. The apps also say so when the
   tunnel is up but no device has answered.
 - Mobile: a connection that can't start shows the reason.
+- Mobile: an idle phone sends each connected peer a small packet with every
+  keepalive, so idle phones keep showing each other as online.
 - Android: "Start over" also works when the key that protects the saved
   networks is still there but can no longer be used.
 - iOS: after "Try again" reads the saved networks, a tunnel that was already

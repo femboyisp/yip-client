@@ -1351,6 +1351,33 @@ async fn relays_that_did_not_resolve_are_looked_up_again() {
 
     set.mark_probe_sent(a, Instant::now() - Duration::from_secs(60));
     assert!(!set.slots()[0].is_healthy(false, Instant::now()));
-    set.forget_silence();
+    set.network_changed(Instant::now());
     assert!(set.slots()[0].is_healthy(false, Instant::now()));
+}
+
+#[test]
+fn a_fallback_does_not_hide_a_relay_that_did_not_resolve() {
+    use std::time::{Duration, Instant};
+    use yip_core::mobile::relay_set::RelaySet;
+
+    let mut set = RelaySet::from_config(&["relay.invalid:4444".into()], "192.0.2.1:4444");
+    assert_eq!(set.slots().len(), 1);
+    assert!(set.has_unresolved());
+
+    // Looked up again after growing pauses, and soon after a network change.
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    assert!(set.lookup_due(at(0)));
+    assert!(!set.lookup_due(at(19)));
+    assert!(set.lookup_due(at(20)));
+    assert!(!set.lookup_due(at(59)));
+    assert!(set.lookup_due(at(60)));
+    set.network_changed(at(61));
+    assert!(!set.lookup_due(at(80)));
+    assert!(set.lookup_due(at(81)));
+
+    let addr = "192.0.2.2:4444".parse().unwrap();
+    assert!(set.refresh(vec![(None, "relay.invalid:4444".into(), addr)]));
+    assert_eq!(set.all_addrs(), vec![addr]);
+    assert!(!set.lookup_due(at(1000)));
 }

@@ -1619,16 +1619,11 @@ impl WireSocket {
 fn resolve_relays(wanted: WantedRelays, found: &RelayAnswers) {
     let found = found.clone();
     tokio::spawn(async move {
-        if let Ok(relays) = tokio::time::timeout(RESOLVE_TIMEOUT, wanted.resolve()).await {
-            let _ = found.try_send(relays);
-        }
+        let _ = found.try_send(wanted.resolve().await);
     });
 }
 
 type RelayAnswers = tokio::sync::mpsc::Sender<Vec<(Option<String>, String, SocketAddr)>>;
-
-/// How long a lookup of the relays' names may take.
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long until a relay is asked about the same unknown sender again.
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5);
@@ -2640,7 +2635,7 @@ impl MobileTunnelEngine {
                             *bound_addr.write().expect("local address lock") = addr;
                             wire.sock = Arc::new(socket);
                         }
-                        relay_set.forget_silence();
+                        relay_set.network_changed(Instant::now());
                         resolve_relays(relay_set.wanted(), &relays_tx);
                         // Peers learn the new address from a packet under the
                         // running session, relays from a registration. Send
@@ -3130,8 +3125,15 @@ impl MobileTunnelEngine {
                         }
                     }
                     _ = keepalive_interval.tick() => {
-                        if relay_set.has_unresolved() {
+                        if relay_set.lookup_due(Instant::now()) {
                             resolve_relays(relay_set.wanted(), &relays_tx);
+                        }
+                        if config.keepalive_interval_secs > 0 {
+                            // An idle peer hears from us too, as from yipd: an
+                            // empty packet goes out with the next probe.
+                            for rt in peer_runtime.write().expect("peer runtime lock").values_mut() {
+                                rt.owes_answer |= rt.wire_session.is_some();
+                            }
                         }
                         if !relay_set.is_empty() {
                             let mut reg_buf = Vec::with_capacity(256);

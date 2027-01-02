@@ -14,6 +14,12 @@ pub const MAX_RELAYS: usize = 2;
 pub const ACTIVE_FAILOVER_DURATION: Duration = Duration::from_secs(11);
 /// Failover deadline while idle (matches `yipd`: ~30 s).
 pub const IDLE_FAILOVER_DURATION: Duration = Duration::from_secs(30);
+/// How long a lookup of one relay's name may take.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The pause between lookups of a name that doesn't resolve doubles from the
+/// first to the second of these.
+const FIRST_LOOKUP_PAUSE: Duration = Duration::from_secs(20);
+const MAX_LOOKUP_PAUSE: Duration = Duration::from_secs(300);
 
 /// One assigned relay slot (ordered primary, secondary).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +61,8 @@ impl RelaySlot {
 pub struct RelaySet {
     slots: Vec<RelaySlot>,
     wanted: WantedRelays,
+    /// When to look unresolved names up again, and the pause after that.
+    next_lookup: Option<(Instant, Duration)>,
 }
 
 /// The relays a mesh names, whether or not their names resolve right now.
@@ -69,14 +77,25 @@ pub struct WantedRelays {
 impl WantedRelays {
     /// Looks all names up. Those that don't resolve are left out.
     pub async fn resolve(self) -> Vec<(Option<String>, String, SocketAddr)> {
-        let mut found = Vec::new();
+        // One slow name must not cost the others their answer.
+        async fn look_up(uri: &str) -> Option<SocketAddr> {
+            tokio::time::timeout(LOOKUP_TIMEOUT, resolve_relay_uri_async(uri))
+                .await
+                .ok()?
+        }
+        let mut found: Vec<(Option<String>, String, SocketAddr)> = Vec::new();
         for (id, uri) in self.relays {
-            if let Some(addr) = resolve_relay_uri_async(&uri).await {
-                found.push((id, uri, addr));
+            if found.len() >= MAX_RELAYS {
+                break;
+            }
+            if let Some(addr) = look_up(&uri).await {
+                if !found.iter().any(|f| f.2 == addr) {
+                    found.push((id, uri, addr));
+                }
             }
         }
         if found.is_empty() {
-            if let Some(addr) = resolve_relay_uri_async(&self.fallback).await {
+            if let Some(addr) = look_up(&self.fallback).await {
                 found.push((None, self.fallback, addr));
             }
         }
@@ -144,6 +163,7 @@ impl RelaySet {
                 relays: uris.iter().map(|u| (None, u.trim().to_string())).collect(),
                 fallback: fallback_endpoint.trim().to_string(),
             },
+            next_lookup: None,
         };
         for u in uris {
             if set.slots.len() >= MAX_RELAYS {
@@ -232,8 +252,26 @@ impl RelaySet {
     /// Whether a relay this mesh names has no address yet.
     pub fn has_unresolved(&self) -> bool {
         let usable = self.wanted.relays.len().min(MAX_RELAYS);
+        // The fallback's slot does not stand for a relay that is missing.
+        let named = |s: &&RelaySlot| self.wanted.relays.iter().any(|(_, uri)| *uri == s.uri);
         let none = self.slots.is_empty() && !self.wanted.fallback.is_empty();
-        self.slots.len() < usable || none
+        self.slots.iter().filter(named).count() < usable || none
+    }
+
+    /// Whether to look unresolved names up now. The pauses get longer, so that
+    /// a name that never resolves costs little.
+    pub fn lookup_due(&mut self, now: Instant) -> bool {
+        if !self.has_unresolved() {
+            self.next_lookup = None;
+            return false;
+        }
+        let pause = match self.next_lookup {
+            Some((at, _)) if now < at => return false,
+            Some((_, pause)) => pause,
+            None => FIRST_LOOKUP_PAUSE,
+        };
+        self.next_lookup = Some((now + pause, (pause * 2).min(MAX_LOOKUP_PAUSE)));
+        true
     }
 
     /// The relay list the controller sent, which replaces the configured one.
@@ -281,9 +319,10 @@ impl RelaySet {
         self.all_addrs() != old
     }
 
-    /// Forgets how long the relays have been silent: on another network that
-    /// says nothing about them.
-    pub fn forget_silence(&mut self) {
+    /// The device is on another network, where the relays' silence so far says
+    /// nothing. The caller looks all names up now.
+    pub fn network_changed(&mut self, now: Instant) {
+        self.next_lookup = Some((now + FIRST_LOOKUP_PAUSE, FIRST_LOOKUP_PAUSE * 2));
         for slot in &mut self.slots {
             slot.first_unanswered_probe = None;
         }
