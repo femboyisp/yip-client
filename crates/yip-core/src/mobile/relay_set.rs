@@ -54,6 +54,34 @@ impl RelaySlot {
 #[derive(Debug, Clone, Default)]
 pub struct RelaySet {
     slots: Vec<RelaySlot>,
+    wanted: WantedRelays,
+}
+
+/// The relays a mesh names, whether or not their names resolve right now.
+#[derive(Debug, Clone, Default)]
+pub struct WantedRelays {
+    /// `(id, uri)`, primary first.
+    relays: Vec<(Option<String>, String)>,
+    /// Used when none of `relays` resolves.
+    fallback: String,
+}
+
+impl WantedRelays {
+    /// Looks all names up. Those that don't resolve are left out.
+    pub async fn resolve(self) -> Vec<(Option<String>, String, SocketAddr)> {
+        let mut found = Vec::new();
+        for (id, uri) in self.relays {
+            if let Some(addr) = resolve_relay_uri_async(&uri).await {
+                found.push((id, uri, addr));
+            }
+        }
+        if found.is_empty() {
+            if let Some(addr) = resolve_relay_uri_async(&self.fallback).await {
+                found.push((None, self.fallback, addr));
+            }
+        }
+        found
+    }
 }
 
 /// Returns `true` if `addr` is a valid unicast relay socket address (not port 0,
@@ -110,7 +138,13 @@ impl RelaySet {
     /// Builds a `RelaySet` from an ordered list of relay URI strings, falling
     /// back to `fallback_endpoint` when `uris` is empty.
     pub fn from_config(uris: &[String], fallback_endpoint: &str) -> Self {
-        let mut set = Self::default();
+        let mut set = Self {
+            slots: Vec::new(),
+            wanted: WantedRelays {
+                relays: uris.iter().map(|u| (None, u.trim().to_string())).collect(),
+                fallback: fallback_endpoint.trim().to_string(),
+            },
+        };
         for u in uris {
             if set.slots.len() >= MAX_RELAYS {
                 break;
@@ -188,6 +222,71 @@ impl RelaySet {
         }
         self.slots = next;
         true
+    }
+
+    /// The relays to look up again after a network change.
+    pub fn wanted(&self) -> WantedRelays {
+        self.wanted.clone()
+    }
+
+    /// Whether a relay this mesh names has no address yet.
+    pub fn has_unresolved(&self) -> bool {
+        let usable = self.wanted.relays.len().min(MAX_RELAYS);
+        let none = self.slots.is_empty() && !self.wanted.fallback.is_empty();
+        self.slots.len() < usable || none
+    }
+
+    /// The relay list the controller sent, which replaces the configured one.
+    pub fn set_wanted(&mut self, relays: &[RelayEndpoint]) {
+        if !relays.is_empty() {
+            self.wanted.relays = relays
+                .iter()
+                .map(|r| (Some(r.id.clone()), r.uri.clone()))
+                .collect();
+        }
+    }
+
+    /// Takes over addresses from [`WantedRelays::resolve`]. A relay whose name
+    /// did not resolve this time keeps its address. Returns whether the
+    /// addresses changed.
+    pub fn refresh(&mut self, found: Vec<(Option<String>, String, SocketAddr)>) -> bool {
+        let old = self.all_addrs();
+        let mut next: Vec<RelaySlot> = Vec::with_capacity(MAX_RELAYS);
+        let mut add = |slot: RelaySlot| {
+            if next.len() < MAX_RELAYS && !next.iter().any(|s| s.addr == slot.addr) {
+                next.push(slot);
+            }
+        };
+        for (id, uri) in &self.wanted.relays {
+            let known = self.slots.iter().find(|s| s.uri == *uri);
+            match (found.iter().find(|f| f.1 == *uri), known) {
+                (Some((_, _, addr)), Some(slot)) if slot.addr == *addr => add(slot.clone()),
+                (Some((_, _, addr)), _) => add(RelaySlot::new(id.clone(), uri.clone(), *addr)),
+                (None, Some(slot)) => add(slot.clone()),
+                (None, None) => {}
+            }
+        }
+        if next.is_empty() {
+            next.extend(
+                found
+                    .into_iter()
+                    .take(1)
+                    .map(|(id, uri, addr)| RelaySlot::new(id, uri, addr)),
+            );
+        }
+        if next.is_empty() {
+            return false;
+        }
+        self.slots = next;
+        self.all_addrs() != old
+    }
+
+    /// Forgets how long the relays have been silent: on another network that
+    /// says nothing about them.
+    pub fn forget_silence(&mut self) {
+        for slot in &mut self.slots {
+            slot.first_unanswered_probe = None;
+        }
     }
 
     pub fn is_empty(&self) -> bool {

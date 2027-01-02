@@ -11,7 +11,7 @@ use crate::mobile::handshake::{
     TAI64N_LEN,
 };
 use crate::mobile::obf::{ObfKey, Obfuscation};
-use crate::mobile::relay_set::{resolve_relay_uri_async, RelaySet};
+use crate::mobile::relay_set::{resolve_relay_uri_async, RelaySet, WantedRelays};
 use crate::mobile::rendezvous::{self, NodeId, RendezvousMessage};
 use crate::mobile::routing::{extract_ip_src, NetmapRoutingTable, SplitTunnelPolicy};
 use crate::mobile::session::{Inbound, YipWireSession};
@@ -1435,7 +1435,7 @@ fn is_mesh_overlay_packet(pkt: &[u8]) -> bool {
 /// Mobile tunnel engine coordinating packet channels, cryptographic loops, and socket protection.
 pub struct MobileTunnelEngine {
     channel: Box<dyn PacketChannel>,
-    _protector: EgressProtector,
+    protector: EgressProtector,
     config: MobileConfig,
     peers: Arc<RwLock<Vec<MobilePeer>>>,
     socket: std::net::UdpSocket,
@@ -1474,6 +1474,30 @@ fn bind_dual_stack_udp(bind_addr: &str) -> Result<std::net::UdpSocket, YipError>
     }
     std::net::UdpSocket::bind(bind_addr)
         .map_err(|e| YipError::Io(format!("Failed to bind mobile transport socket: {e}")))
+}
+
+/// A non-blocking socket from [`bind_dual_stack_udp`] that the platform keeps
+/// out of the tunnel.
+fn bind_protected_udp(
+    bind_addr: &str,
+    protector: &EgressProtector,
+) -> Result<std::net::UdpSocket, YipError> {
+    let socket = bind_dual_stack_udp(bind_addr)?;
+    #[cfg(unix)]
+    {
+        let raw_fd = socket.as_raw_fd();
+        if !protector.protect(raw_fd) {
+            return Err(YipError::Io(format!(
+                "Egress protector rejected socket descriptor {raw_fd}"
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = protector;
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| YipError::Io(format!("Failed to set socket non-blocking: {e}")))?;
+    Ok(socket)
 }
 
 /// Convert `SocketAddr::V4` to IPv4-mapped IPv6 (`::ffff:a.b.c.d`) when sending on a
@@ -1588,6 +1612,22 @@ impl WireSocket {
         }
     }
 }
+
+/// Looks relay names up beside the packet loop and sends it what was found.
+/// One answer waits at a time: another lookup adds nothing to it.
+fn resolve_relays(wanted: WantedRelays, found: &RelayAnswers) {
+    let found = found.clone();
+    tokio::spawn(async move {
+        if let Ok(relays) = tokio::time::timeout(RESOLVE_TIMEOUT, wanted.resolve()).await {
+            let _ = found.try_send(relays);
+        }
+    });
+}
+
+type RelayAnswers = tokio::sync::mpsc::Sender<Vec<(Option<String>, String, SocketAddr)>>;
+
+/// How long a lookup of the relays' names may take.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long until a relay is asked about the same unknown sender again.
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5);
@@ -1786,21 +1826,7 @@ impl MobileTunnelEngine {
             explicit_exit_gateway_id = Some(gw_pid);
         }
 
-        let std_socket = bind_dual_stack_udp(bind_addr)?;
-
-        #[cfg(unix)]
-        {
-            let raw_fd = std_socket.as_raw_fd();
-            if !protector.protect(raw_fd) {
-                return Err(YipError::Io(format!(
-                    "Egress protector rejected socket descriptor {raw_fd}"
-                )));
-            }
-        }
-
-        std_socket
-            .set_nonblocking(true)
-            .map_err(|e| YipError::Io(format!("Failed to set socket non-blocking: {e}")))?;
+        let std_socket = bind_protected_udp(bind_addr, &protector)?;
 
         let stats = Arc::new(MobileStatsInner::default());
         stats.active_peers.store(peers.len(), Ordering::Relaxed);
@@ -1814,7 +1840,7 @@ impl MobileTunnelEngine {
 
         Ok(Self {
             channel,
-            _protector: protector,
+            protector,
             config,
             peers: Arc::new(RwLock::new(peers)),
             socket: std_socket,
@@ -1852,6 +1878,11 @@ impl MobileTunnelEngine {
     pub fn start(self) -> MobileTunnelHandle {
         let local_addr = self.socket.local_addr().ok();
         let socket_is_v6 = local_addr.is_some_and(|a| a.is_ipv6());
+        // A new socket after a network change gets any free port.
+        let rebind_addr = local_addr.map(|a| SocketAddr::new(a.ip(), 0).to_string());
+        let local_addr = Arc::new(RwLock::new(local_addr));
+        let bound_addr = Arc::clone(&local_addr);
+        let protector = self.protector;
         let tokio_socket = tokio::net::UdpSocket::from_std(self.socket)
             .expect("Failed to convert std::net::UdpSocket to tokio::net::UdpSocket");
         let udp_socket = Arc::new(tokio_socket);
@@ -1861,6 +1892,8 @@ impl MobileTunnelEngine {
         let (netmap_tx, mut netmap_rx) = tokio::sync::mpsc::unbounded_channel::<NetmapDelta>();
         let (channel_tx, mut channel_rx) =
             tokio::sync::mpsc::unbounded_channel::<Box<dyn PacketChannel>>();
+        let (network_tx, mut network_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (relays_tx, mut relays_rx) = tokio::sync::mpsc::channel(1);
         let (rekey_tx, mut rekey_rx) = tokio::sync::mpsc::unbounded_channel::<Option<[u8; 8]>>();
         let explicit_exit_gateway_id = self.explicit_exit_gateway_id;
         let stats = Arc::clone(&self.stats);
@@ -1869,7 +1902,7 @@ impl MobileTunnelEngine {
         let config = self.config;
         let local_sender_id = self.local_sender_id;
         let mut relay_set = self.relay_set;
-        let wire = WireSocket {
+        let mut wire = WireSocket {
             sock: Arc::clone(&udp_socket),
             is_v6: socket_is_v6,
             obf: self.obfuscation,
@@ -2299,6 +2332,7 @@ impl MobileTunnelEngine {
                                 );
                         }
                         if let Some(ref relays) = delta.relays {
+                            relay_set.set_wanted(relays);
                             let mut resolved = Vec::with_capacity(relays.len());
                             for r in relays {
                                 if let Some(addr) = resolve_relay_uri_async(&r.uri).await {
@@ -2590,6 +2624,40 @@ impl MobileTunnelEngine {
                     Some(new_channel) = channel_rx.recv() => {
                         channel = new_channel;
                     }
+                    Some(()) = network_rx.recv() => {
+                        // Several reports of one change count once.
+                        while network_rx.try_recv().is_ok() {}
+                        // The old socket can stay tied to the network that went
+                        // away. Without a new one, go on with the old.
+                        let fresh = rebind_addr
+                            .as_deref()
+                            .and_then(|a| bind_protected_udp(a, &protector).ok())
+                            .and_then(|s| tokio::net::UdpSocket::from_std(s).ok());
+                        if let Some(socket) = fresh {
+                            let addr = socket.local_addr().ok();
+                            wire.is_v6 = addr.is_some_and(|a| a.is_ipv6());
+                            *bound_addr.write().expect("local address lock") = addr;
+                            wire.sock = Arc::new(socket);
+                        }
+                        relay_set.forget_silence();
+                        resolve_relays(relay_set.wanted(), &relays_tx);
+                        // Peers learn the new address from a packet under the
+                        // running session, relays from a registration. Send
+                        // both now instead of at the next interval.
+                        for rt in peer_runtime.write().expect("peer runtime lock").values_mut() {
+                            rt.owes_answer |= rt.wire_session.is_some();
+                        }
+                        probe_interval.reset_immediately();
+                        keepalive_interval.reset_immediately();
+                    }
+                    Some(found) = relays_rx.recv() => {
+                        if relay_set.refresh(found) {
+                            for entry in peer_runtime.write().expect("peer runtime lock").values_mut() {
+                                entry.seen_relays.retain(|a| relay_set.contains_addr(*a));
+                            }
+                            keepalive_interval.reset_immediately();
+                        }
+                    }
                     read_res = channel.read_packet(&mut tun_buf) => {
                         match read_res {
                             Ok(0) => {
@@ -2749,7 +2817,7 @@ impl MobileTunnelEngine {
                             }
                         }
                     }
-                    recv_res = udp_socket.recv_from(&mut udp_buf) => {
+                    recv_res = wire.sock.recv_from(&mut udp_buf) => {
                         match recv_res {
                             Ok((len, raw_src_addr)) => {
                                 let src_addr = unmap_v4_mapped(raw_src_addr);
@@ -3061,6 +3129,9 @@ impl MobileTunnelEngine {
                         }
                     }
                     _ = keepalive_interval.tick() => {
+                        if relay_set.has_unresolved() {
+                            resolve_relays(relay_set.wanted(), &relays_tx);
+                        }
                         if !relay_set.is_empty() {
                             let mut reg_buf = Vec::with_capacity(256);
                             rendezvous::encode(&build_reg_msg(&mut rdv_seq), &mut reg_buf);
@@ -3154,6 +3225,7 @@ impl MobileTunnelEngine {
             lookup_tx,
             netmap_tx,
             channel_tx,
+            network_tx,
             rekey_tx,
             local_node_id,
             local_public,
@@ -3178,13 +3250,14 @@ pub struct MobileTunnelHandle {
     lookup_tx: tokio::sync::mpsc::UnboundedSender<Vec<NodeId>>,
     netmap_tx: tokio::sync::mpsc::UnboundedSender<NetmapDelta>,
     channel_tx: tokio::sync::mpsc::UnboundedSender<Box<dyn PacketChannel>>,
+    network_tx: tokio::sync::mpsc::UnboundedSender<()>,
     rekey_tx: tokio::sync::mpsc::UnboundedSender<Option<[u8; 8]>>,
     local_node_id: NodeId,
     local_public: [u8; 32],
     local_pq_ek: Vec<u8>,
     stats: Arc<MobileStatsInner>,
     peers: Arc<RwLock<Vec<MobilePeer>>>,
-    local_addr: Option<SocketAddr>,
+    local_addr: Arc<RwLock<Option<SocketAddr>>>,
     peer_runtime: Arc<RwLock<HashMap<[u8; 8], PeerRuntimeState>>>,
     routing_table: Arc<RwLock<NetmapRoutingTable>>,
     state_machine: TunnelStateMachine,
@@ -3237,6 +3310,13 @@ impl MobileTunnelHandle {
     /// stay as they are.
     pub fn replace_channel(&self, channel: Box<dyn PacketChannel>) -> bool {
         self.channel_tx.send(channel).is_ok()
+    }
+
+    /// Tells the tunnel that the device is on another network, or woke up. It
+    /// opens a new socket, looks its relays up again and contacts them and its
+    /// peers at once. Sessions stay.
+    pub fn network_changed(&self) {
+        let _ = self.network_tx.send(());
     }
 
     /// Applies a `yip-ctrl` [`NetmapDelta`] live to this tunnel (updating relay pairs
@@ -3425,7 +3505,7 @@ impl MobileTunnelHandle {
 
     /// Returns the local socket address if bound.
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        self.local_addr
+        *self.local_addr.read().expect("local address lock")
     }
 
     /// Returns a copy of the current active peer list.

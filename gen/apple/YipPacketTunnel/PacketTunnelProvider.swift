@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 import YipShared
 import os.log
@@ -32,6 +33,12 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
     private var routeTimer: DispatchSourceTimer?
     /// The peer routes in use. Only touched on `routeQueue`.
     private var routedPeers: Set<String> = []
+
+    /// Watches the phone's own network while a tunnel runs. Both are only
+    /// touched on `routeQueue`.
+    private var pathMonitor: NWPathMonitor?
+    /// The interfaces and gateways last in use, nil before the first report.
+    private var usedPath: String?
 
     override init() {
         super.init()
@@ -162,6 +169,7 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             self.isRunning = true
             self.startPacketPump()
             self.startRouteUpdates(config: config, overlayIpv6: overlayIpv6)
+            self.startNetworkWatch()
 
             os_log("YIP PacketTunnelProvider successfully started", log: self.log, type: .info)
             completionHandler(nil)
@@ -241,6 +249,51 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    // MARK: - Network Changes
+
+    private func startNetworkWatch() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self, path.status == .satisfied else { return }
+            // `.other` includes the tunnel's own interface.
+            let used = path.availableInterfaces.filter { $0.type != .other }.map { $0.name }
+                + path.gateways.map { "\($0)" }
+            let description = used.joined(separator: " ")
+            let changed = self.usedPath != nil && self.usedPath != description
+            self.usedPath = description
+            if changed { self.reportNetworkChange() }
+        }
+        routeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pathMonitor?.cancel()
+            // A tunnel started without a network has relays to look up: then
+            // the first report is a change already.
+            self.usedPath = monitor.currentPath.status == .satisfied ? nil : ""
+            self.pathMonitor = monitor
+            monitor.start(queue: self.routeQueue)
+        }
+    }
+
+    private func stopNetworkWatch() {
+        routeQueue.async { [weak self] in
+            self?.pathMonitor?.cancel()
+            self?.pathMonitor = nil
+        }
+    }
+
+    private func reportNetworkChange() {
+        // The handle is released on this queue.
+        inboundQueue.async { [weak self] in
+            guard let self = self, self.isRunning, let handle = self.tunnelHandle else { return }
+            os_log("The network changed", log: self.log, type: .info)
+            yip_mobile_tunnel_network_changed(handle)
+        }
+    }
+
+    public override func wake() {
+        reportNetworkChange()
+    }
+
     /// Adds routes to newly found peers. Routes are only added: the engine
     /// drops packets to a peer that is gone.
     private func updatePeerRoutes(config: [String: Any], overlayIpv6: String) {
@@ -267,6 +320,7 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         os_log("Stopping YIP tunnel with reason: %{public}ld", log: log, type: .info, reason.rawValue)
         isRunning = false
         stopRouteUpdates()
+        stopNetworkWatch()
 
         let cleanup = { [weak self] in
             guard let self = self else { return }

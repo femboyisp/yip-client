@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -16,6 +18,7 @@ import android.util.Log
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -61,6 +64,7 @@ class YipVpnService : VpnService() {
 
     /** The native side owns and closes `tunFd` from this call on, also on failure. */
     private external fun replaceTunFd(handle: Long, tunFd: Int): Boolean
+    private external fun networkChanged(handle: Long)
     private external fun getStatsJson(handle: Long): String
     private external fun lookupPeers(handle: Long, peerIdsJson: String): Int
     private external fun buildSignedPeerRegisterBody(
@@ -97,6 +101,9 @@ class YipVpnService : VpnService() {
 
     /** The config the running tunnel was started with; only used on [control]. */
     private var activeConfig: JSONObject? = null
+
+    /** Watches the phone's own network while a tunnel runs; only used on [control]. */
+    private var networkWatch: ConnectivityManager.NetworkCallback? = null
 
     /** Peer addresses the interface has routes to. */
     @Volatile
@@ -141,6 +148,7 @@ class YipVpnService : VpnService() {
     /** Stops the native tunnel, if one runs. Only used on [control]. */
     private fun teardownTunnel() {
         stopTelemetryUpdates()
+        stopNetworkWatch()
 
         if (tunnelHandle != 0L) {
             val handle = tunnelHandle
@@ -263,6 +271,7 @@ class YipVpnService : VpnService() {
             return
         }
 
+        val startNetwork = connectivity()?.activeNetwork
         val rawFd = pfd.detachFd()
         val handle = try {
             startTunnel(rawFd, parsedConfig.toString(), this)
@@ -304,6 +313,46 @@ class YipVpnService : VpnService() {
         }
 
         startTelemetryUpdates()
+        startNetworkWatch(handle, startNetwork)
+    }
+
+    private fun connectivity(): ConnectivityManager? = getSystemService(ConnectivityManager::class.java)
+
+    /**
+     * Tells the tunnel when the phone moves to another network than [current],
+     * the one it started on. This app is kept out of the tunnel, so its default
+     * network is the one below. Only used on [control].
+     */
+    private fun startNetworkWatch(handle: Long, current: Network?) {
+        val watch = object : ConnectivityManager.NetworkCallback() {
+            // Callbacks come one at a time, on one thread.
+            private var network: Network? = current
+
+            override fun onAvailable(network: Network) {
+                if (network == this.network) return
+                this.network = network
+                try {
+                    control.execute { if (tunnelHandle == handle) networkChanged(handle) }
+                } catch (_: RejectedExecutionException) {
+                    // The service is stopping.
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (network == this.network) this.network = null
+            }
+        }
+        try {
+            connectivity()?.registerDefaultNetworkCallback(watch) ?: return
+            networkWatch = watch
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Can't watch for network changes: ${e.message}")
+        }
+    }
+
+    private fun stopNetworkWatch() {
+        networkWatch?.let { connectivity()?.unregisterNetworkCallback(it) }
+        networkWatch = null
     }
 
     /** The interface for a config, with routes to the given peer addresses. */

@@ -1284,3 +1284,73 @@ async fn engine_relay_migration_re_looks_up_known_peers_and_fires_probe_timer() 
     assert!(got_probe, "4s probe timer must send self-Lookup to relay C");
     handle.stop();
 }
+
+#[tokio::test]
+async fn a_network_change_opens_a_new_socket_and_registers_at_once() {
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (channel, _ctrl) = MockPacketChannel::pair(16);
+    let config = MobileConfig {
+        network_id: "0123456789abcdef0123456789abcdef".into(),
+        relays: vec![relay.local_addr().unwrap().to_string()],
+        keepalive_interval_secs: 0,
+        ..MobileConfig::default()
+    };
+    let handle = MobileTunnelEngine::new(
+        Box::new(channel),
+        EgressProtector::new(None),
+        config,
+        Vec::new(),
+    )
+    .expect("create engine")
+    .start();
+
+    let mut buf = [0u8; 512];
+    let mut registered_from = async || {
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
+            .await
+            .expect("no registration")
+            .unwrap();
+        assert!(matches!(
+            rdv_decode(&buf[..n]),
+            Some(RendezvousMessage::Register { .. })
+        ));
+        from.port()
+    };
+    let before = registered_from().await;
+    assert_eq!(handle.local_addr().unwrap().port(), before);
+
+    handle.network_changed();
+    let after = registered_from().await;
+    assert_ne!(after, before, "still the old socket");
+    assert_eq!(handle.local_addr().unwrap().port(), after);
+    handle.stop();
+}
+
+#[tokio::test]
+async fn relays_that_did_not_resolve_are_looked_up_again() {
+    let (a, b): (SocketAddr, SocketAddr) = (
+        "198.51.100.1:4444".parse().unwrap(),
+        "198.51.100.2:4444".parse().unwrap(),
+    );
+    // Started without a network: the name has no address yet.
+    let mut set = RelaySet::from_config(&["relay.invalid:4444".into(), b.to_string()], "");
+    assert_eq!(set.all_addrs(), [b]);
+    assert!(set.has_unresolved());
+    let found = |addr| vec![(None, "relay.invalid:4444".to_string(), addr)];
+    assert!(set.refresh(found(a)));
+    assert_eq!(set.all_addrs(), [a, b], "primary first, the other one kept");
+    assert!(!set.has_unresolved());
+    assert!(!set.refresh(Vec::new()), "a failed lookup changes nothing");
+    assert_eq!(set.all_addrs(), [a, b]);
+
+    let mut set = RelaySet::from_config(&[], &a.to_string());
+    assert!(!set.has_unresolved());
+    let again = set.wanted().resolve().await;
+    assert!(!set.refresh(again), "the same address");
+    assert!(!RelaySet::from_config(&[], "").has_unresolved());
+
+    set.mark_probe_sent(a, Instant::now() - Duration::from_secs(60));
+    assert!(!set.slots()[0].is_healthy(false, Instant::now()));
+    set.forget_silence();
+    assert!(set.slots()[0].is_healthy(false, Instant::now()));
+}

@@ -104,6 +104,15 @@ pub fn stop_tunnel_handle(handle: jni::sys::jlong) -> bool {
     found.is_some()
 }
 
+/// Tells a tunnel that the device changed networks. False if there is no such tunnel.
+pub fn tunnel_network_changed(handle: jni::sys::jlong) -> bool {
+    let found = tunnel(handle);
+    if let Some(t) = &found {
+        t.network_changed();
+    }
+    found.is_some()
+}
+
 /// Takes over the TUN descriptor the service detached. From here on it is
 /// closed on every path, so the service must not close it.
 ///
@@ -293,6 +302,21 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_replaceTunFd(
         take_tun_fd(tun_fd).is_ok_and(|fd| replace_tunnel_fd(handle, fd))
     });
     jni::sys::jboolean::from(moved.unwrap_or(false))
+}
+
+/// JNI entrypoint for a change of the device's network.
+///
+/// # Safety
+/// Called by the JVM with a valid environment. Any `handle` is safe.
+#[no_mangle]
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_networkChanged(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    handle: jni::sys::jlong,
+) {
+    let _ = std::panic::catch_unwind(|| tunnel_network_changed(handle));
 }
 
 /// JNI entrypoint to query real-time tunnel telemetry serialized as JSON.

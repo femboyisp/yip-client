@@ -79,6 +79,14 @@ void yip_mobile_tunnel_free_string(const char *ptr);
 int yip_mobile_tunnel_lookup_peers(YipMobileHandle *handle, const char *peer_ids_json);
 
 /**
+ * Tells the tunnel that the device changed networks or woke up: it opens a new
+ * socket and contacts its relays and peers at once. Sessions stay.
+ *
+ * @param handle Pointer to tunnel handle. NULL is safely ignored.
+ */
+void yip_mobile_tunnel_network_changed(YipMobileHandle *handle);
+
+/**
  * Stops an active mobile tunnel.
  *
  * @param handle Pointer to tunnel handle. NULL is safely ignored.

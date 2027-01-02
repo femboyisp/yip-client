@@ -180,6 +180,15 @@ impl YipMobileTunnelWrapper {
         Ok(0)
     }
 
+    /// Tells the tunnel that the device changed networks or woke up.
+    pub fn network_changed(&self) {
+        if let Ok(guard) = self.tunnel_handle.lock() {
+            if let Some(ref h) = *guard {
+                h.network_changed();
+            }
+        }
+    }
+
     /// Returns the local bound UDP address of the tunnel, if active.
     pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
         if let Ok(guard) = self.tunnel_handle.lock() {
@@ -358,6 +367,21 @@ pub unsafe extern "C" fn yip_mobile_tunnel_free_string(ptr: *const std::os::raw:
     let _ = std::panic::catch_unwind(|| {
         if !ptr.is_null() {
             let _ = std::ffi::CString::from_raw(ptr as *mut std::os::raw::c_char);
+        }
+    });
+}
+
+/// Tells the tunnel that the device changed networks or woke up: it opens a new
+/// socket and contacts its relays and peers at once. Sessions stay.
+///
+/// # Safety
+/// `handle` must come from `yip_mobile_tunnel_create`. NULL is ignored.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_network_changed(handle: *mut YipMobileHandle) {
+    let _ = std::panic::catch_unwind(|| {
+        if let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) {
+            wrapper.network_changed();
         }
     });
 }
