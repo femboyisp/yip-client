@@ -521,7 +521,7 @@ private fun SplitTunnelingCard(
                 value = dnsServers,
                 onValueChange = onDnsChange,
                 singleLine = true,
-                placeholder = { Text("1.1.1.1, 8.8.8.8", color = TextSecondary, fontSize = 12.sp) },
+                placeholder = { Text("Blank: use the phone's own DNS", color = TextSecondary, fontSize = 12.sp) },
                 textStyle = androidx.compose.ui.text.TextStyle(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,

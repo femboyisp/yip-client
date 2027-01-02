@@ -65,6 +65,9 @@ struct TicketPreviewView: View {
                     if let url = p.controlUrl, !url.isEmpty {
                         paramRow("Control URL", safe(url), mono: true)
                     }
+                    if !p.relays.isEmpty {
+                        paramRow("Relays", p.relays.map { safe($0) }.joined(separator: ", "), mono: true)
+                    }
                 }
                 .padding(12)
                 .background(Color.surfaceElevated)

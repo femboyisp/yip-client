@@ -36,6 +36,11 @@ the whole mesh.
 
 ### Fixed
 
+- Mobile: the apps leave the phone's own DNS alone unless you enter servers.
+  Android sent every app's lookups to 1.1.1.1 and 8.8.8.8 by default. On iOS,
+  servers you enter now answer every name, not only `.yip` and `.femboy`.
+- Android: IPv4 keeps working beside the tunnel whatever DNS servers are set.
+- iOS: relays listed in a ticket are kept, shown before you add it, and used.
 - Android and iOS: traffic to a peer's own mesh address goes into the tunnel.
   The phone had routes only to itself and to addresses in `fd00:7969:70::/48`,
   so a peer with the address yip derives from its key was out of reach. Routes

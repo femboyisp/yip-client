@@ -318,7 +318,7 @@ public struct SettingsView: View {
                 Text("DNS SERVERS (COMMA-SEPARATED)")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(.textSecondary)
-                TextField("1.1.1.1, 8.8.8.8", text: Binding(
+                TextField("Blank: use the phone's own DNS", text: Binding(
                     get: { vpn.settings.dnsServers },
                     set: { vpn.setDnsServers($0) }
                 ))

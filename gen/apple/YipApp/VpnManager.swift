@@ -221,6 +221,7 @@ public final class VpnManager: ObservableObject {
             if let memberSignPrivate = profile.memberSignPrivate, !memberSignPrivate.isEmpty { configDict["member_sign_private"] = memberSignPrivate }
             if let obfPsk = profile.obfPsk, !obfPsk.isEmpty { configDict["obf_psk"] = obfPsk }
             if let controlUrl = profile.controlUrl, !controlUrl.isEmpty { configDict["control_url"] = controlUrl }
+            if !profile.relays.isEmpty { configDict["relays"] = profile.relays }
             if let data = try? JSONSerialization.data(withJSONObject: configDict, options: [.prettyPrinted]),
                let str = String(data: data, encoding: .utf8) {
                 effectiveConfigJson = str

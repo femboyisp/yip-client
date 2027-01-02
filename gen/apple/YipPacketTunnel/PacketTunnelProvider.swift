@@ -209,13 +209,13 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         let configuredDns = (parsedConfig["dns_servers"] as? [String])?
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty } ?? []
-        let dnsServers = !configuredDns.isEmpty
-            ? configuredDns
-            : ["fd00:7969:70::53"]
-        let dnsSettings = NEDNSSettings(servers: dnsServers)
-        dnsSettings.searchDomains = ["yip", "femboy"]
-        dnsSettings.matchDomains = ["yip", "femboy"]
-        settings.dnsSettings = dnsSettings
+        // With none set, the phone's own DNS stays. Servers the user entered
+        // answer every name, as on Android: "" matches all domains.
+        if !configuredDns.isEmpty {
+            let dnsSettings = NEDNSSettings(servers: configuredDns)
+            dnsSettings.matchDomains = [""]
+            settings.dnsSettings = dnsSettings
+        }
         return settings
     }
 

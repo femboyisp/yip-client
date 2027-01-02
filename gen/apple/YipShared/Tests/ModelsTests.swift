@@ -142,6 +142,12 @@ final class ModelsTests: XCTestCase {
         XCTAssertFalse(settings.bypassLanSubnets.isEmpty)
     }
 
+    func testBlankDnsLeavesThePhonesOwn() {
+        XCTAssertEqual(NetworkSettings().parsedDnsServers, [])
+        XCTAssertEqual(NetworkSettings(dnsServers: " , ").parsedDnsServers, [])
+        XCTAssertEqual(NetworkSettings(dnsServers: "9.9.9.9, 2620:fe::fe").parsedDnsServers, ["9.9.9.9", "2620:fe::fe"])
+    }
+
     func testSignedMembershipFieldsRoundTripThroughQrAndCodable() throws {
         let json = """
         {

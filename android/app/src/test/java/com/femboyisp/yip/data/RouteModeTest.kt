@@ -14,6 +14,13 @@ class RouteModeTest {
     }
 
     @Test
+    fun blankDnsLeavesThePhonesOwn() {
+        assertEquals(emptyList<String>(), NetworkSettings().parsedDnsServers())
+        assertEquals(emptyList<String>(), NetworkSettings(dnsServers = " , ").parsedDnsServers())
+        assertEquals(listOf("9.9.9.9", "2620:fe::fe"), NetworkSettings(dnsServers = "9.9.9.9, 2620:fe::fe").parsedDnsServers())
+    }
+
+    @Test
     fun fullTunnelIsHiddenAndFallsBackToMeshOnly() {
         assertFalse(RouteMode.EXIT_NODE.available)
         assertFalse(RouteMode.selectable.contains(RouteMode.EXIT_NODE))

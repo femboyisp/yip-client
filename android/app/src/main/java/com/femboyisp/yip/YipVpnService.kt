@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import android.util.Log
 import org.json.JSONObject
 import java.util.Locale
@@ -319,6 +320,9 @@ class YipVpnService : VpnService() {
             .setMtu(if (mtu > 0) mtu else 1380)
 
         builder.addAddress(overlayIpv6, 128)
+        // The mesh is IPv6 only. Android blocks a family the interface has no
+        // address, route or DNS server for, so let IPv4 pass beside the tunnel.
+        builder.allowFamily(OsConstants.AF_INET)
 
         val dnsServers = mutableListOf<String>()
         val dnsArray = parsedConfig.optJSONArray("dns_servers")
@@ -327,10 +331,6 @@ class YipVpnService : VpnService() {
                 val s = dnsArray.optString(i).trim()
                 if (s.isNotEmpty()) dnsServers.add(s)
             }
-        }
-        if (dnsServers.isEmpty()) {
-            dnsServers.add("1.1.1.1")
-            dnsServers.add("8.8.8.8")
         }
 
         val extraRoutes = mutableListOf<String>()
@@ -368,6 +368,7 @@ class YipVpnService : VpnService() {
             }
         }
 
+        // With none set, Android keeps using the network's own servers.
         for (dns in dnsServers) {
             try {
                 builder.addDnsServer(dns)

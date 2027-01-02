@@ -16,6 +16,8 @@ public struct ParsedTicket: Equatable {
     public let obfPsk: String?
     public let controlUrl: String?
     public let controlTicket: String?
+    /// Relays of the ticket's network, as `host:port`.
+    public let relays: [String]
 
     public init(
         id: String = "",
@@ -32,7 +34,8 @@ public struct ParsedTicket: Equatable {
         memberSignPrivate: String? = nil,
         obfPsk: String? = nil,
         controlUrl: String? = nil,
-        controlTicket: String? = nil
+        controlTicket: String? = nil,
+        relays: [String] = []
     ) {
         self.id = id.isEmpty ? "prof-\(Int(Date().timeIntervalSince1970 * 1000))" : id
         self.name = name.isEmpty ? "Enrolled Mesh" : name
@@ -49,6 +52,7 @@ public struct ParsedTicket: Equatable {
         self.obfPsk = obfPsk
         self.controlUrl = controlUrl
         self.controlTicket = controlTicket
+        self.relays = relays
     }
 
     public func toProfile() -> Profile {
@@ -67,7 +71,8 @@ public struct ParsedTicket: Equatable {
             memberSignPrivate: memberSignPrivate,
             obfPsk: obfPsk,
             controlUrl: controlUrl,
-            controlTicket: controlTicket
+            controlTicket: controlTicket,
+            relays: relays
         )
     }
 }
@@ -330,7 +335,10 @@ public final class QrParser {
                 memberSignPrivate: trimStr(["member_sign_private", "member_sign_private_hex", "memberSignPrivate"]),
                 obfPsk: trimStr(["obf_psk", "obf_psk_hex", "obfPsk"]),
                 controlUrl: trimStr(["control_url", "controlUrl"]),
-                controlTicket: trimStr(["control_ticket", "controlTicket"])
+                controlTicket: trimStr(["control_ticket", "controlTicket"]),
+                relays: (dict["relays"] as? [Any] ?? [])
+                    .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
             )
 
             return .success(ticket)

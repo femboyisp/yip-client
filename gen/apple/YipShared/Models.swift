@@ -499,6 +499,7 @@ public struct NetworkSettings: Hashable {
     public var splitTunneling: Bool
     public var routeMode: RouteMode
     public var bypassLanSubnets: String
+    /// Blank leaves the phone's own DNS alone.
     public var dnsServers: String
     public var daitaMode: DaitaMode
 
@@ -506,7 +507,7 @@ public struct NetworkSettings: Hashable {
         splitTunneling: Bool = false,
         routeMode: RouteMode = .meshOnly,
         bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
-        dnsServers: String = "1.1.1.1, 8.8.8.8",
+        dnsServers: String = "",
         daitaMode: DaitaMode = .conservative
     ) {
         self.splitTunneling = splitTunneling
@@ -517,10 +518,9 @@ public struct NetworkSettings: Hashable {
     }
 
     public var parsedDnsServers: [String] {
-        let items = dnsServers
+        dnsServers
             .split { $0 == "," || $0.isWhitespace }
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        return items.isEmpty ? ["1.1.1.1", "8.8.8.8"] : items
     }
 }

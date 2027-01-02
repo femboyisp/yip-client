@@ -50,6 +50,14 @@ final class TicketEnrolmentTests: XCTestCase {
         XCTAssertTrue(sameName.needsLookAlikeConfirmation)
     }
 
+    func testATicketsRelaysReachTheProfile() throws {
+        let json = #"{"network_id":"net-1","overlay_ipv6":"fd00::1","relays":[" r1.example:4444 ","",7,"192.0.2.2:4444"]}"#
+        let ticket = try QrParser.parse(json).get()
+        let relays = ["r1.example:4444", "192.0.2.2:4444"]
+        XCTAssertEqual(TicketEnrolment.preview(ticket, existing: [], source: .qrCode).profile.relays, relays)
+        XCTAssertEqual(ticket.toProfile().relays, relays)
+    }
+
     func testIdsAreRandomHex() {
         let ids = Set((1...50).map { _ in TicketEnrolment.randomProfileId() })
         XCTAssertEqual(ids.count, 50)
