@@ -263,10 +263,21 @@ object KeystoreVault {
     private fun keyAlias(context: Context): String =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(ALIAS_PREF, null) ?: KEY_ALIAS
 
+    private fun canEncrypt(alias: String): Boolean =
+        try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, keyStore.getKey(alias, null) as SecretKey)
+            cipher.doFinal(ByteArray(1))
+            true
+        } catch (_: Exception) {
+            false
+        }
+
     /**
      * Moves the stored value of `key` out of the way, still encrypted. If the
-     * Keystore says the vault key is missing, new values get a key under a new
-     * name, so the old one is not replaced should it turn up again.
+     * vault key is missing or can't encrypt, new values get a key under a new
+     * name, so the old one is not replaced should it work again.
      */
     @Synchronized
     fun setAside(context: Context, key: String) {
@@ -277,8 +288,7 @@ object KeystoreVault {
             prefs.getString(part + key, null)?.let { editor.putString(part + aside, it) }
             editor.remove(part + key)
         }
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (!keyStore.containsAlias(keyAlias(context))) {
+        if (!canEncrypt(keyAlias(context))) {
             editor.putString(ALIAS_PREF, "${KEY_ALIAS}_${System.currentTimeMillis()}")
         }
         check(editor.commit()) { "Could not set the stored networks aside" }

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 import YipShared
 import os.log
@@ -32,6 +33,13 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
     private var routeTimer: DispatchSourceTimer?
     /// The peer routes in use. Only touched on `routeQueue`.
     private var routedPeers: Set<String> = []
+
+    /// Watches the phone's own network while a tunnel runs. Both are only
+    /// touched on `routeQueue`.
+    private var pathMonitor: NWPathMonitor?
+    /// The interface and gateways last in use: nil before the first report,
+    /// empty without a network.
+    private var usedPath: String?
 
     override init() {
         super.init()
@@ -135,10 +143,15 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             guard let validHandle = handle else {
+                var reason = "The tunnel could not be started"
+                if let text = yip_mobile_tunnel_create_error() {
+                    reason += ": " + String(cString: text)
+                    yip_mobile_tunnel_free_string(text)
+                }
                 let err = NSError(
                     domain: "com.femboyisp.yip",
                     code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "yip_mobile_tunnel_create returned NULL pointer"]
+                    userInfo: [NSLocalizedDescriptionKey: reason]
                 )
                 os_log("Failed to create native mobile tunnel", log: self.log, type: .error)
                 completionHandler(err)
@@ -162,6 +175,7 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             self.isRunning = true
             self.startPacketPump()
             self.startRouteUpdates(config: config, overlayIpv6: overlayIpv6)
+            self.startNetworkWatch()
 
             os_log("YIP PacketTunnelProvider successfully started", log: self.log, type: .info)
             completionHandler(nil)
@@ -209,13 +223,13 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         let configuredDns = (parsedConfig["dns_servers"] as? [String])?
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty } ?? []
-        let dnsServers = !configuredDns.isEmpty
-            ? configuredDns
-            : ["fd00:7969:70::53"]
-        let dnsSettings = NEDNSSettings(servers: dnsServers)
-        dnsSettings.searchDomains = ["yip", "femboy"]
-        dnsSettings.matchDomains = ["yip", "femboy"]
-        settings.dnsSettings = dnsSettings
+        // With none set, the phone's own DNS stays. Servers the user entered
+        // answer every name, as on Android: "" matches all domains.
+        if !configuredDns.isEmpty {
+            let dnsSettings = NEDNSSettings(servers: configuredDns)
+            dnsSettings.matchDomains = [""]
+            settings.dnsSettings = dnsSettings
+        }
         return settings
     }
 
@@ -239,6 +253,55 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             self?.routeTimer?.cancel()
             self?.routeTimer = nil
         }
+    }
+
+    // MARK: - Network Changes
+
+    private func startNetworkWatch() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            guard path.status == .satisfied else {
+                // Whatever comes next is a change, even the same network.
+                self.usedPath = ""
+                return
+            }
+            // The preferred one comes first. `.other` includes the tunnel's own.
+            let used = path.availableInterfaces.filter { $0.type != .other }.prefix(1).map { $0.name }
+                + path.gateways.map { "\($0)" }
+            let description = used.joined(separator: " ")
+            let changed = self.usedPath != nil && self.usedPath != description
+            self.usedPath = description
+            if changed { self.reportNetworkChange() }
+        }
+        routeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pathMonitor?.cancel()
+            self.usedPath = nil
+            self.pathMonitor = monitor
+            monitor.start(queue: self.routeQueue)
+        }
+    }
+
+    private func stopNetworkWatch() {
+        routeQueue.async { [weak self] in
+            self?.pathMonitor?.cancel()
+            self?.pathMonitor = nil
+        }
+    }
+
+    private func reportNetworkChange() {
+        // Not on `inboundQueue`: the receive loop keeps that one until the
+        // stop. The core ignores a handle that was released meanwhile.
+        routeQueue.async { [weak self] in
+            guard let self = self, self.isRunning, let handle = self.tunnelHandle else { return }
+            os_log("The network changed", log: self.log, type: .info)
+            yip_mobile_tunnel_network_changed(handle)
+        }
+    }
+
+    public override func wake() {
+        reportNetworkChange()
     }
 
     /// Adds routes to newly found peers. Routes are only added: the engine
@@ -267,6 +330,7 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
         os_log("Stopping YIP tunnel with reason: %{public}ld", log: log, type: .info, reason.rawValue)
         isRunning = false
         stopRouteUpdates()
+        stopNetworkWatch()
 
         let cleanup = { [weak self] in
             guard let self = self else { return }

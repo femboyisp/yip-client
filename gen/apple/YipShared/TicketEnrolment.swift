@@ -77,7 +77,8 @@ public enum TicketEnrolment {
             memberSignPrivate: ticket.memberSignPrivate,
             obfPsk: ticket.obfPsk,
             controlUrl: ticket.controlUrl,
-            controlTicket: ticket.controlTicket
+            controlTicket: ticket.controlTicket,
+            relays: ticket.relays
         )
         let net = profile.networkId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

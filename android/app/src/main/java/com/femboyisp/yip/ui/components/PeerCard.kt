@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.femboyisp.yip.data.PeerInfo
 import com.femboyisp.yip.data.formatRtt
+import com.femboyisp.yip.data.lastHeard
 import com.femboyisp.yip.ui.theme.CardBorder
 import com.femboyisp.yip.ui.theme.ConnectedGreen
 import com.femboyisp.yip.ui.theme.NeonOrange
@@ -173,11 +174,7 @@ fun PeerCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (peer.handshakeSeen) {
-                        "${peer.pqKyberState} rekey ${peer.handshakeSecsAgo}s ago"
-                    } else {
-                        "${peer.pqKyberState} (no handshake yet)"
-                    },
+                    text = "${peer.pqKyberState} (${lastHeard(peer)})",
                     color = TextSecondary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp

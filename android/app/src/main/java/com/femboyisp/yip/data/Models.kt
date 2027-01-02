@@ -23,6 +23,7 @@ data class PeerInfo(
     val endpoint: String,
     /** null until measured; 0 is a real reading below 1 ms. */
     val rttMs: Double?,
+    /** Seconds since the peer was last heard from. */
     val handshakeSecsAgo: Long,
     val pqKyberState: String,
     val alias: String? = null,
@@ -33,6 +34,30 @@ data class PeerInfo(
 ) {
     /** Whether an RTT was measured. */
     val rttMeasured: Boolean get() = rttMs != null
+
+    /** Heard from lately. An idle yipd sends a packet well within this time. */
+    val online: Boolean get() = handshakeSeen && handshakeSecsAgo <= ONLINE_SECS
+}
+
+/** How long a silent peer still counts as online. */
+const val ONLINE_SECS = 180L
+
+/** When a peer was last heard from, in words. */
+fun lastHeard(peer: PeerInfo): String {
+    val secs = peer.handshakeSecsAgo
+    return when {
+        !peer.handshakeSeen -> "no answer yet"
+        secs < 60 -> "last heard ${secs}s ago"
+        secs < 3600 -> "last heard ${secs / 60} min ago"
+        else -> "last heard ${secs / 3600} h ago"
+    }
+}
+
+/** What "connected" does not say: the tunnel is up before any peer answers. */
+fun connectionNote(status: ConnectionStatus, peers: List<PeerInfo>): String? = when {
+    status != ConnectionStatus.CONNECTED || countOnlinePeers(peers) > 0 -> null
+    peers.any { it.handshakeSeen } -> "The tunnel is up, but no device has answered for a while."
+    else -> "The tunnel is up, but no device has answered yet."
 }
 
 /**
@@ -45,8 +70,8 @@ fun formatRtt(ms: Double?): String? = when {
     else -> String.format(java.util.Locale.US, "%.1f ms", ms)
 }
 
-/** Peers a handshake completed with: only those count as online. */
-fun countOnlinePeers(peers: List<PeerInfo>): Int = peers.count { it.handshakeSeen }
+/** Peers heard from lately: only those count as online. */
+fun countOnlinePeers(peers: List<PeerInfo>): Int = peers.count { it.online }
 
 /** Shown in a tile for a figure that was not measured (rates and RTT alike). */
 const val NO_DATA_DASH = "—"
@@ -256,14 +281,14 @@ data class NetworkSettings(
     val splitTunneling: Boolean = false,
     val routeMode: RouteMode = RouteMode.MESH_ONLY,
     val bypassLanSubnets: String = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12",
-    val dnsServers: String = "1.1.1.1, 8.8.8.8",
+    /** Blank leaves the phone's own DNS alone. */
+    val dnsServers: String = "",
     val daitaMode: DaitaMode = DaitaMode.CONSERVATIVE
 ) {
     fun parsedDnsServers(): List<String> {
-        val items = dnsServers
+        return dnsServers
             .split(',', ' ', '\n', '\t')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-        return if (items.isEmpty()) listOf("1.1.1.1", "8.8.8.8") else items
     }
 }

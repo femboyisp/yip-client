@@ -142,6 +142,28 @@ final class ModelsTests: XCTestCase {
         XCTAssertFalse(settings.bypassLanSubnets.isEmpty)
     }
 
+    func testAPeerStopsBeingOnlineOnceItGoesSilent() {
+        func peer(_ secs: Int, seen: Bool = true) -> PeerInfo {
+            PeerInfo(id: "p", endpoint: "e", rttMs: nil, handshakeSecsAgo: secs, pqKyberState: "s", handshakeSeen: seen)
+        }
+        XCTAssertEqual(countOnlinePeers([peer(onlineSecs), peer(onlineSecs + 1), peer(0, seen: false)]), 1)
+        XCTAssertEqual(peer(59).lastHeard, "last heard 59s ago")
+        XCTAssertEqual(peer(181).lastHeard, "last heard 3 min ago")
+        XCTAssertEqual(peer(7200).lastHeard, "last heard 2 h ago")
+        XCTAssertEqual(peer(0, seen: false).lastHeard, "no answer yet")
+
+        XCTAssertNil(connectionNote(connected: true, peers: [peer(3)]))
+        XCTAssertNil(connectionNote(connected: false, peers: []))
+        XCTAssertEqual(connectionNote(connected: true, peers: [])?.hasSuffix("answered yet."), true)
+        XCTAssertEqual(connectionNote(connected: true, peers: [peer(900)])?.hasSuffix("for a while."), true)
+    }
+
+    func testBlankDnsLeavesThePhonesOwn() {
+        XCTAssertEqual(NetworkSettings().parsedDnsServers, [])
+        XCTAssertEqual(NetworkSettings(dnsServers: " , ").parsedDnsServers, [])
+        XCTAssertEqual(NetworkSettings(dnsServers: "9.9.9.9, 2620:fe::fe").parsedDnsServers, ["9.9.9.9", "2620:fe::fe"])
+    }
+
     func testSignedMembershipFieldsRoundTripThroughQrAndCodable() throws {
         let json = """
         {

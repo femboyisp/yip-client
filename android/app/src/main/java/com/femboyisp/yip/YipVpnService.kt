@@ -8,13 +8,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import android.util.Log
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -60,6 +64,7 @@ class YipVpnService : VpnService() {
 
     /** The native side owns and closes `tunFd` from this call on, also on failure. */
     private external fun replaceTunFd(handle: Long, tunFd: Int): Boolean
+    private external fun networkChanged(handle: Long)
     private external fun getStatsJson(handle: Long): String
     private external fun lookupPeers(handle: Long, peerIdsJson: String): Int
     private external fun buildSignedPeerRegisterBody(
@@ -97,6 +102,9 @@ class YipVpnService : VpnService() {
     /** The config the running tunnel was started with; only used on [control]. */
     private var activeConfig: JSONObject? = null
 
+    /** Watches the phone's own network while a tunnel runs; only used on [control]. */
+    private var networkWatch: ConnectivityManager.NetworkCallback? = null
+
     /** Peer addresses the interface has routes to. */
     @Volatile
     private var routedPeers: Set<String> = emptySet()
@@ -123,7 +131,7 @@ class YipVpnService : VpnService() {
                     if (configJson.isNullOrBlank()) {
                         Log.e(TAG, "Config JSON missing from intent, aborting cleanly")
                         synchronized(this) { lastStartId = startId }
-                        abortWithError("Configuration missing")
+                        abortWithError("the configuration is missing")
                         return START_NOT_STICKY
                     }
                     Log.i(TAG, "Handling ACTION_CONNECT request")
@@ -140,6 +148,7 @@ class YipVpnService : VpnService() {
     /** Stops the native tunnel, if one runs. Only used on [control]. */
     private fun teardownTunnel() {
         stopTelemetryUpdates()
+        stopNetworkWatch()
 
         if (tunnelHandle != 0L) {
             val handle = tunnelHandle
@@ -194,7 +203,7 @@ class YipVpnService : VpnService() {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed starting/stopping foreground on abort: ${t.message}")
         }
-        com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
+        com.femboyisp.yip.data.VpnRepository.current.onTunnelFailed(message)
         // Does nothing if a newer start is on its way.
         stopSelf(lastStartId)
     }
@@ -223,26 +232,26 @@ class YipVpnService : VpnService() {
         teardownTunnel()
 
         if (configJson.isBlank()) {
-            abortWithError("Config JSON is blank", id)
+            abortWithError("the configuration is empty", id)
             return
         }
 
         val parsedConfig = try {
             JSONObject(configJson)
         } catch (e: Exception) {
-            abortWithError("Failed to parse config JSON: ${e.message}", id)
+            abortWithError("the configuration can't be read", id)
             return
         }
 
         val overlayIpv6 = parsedConfig.optString("overlay_ipv6").takeIf { it.isNotBlank() }
         if (overlayIpv6 == null) {
-            abortWithError("overlay_ipv6 is missing from config", id)
+            abortWithError("the profile has no address", id)
             return
         }
 
         val networkId = parsedConfig.optString("network_id").takeIf { it.isNotBlank() }
         if (networkId == null) {
-            abortWithError("network_id is missing from config", id)
+            abortWithError("the profile has no network ID", id)
             return
         }
 
@@ -253,30 +262,34 @@ class YipVpnService : VpnService() {
             Log.e(TAG, "Failed to establish VPN interface: ${e.message}", e)
             // Reports the disconnect too, so the app does not stay in
             // "connecting" with the tunnel's profile id.
-            abortWithError("Failed to establish VPN interface: ${e.message}", id)
+            abortWithError("Android refused the VPN interface: ${e.message}", id)
             return
         }
 
         if (pfd == null) {
-            abortWithError("VpnService.Builder.establish() returned null", id)
+            abortWithError("yip is no longer allowed to set up a VPN. Connect again to allow it", id)
             return
         }
 
+        val startNetwork = connectivity()?.activeNetwork
         val rawFd = pfd.detachFd()
+        var reason = "the tunnel could not be started"
         val handle = try {
             startTunnel(rawFd, parsedConfig.toString(), this)
         } catch (e: UnsatisfiedLinkError) {
             // The native side never got the descriptor.
             ParcelFileDescriptor.adoptFd(rawFd).close()
             Log.e(TAG, "Native library not available: ${e.message}", e)
+            reason = "this build of the app lacks its tunnel library"
             0L
         } catch (e: Exception) {
             Log.e(TAG, "Native startTunnel threw exception: ${e.message}", e)
+            e.message?.let { reason = it }
             0L
         }
 
         if (handle == 0L) {
-            abortWithError("The tunnel could not be started", id)
+            abortWithError(reason, id)
             return
         }
 
@@ -303,6 +316,46 @@ class YipVpnService : VpnService() {
         }
 
         startTelemetryUpdates()
+        startNetworkWatch(handle, startNetwork)
+    }
+
+    private fun connectivity(): ConnectivityManager? = getSystemService(ConnectivityManager::class.java)
+
+    /**
+     * Tells the tunnel when the phone moves to another network than [current],
+     * the one it started on. This app is kept out of the tunnel, so its default
+     * network is the one below. Only used on [control].
+     */
+    private fun startNetworkWatch(handle: Long, current: Network?) {
+        val watch = object : ConnectivityManager.NetworkCallback() {
+            // Callbacks come one at a time, on one thread.
+            private var network: Network? = current
+
+            override fun onAvailable(network: Network) {
+                if (network == this.network) return
+                this.network = network
+                try {
+                    control.execute { if (tunnelHandle == handle) networkChanged(handle) }
+                } catch (_: RejectedExecutionException) {
+                    // The service is stopping.
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (network == this.network) this.network = null
+            }
+        }
+        try {
+            connectivity()?.registerDefaultNetworkCallback(watch) ?: return
+            networkWatch = watch
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Can't watch for network changes: ${e.message}")
+        }
+    }
+
+    private fun stopNetworkWatch() {
+        networkWatch?.let { connectivity()?.unregisterNetworkCallback(it) }
+        networkWatch = null
     }
 
     /** The interface for a config, with routes to the given peer addresses. */
@@ -319,6 +372,9 @@ class YipVpnService : VpnService() {
             .setMtu(if (mtu > 0) mtu else 1380)
 
         builder.addAddress(overlayIpv6, 128)
+        // The mesh is IPv6 only. Android blocks a family the interface has no
+        // address, route or DNS server for, so let IPv4 pass beside the tunnel.
+        builder.allowFamily(OsConstants.AF_INET)
 
         val dnsServers = mutableListOf<String>()
         val dnsArray = parsedConfig.optJSONArray("dns_servers")
@@ -327,10 +383,6 @@ class YipVpnService : VpnService() {
                 val s = dnsArray.optString(i).trim()
                 if (s.isNotEmpty()) dnsServers.add(s)
             }
-        }
-        if (dnsServers.isEmpty()) {
-            dnsServers.add("1.1.1.1")
-            dnsServers.add("8.8.8.8")
         }
 
         val extraRoutes = mutableListOf<String>()
@@ -368,6 +420,7 @@ class YipVpnService : VpnService() {
             }
         }
 
+        // With none set, Android keeps using the network's own servers.
         for (dns in dnsServers) {
             try {
                 builder.addDnsServer(dns)

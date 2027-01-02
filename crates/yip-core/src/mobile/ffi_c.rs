@@ -180,6 +180,15 @@ impl YipMobileTunnelWrapper {
         Ok(0)
     }
 
+    /// Tells the tunnel that the device changed networks or woke up.
+    pub fn network_changed(&self) {
+        if let Ok(guard) = self.tunnel_handle.lock() {
+            if let Some(ref h) = *guard {
+                h.network_changed();
+            }
+        }
+    }
+
     /// Returns the local bound UDP address of the tunnel, if active.
     pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
         if let Ok(guard) = self.tunnel_handle.lock() {
@@ -188,6 +197,28 @@ impl YipMobileTunnelWrapper {
             }
         }
         None
+    }
+}
+
+/// Why the last `yip_mobile_tunnel_create` failed.
+static CREATE_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_create_error(reason: String) {
+    *CREATE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = reason;
+}
+
+/// Why the last `yip_mobile_tunnel_create` returned NULL, or NULL if no reason
+/// is known. Free it with `yip_mobile_tunnel_free_string`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn yip_mobile_tunnel_create_error() -> *const std::os::raw::c_char {
+    let reason = CREATE_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match std::ffi::CString::new(reason) {
+        Ok(text) if !text.is_empty() => text.into_raw().cast_const(),
+        _ => std::ptr::null(),
     }
 }
 
@@ -202,6 +233,7 @@ pub unsafe extern "C" fn yip_mobile_tunnel_create(
     config_json: *const std::os::raw::c_char,
 ) -> *mut YipMobileHandle {
     std::panic::catch_unwind(|| {
+        set_create_error(String::new());
         if config_json.is_null() {
             return std::ptr::null_mut();
         }
@@ -220,7 +252,11 @@ pub unsafe extern "C" fn yip_mobile_tunnel_create(
         } else {
             match serde_json::from_str(c_str) {
                 Ok(p) => p,
-                Err(_) => return std::ptr::null_mut(),
+                // Not serde's own text: that can quote a key.
+                Err(_) => {
+                    set_create_error("the configuration can't be read".into());
+                    return std::ptr::null_mut();
+                }
             }
         };
 
@@ -230,7 +266,10 @@ pub unsafe extern "C" fn yip_mobile_tunnel_create(
             parsed.bind_addr.as_deref(),
         ) {
             Ok(handle) => handle,
-            Err(_) => std::ptr::null_mut(),
+            Err(e) => {
+                set_create_error(e.to_string());
+                std::ptr::null_mut()
+            }
         }
     })
     .unwrap_or(std::ptr::null_mut())
@@ -358,6 +397,21 @@ pub unsafe extern "C" fn yip_mobile_tunnel_free_string(ptr: *const std::os::raw:
     let _ = std::panic::catch_unwind(|| {
         if !ptr.is_null() {
             let _ = std::ffi::CString::from_raw(ptr as *mut std::os::raw::c_char);
+        }
+    });
+}
+
+/// Tells the tunnel that the device changed networks or woke up: it opens a new
+/// socket and contacts its relays and peers at once. Sessions stay.
+///
+/// # Safety
+/// `handle` must come from `yip_mobile_tunnel_create`. NULL is ignored.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn yip_mobile_tunnel_network_changed(handle: *mut YipMobileHandle) {
+    let _ = std::panic::catch_unwind(|| {
+        if let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) {
+            wrapper.network_changed();
         }
     });
 }

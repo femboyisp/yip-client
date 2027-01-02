@@ -29,7 +29,8 @@ pub fn validate_tunnel_fd(fd: jni::sys::jint) -> Result<i32, String> {
 pub fn parse_config_json(json: &str) -> Result<MobileConfig, String> {
     serde_json::from_str::<MobileConfig>(json)
         .map(MobileConfig::without_exit_mode)
-        .map_err(|e| format!("Failed to parse MobileConfig JSON: {e}"))
+        // The app shows this; serde's own text can quote a key.
+        .map_err(|e| format!("the configuration can't be read (column {})", e.column()))
 }
 
 /// Serializes `MobileStats` into a JSON string.
@@ -100,6 +101,15 @@ pub fn stop_tunnel_handle(handle: jni::sys::jlong) -> bool {
     let found = usize::try_from(handle).ok().and_then(|h| TUNNELS.remove(h));
     if let Some(t) = &found {
         t.stop();
+    }
+    found.is_some()
+}
+
+/// Tells a tunnel that the device changed networks. False if there is no such tunnel.
+pub fn tunnel_network_changed(handle: jni::sys::jlong) -> bool {
+    let found = tunnel(handle);
+    if let Some(t) = &found {
+        t.network_changed();
     }
     found.is_some()
 }
@@ -293,6 +303,21 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_replaceTunFd(
         take_tun_fd(tun_fd).is_ok_and(|fd| replace_tunnel_fd(handle, fd))
     });
     jni::sys::jboolean::from(moved.unwrap_or(false))
+}
+
+/// JNI entrypoint for a change of the device's network.
+///
+/// # Safety
+/// Called by the JVM with a valid environment. Any `handle` is safe.
+#[no_mangle]
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_networkChanged(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    handle: jni::sys::jlong,
+) {
+    let _ = std::panic::catch_unwind(|| tunnel_network_changed(handle));
 }
 
 /// JNI entrypoint to query real-time tunnel telemetry serialized as JSON.

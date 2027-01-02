@@ -221,6 +221,7 @@ public final class VpnManager: ObservableObject {
             if let memberSignPrivate = profile.memberSignPrivate, !memberSignPrivate.isEmpty { configDict["member_sign_private"] = memberSignPrivate }
             if let obfPsk = profile.obfPsk, !obfPsk.isEmpty { configDict["obf_psk"] = obfPsk }
             if let controlUrl = profile.controlUrl, !controlUrl.isEmpty { configDict["control_url"] = controlUrl }
+            if !profile.relays.isEmpty { configDict["relays"] = profile.relays }
             if let data = try? JSONSerialization.data(withJSONObject: configDict, options: [.prettyPrinted]),
                let str = String(data: data, encoding: .utf8) {
                 effectiveConfigJson = str
@@ -963,6 +964,11 @@ public final class VpnManager: ObservableObject {
             self.settings.routeMode = match.routeMode
             self.settings.splitTunneling = (match.routeMode == .splitTunnel)
         }
+        if directorySession.isTracking, directorySession.profile == nil {
+            // The running tunnel's profile was not readable when it was looked up.
+            directorySession.end()
+            adoptRunningTunnel()
+        }
         showStoredAddress()
     }
 
@@ -1005,6 +1011,11 @@ public final class VpnManager: ObservableObject {
                 self.updateStatus(currentStatus)
             }
         }
+    }
+
+    private func adoptRunningTunnel() {
+        let saved = try? KeychainVault(accessGroup: appGroup).loadSecretString(key: "active_tunnel_config")
+        directorySession.adoptRunningTunnel(configJson: saved, profiles: profiles)
     }
 
     private func updateStatus(_ newStatus: NEVPNStatus) {
@@ -1056,8 +1067,7 @@ public final class VpnManager: ObservableObject {
                 // Connected without this process starting it (app relaunch
                 // while the tunnel ran): heartbeat only for the profile the
                 // tunnel was started with.
-                let saved = try? KeychainVault(accessGroup: appGroup).loadSecretString(key: "active_tunnel_config")
-                directorySession.adoptRunningTunnel(configJson: saved, profiles: profiles)
+                adoptRunningTunnel()
             }
             self.statusDescription = isUsingFallbackEngine ? "Connected (In-App Engine)" : "Connected"
             startStatsTimer()

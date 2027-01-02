@@ -14,6 +14,29 @@ class RouteModeTest {
     }
 
     @Test
+    fun aPeerStopsBeingOnlineOnceItGoesSilent() {
+        fun peer(secs: Long, seen: Boolean = true) = PeerInfo("p", "e", null, secs, "s", handshakeSeen = seen)
+        assertEquals(1, countOnlinePeers(listOf(peer(ONLINE_SECS), peer(ONLINE_SECS + 1), peer(0, seen = false))))
+        assertEquals("last heard 59s ago", lastHeard(peer(59)))
+        assertEquals("last heard 3 min ago", lastHeard(peer(181)))
+        assertEquals("last heard 2 h ago", lastHeard(peer(7200)))
+        assertEquals("no answer yet", lastHeard(peer(0, seen = false)))
+
+        val up = ConnectionStatus.CONNECTED
+        assertEquals(null, connectionNote(up, listOf(peer(3))))
+        assertEquals(null, connectionNote(ConnectionStatus.DISCONNECTED, emptyList()))
+        assertTrue(connectionNote(up, emptyList())!!.endsWith("answered yet."))
+        assertTrue(connectionNote(up, listOf(peer(900)))!!.endsWith("for a while."))
+    }
+
+    @Test
+    fun blankDnsLeavesThePhonesOwn() {
+        assertEquals(emptyList<String>(), NetworkSettings().parsedDnsServers())
+        assertEquals(emptyList<String>(), NetworkSettings(dnsServers = " , ").parsedDnsServers())
+        assertEquals(listOf("9.9.9.9", "2620:fe::fe"), NetworkSettings(dnsServers = "9.9.9.9, 2620:fe::fe").parsedDnsServers())
+    }
+
+    @Test
     fun fullTunnelIsHiddenAndFallsBackToMeshOnly() {
         assertFalse(RouteMode.EXIT_NODE.available)
         assertFalse(RouteMode.selectable.contains(RouteMode.EXIT_NODE))
