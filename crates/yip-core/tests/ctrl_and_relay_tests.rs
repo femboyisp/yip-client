@@ -1381,3 +1381,19 @@ fn a_fallback_does_not_hide_a_relay_that_did_not_resolve() {
     assert_eq!(set.all_addrs(), vec![addr]);
     assert!(!set.lookup_due(at(1000)));
 }
+
+#[tokio::test]
+async fn a_relay_that_moved_to_anothers_address_gives_up_its_old_one() {
+    use yip_core::mobile::relay_set::RelaySet;
+
+    let same = "192.0.2.1:4444";
+    let uris = [same.to_string(), format!("udp://{same}")];
+    let mut set = RelaySet::from_config(&uris, "");
+    let old = "192.0.2.9:4444".parse().unwrap();
+    assert!(set.refresh(vec![(None, uris[1].clone(), old)]));
+    assert_eq!(set.all_addrs(), vec![same.parse().unwrap(), old]);
+
+    let found = set.wanted().resolve().await;
+    assert!(set.refresh(found));
+    assert_eq!(set.all_addrs(), vec![same.parse().unwrap()]);
+}

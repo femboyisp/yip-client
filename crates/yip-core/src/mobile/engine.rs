@@ -185,8 +185,9 @@ struct PeerRuntimeState {
     /// The last handshake was ours, so the peer has accepted an Init from here.
     /// yipd leaves a relayed session only for an Init newer than such a one.
     peer_took_init: bool,
-    /// Data came in since the last tick and nothing went out: the peer takes a
-    /// session whose data stays unanswered for lost.
+    /// Send an empty packet at the next tick unless data goes out first: after
+    /// data came in, as the peer takes a session whose data stays unanswered for
+    /// lost, and with every keepalive.
     owes_answer: bool,
     last_handshake_secs: Option<u64>,
     /// Smoothed RTT; `None` until measured. `Some(0.0)` is a real reading

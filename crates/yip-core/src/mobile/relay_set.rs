@@ -84,14 +84,16 @@ impl WantedRelays {
                 .ok()?
         }
         let mut found: Vec<(Option<String>, String, SocketAddr)> = Vec::new();
+        let mut distinct = 0;
         for (id, uri) in self.relays {
-            if found.len() >= MAX_RELAYS {
+            if distinct >= MAX_RELAYS {
                 break;
             }
             if let Some(addr) = look_up(&uri).await {
-                if !found.iter().any(|f| f.2 == addr) {
-                    found.push((id, uri, addr));
-                }
+                // Kept even if another relay has this address: left out, it
+                // would pass for a name that did not resolve.
+                distinct += usize::from(!found.iter().any(|f| f.2 == addr));
+                found.push((id, uri, addr));
             }
         }
         if found.is_empty() {
@@ -276,11 +278,14 @@ impl RelaySet {
 
     /// The relay list the controller sent, which replaces the configured one.
     pub fn set_wanted(&mut self, relays: &[RelayEndpoint]) {
-        if !relays.is_empty() {
-            self.wanted.relays = relays
-                .iter()
-                .map(|r| (Some(r.id.clone()), r.uri.clone()))
-                .collect();
+        let wanted: Vec<_> = relays
+            .iter()
+            .map(|r| (Some(r.id.clone()), r.uri.clone()))
+            .collect();
+        if !wanted.is_empty() && wanted != self.wanted.relays {
+            self.wanted.relays = wanted;
+            // New names do not inherit the old ones' pause.
+            self.next_lookup = None;
         }
     }
 
