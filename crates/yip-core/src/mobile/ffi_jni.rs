@@ -9,10 +9,10 @@ use crate::mobile::channel::{EgressProtector, PacketChannel};
 #[cfg(unix)]
 use crate::mobile::engine::MobileTunnelEngine;
 use crate::mobile::engine::{MobileStats, MobileTunnelHandle};
+use crate::mobile::handles::HandleRegistry;
 use crate::mobile::MobileConfig;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
-#[cfg(target_os = "android")]
 use std::sync::Arc;
 
 /// Validates that a file descriptor is non-negative.
@@ -76,61 +76,76 @@ pub fn get_or_init_tokio_handle() -> Result<tokio::runtime::Handle, std::io::Err
     }
 }
 
-/// Safely queries stats JSON from a raw tunnel handle pointer.
-/// Returns Ok(None) if handle is 0 (null).
-///
-/// # Safety
-/// If `handle` is non-zero, it must point to a valid `MobileTunnelHandle`.
-#[allow(unsafe_code)]
-pub unsafe fn handle_to_stats_json(handle: jni::sys::jlong) -> Result<Option<String>, String> {
-    if handle == 0 {
-        return Ok(None);
-    }
-    let handle_ref = &*(handle as *const MobileTunnelHandle);
-    let stats = handle_ref.stats();
-    serialize_stats_json(&stats).map(Some)
+/// Every tunnel the Android service holds. See [`super::handles`].
+static TUNNELS: HandleRegistry<MobileTunnelHandle> = HandleRegistry::new();
+
+/// Keeps a started tunnel and returns its handle, which is never 0.
+pub fn register_tunnel(tunnel: MobileTunnelHandle) -> jni::sys::jlong {
+    TUNNELS.insert(tunnel) as jni::sys::jlong
 }
 
-/// Safely stops and frees a raw tunnel handle pointer.
-/// Returns false if handle is 0 (null), true if stopped and freed.
-///
-/// # Safety
-/// If `handle` is non-zero, it must have been allocated via `Box::into_raw` for `MobileTunnelHandle`
-/// and not previously freed.
-#[allow(unsafe_code)]
-pub unsafe fn stop_tunnel_handle(handle: jni::sys::jlong) -> bool {
-    if handle == 0 {
-        return false;
-    }
-    let boxed = Box::from_raw(handle as *mut MobileTunnelHandle);
-    boxed.stop();
-    true
+fn tunnel(handle: jni::sys::jlong) -> Option<Arc<MobileTunnelHandle>> {
+    TUNNELS.get(usize::try_from(handle).ok()?)
 }
 
-/// Launches the mobile tunnel from an open file descriptor.
+/// The stats of a tunnel as JSON, or `None` if there is no such tunnel.
+pub fn handle_to_stats_json(handle: jni::sys::jlong) -> Result<Option<String>, String> {
+    tunnel(handle)
+        .map(|t| serialize_stats_json(&t.stats()))
+        .transpose()
+}
+
+/// Stops and releases a tunnel. False if there is no such tunnel.
+pub fn stop_tunnel_handle(handle: jni::sys::jlong) -> bool {
+    let found = usize::try_from(handle).ok().and_then(|h| TUNNELS.remove(h));
+    if let Some(t) = &found {
+        t.stop();
+    }
+    found.is_some()
+}
+
+/// Takes over the TUN descriptor the service detached. From here on it is
+/// closed on every path, so the service must not close it.
 ///
-/// Takes ownership of `tun_fd`, ensures the Tokio runtime reactor context is entered,
-/// registers the descriptor into `FdPacketChannel`, constructs `MobileTunnelEngine`,
-/// and starts the asynchronous packet loop.
+/// # Safety
+/// `tun_fd` must be open and owned by nobody else.
 #[cfg(unix)]
 #[allow(unsafe_code)]
+pub unsafe fn take_tun_fd(tun_fd: jni::sys::jint) -> Result<OwnedFd, String> {
+    validate_tunnel_fd(tun_fd).map(|fd| OwnedFd::from_raw_fd(fd))
+}
+
+/// Launches the mobile tunnel on an open TUN descriptor.
+#[cfg(unix)]
 pub fn launch_tunnel_from_fd(
-    tun_fd: i32,
+    tun_fd: OwnedFd,
     config: MobileConfig,
     protector: EgressProtector,
 ) -> Result<MobileTunnelHandle, crate::errors::YipError> {
     use crate::errors::YipError;
-    let raw_fd = validate_tunnel_fd(tun_fd).map_err(YipError::Io)?;
-    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
     let rt_handle = get_or_init_tokio_handle()
         .map_err(|e| YipError::Io(format!("Failed to initialize Tokio runtime: {e}")))?;
     let _guard = rt_handle.enter();
 
-    let channel: Box<dyn PacketChannel> = Box::new(FdPacketChannel::from_owned_fd(owned_fd)?);
+    let channel: Box<dyn PacketChannel> = Box::new(FdPacketChannel::from_owned_fd(tun_fd)?);
     let engine = MobileTunnelEngine::new(channel, protector, config, Vec::new())?;
 
     Ok(engine.start())
+}
+
+/// Moves a running tunnel to another TUN descriptor. False if there is no such
+/// tunnel or the descriptor can't be used; it is closed then.
+#[cfg(unix)]
+pub fn replace_tunnel_fd(handle: jni::sys::jlong, tun_fd: OwnedFd) -> bool {
+    let Ok(rt_handle) = get_or_init_tokio_handle() else {
+        return false;
+    };
+    let _guard = rt_handle.enter();
+    match (tunnel(handle), FdPacketChannel::from_owned_fd(tun_fd)) {
+        (Some(t), Ok(channel)) => t.replace_channel(Box::new(channel)),
+        _ => false,
+    }
 }
 
 /// Internal helper for starting the tunnel with full RAII descriptor cleanup.
@@ -142,6 +157,8 @@ unsafe fn start_tunnel_inner(
     config_json: jni::objects::JString,
     socket_protector: jni::objects::JObject,
 ) -> Result<jni::sys::jlong, String> {
+    // Before anything that can fail.
+    let tun_fd = take_tun_fd(tun_fd)?;
     if config_json.as_raw().is_null() {
         return Err("config_json must not be null".to_string());
     }
@@ -200,20 +217,9 @@ unsafe fn start_tunnel_inner(
         EgressProtector::new(Some(callback))
     };
 
-    #[cfg(unix)]
-    {
-        let handle = launch_tunnel_from_fd(tun_fd, config, protector)
-            .map_err(|e| format!("Failed to launch tunnel: {e}"))?;
-        Ok(Box::into_raw(Box::new(handle)) as jni::sys::jlong)
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = tun_fd;
-        let _ = config;
-        let _ = protector;
-        Err("TUN file descriptors are only supported on Unix targets".to_string())
-    }
+    launch_tunnel_from_fd(tun_fd, config, protector)
+        .map(register_tunnel)
+        .map_err(|e| format!("Failed to launch tunnel: {e}"))
 }
 
 /// JNI entrypoint to initialize and launch the mobile tunnel engine.
@@ -251,8 +257,7 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_startTunnel(
 /// JNI entrypoint to shut down the mobile tunnel and release all resources.
 ///
 /// # Safety
-/// The `handle` must be 0 (no-op) or a valid, non-dangling pointer previously returned by
-/// `Java_com_femboyisp_yip_YipVpnService_startTunnel` that has not already been stopped.
+/// The caller must provide a valid `JNIEnv`. A `handle` that was already stopped is ignored.
 #[no_mangle]
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
@@ -270,11 +275,30 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_stopTunnel(
     }
 }
 
+/// JNI entrypoint to move a running tunnel to a new TUN descriptor, so its routes can change
+/// without losing its sessions.
+///
+/// # Safety
+/// `tun_fd` must be open; its ownership passes to the Rust runtime whatever the result.
+#[no_mangle]
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_replaceTunFd(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    handle: jni::sys::jlong,
+    tun_fd: jni::sys::jint,
+) -> jni::sys::jboolean {
+    let moved = std::panic::catch_unwind(|| {
+        take_tun_fd(tun_fd).is_ok_and(|fd| replace_tunnel_fd(handle, fd))
+    });
+    jni::sys::jboolean::from(moved.unwrap_or(false))
+}
+
 /// JNI entrypoint to query real-time tunnel telemetry serialized as JSON.
 ///
 /// # Safety
-/// The `handle` must be 0 (returns empty string) or a valid, active pointer previously returned
-/// by `Java_com_femboyisp_yip_YipVpnService_startTunnel`.
+/// The caller must provide a valid `JNIEnv`. A stopped `handle` gives an empty string.
 #[no_mangle]
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
@@ -312,7 +336,7 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_getStatsJson(
 /// JNI entrypoint to trigger rendezvous peer lookups for a JSON array of hex node IDs.
 ///
 /// # Safety
-/// If non-zero, `handle` must point to a valid `MobileTunnelHandle`.
+/// The caller must provide a valid `JNIEnv` and string reference.
 #[no_mangle]
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
@@ -323,7 +347,7 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_lookupPeers(
     peer_ids_json: jni::objects::JString,
 ) -> jni::sys::jint {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 || peer_ids_json.as_raw().is_null() {
+        if peer_ids_json.as_raw().is_null() {
             return -1;
         }
         let json_str: String = match env.get_string(&peer_ids_json) {
@@ -334,8 +358,7 @@ pub unsafe extern "C" fn Java_com_femboyisp_yip_YipVpnService_lookupPeers(
             Ok(v) => v,
             Err(_) => return -1,
         };
-        let handle_ref = &*(handle as *const MobileTunnelHandle);
-        handle_ref.lookup_peers_hex(&ids) as jni::sys::jint
+        tunnel(handle).map_or(-1, |t| t.lookup_peers_hex(&ids) as jni::sys::jint)
     }));
 
     result.unwrap_or(-1)

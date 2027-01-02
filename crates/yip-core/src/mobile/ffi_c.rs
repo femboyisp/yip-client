@@ -6,12 +6,17 @@ use crate::errors::YipError;
 use crate::mobile::channel::{BufferPacketChannel, BufferPacketController, EgressProtector};
 use crate::mobile::engine::{MobilePeer, MobileStats, MobileTunnelEngine, MobileTunnelHandle};
 use crate::mobile::ffi_jni::get_or_init_tokio_handle;
+use crate::mobile::handles::HandleRegistry;
 use crate::mobile::MobileConfig;
 
 /// Default MTU for iOS NetworkExtension tunnels to prevent fragmentation on cellular networks.
 pub const DEFAULT_IOS_MTU: u16 = 1380;
 
-/// Opaque C handle representing a mobile tunnel session.
+/// Every tunnel the C callers hold. See [`super::handles`].
+static TUNNELS: HandleRegistry<YipMobileTunnelWrapper> = HandleRegistry::new();
+
+/// Opaque C handle representing a mobile tunnel session: a number in the
+/// shape of a pointer, which nothing may read through.
 #[repr(C)]
 pub struct YipMobileHandle {
     _private: [u8; 0],
@@ -60,14 +65,17 @@ impl YipMobileTunnelWrapper {
         )?;
 
         let tunnel_handle = engine.start();
-        let wrapper = Box::new(Self {
+        let handle = TUNNELS.insert(Self {
             tunnel_handle: std::sync::Mutex::new(Some(tunnel_handle)),
             controller: std::sync::Mutex::new(controller),
             proxy: std::sync::Mutex::new(None),
         });
+        Ok(std::ptr::without_provenance_mut(handle))
+    }
 
-        #[allow(unsafe_code)]
-        Ok(Box::into_raw(wrapper) as *mut YipMobileHandle)
+    /// The tunnel behind a handle, unless it was destroyed.
+    pub fn from_handle(handle: *mut YipMobileHandle) -> Option<std::sync::Arc<Self>> {
+        TUNNELS.get(handle.addr())
     }
 
     /// Checks if the tunnel engine event loop is currently active.
@@ -78,6 +86,21 @@ impl YipMobileTunnelWrapper {
             }
         }
         false
+    }
+
+    /// Queues a packet from the system. False if the queue is full or closed.
+    fn feed_packet(&self, packet: Vec<u8>) -> bool {
+        self.controller
+            .lock()
+            .is_ok_and(|ctrl| ctrl.feed_inbound(packet).is_ok())
+    }
+
+    /// Takes the next packet for the system, if there is one.
+    fn poll_inbound(&self, buf: &mut [u8]) -> Result<Option<usize>, YipError> {
+        self.controller
+            .lock()
+            .map_err(|_| YipError::Io("packet queue lock".to_string()))?
+            .poll_outbound(buf)
     }
 
     /// Stops the tunnel engine event loop and any active in-app proxy.
@@ -217,30 +240,20 @@ pub unsafe extern "C" fn yip_mobile_tunnel_create(
 /// Returns 0 on success, or -1 on failure.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle` previously returned by `yip_mobile_tunnel_create`.
+/// `handle` is never read through: one that was destroyed is refused.
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_tunnel_start(
     handle: *mut YipMobileHandle,
 ) -> std::os::raw::c_int {
     std::panic::catch_unwind(|| {
-        if handle.is_null() {
+        let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) else {
             return -1;
-        }
-        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
-        match wrapper.tunnel_handle.lock() {
-            Ok(guard) => {
-                if let Some(ref h) = *guard {
-                    if h.is_running() {
-                        0
-                    } else {
-                        -1
-                    }
-                } else {
-                    -1
-                }
-            }
-            Err(_) => -1,
+        };
+        if wrapper.is_running() {
+            0
+        } else {
+            -1
         }
     })
     .unwrap_or(-1)
@@ -250,7 +263,7 @@ pub unsafe extern "C" fn yip_mobile_tunnel_start(
 /// Returns 0 on success, or -1 on error.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// `handle` is never read through: one that was destroyed is refused.
 /// If non-null, `data` must point to a readable memory buffer of at least `len` bytes.
 #[no_mangle]
 #[allow(unsafe_code)]
@@ -260,22 +273,19 @@ pub unsafe extern "C" fn yip_mobile_tunnel_feed_packet(
     len: usize,
 ) -> std::os::raw::c_int {
     std::panic::catch_unwind(|| {
-        if handle.is_null() || data.is_null() || len == 0 || len > 65535 {
+        if data.is_null() || len == 0 || len > 65535 {
             return -1;
         }
-        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) else {
+            return -1;
+        };
         let slice = std::slice::from_raw_parts(data, len);
         let packet = slice.to_vec();
 
-        match wrapper.controller.lock() {
-            Ok(ctrl) => {
-                if ctrl.feed_inbound(packet).is_ok() {
-                    0
-                } else {
-                    -1
-                }
-            }
-            Err(_) => -1,
+        if wrapper.feed_packet(packet) {
+            0
+        } else {
+            -1
         }
     })
     .unwrap_or(-1)
@@ -285,7 +295,7 @@ pub unsafe extern "C" fn yip_mobile_tunnel_feed_packet(
 /// Returns number of bytes copied into `out_buf` (> 0), 0 if queue is empty, or -1 on error.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// `handle` is never read through: one that was destroyed is refused.
 /// If non-null, `out_buf` must point to a writable memory buffer of at least `max_len` bytes.
 #[no_mangle]
 #[allow(unsafe_code)]
@@ -295,18 +305,16 @@ pub unsafe extern "C" fn yip_mobile_tunnel_poll_inbound(
     max_len: usize,
 ) -> std::os::raw::c_int {
     std::panic::catch_unwind(|| {
-        if handle.is_null() || out_buf.is_null() || max_len == 0 {
+        if out_buf.is_null() || max_len == 0 {
             return -1;
         }
-        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) else {
+            return -1;
+        };
         let slice = std::slice::from_raw_parts_mut(out_buf, max_len);
 
-        match wrapper.controller.lock() {
-            Ok(mut ctrl) => match ctrl.poll_outbound(slice) {
-                Ok(Some(n)) => n as std::os::raw::c_int,
-                Ok(None) => 0,
-                Err(_) => -1,
-            },
+        match wrapper.poll_inbound(slice) {
+            Ok(n) => n.map_or(0, |n| n as std::os::raw::c_int),
             Err(_) => -1,
         }
     })
@@ -317,17 +325,16 @@ pub unsafe extern "C" fn yip_mobile_tunnel_poll_inbound(
 /// The caller must free the returned string using `yip_mobile_tunnel_free_string`.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// `handle` is never read through: one that was destroyed is refused.
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_tunnel_get_stats(
     handle: *mut YipMobileHandle,
 ) -> *const std::os::raw::c_char {
     std::panic::catch_unwind(|| {
-        if handle.is_null() {
+        let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) else {
             return std::ptr::null();
-        }
-        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        };
         let stats = wrapper.stats();
 
         match serde_json::to_string(&stats) {
@@ -358,7 +365,7 @@ pub unsafe extern "C" fn yip_mobile_tunnel_free_string(ptr: *const std::os::raw:
 /// Triggers rendezvous peer lookups for a JSON array of 32-char hex node IDs.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle` and `peer_ids_json` must be a valid C string.
+/// If non-null, `peer_ids_json` must be a valid C string.
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_tunnel_lookup_peers(
@@ -366,13 +373,15 @@ pub unsafe extern "C" fn yip_mobile_tunnel_lookup_peers(
     peer_ids_json: *const std::os::raw::c_char,
 ) -> std::os::raw::c_int {
     std::panic::catch_unwind(|| {
-        if handle.is_null() || peer_ids_json.is_null() {
+        if peer_ids_json.is_null() {
             return -1;
         }
         let Ok(json_str) = std::ffi::CStr::from_ptr(peer_ids_json).to_str() else {
             return -1;
         };
-        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) else {
+            return -1;
+        };
         match wrapper.lookup_peers_json(json_str) {
             Ok(n) => n as std::os::raw::c_int,
             Err(_) => -1,
@@ -384,13 +393,12 @@ pub unsafe extern "C" fn yip_mobile_tunnel_lookup_peers(
 /// Stops an active mobile tunnel session.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// `handle` is never read through: one that was destroyed is refused.
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_tunnel_stop(handle: *mut YipMobileHandle) {
     let _ = std::panic::catch_unwind(|| {
-        if !handle.is_null() {
-            let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        if let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) {
             wrapper.stop();
         }
     });
@@ -399,15 +407,13 @@ pub unsafe extern "C" fn yip_mobile_tunnel_stop(handle: *mut YipMobileHandle) {
 /// Stops the mobile tunnel and frees all associated memory.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle` allocated by `yip_mobile_tunnel_create` that has not yet been destroyed.
+/// `handle` is never read through: one that was destroyed is refused.
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_tunnel_destroy(handle: *mut YipMobileHandle) {
     let _ = std::panic::catch_unwind(|| {
-        if !handle.is_null() {
-            let boxed = Box::from_raw(handle as *mut YipMobileTunnelWrapper);
-            boxed.stop();
-            drop(boxed);
+        if let Some(wrapper) = TUNNELS.remove(handle.addr()) {
+            wrapper.stop();
         }
     });
 }
@@ -415,15 +421,14 @@ pub unsafe extern "C" fn yip_mobile_tunnel_destroy(handle: *mut YipMobileHandle)
 /// Starts an in-app user-space SOCKS5/HTTP proxy forwarder on 127.0.0.1:<port>.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// `handle` is never read through: one that was destroyed is refused.
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_start_proxy(handle: *mut YipMobileHandle, port: u16) -> i32 {
     std::panic::catch_unwind(|| {
-        if handle.is_null() {
+        let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) else {
             return -1;
-        }
-        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        };
         match wrapper.start_proxy(port) {
             Ok(()) => 0,
             Err(_) => -2,
@@ -435,13 +440,12 @@ pub unsafe extern "C" fn yip_mobile_start_proxy(handle: *mut YipMobileHandle, po
 /// Stops any active in-app user-space proxy forwarder.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// `handle` is never read through: one that was destroyed is refused.
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_stop_proxy(handle: *mut YipMobileHandle) {
     let _ = std::panic::catch_unwind(|| {
-        if !handle.is_null() {
-            let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        if let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) {
             wrapper.stop_proxy();
         }
     });
@@ -450,15 +454,14 @@ pub unsafe extern "C" fn yip_mobile_stop_proxy(handle: *mut YipMobileHandle) {
 /// Checks if an in-app user-space proxy forwarder is currently running.
 ///
 /// # Safety
-/// If non-null, `handle` must point to a valid `YipMobileHandle`.
+/// `handle` is never read through: one that was destroyed is refused.
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn yip_mobile_is_proxy_running(handle: *mut YipMobileHandle) -> i32 {
     std::panic::catch_unwind(|| {
-        if handle.is_null() {
+        let Some(wrapper) = YipMobileTunnelWrapper::from_handle(handle) else {
             return 0;
-        }
-        let wrapper = &*(handle as *const YipMobileTunnelWrapper);
+        };
         if wrapper.is_proxy_running() {
             1
         } else {

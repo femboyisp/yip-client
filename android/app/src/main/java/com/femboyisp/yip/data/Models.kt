@@ -98,6 +98,15 @@ fun parseEnginePeers(peersArray: org.json.JSONArray?): List<PeerInfo> {
     return peers
 }
 
+/** The peer addresses the engine wants routes to, as `address/128`. */
+fun parsePeerRoutes(routes: org.json.JSONArray?): Set<String> {
+    if (routes == null) return emptySet()
+    return (0 until routes.length())
+        .map { routes.optString(it).trim() }
+        .filter { it.endsWith("/128") }
+        .toSet()
+}
+
 enum class RouteMode(
     val wireValue: String,
     val label: String,
