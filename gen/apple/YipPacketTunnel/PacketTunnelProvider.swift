@@ -142,10 +142,15 @@ public class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             guard let validHandle = handle else {
+                var reason = "The tunnel could not be started"
+                if let text = yip_mobile_tunnel_create_error() {
+                    reason += ": " + String(cString: text)
+                    yip_mobile_tunnel_free_string(text)
+                }
                 let err = NSError(
                     domain: "com.femboyisp.yip",
                     code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "yip_mobile_tunnel_create returned NULL pointer"]
+                    userInfo: [NSLocalizedDescriptionKey: reason]
                 )
                 os_log("Failed to create native mobile tunnel", log: self.log, type: .error)
                 completionHandler(err)

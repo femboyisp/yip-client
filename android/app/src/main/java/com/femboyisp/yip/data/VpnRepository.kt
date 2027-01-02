@@ -141,6 +141,10 @@ class VpnRepository(
     private val _tunnelProfileId = MutableStateFlow<String?>(null)
     val tunnelProfileId: StateFlow<String?> = _tunnelProfileId.asStateFlow()
 
+    /** Why the last attempt to connect failed; null once another one starts. */
+    private val _connectError = MutableStateFlow<String?>(null)
+    val connectError: StateFlow<String?> = _connectError.asStateFlow()
+
     /**
      * The app came back while the service kept the tunnel running: take the
      * profile id the service reports, so removing that profile still stops
@@ -186,6 +190,7 @@ class VpnRepository(
         val networkId = profile?.networkId?.trim()
         if (profile == null || overlayIp.isNullOrBlank() || networkId.isNullOrBlank()) {
             Log.w("VpnRepository", "Cannot connect: Invalid or missing profile credentials")
+            _connectError.value = "This profile has no network ID or address."
             _vpnState.update { it.copy(
                 connected = false,
                 status = ConnectionStatus.DISCONNECTED
@@ -193,6 +198,7 @@ class VpnRepository(
             return
         }
 
+        _connectError.value = null
         if (vpnPrepareHandler?.invoke() == false) {
             return
         }
@@ -262,6 +268,7 @@ class VpnRepository(
                 }
             } catch (e: Exception) {
                 Log.e("VpnRepository", "Failed to start YipVpnService: ${e.message}", e)
+                _connectError.value = "Could not connect: ${e.message}"
                 _vpnState.update { it.copy(
                     connected = false,
                     status = ConnectionStatus.DISCONNECTED
@@ -276,6 +283,7 @@ class VpnRepository(
         if (!profileId.isNullOrBlank()) {
             _tunnelProfileId.value = profileId
         }
+        _connectError.value = null
         _vpnState.update { it.copy(
             connected = true,
             status = ConnectionStatus.CONNECTED,
@@ -292,6 +300,12 @@ class VpnRepository(
             upHistory = emptyList(),
             latencyHistory = emptyList()
         )
+    }
+
+    /** A start that failed, with the reason to show. */
+    fun onTunnelFailed(reason: String) {
+        onTunnelDisconnected()
+        _connectError.value = "Could not connect: $reason"
     }
 
     fun onTunnelDisconnected() {

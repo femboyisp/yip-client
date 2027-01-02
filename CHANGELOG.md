@@ -43,6 +43,14 @@ the whole mesh.
 - Mobile: the tunnel follows the phone to another network. It opens a new
   socket, looks its relays up again and contacts them and its peers at once.
   Connecting without a network used to leave it without relays for good.
+- Mobile: a peer counts as online only if it was heard from in the last three
+  minutes, and the peer list says when that was. The apps also say so when the
+  tunnel is up but no device has answered.
+- Mobile: a connection that can't start shows the reason.
+- Android: "Start over" also works when the key that protects the saved
+  networks is still there but can no longer be used.
+- iOS: after "Try again" reads the saved networks, a tunnel that was already
+  running reports to the yipmesh.tech directory again.
 - iOS: relays listed in a ticket are kept, shown before you add it, and used.
 - Android and iOS: traffic to a peer's own mesh address goes into the tunnel.
   The phone had routes only to itself and to addresses in `fd00:7969:70::/48`,

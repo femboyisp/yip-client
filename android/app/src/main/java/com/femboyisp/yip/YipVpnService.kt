@@ -131,7 +131,7 @@ class YipVpnService : VpnService() {
                     if (configJson.isNullOrBlank()) {
                         Log.e(TAG, "Config JSON missing from intent, aborting cleanly")
                         synchronized(this) { lastStartId = startId }
-                        abortWithError("Configuration missing")
+                        abortWithError("the configuration is missing")
                         return START_NOT_STICKY
                     }
                     Log.i(TAG, "Handling ACTION_CONNECT request")
@@ -203,7 +203,7 @@ class YipVpnService : VpnService() {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed starting/stopping foreground on abort: ${t.message}")
         }
-        com.femboyisp.yip.data.VpnRepository.current.onTunnelDisconnected()
+        com.femboyisp.yip.data.VpnRepository.current.onTunnelFailed(message)
         // Does nothing if a newer start is on its way.
         stopSelf(lastStartId)
     }
@@ -232,26 +232,26 @@ class YipVpnService : VpnService() {
         teardownTunnel()
 
         if (configJson.isBlank()) {
-            abortWithError("Config JSON is blank", id)
+            abortWithError("the configuration is empty", id)
             return
         }
 
         val parsedConfig = try {
             JSONObject(configJson)
         } catch (e: Exception) {
-            abortWithError("Failed to parse config JSON: ${e.message}", id)
+            abortWithError("the configuration can't be read", id)
             return
         }
 
         val overlayIpv6 = parsedConfig.optString("overlay_ipv6").takeIf { it.isNotBlank() }
         if (overlayIpv6 == null) {
-            abortWithError("overlay_ipv6 is missing from config", id)
+            abortWithError("the profile has no address", id)
             return
         }
 
         val networkId = parsedConfig.optString("network_id").takeIf { it.isNotBlank() }
         if (networkId == null) {
-            abortWithError("network_id is missing from config", id)
+            abortWithError("the profile has no network ID", id)
             return
         }
 
@@ -262,31 +262,34 @@ class YipVpnService : VpnService() {
             Log.e(TAG, "Failed to establish VPN interface: ${e.message}", e)
             // Reports the disconnect too, so the app does not stay in
             // "connecting" with the tunnel's profile id.
-            abortWithError("Failed to establish VPN interface: ${e.message}", id)
+            abortWithError("Android refused the VPN interface: ${e.message}", id)
             return
         }
 
         if (pfd == null) {
-            abortWithError("VpnService.Builder.establish() returned null", id)
+            abortWithError("yip is no longer allowed to set up a VPN. Connect again to allow it", id)
             return
         }
 
         val startNetwork = connectivity()?.activeNetwork
         val rawFd = pfd.detachFd()
+        var reason = "the tunnel could not be started"
         val handle = try {
             startTunnel(rawFd, parsedConfig.toString(), this)
         } catch (e: UnsatisfiedLinkError) {
             // The native side never got the descriptor.
             ParcelFileDescriptor.adoptFd(rawFd).close()
             Log.e(TAG, "Native library not available: ${e.message}", e)
+            reason = "this build of the app lacks its tunnel library"
             0L
         } catch (e: Exception) {
             Log.e(TAG, "Native startTunnel threw exception: ${e.message}", e)
+            e.message?.let { reason = it }
             0L
         }
 
         if (handle == 0L) {
-            abortWithError("The tunnel could not be started", id)
+            abortWithError(reason, id)
             return
         }
 

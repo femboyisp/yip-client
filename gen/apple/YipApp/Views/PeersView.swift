@@ -81,7 +81,7 @@ public struct PeersView: View {
             Circle()
                 .fill(Color.connectedGreen)
                 .frame(width: 6, height: 6)
-            // Online: peers a handshake completed with, not every peer registered.
+            // Online: peers heard from lately, not every peer registered.
             Text("\(countOnlinePeers(vpn.peers)) ONLINE")
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundColor(.connectedGreen)
@@ -263,11 +263,7 @@ public struct PeersView: View {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 12))
                     .foregroundColor(.connectedGreen)
-                Text(
-                    peer.handshakeSeen
-                        ? "\(peer.pqKyberState) rekey \(peer.handshakeSecsAgo)s ago"
-                        : "\(peer.pqKyberState) (no handshake yet)"
-                )
+                Text("\(peer.pqKyberState) (\(peer.lastHeard))")
                     .font(.system(size: 12, weight: .regular, design: .monospaced))
                     .foregroundColor(.textSecondary)
             }

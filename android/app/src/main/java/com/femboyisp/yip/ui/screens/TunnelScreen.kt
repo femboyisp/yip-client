@@ -66,6 +66,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.femboyisp.yip.data.connectionNote
 import com.femboyisp.yip.data.ConnectionStatus
 import com.femboyisp.yip.data.MainButtonAction
 import com.femboyisp.yip.data.NO_DATA_DASH
@@ -100,6 +101,8 @@ fun TunnelScreen(
     val tunnelProfileId by repository.tunnelProfileId.collectAsStateWithLifecycle()
     val profilesUnreadable by repository.profilesUnreadable.collectAsStateWithLifecycle()
     val saveError by repository.saveError.collectAsStateWithLifecycle()
+    val connectError by repository.connectError.collectAsStateWithLifecycle()
+    val peers by repository.peers.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -257,7 +260,7 @@ fun TunnelScreen(
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        for (why in listOfNotNull(profilesUnreadable, saveError)) {
+        for (why in listOfNotNull(connectError, profilesUnreadable, saveError)) {
             Text(
                 text = why,
                 style = MaterialTheme.typography.bodySmall,
@@ -274,6 +277,15 @@ fun TunnelScreen(
                     Text("Start over", color = TextSecondary)
                 }
             }
+        }
+
+        connectionNote(vpnState.status, peers)?.let { note ->
+            Text(
+                text = note,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+            )
         }
 
         // The tunnel keeps the profile it was started with.

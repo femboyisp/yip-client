@@ -3848,3 +3848,24 @@ async fn reading_stats_does_not_block_the_engine() {
     }
     handle.stop();
 }
+
+/// An invalid obfuscation key stops the tunnel, and the app can say why.
+#[test]
+#[allow(unsafe_code)]
+fn a_failed_create_says_why() {
+    use yip_core::mobile::ffi_c::{
+        yip_mobile_tunnel_create, yip_mobile_tunnel_create_error, yip_mobile_tunnel_free_string,
+    };
+    let secret = "not-a-key";
+    let json = serde_json::json!({ "network_id": "net-1", "obf_psk": secret }).to_string();
+    let json = std::ffi::CString::new(json).unwrap();
+    assert!(unsafe { yip_mobile_tunnel_create(json.as_ptr()) }.is_null());
+    let text = yip_mobile_tunnel_create_error();
+    assert!(!text.is_null(), "no reason given");
+    let reason = unsafe { std::ffi::CStr::from_ptr(text) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { yip_mobile_tunnel_free_string(text) };
+    assert!(!reason.contains(secret), "{reason}");
+}

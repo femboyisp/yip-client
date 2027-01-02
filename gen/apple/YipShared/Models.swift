@@ -302,6 +302,7 @@ public struct PeerInfo: Identifiable, Hashable {
     public var endpoint: String
     /// nil until measured; 0 is a real reading below 1 ms.
     public var rttMs: Double?
+    /// Seconds since the peer was last heard from.
     public var handshakeSecsAgo: Int
     public var pqKyberState: String
     public var alias: String?
@@ -374,9 +375,36 @@ public func parseEnginePeers(_ peersArray: [[String: Any]]?) -> [PeerInfo] {
     }
 }
 
-/// Peers a handshake completed with: only those count as online.
+/// How long a silent peer still counts as online. An idle yipd sends a packet
+/// well within this time.
+public let onlineSecs = 180
+
+extension PeerInfo {
+    /// Heard from lately.
+    public var online: Bool { handshakeSeen && handshakeSecsAgo <= onlineSecs }
+
+    /// When the peer was last heard from, in words.
+    public var lastHeard: String {
+        switch handshakeSecsAgo {
+        case _ where !handshakeSeen: return "no answer yet"
+        case ..<60: return "last heard \(handshakeSecsAgo)s ago"
+        case ..<3600: return "last heard \(handshakeSecsAgo / 60) min ago"
+        default: return "last heard \(handshakeSecsAgo / 3600) h ago"
+        }
+    }
+}
+
+/// Peers heard from lately: only those count as online.
 public func countOnlinePeers(_ peers: [PeerInfo]) -> Int {
-    peers.filter(\.handshakeSeen).count
+    peers.filter(\.online).count
+}
+
+/// What "connected" does not say: the tunnel is up before any peer answers.
+public func connectionNote(connected: Bool, peers: [PeerInfo]) -> String? {
+    guard connected, countOnlinePeers(peers) == 0 else { return nil }
+    return peers.contains(where: \.handshakeSeen)
+        ? "The tunnel is up, but no device has answered for a while."
+        : "The tunnel is up, but no device has answered yet."
 }
 
 /// The runs of consecutive measured (non-nil) samples, each with the

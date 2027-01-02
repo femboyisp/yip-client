@@ -29,7 +29,8 @@ pub fn validate_tunnel_fd(fd: jni::sys::jint) -> Result<i32, String> {
 pub fn parse_config_json(json: &str) -> Result<MobileConfig, String> {
     serde_json::from_str::<MobileConfig>(json)
         .map(MobileConfig::without_exit_mode)
-        .map_err(|e| format!("Failed to parse MobileConfig JSON: {e}"))
+        // The app shows this; serde's own text can quote a key.
+        .map_err(|e| format!("the configuration can't be read (column {})", e.column()))
 }
 
 /// Serializes `MobileStats` into a JSON string.

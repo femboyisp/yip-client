@@ -231,6 +231,7 @@ pub struct MobilePeerSummary {
     /// as "<1 ms"), not "not measured".
     #[serde(default)]
     pub rtt_ms: Option<f64>,
+    /// Seconds since the last packet from the peer that proved to be its own.
     pub handshake_secs_ago: u64,
     pub pq_kyber_state: String,
     pub alias: String,

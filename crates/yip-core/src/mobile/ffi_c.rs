@@ -200,6 +200,28 @@ impl YipMobileTunnelWrapper {
     }
 }
 
+/// Why the last `yip_mobile_tunnel_create` failed.
+static CREATE_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_create_error(reason: String) {
+    *CREATE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = reason;
+}
+
+/// Why the last `yip_mobile_tunnel_create` returned NULL, or NULL if no reason
+/// is known. Free it with `yip_mobile_tunnel_free_string`.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn yip_mobile_tunnel_create_error() -> *const std::os::raw::c_char {
+    let reason = CREATE_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match std::ffi::CString::new(reason) {
+        Ok(text) if !text.is_empty() => text.into_raw().cast_const(),
+        _ => std::ptr::null(),
+    }
+}
+
 /// Creates and initializes a mobile tunnel from a JSON configuration string.
 /// Returns an opaque pointer to `YipMobileHandle`, or NULL on failure.
 ///
@@ -211,6 +233,7 @@ pub unsafe extern "C" fn yip_mobile_tunnel_create(
     config_json: *const std::os::raw::c_char,
 ) -> *mut YipMobileHandle {
     std::panic::catch_unwind(|| {
+        set_create_error(String::new());
         if config_json.is_null() {
             return std::ptr::null_mut();
         }
@@ -229,7 +252,11 @@ pub unsafe extern "C" fn yip_mobile_tunnel_create(
         } else {
             match serde_json::from_str(c_str) {
                 Ok(p) => p,
-                Err(_) => return std::ptr::null_mut(),
+                // Not serde's own text: that can quote a key.
+                Err(_) => {
+                    set_create_error("the configuration can't be read".into());
+                    return std::ptr::null_mut();
+                }
             }
         };
 
@@ -239,7 +266,10 @@ pub unsafe extern "C" fn yip_mobile_tunnel_create(
             parsed.bind_addr.as_deref(),
         ) {
             Ok(handle) => handle,
-            Err(_) => std::ptr::null_mut(),
+            Err(e) => {
+                set_create_error(e.to_string());
+                std::ptr::null_mut()
+            }
         }
     })
     .unwrap_or(std::ptr::null_mut())

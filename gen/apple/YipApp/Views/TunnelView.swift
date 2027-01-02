@@ -90,6 +90,12 @@ public struct TunnelView: View {
                         errorBanner(err)
                     }
 
+                    if let note = connectionNote(connected: vpn.status == .connected, peers: vpn.peers) {
+                        Text(note)
+                            .font(.system(size: 12))
+                            .foregroundColor(.textSecondary)
+                    }
+
                     if copiedToast {
                         toastBanner("Overlay IPv6 copied")
                     }
